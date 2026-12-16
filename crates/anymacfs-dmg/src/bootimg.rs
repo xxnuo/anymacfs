@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -14,12 +14,18 @@ use crate::{DmgError, Result};
 
 pub const BOOT_IMG_SIZE: u64 = 256 * 1024 * 1024; // 268,435,456 bytes
 pub const SECTOR_SIZE: u64 = 512;
+pub const TOTAL_SECTORS: u64 = BOOT_IMG_SIZE / SECTOR_SIZE; // 524,288
 pub const FIRST_LBA: u64 = 34;
 pub const START_SECTOR: u64 = 2048;
 pub const PARTITION_OFFSET: u64 = START_SECTOR * SECTOR_SIZE; // 1,048,576
 pub const LAST_LBA: u64 = (BOOT_IMG_SIZE - (FIRST_LBA * SECTOR_SIZE)) / SECTOR_SIZE; // 524,254
 pub const SECTOR_COUNT: u64 = LAST_LBA - (START_SECTOR - 1); // 522,207
 pub const CLUSTER_SIZE: u64 = 4;
+
+pub const DISK_GUID_STR: &str = "1ACB1E00-3B8F-4B2A-86A4-D99ED21DCAEB";
+pub const ESP_TYPE_GUID_STR: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+pub const ESP_UNIQUE_GUID_STR: &str = "05157F6E-0AE8-4D1A-BEA5-AC172453D02C";
+pub const ESP_PARTITION_NAME: &str = "primary";
 
 pub const DEFAULT_MODEL: &str = "iMacPro1,1";
 pub const APPLE_NVRAM_GUID: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
@@ -464,8 +470,250 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Builds (or reuses cached) 256 MiB GPT + FAT32 OpenCore `boot.img` purely in userspace
-/// using `sfdisk`, `mformat`, and `mcopy` (with private `MTOOLSRC`, zero loop devices).
+/// Parses a standard hyphenated GUID string into UEFI mixed-endian 16-byte layout
+/// (`u32` LE, `u16` LE, `u16` LE, `[u8; 8]` BE).
+pub fn parse_guid_mixed_endian(s: &str) -> Result<[u8; 16]> {
+    let u = Uuid::parse_str(s)
+        .map_err(|e| DmgError::BootImg(format!("invalid GUID '{s}': {e}")))?;
+    let (d1, d2, d3, d4) = u.as_fields();
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..16].copy_from_slice(d4);
+    Ok(out)
+}
+
+fn build_protective_mbr(total_sectors: u64) -> [u8; SECTOR_SIZE as usize] {
+    let mut mbr = [0u8; SECTOR_SIZE as usize];
+    // Protective GPT partition entry at offset 446
+    mbr[446] = 0x00; // boot_indicator
+    mbr[447..450].copy_from_slice(&[0x00, 0x02, 0x00]); // start_chs
+    mbr[450] = 0xEE; // os_type (GPT protective)
+    mbr[451..454].copy_from_slice(&[0xFF, 0xFF, 0xFF]); // end_chs
+    mbr[454..458].copy_from_slice(&1u32.to_le_bytes()); // starting_lba
+    let size_lba = u32::try_from(total_sectors.saturating_sub(1)).unwrap_or(u32::MAX);
+    mbr[458..462].copy_from_slice(&size_lba.to_le_bytes()); // size_in_lba
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr
+}
+
+fn build_gpt_entries(
+    type_guid: [u8; 16],
+    unique_guid: [u8; 16],
+    starting_lba: u64,
+    ending_lba: u64,
+    name: &str,
+) -> Vec<u8> {
+    const NUM_ENTRIES: usize = 128;
+    const ENTRY_SIZE: usize = 128;
+    let mut entries = vec![0u8; NUM_ENTRIES * ENTRY_SIZE];
+
+    entries[0..16].copy_from_slice(&type_guid);
+    entries[16..32].copy_from_slice(&unique_guid);
+    entries[32..40].copy_from_slice(&starting_lba.to_le_bytes());
+    entries[40..48].copy_from_slice(&ending_lba.to_le_bytes());
+    entries[48..56].copy_from_slice(&0u64.to_le_bytes()); // attributes
+
+    for (idx, unit) in name.encode_utf16().take(36).enumerate() {
+        let off = 56 + idx * 2;
+        entries[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+
+    entries
+}
+
+fn build_gpt_header(
+    my_lba: u64,
+    alt_lba: u64,
+    entry_lba: u64,
+    disk_guid: [u8; 16],
+    entries_crc: u32,
+) -> [u8; SECTOR_SIZE as usize] {
+    let mut hdr = [0u8; SECTOR_SIZE as usize];
+    hdr[0..8].copy_from_slice(b"EFI PART");
+    hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
+    hdr[12..16].copy_from_slice(&92u32.to_le_bytes()); // header_size
+    // hdr[16..20] zeroed for header CRC32 calculation
+    // hdr[20..24] reserved = 0
+    hdr[24..32].copy_from_slice(&my_lba.to_le_bytes());
+    hdr[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+    hdr[40..48].copy_from_slice(&FIRST_LBA.to_le_bytes());
+    hdr[48..56].copy_from_slice(&LAST_LBA.to_le_bytes());
+    hdr[56..72].copy_from_slice(&disk_guid);
+    hdr[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+    hdr[80..84].copy_from_slice(&128u32.to_le_bytes()); // num_entries
+    hdr[84..88].copy_from_slice(&128u32.to_le_bytes()); // entry_size
+    hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+
+    let header_crc = crc32fast::hash(&hdr[..92]);
+    hdr[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    hdr
+}
+
+fn write_protective_mbr_and_gpt(file: &mut File) -> Result<()> {
+    let disk_guid = parse_guid_mixed_endian(DISK_GUID_STR)?;
+    let esp_type_guid = parse_guid_mixed_endian(ESP_TYPE_GUID_STR)?;
+    let esp_unique_guid = parse_guid_mixed_endian(ESP_UNIQUE_GUID_STR)?;
+
+    let mbr = build_protective_mbr(TOTAL_SECTORS);
+    let entries = build_gpt_entries(
+        esp_type_guid,
+        esp_unique_guid,
+        START_SECTOR,
+        LAST_LBA,
+        ESP_PARTITION_NAME,
+    );
+    let entries_crc = crc32fast::hash(&entries);
+
+    let backup_header_lba = TOTAL_SECTORS - 1; // 524,287
+    let backup_entries_lba = TOTAL_SECTORS - 33; // 524,255
+
+    let primary_hdr = build_gpt_header(1, backup_header_lba, 2, disk_guid, entries_crc);
+    let backup_hdr = build_gpt_header(
+        backup_header_lba,
+        1,
+        backup_entries_lba,
+        disk_guid,
+        entries_crc,
+    );
+
+    // LBA 0: Protective MBR
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&mbr)?;
+
+    // LBA 1: Primary GPT header
+    file.seek(SeekFrom::Start(SECTOR_SIZE))?;
+    file.write_all(&primary_hdr)?;
+
+    // LBA 2..=33: Primary partition entries
+    file.seek(SeekFrom::Start(2 * SECTOR_SIZE))?;
+    file.write_all(&entries)?;
+
+    // LBA 524,255..=524,286: Backup partition entries
+    file.seek(SeekFrom::Start(backup_entries_lba * SECTOR_SIZE))?;
+    file.write_all(&entries)?;
+
+    // LBA 524,287: Backup GPT header
+    file.seek(SeekFrom::Start(backup_header_lba * SECTOR_SIZE))?;
+    file.write_all(&backup_hdr)?;
+
+    Ok(())
+}
+
+/// Bounded byte window over an open [`File`], exposing a partition region `[offset .. offset + len)`
+/// as an independent seekable stream starting at 0.
+struct PartitionSlice<'a> {
+    file: &'a mut File,
+    offset: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a> PartitionSlice<'a> {
+    fn new(file: &'a mut File, offset: u64, len: u64) -> Self {
+        Self {
+            file,
+            offset,
+            len,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PartitionSlice<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        if avail == 0 {
+            return Ok(0);
+        }
+        self.file.seek(SeekFrom::Start(self.offset + self.pos))?;
+        let n = self.file.read(&mut buf[..avail])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for PartitionSlice<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        if avail == 0 {
+            return Ok(0);
+        }
+        self.file.seek(SeekFrom::Start(self.offset + self.pos))?;
+        let n = self.file.write(&buf[..avail])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for PartitionSlice<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let new_pos: i128 = match pos {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => self.len as i128 + delta as i128,
+        };
+        if new_pos < 0 || new_pos > self.len as i128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek position out of partition slice bounds",
+            ));
+        }
+        self.pos = new_pos as u64;
+        Ok(self.pos)
+    }
+}
+
+fn copy_host_dir_to_fat<T: fatfs::ReadWriteSeek>(
+    src_dir: &Path,
+    dst_dir: &fatfs::Dir<'_, T>,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(src_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let src_path = entry.path();
+        let file_name_os = entry.file_name();
+        let name = file_name_os.to_str().ok_or_else(|| {
+            DmgError::BootImg(format!(
+                "non-UTF-8 filename in EFI tree: {}",
+                src_path.display()
+            ))
+        })?;
+        if name.contains('/') || name.contains('\0') {
+            return Err(DmgError::BootImg(format!(
+                "invalid FAT filename '{name}' in EFI tree"
+            )));
+        }
+
+        if src_path.is_dir() {
+            let sub_dir = dst_dir.create_dir(name)?;
+            copy_host_dir_to_fat(&src_path, &sub_dir)?;
+        } else if src_path.is_file() {
+            let mut fat_file = dst_dir.create_file(name)?;
+            fat_file.truncate()?;
+            let mut host_file = File::open(&src_path)?;
+            io::copy(&mut host_file, &mut fat_file)?;
+            fat_file.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds (or reuses cached) 256 MiB GPT + FAT32 OpenCore `boot.img` purely in Rust
+/// (Protective MBR + Primary/Backup GPT + `fatfs` FAT32 volume, zero external tools or loop devices).
 pub fn ensure_boot_img(opts: &BootImgOptions) -> Result<BootImgArtifacts> {
     let identity = load_or_create_identity(
         &opts.cache_dir,
@@ -538,91 +786,38 @@ pub fn ensure_boot_img(opts: &BootImgOptions) -> Result<BootImgArtifacts> {
 
     let work_img = work_dir.join("boot.img");
     {
-        let f = File::create(&work_img)?;
-        f.set_len(BOOT_IMG_SIZE)?;
-        f.sync_all()?;
-    }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&work_img)?;
+        file.set_len(BOOT_IMG_SIZE)?;
 
-    let sfdisk_script = format!(
-        "label: gpt\n\
-label-id: 1ACB1E00-3B8F-4B2A-86A4-D99ED21DCAEB\n\
-device: OpenCore.img\n\
-unit: sectors\n\
-first-lba: {FIRST_LBA}\n\
-last-lba: {LAST_LBA}\n\
-sector-size: {SECTOR_SIZE}\n\n\
-OpenCore.img1 : start={START_SECTOR}, size={SECTOR_COUNT}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=05157F6E-0AE8-4D1A-BEA5-AC172453D02C, name=\"primary\"\n"
-    );
+        write_protective_mbr_and_gpt(&mut file)?;
 
-    let mut sfdisk = Command::new("sfdisk")
-        .arg("-q")
-        .arg(&work_img)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| DmgError::BootImg(format!("failed spawning sfdisk: {e}")))?;
+        let part_len = SECTOR_COUNT * SECTOR_SIZE;
+        {
+            let mut slice = PartitionSlice::new(&mut file, PARTITION_OFFSET, part_len);
+            let format_opts = fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat32)
+                .bytes_per_sector(SECTOR_SIZE as u16)
+                .bytes_per_cluster((CLUSTER_SIZE * SECTOR_SIZE) as u32)
+                .volume_label(*b"EFI        ");
+            fatfs::format_volume(&mut slice, format_opts)?;
+        }
 
-    if let Some(mut stdin) = sfdisk.stdin.take() {
-        stdin.write_all(sfdisk_script.as_bytes())?;
-    }
-    let sfdisk_out = sfdisk.wait_with_output()?;
-    if !sfdisk_out.status.success() {
-        return Err(DmgError::BootImg(format!(
-            "sfdisk failed ({}): {}",
-            sfdisk_out.status,
-            String::from_utf8_lossy(&sfdisk_out.stderr)
-        )));
-    }
-
-    let mtools_conf = work_dir.join("mtools.conf");
-    fs::write(
-        &mtools_conf,
-        format!(
-            "drive c: file=\"{}\" partition=0 offset={PARTITION_OFFSET}\n",
-            work_img.display()
-        ),
-    )?;
-
-    let mformat_out = Command::new("mformat")
-        .env("MTOOLSRC", &mtools_conf)
-        .args([
-            "-F",
-            "-M",
-            &SECTOR_SIZE.to_string(),
-            "-c",
-            &CLUSTER_SIZE.to_string(),
-            "-T",
-            &SECTOR_COUNT.to_string(),
-            "-v",
-            "EFI",
-            "C:",
-        ])
-        .output()
-        .map_err(|e| DmgError::BootImg(format!("failed running mformat: {e}")))?;
-
-    if !mformat_out.status.success() {
-        return Err(DmgError::BootImg(format!(
-            "mformat failed ({}): {}",
-            mformat_out.status,
-            String::from_utf8_lossy(&mformat_out.stderr)
-        )));
-    }
-
-    let mcopy_out = Command::new("mcopy")
-        .env("MTOOLSRC", &mtools_conf)
-        .arg("-bspmQ")
-        .arg(&work_efi)
-        .arg("C:")
-        .output()
-        .map_err(|e| DmgError::BootImg(format!("failed running mcopy: {e}")))?;
-
-    if !mcopy_out.status.success() {
-        return Err(DmgError::BootImg(format!(
-            "mcopy failed ({}): {}",
-            mcopy_out.status,
-            String::from_utf8_lossy(&mcopy_out.stderr)
-        )));
+        let fat_fs = fatfs::FileSystem::new(
+            PartitionSlice::new(&mut file, PARTITION_OFFSET, part_len),
+            fatfs::FsOptions::new(),
+        )?;
+        {
+            let root = fat_fs.root_dir();
+            let efi_dir = root.create_dir("EFI")?;
+            copy_host_dir_to_fat(&work_efi, &efi_dir)?;
+        }
+        fat_fs.unmount()?;
+        file.sync_all()?;
     }
 
     fs::create_dir_all(&opts.cache_dir)?;
@@ -786,13 +981,136 @@ mod tests {
         assert!(first.rebuilt);
         assert_eq!(fs::metadata(&first.boot_img_path).unwrap().len(), BOOT_IMG_SIZE);
 
-        // Verify GPT protective MBR + EFI PART header at LBA 1
-        let mut f = File::open(&first.boot_img_path).unwrap();
-        let mut lba1 = [0u8; 8];
-        use std::io::{Read, Seek, SeekFrom};
+        // Verify Protective MBR (LBA 0), Primary GPT (LBA 1..=33), and Backup GPT (LBA 524,255..=524,287)
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&first.boot_img_path)
+            .unwrap();
+
+        let mut mbr = [0u8; 512];
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.read_exact(&mut mbr).unwrap();
+        assert_eq!(mbr[446], 0x00);
+        assert_eq!(&mbr[447..450], &[0x00, 0x02, 0x00]);
+        assert_eq!(mbr[450], 0xEE);
+        assert_eq!(&mbr[451..454], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(u32::from_le_bytes(mbr[454..458].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(mbr[458..462].try_into().unwrap()),
+            (TOTAL_SECTORS - 1) as u32
+        );
+        assert_eq!(&mbr[510..512], &[0x55, 0xAA]);
+
+        let expected_disk_guid = parse_guid_mixed_endian(DISK_GUID_STR).unwrap();
+        let expected_esp_type = parse_guid_mixed_endian(ESP_TYPE_GUID_STR).unwrap();
+        let expected_esp_unique = parse_guid_mixed_endian(ESP_UNIQUE_GUID_STR).unwrap();
+
+        let mut primary_hdr = [0u8; 512];
         f.seek(SeekFrom::Start(512)).unwrap();
-        f.read_exact(&mut lba1).unwrap();
-        assert_eq!(&lba1, b"EFI PART");
+        f.read_exact(&mut primary_hdr).unwrap();
+        assert_eq!(&primary_hdr[0..8], b"EFI PART");
+        assert_eq!(
+            u32::from_le_bytes(primary_hdr[8..12].try_into().unwrap()),
+            0x0001_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(primary_hdr[12..16].try_into().unwrap()),
+            92
+        );
+        let primary_hdr_crc = u32::from_le_bytes(primary_hdr[16..20].try_into().unwrap());
+        let mut primary_hdr_zero = primary_hdr[..92].to_vec();
+        primary_hdr_zero[16..20].fill(0);
+        assert_eq!(crc32fast::hash(&primary_hdr_zero), primary_hdr_crc);
+        assert_eq!(
+            u64::from_le_bytes(primary_hdr[24..32].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(primary_hdr[32..40].try_into().unwrap()),
+            TOTAL_SECTORS - 1
+        );
+        assert_eq!(
+            u64::from_le_bytes(primary_hdr[40..48].try_into().unwrap()),
+            FIRST_LBA
+        );
+        assert_eq!(
+            u64::from_le_bytes(primary_hdr[48..56].try_into().unwrap()),
+            LAST_LBA
+        );
+        assert_eq!(&primary_hdr[56..72], &expected_disk_guid);
+        assert_eq!(
+            u64::from_le_bytes(primary_hdr[72..80].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(primary_hdr[80..84].try_into().unwrap()),
+            128
+        );
+        assert_eq!(
+            u32::from_le_bytes(primary_hdr[84..88].try_into().unwrap()),
+            128
+        );
+        let entries_crc = u32::from_le_bytes(primary_hdr[88..92].try_into().unwrap());
+
+        let mut primary_entries = vec![0u8; 128 * 128];
+        f.seek(SeekFrom::Start(2 * SECTOR_SIZE)).unwrap();
+        f.read_exact(&mut primary_entries).unwrap();
+        assert_eq!(crc32fast::hash(&primary_entries), entries_crc);
+        assert_eq!(&primary_entries[0..16], &expected_esp_type);
+        assert_eq!(&primary_entries[16..32], &expected_esp_unique);
+        assert_eq!(
+            u64::from_le_bytes(primary_entries[32..40].try_into().unwrap()),
+            START_SECTOR
+        );
+        assert_eq!(
+            u64::from_le_bytes(primary_entries[40..48].try_into().unwrap()),
+            LAST_LBA
+        );
+        assert_eq!(
+            u64::from_le_bytes(primary_entries[48..56].try_into().unwrap()),
+            0
+        );
+        let mut expected_name = [0u8; 72];
+        for (i, u) in "primary".encode_utf16().enumerate() {
+            expected_name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(&primary_entries[56..128], &expected_name);
+        assert!(primary_entries[128..].iter().all(|&b| b == 0));
+
+        // Verify Backup GPT Entries and Header
+        let mut backup_entries = vec![0u8; 128 * 128];
+        f.seek(SeekFrom::Start((TOTAL_SECTORS - 33) * SECTOR_SIZE))
+            .unwrap();
+        f.read_exact(&mut backup_entries).unwrap();
+        assert_eq!(backup_entries, primary_entries);
+
+        let mut backup_hdr = [0u8; 512];
+        f.seek(SeekFrom::Start((TOTAL_SECTORS - 1) * SECTOR_SIZE))
+            .unwrap();
+        f.read_exact(&mut backup_hdr).unwrap();
+        assert_eq!(&backup_hdr[0..8], b"EFI PART");
+        let backup_hdr_crc = u32::from_le_bytes(backup_hdr[16..20].try_into().unwrap());
+        let mut backup_hdr_zero = backup_hdr[..92].to_vec();
+        backup_hdr_zero[16..20].fill(0);
+        assert_eq!(crc32fast::hash(&backup_hdr_zero), backup_hdr_crc);
+        assert_eq!(
+            u64::from_le_bytes(backup_hdr[24..32].try_into().unwrap()),
+            TOTAL_SECTORS - 1
+        );
+        assert_eq!(
+            u64::from_le_bytes(backup_hdr[32..40].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(backup_hdr[72..80].try_into().unwrap()),
+            TOTAL_SECTORS - 33
+        );
+        assert_eq!(
+            u32::from_le_bytes(backup_hdr[88..92].try_into().unwrap()),
+            entries_crc
+        );
+        drop(f);
 
         // Second call with identical config must reuse cache
         let second = ensure_boot_img(&opts).expect("second boot.img reuses cache");
@@ -806,26 +1124,120 @@ mod tests {
         assert!(third.rebuilt);
         assert_ne!(first.signature, third.signature);
 
-        // Verify FAT32 partition inside boot.img actually holds EFI/OC/config.plist via mdir
-        let mtools_conf = tmp_base.join("verify_mtools.conf");
-        fs::write(
-            &mtools_conf,
-            format!(
-                "drive c: file=\"{}\" partition=0 offset={PARTITION_OFFSET}\n",
-                third.boot_img_path.display()
-            ),
+        // Verify FAT32 partition inside boot.img via fatfs (no external mdir)
+        let mut f_fat = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&third.boot_img_path)
+            .unwrap();
+        let fat_fs = fatfs::FileSystem::new(
+            PartitionSlice::new(&mut f_fat, PARTITION_OFFSET, SECTOR_COUNT * SECTOR_SIZE),
+            fatfs::FsOptions::new(),
         )
-        .unwrap();
-        let mdir_out = Command::new("mdir")
-            .env("MTOOLSRC", &mtools_conf)
-            .args(["-/", "C:"])
-            .output()
-            .expect("run mdir");
-        assert!(mdir_out.status.success());
-        let listing = String::from_utf8_lossy(&mdir_out.stdout);
-        assert!(listing.contains("BOOTX64.EFI") || listing.contains("BOOTx64.efi"));
-        assert!(listing.contains("OpenCore.efi") || listing.contains("OPENCORE.EFI"));
-        assert!(listing.contains("config.plist") || listing.contains("CONFIG.PLIST"));
+        .expect("open FAT32 partition via fatfs");
+        assert_eq!(fat_fs.fat_type(), fatfs::FatType::Fat32);
+        assert_eq!(fat_fs.volume_label(), "EFI");
+
+        {
+            let root = fat_fs.root_dir();
+            let mut bootx64 = Vec::new();
+            root.open_file("EFI/BOOT/BOOTx64.efi")
+                .expect("open EFI/BOOT/BOOTx64.efi")
+                .read_to_end(&mut bootx64)
+                .unwrap();
+            assert_eq!(&bootx64, b"BOOTX64");
+
+            let mut opencore = Vec::new();
+            root.open_file("EFI/OC/OpenCore.efi")
+                .expect("open EFI/OC/OpenCore.efi")
+                .read_to_end(&mut opencore)
+                .unwrap();
+            assert_eq!(&opencore, b"OPENCORE");
+
+            let mut config_plist = Vec::new();
+            root.open_file("EFI/OC/config.plist")
+                .expect("open EFI/OC/config.plist")
+                .read_to_end(&mut config_plist)
+                .unwrap();
+            let plist_str = String::from_utf8(config_plist).unwrap();
+            assert!(plist_str.contains(&third.identity.serial));
+            assert!(plist_str.contains("-v serial=3 debug=0x100"));
+
+            let mut lilu = Vec::new();
+            root.open_file("EFI/OC/Kexts/Lilu.kext/Contents/MacOS/Lilu")
+                .expect("open nested LFN kext file")
+                .read_to_end(&mut lilu)
+                .unwrap();
+            assert_eq!(&lilu, b"LILU");
+
+            // Verify exact LFN case preservation
+            let boot_entries: Vec<String> = root
+                .open_dir("EFI/BOOT")
+                .unwrap()
+                .iter()
+                .map(|r| r.unwrap().file_name())
+                .collect();
+            assert!(boot_entries.iter().any(|n| n == "BOOTx64.efi"));
+            let oc_entries: Vec<String> = root
+                .open_dir("EFI/OC")
+                .unwrap()
+                .iter()
+                .map(|r| r.unwrap().file_name())
+                .collect();
+            assert!(oc_entries.iter().any(|n| n == "OpenCore.efi"));
+            assert!(oc_entries.iter().any(|n| n == "config.plist"));
+        }
+
+        fat_fs.unmount().unwrap();
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn mixed_endian_guid_and_partition_slice_seek_bounds() {
+        assert_eq!(
+            parse_guid_mixed_endian(ESP_TYPE_GUID_STR).unwrap(),
+            [
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9,
+                0x3E, 0xC9, 0x3B
+            ]
+        );
+        assert!(parse_guid_mixed_endian("not-a-guid").is_err());
+
+        let tmp_base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-slice")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(&tmp_base).unwrap();
+        let file_path = tmp_base.join("slice.bin");
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&file_path)
+            .unwrap();
+        file.set_len(4096).unwrap();
+
+        {
+            let mut slice = PartitionSlice::new(&mut file, 1024, 1024);
+            // SeekFrom::End must be relative to slice len (1024), NOT file len (4096)
+            assert_eq!(slice.seek(SeekFrom::End(0)).unwrap(), 1024);
+            assert_eq!(slice.seek(SeekFrom::End(-16)).unwrap(), 1008);
+            slice.write_all(b"TAIL").unwrap();
+            assert_eq!(slice.stream_position().unwrap(), 1012);
+
+            // Out-of-bounds seeks must fail
+            assert!(slice.seek(SeekFrom::End(1)).is_err());
+            assert!(slice.seek(SeekFrom::Start(1025)).is_err());
+            assert!(slice.seek(SeekFrom::Current(-2000)).is_err());
+
+            slice.seek(SeekFrom::Start(1008)).unwrap();
+            let mut buf = [0u8; 16];
+            let n = slice.read(&mut buf).unwrap();
+            assert_eq!(n, 16);
+            assert_eq!(&buf[..4], b"TAIL");
+        }
 
         let _ = fs::remove_dir_all(&tmp_base);
     }

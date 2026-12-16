@@ -48,6 +48,8 @@ num-bigint-dig = "0.8"
 hex = "0.4"
 base64 = "0.22"
 crc32fast = "1"
+fatfs = "0.3"
+zstd = { version = "0.13", features = ["zstdmt"] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8", features = ["ws"] }

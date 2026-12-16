@@ -8,6 +8,8 @@ description = "Pure-Rust Apple Recovery downloader, ChunkList CNKL verifier, UDI
 
 [dependencies]
 base64.workspace = true
+crc32fast.workspace = true
+fatfs.workspace = true
 flate2.workspace = true
 hex.workspace = true
 num-bigint-dig.workspace = true
