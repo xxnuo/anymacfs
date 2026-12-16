@@ -1,0 +1,816 @@
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::os::unix::io::RawFd;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use anymacfs_proto::fs::DirEntryPlus;
+
+pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
+pub const BUFFER_ALIGN: usize = 4096; // 4 KiB page alignment
+pub const SHARD_COUNT: usize = 64;
+pub const LRU_SLOTS_PER_SHARD: usize = 16; // 64 * 16 = 1024 total slots
+
+/// Converts a platform-native positive `errno` into the Linux x86_64 `errno` expected by the wire protocol.
+#[cfg(target_os = "macos")]
+#[inline]
+pub const fn os_errno_to_linux(raw: i32) -> i32 {
+    anymacfs_proto::fs::darwin_to_linux_errno(raw)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub const fn os_errno_to_linux(raw: i32) -> i32 {
+    raw
+}
+
+#[inline]
+pub fn last_os_errno_linux() -> i32 {
+    let raw = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
+    os_errno_to_linux(raw)
+}
+
+#[inline]
+fn shard_index_u64(key: u64) -> usize {
+    // Fibonacci / splitmix hash step for uniform shard distribution
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 32) ^ h) as usize & (SHARD_COUNT - 1)
+}
+
+#[inline]
+fn shard_index_path(vol_id: u32, rel_path: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (vol_id as u64);
+    for &b in rel_path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) & (SHARD_COUNT - 1)
+}
+
+/// Pinned active open file descriptor. Never evicted by LRU while open, preserving
+/// unlinked-while-open POSIX semantics until `OP_RELEASE` or `OP_UNMOUNT_ALL`.
+pub struct OpenFile {
+    #[allow(dead_code)]
+    pub fh: u64,
+    pub vol_id: u32,
+    pub fd: RawFd,
+    pub dirty: AtomicBool,
+    pub writable: bool,
+    pub read_only: bool,
+}
+
+impl OpenFile {
+    pub fn new(fh: u64, vol_id: u32, fd: RawFd, writable: bool, read_only: bool) -> Self {
+        Self {
+            fh,
+            vol_id,
+            fd,
+            dirty: AtomicBool::new(false),
+            writable,
+            read_only,
+        }
+    }
+
+    #[inline]
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Flushes dirty file data (and metadata if `full == true`) to disk.
+    /// On macOS with `full == true`, issues `fcntl(F_FULLFSYNC)` with fallback to `fsync`.
+    pub fn sync_fd(&self, full: bool) -> Result<(), i32> {
+        loop {
+            #[cfg(target_os = "macos")]
+            let rc = unsafe {
+                if full {
+                    let r = libc::fcntl(self.fd, libc::F_FULLFSYNC);
+                    if r != 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::ENOTSUP || err == libc::EINVAL {
+                            libc::fsync(self.fd)
+                        } else {
+                            r
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    libc::fsync(self.fd)
+                }
+            };
+
+            #[cfg(not(target_os = "macos"))]
+            let rc = unsafe {
+                if full {
+                    libc::fsync(self.fd)
+                } else {
+                    libc::fdatasync(self.fd)
+                }
+            };
+
+            if rc == 0 {
+                return Ok(());
+            }
+            let raw = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if raw == libc::EINTR {
+                continue;
+            }
+            return Err(os_errno_to_linux(raw));
+        }
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+/// Sharded table of pinned active open file handles (`fh -> Arc<OpenFile>`).
+pub struct ActiveFdTable {
+    next_fh: AtomicU64,
+    shards: Vec<RwLock<HashMap<u64, Arc<OpenFile>>>>,
+}
+
+impl ActiveFdTable {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        for _ in 0..SHARD_COUNT {
+            shards.push(RwLock::new(HashMap::new()));
+        }
+        Self {
+            next_fh: AtomicU64::new(1),
+            shards,
+        }
+    }
+
+    pub fn insert(&self, vol_id: u32, fd: RawFd, writable: bool, read_only: bool) -> u64 {
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let file = Arc::new(OpenFile::new(fh, vol_id, fd, writable, read_only));
+        let idx = shard_index_u64(fh);
+        let mut guard = self.shards[idx].write().expect("active_fds lock poisoned");
+        guard.insert(fh, file);
+        fh
+    }
+
+    pub fn get(&self, vol_id: u32, fh: u64) -> Result<Arc<OpenFile>, i32> {
+        let idx = shard_index_u64(fh);
+        let guard = self.shards[idx].read().expect("active_fds lock poisoned");
+        match guard.get(&fh) {
+            Some(f) if f.vol_id == vol_id => Ok(Arc::clone(f)),
+            _ => Err(os_errno_to_linux(libc::EBADF)),
+        }
+    }
+
+    pub fn remove(&self, vol_id: u32, fh: u64) -> Result<Arc<OpenFile>, i32> {
+        let idx = shard_index_u64(fh);
+        let mut guard = self.shards[idx].write().expect("active_fds lock poisoned");
+        match guard.get(&fh) {
+            Some(f) if f.vol_id == vol_id => {}
+            _ => return Err(os_errno_to_linux(libc::EBADF)),
+        }
+        guard
+            .remove(&fh)
+            .ok_or_else(|| os_errno_to_linux(libc::EBADF))
+    }
+
+    pub fn snapshot_all(&self) -> Vec<Arc<OpenFile>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.read().expect("active_fds lock poisoned");
+            out.extend(guard.values().cloned());
+        }
+        out
+    }
+
+    pub fn drain_all(&self) -> Vec<Arc<OpenFile>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let mut guard = shard.write().expect("active_fds lock poisoned");
+            out.extend(guard.drain().map(|(_, v)| v));
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().expect("active_fds lock poisoned").len())
+            .sum()
+    }
+}
+
+impl Default for ActiveFdTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Owned cached read-only path file descriptor stored in the bounded LRU pool.
+pub struct CachedPathFd {
+    pub fd: RawFd,
+}
+
+impl CachedPathFd {
+    pub fn new(fd: RawFd) -> Self {
+        Self { fd }
+    }
+}
+
+impl Drop for CachedPathFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+struct LruSlot {
+    vol_id: u32,
+    rel_path: String,
+    handle: Arc<CachedPathFd>,
+    last_used: u64,
+}
+
+struct LruShard {
+    tick: u64,
+    slots: Vec<LruSlot>,
+}
+
+impl LruShard {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            slots: Vec::with_capacity(LRU_SLOTS_PER_SHARD),
+        }
+    }
+}
+
+/// Bounded sharded LRU path-FD cache (64 shards * 16 slots = 1024 total slots) for fast
+/// `fstat` / `fgetxattr` metadata lookups without re-walking path components.
+pub struct ShardedLruPool {
+    shards: Vec<Mutex<LruShard>>,
+}
+
+impl ShardedLruPool {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        for _ in 0..SHARD_COUNT {
+            shards.push(Mutex::new(LruShard::new()));
+        }
+        Self { shards }
+    }
+
+    pub fn get(&self, vol_id: u32, rel_path: &str) -> Option<Arc<CachedPathFd>> {
+        let idx = shard_index_path(vol_id, rel_path);
+        let mut shard = self.shards[idx].lock().expect("lru_pool lock poisoned");
+        shard.tick = shard.tick.wrapping_add(1);
+        let now = shard.tick;
+        for slot in &mut shard.slots {
+            if slot.vol_id == vol_id && slot.rel_path == rel_path {
+                slot.last_used = now;
+                return Some(Arc::clone(&slot.handle));
+            }
+        }
+        None
+    }
+
+    pub fn insert(&self, vol_id: u32, rel_path: String, fd: RawFd) -> Arc<CachedPathFd> {
+        let handle = Arc::new(CachedPathFd::new(fd));
+        let idx = shard_index_path(vol_id, &rel_path);
+        let mut shard = self.shards[idx].lock().expect("lru_pool lock poisoned");
+        shard.tick = shard.tick.wrapping_add(1);
+        let now = shard.tick;
+
+        if let Some(existing) = shard
+            .slots
+            .iter_mut()
+            .find(|s| s.vol_id == vol_id && s.rel_path == rel_path)
+        {
+            existing.handle = Arc::clone(&handle);
+            existing.last_used = now;
+            return handle;
+        }
+
+        if shard.slots.len() >= LRU_SLOTS_PER_SHARD {
+            if let Some((evict_idx, _)) = shard
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            {
+                shard.slots.swap_remove(evict_idx);
+            }
+        }
+
+        shard.slots.push(LruSlot {
+            vol_id,
+            rel_path,
+            handle: Arc::clone(&handle),
+            last_used: now,
+        });
+        handle
+    }
+
+    pub fn invalidate_path(&self, vol_id: u32, rel_path: &str) {
+        let idx = shard_index_path(vol_id, rel_path);
+        let mut shard = self.shards[idx].lock().expect("lru_pool lock poisoned");
+        shard
+            .slots
+            .retain(|s| !(s.vol_id == vol_id && s.rel_path == rel_path));
+    }
+
+    /// Invalidates `prefix` and any descendant paths (`prefix/...`) across all shards.
+    pub fn invalidate_prefix(&self, vol_id: u32, prefix: &str) {
+        if prefix.is_empty() {
+            self.invalidate_vol(vol_id);
+            return;
+        }
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("lru_pool lock poisoned");
+            shard.slots.retain(|s| {
+                if s.vol_id != vol_id {
+                    return true;
+                }
+                if s.rel_path == prefix {
+                    return false;
+                }
+                if let Some(rest) = s.rel_path.strip_prefix(prefix) {
+                    if rest.starts_with('/') {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+    }
+
+    pub fn invalidate_vol(&self, vol_id: u32) {
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("lru_pool lock poisoned");
+            shard.slots.retain(|s| s.vol_id != vol_id);
+        }
+    }
+
+    pub fn clear(&self) {
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("lru_pool lock poisoned");
+            shard.slots.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().expect("lru_pool lock poisoned").slots.len())
+            .sum()
+    }
+}
+
+impl Default for ShardedLruPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Immutable directory snapshot created at `OP_OPENDIR` for deterministic `OP_READDIRPLUS` pagination.
+pub struct DirSnapshot {
+    pub vol_id: u32,
+    pub entries: Vec<DirEntryPlus>,
+}
+
+/// Sharded table of active directory snapshot handles (`dh -> Arc<DirSnapshot>`).
+pub struct OpenDirTable {
+    next_dh: AtomicU64,
+    shards: Vec<RwLock<HashMap<u64, Arc<DirSnapshot>>>>,
+}
+
+impl OpenDirTable {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        for _ in 0..SHARD_COUNT {
+            shards.push(RwLock::new(HashMap::new()));
+        }
+        Self {
+            next_dh: AtomicU64::new(1),
+            shards,
+        }
+    }
+
+    pub fn insert(&self, vol_id: u32, entries: Vec<DirEntryPlus>) -> u64 {
+        let dh = self.next_dh.fetch_add(1, Ordering::Relaxed);
+        let snap = Arc::new(DirSnapshot { vol_id, entries });
+        let idx = shard_index_u64(dh);
+        let mut guard = self.shards[idx].write().expect("open_dirs lock poisoned");
+        guard.insert(dh, snap);
+        dh
+    }
+
+    pub fn get(&self, vol_id: u32, dh: u64) -> Result<Arc<DirSnapshot>, i32> {
+        let idx = shard_index_u64(dh);
+        let guard = self.shards[idx].read().expect("open_dirs lock poisoned");
+        match guard.get(&dh) {
+            Some(d) if d.vol_id == vol_id => Ok(Arc::clone(d)),
+            _ => Err(os_errno_to_linux(libc::EBADF)),
+        }
+    }
+
+    pub fn remove(&self, vol_id: u32, dh: u64) -> Result<Arc<DirSnapshot>, i32> {
+        let idx = shard_index_u64(dh);
+        let mut guard = self.shards[idx].write().expect("open_dirs lock poisoned");
+        match guard.get(&dh) {
+            Some(d) if d.vol_id == vol_id => {}
+            _ => return Err(os_errno_to_linux(libc::EBADF)),
+        }
+        guard
+            .remove(&dh)
+            .ok_or_else(|| os_errno_to_linux(libc::EBADF))
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            let mut guard = shard.write().expect("open_dirs lock poisoned");
+            guard.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().expect("open_dirs lock poisoned").len())
+            .sum()
+    }
+}
+
+impl Default for OpenDirTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Page-aligned 1 MiB buffer backed by `std::alloc::alloc_zeroed`.
+pub struct AlignedBuf {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+unsafe impl Send for AlignedBuf {}
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    pub fn new() -> Self {
+        let layout = Layout::from_size_align(BUFFER_SIZE, BUFFER_ALIGN)
+            .expect("invalid aligned buffer layout");
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).expect("failed to allocate 1 MiB aligned buffer");
+        Self { ptr, layout }
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), BUFFER_SIZE) }
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), BUFFER_SIZE) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe {
+            dealloc(self.ptr.as_ptr(), self.layout);
+        }
+    }
+}
+
+/// Pre-allocated pool of 1 MiB page-aligned buffers to eliminate hot-path heap allocations.
+pub struct BufferPool {
+    stack: Mutex<Vec<AlignedBuf>>,
+    max_cached: usize,
+}
+
+impl BufferPool {
+    pub fn new(initial: usize, max_cached: usize) -> Arc<Self> {
+        let mut stack = Vec::with_capacity(max_cached.max(initial));
+        for _ in 0..initial {
+            stack.push(AlignedBuf::new());
+        }
+        Arc::new(Self {
+            stack: Mutex::new(stack),
+            max_cached,
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>) -> PooledBuf {
+        let buf = {
+            let mut guard = self.stack.lock().expect("buffer pool lock poisoned");
+            guard.pop()
+        }
+        .unwrap_or_else(AlignedBuf::new);
+
+        PooledBuf {
+            buf: Some(buf),
+            pool: Arc::clone(self),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cached_count(&self) -> usize {
+        self.stack.lock().expect("buffer pool lock poisoned").len()
+    }
+}
+
+/// RAII handle returning its `AlignedBuf` to `BufferPool` when dropped.
+pub struct PooledBuf {
+    buf: Option<AlignedBuf>,
+    pool: Arc<BufferPool>,
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.buf.as_ref().expect("buffer already returned")
+    }
+}
+
+impl DerefMut for PooledBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("buffer already returned")
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let mut guard = self.pool.stack.lock().expect("buffer pool lock poisoned");
+            if guard.len() < self.pool.max_cached {
+                guard.push(buf);
+            }
+        }
+    }
+}
+
+/// Combined guest data-plane FD & buffer pool manager.
+pub struct FdPool {
+    pub active_fds: ActiveFdTable,
+    pub lru_pool: ShardedLruPool,
+    pub open_dirs: OpenDirTable,
+    pub buf_pool: Arc<BufferPool>,
+}
+
+impl FdPool {
+    pub fn new() -> Self {
+        Self::with_buffer_pool(8, 32)
+    }
+
+    pub fn with_buffer_pool(initial_bufs: usize, max_bufs: usize) -> Self {
+        Self {
+            active_fds: ActiveFdTable::new(),
+            lru_pool: ShardedLruPool::new(),
+            open_dirs: OpenDirTable::new(),
+            buf_pool: BufferPool::new(initial_bufs, max_bufs),
+        }
+    }
+
+    /// Flushes all dirty active open FDs via `fsync` / `F_FULLFSYNC` + `libc::sync()`
+    /// WITHOUT closing open handles (used by `OP_SYNC_ALL`).
+    pub fn sync_all_dirty(&self) -> Result<(), i32> {
+        let mut first_err: Option<i32> = None;
+        for file in self.active_fds.snapshot_all() {
+            if file.dirty.swap(false, Ordering::AcqRel) {
+                if let Err(e) = file.sync_fd(true) {
+                    file.dirty.store(true, Ordering::Release);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        unsafe {
+            libc::sync();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Flushes dirty active FDs (`fsync`/`F_FULLFSYNC`), closes ALL active open FDs,
+    /// clears directory snapshots & the LRU path-FD cache, and calls `libc::sync()`
+    /// (called before `diskutil unmountDisk` in `OP_UNMOUNT_ALL`).
+    pub fn drain_and_sync_all(&self) -> Result<(), i32> {
+        let mut first_err: Option<i32> = None;
+        let files = self.active_fds.drain_all();
+        for file in files {
+            if file.dirty.swap(false, Ordering::AcqRel) {
+                if let Err(e) = file.sync_fd(true) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            // Dropping `file` closes its RawFd once no concurrent op holds an Arc.
+        }
+        self.open_dirs.clear();
+        self.lru_pool.clear();
+        unsafe {
+            libc::sync();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Default for FdPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anymacfs_proto::fs::{FileKind, StatAttr};
+    use std::fs::File;
+    use std::os::unix::io::IntoRawFd;
+
+    #[test]
+    fn active_fd_pinned_until_release_and_drain() {
+        let dir = crate_test_dir("fd_pool_active");
+        let path = dir.join("pinned.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let raw_fd = File::options().read(true).write(true).open(&path).unwrap().into_raw_fd();
+
+        let pool = FdPool::with_buffer_pool(2, 4);
+        let fh = pool.active_fds.insert(1, raw_fd, true, false);
+        let handle = pool.active_fds.get(1, fh).unwrap();
+        handle.mark_dirty();
+        assert!(handle.is_dirty());
+
+        // Wrong vol_id is rejected with EBADF
+        assert_eq!(
+            pool.active_fds.get(2, fh).err(),
+            Some(os_errno_to_linux(libc::EBADF))
+        );
+
+        // sync_all_dirty clears dirty flag while keeping handle active
+        drop(handle);
+        pool.sync_all_dirty().unwrap();
+        let handle2 = pool.active_fds.get(1, fh).unwrap();
+        assert!(!handle2.is_dirty());
+        handle2.mark_dirty();
+        drop(handle2);
+
+        // drain_and_sync_all flushes and closes all handles
+        pool.drain_and_sync_all().unwrap();
+        assert_eq!(pool.active_fds.len(), 0);
+        assert_eq!(
+            pool.active_fds.get(1, fh).err(),
+            Some(os_errno_to_linux(libc::EBADF))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_pool_bounds_and_prefix_invalidation() {
+        let dir = crate_test_dir("fd_pool_lru");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f1 = dir.join("sub/a.txt");
+        let f2 = dir.join("sub/b.txt");
+        let f3 = dir.join("other.txt");
+        std::fs::write(&f1, b"1").unwrap();
+        std::fs::write(&f2, b"2").unwrap();
+        std::fs::write(&f3, b"3").unwrap();
+
+        let lru = ShardedLruPool::new();
+        lru.insert(
+            1,
+            "sub/a.txt".into(),
+            File::open(&f1).unwrap().into_raw_fd(),
+        );
+        lru.insert(
+            1,
+            "sub/b.txt".into(),
+            File::open(&f2).unwrap().into_raw_fd(),
+        );
+        lru.insert(
+            1,
+            "other.txt".into(),
+            File::open(&f3).unwrap().into_raw_fd(),
+        );
+        assert_eq!(lru.len(), 3);
+        assert!(lru.get(1, "sub/a.txt").is_some());
+
+        lru.invalidate_prefix(1, "sub");
+        assert!(lru.get(1, "sub/a.txt").is_none());
+        assert!(lru.get(1, "sub/b.txt").is_none());
+        assert!(lru.get(1, "other.txt").is_some());
+
+        // Verify per-shard cap: inserting 2000 distinct paths bounds total slots <= 1024
+        for i in 0..2000 {
+            let fd = File::open(&f3).unwrap().into_raw_fd();
+            lru.insert(1, format!("key_{i}"), fd);
+        }
+        assert!(lru.len() <= SHARD_COUNT * LRU_SLOTS_PER_SHARD);
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buffer_pool_alignment_and_reuse() {
+        let pool = BufferPool::new(2, 4);
+        assert_eq!(pool.cached_count(), 2);
+
+        let mut b1 = pool.acquire();
+        assert_eq!(b1.len(), BUFFER_SIZE);
+        assert_eq!((b1.as_ptr() as usize) % BUFFER_ALIGN, 0);
+        b1[0] = 0xAA;
+        b1[BUFFER_SIZE - 1] = 0x55;
+        let ptr1 = b1.as_ptr();
+        drop(b1);
+
+        assert_eq!(pool.cached_count(), 2);
+        let b2 = pool.acquire();
+        assert_eq!(b2.as_ptr(), ptr1);
+        drop(b2);
+
+        // Acquiring more than initial prealloc works seamlessly and caps at max_cached=4
+        let g1 = pool.acquire();
+        let g2 = pool.acquire();
+        let g3 = pool.acquire();
+        let g4 = pool.acquire();
+        let g5 = pool.acquire();
+        drop((g1, g2, g3, g4, g5));
+        assert_eq!(pool.cached_count(), 4);
+    }
+
+    #[test]
+    fn open_dir_table_lifecycle() {
+        let table = OpenDirTable::new();
+        let dh = table.insert(
+            1,
+            vec![DirEntryPlus {
+                ino: 42,
+                off: 1,
+                kind: FileKind::Regular,
+                name: "x".into(),
+                attr: StatAttr::default(),
+            }],
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(1, dh).unwrap().entries.len(), 1);
+        assert_eq!(
+            table.get(2, dh).err(),
+            Some(os_errno_to_linux(libc::EBADF))
+        );
+        table.remove(1, dh).unwrap();
+        assert_eq!(table.len(), 0);
+    }
+
+    fn crate_test_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("{tag}_{}_{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+}

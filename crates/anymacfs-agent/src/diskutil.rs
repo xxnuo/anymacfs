@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use anymacfs_proto::control::{
     ApfsContainerInfo, DiskInfo, FsckCheckRequest, FsckCheckResponse, ListDisksResponse,
@@ -786,8 +788,26 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
     Ok(ListDisksResponse { disks, containers })
 }
 
+fn unlock_cmd_args<'a>(dev_id: &'a str, nomount: bool) -> Vec<&'a str> {
+    if nomount {
+        vec!["apfs", "unlockVolume", dev_id, "-nomount", "-stdinpassphrase"]
+    } else {
+        vec!["apfs", "unlockVolume", dev_id, "-stdinpassphrase"]
+    }
+}
+
+fn should_retry_unlock_without_nomount(combined_output: &str) -> bool {
+    let lower = combined_output.to_ascii_lowercase();
+    lower.contains("-nomount")
+        && (lower.contains("unrecognized")
+            || lower.contains("unknown")
+            || lower.contains("invalid")
+            || lower.contains("usage:"))
+}
+
 /// Unlocks an encrypted APFS (or CoreStorage) volume by piping the passphrase directly to
-/// `diskutil ... -stdinpassphrase`. Never logs the passphrase and zeroizes it immediately.
+/// `diskutil apfs unlockVolume <dev> -nomount -stdinpassphrase`. Never logs the passphrase
+/// and zeroizes all copies immediately.
 pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResponse, DiskError> {
     let dev_id = normalize_dev_id(&req.dev_id);
     if dev_id.is_empty() {
@@ -798,12 +818,39 @@ pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResp
     }
 
     let mut pass_buf = Zeroizing::new(req.passphrase.clone());
-    let result = run_unlock_cmd(&["apfs", "unlockVolume", &dev_id, "-stdinpassphrase"], &mut pass_buf).await;
+    let args = unlock_cmd_args(&dev_id, true);
+    let mut result = run_unlock_cmd(&args, &mut pass_buf).await;
     pass_buf.clear();
+
+    if let Ok(ref out) = result {
+        if !out.status.success() {
+            let combined = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if should_retry_unlock_without_nomount(&combined) {
+                warn!(
+                    "diskutil apfs unlockVolume -nomount unrecognized for {}; retrying without -nomount",
+                    dev_id
+                );
+                let mut retry_pass = Zeroizing::new(req.passphrase.clone());
+                let fallback_args = unlock_cmd_args(&dev_id, false);
+                result = run_unlock_cmd(&fallback_args, &mut retry_pass).await;
+                retry_pass.clear();
+            }
+        }
+    }
 
     match result {
         Ok(out) if out.status.success() => {
-            info!("unlocked APFS volume {}", dev_id);
+            if let Some(info) = query_disk_info(&dev_id).await {
+                debug!(
+                    "post-unlock diskutil info {}: locked={:?}, mount_point={:?}",
+                    dev_id, info.locked, info.mount_point
+                );
+            }
+            info!("unlocked APFS volume {} (nomount)", dev_id);
             Ok(UnlockVolumeResponse {
                 dev_id,
                 unlocked: true,
@@ -1032,14 +1079,35 @@ pub async fn mount_volumes(
         let vol_id = registry.allocate_vol_id();
         let mount_path = PathBuf::from(format!("{MOUNT_BASE_DIR}/vol_{vol_id}"));
 
-        // If macOS auto-mounted this volume elsewhere, unmount first so our exact
-        // `rdonly` / `noowners` mount options are guaranteed.
-        if cand.vol.mount_point.is_some() {
-            debug!(
-                "unmounting pre-existing mount of {} before remounting with requested options",
-                cand.vol.dev_id
-            );
-            let _ = run_cmd(DISKUTIL_BIN, &["unmount", &cand.vol.dev_id]).await;
+        // Check both the earlier `list_disks` snapshot and fresh `diskutil info` in case
+        // `diskarbitrationd` auto-mounted the volume in the meantime.
+        let fresh_info = query_disk_info(&cand.vol.dev_id).await;
+        if fresh_info.as_ref().and_then(|i| i.locked) == Some(true) {
+            return Err(DiskError::new(
+                darwin_errno::EACCES,
+                format!(
+                    "volume {} ({}) is locked; unlock with OP_UNLOCK_VOLUME first",
+                    cand.vol.dev_id, cand.vol.name
+                ),
+            ));
+        }
+        let fresh_mp = fresh_info.and_then(|i| i.mount_point);
+        let pre_mp = fresh_mp.or_else(|| cand.vol.mount_point.clone());
+        if let Some(existing_mp) = pre_mp {
+            ensure_unmounted(&cand.vol.dev_id, &existing_mp, cand.vol.encrypted).await?;
+            if cand.vol.encrypted {
+                if let Some(post_unmount) = query_disk_info(&cand.vol.dev_id).await {
+                    if post_unmount.locked == Some(true) {
+                        return Err(DiskError::new(
+                            darwin_errno::EACCES,
+                            format!(
+                                "encrypted volume {} ({}) became locked after unmounting pre-existing mount at {}; re-unlock with OP_UNLOCK_VOLUME",
+                                cand.vol.dev_id, cand.vol.name, existing_mp
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         let mp_create = mount_path.clone();
@@ -1116,6 +1184,152 @@ pub async fn mount_volumes(
     })
 }
 
+/// Actively unmounts a pre-existing mount (e.g. auto-mounted by `diskarbitrationd`)
+/// with retries until `diskutil info` reports `MountPoint` is gone.
+/// When `prefer_umount` is true (e.g. encrypted APFS volume), tries `/sbin/umount` before
+/// `diskutil unmount` so macOS avoids unnecessarily re-locking the volume.
+async fn ensure_unmounted(
+    dev_id: &str,
+    initial_mount_point: &str,
+    prefer_umount: bool,
+) -> Result<(), DiskError> {
+    let mut current_mp = Some(initial_mount_point.to_string());
+    let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
+
+    for attempt in 1..=5 {
+        debug!(
+            "unmounting pre-existing mount of {} (attempt {}/5, mp={:?}, prefer_umount={})",
+            dev_id, attempt, current_mp, prefer_umount
+        );
+
+        let mut unmounted_ok = false;
+        if prefer_umount {
+            if let Some(ref mp) = current_mp {
+                if let Ok(uout) = run_cmd(UMOUNT_BIN, &[mp]).await {
+                    unmounted_ok = uout.status.success();
+                }
+            }
+        }
+
+        if !unmounted_ok {
+            let out = run_cmd(DISKUTIL_BIN, &["unmount", dev_id]).await?;
+            if !out.status.success() {
+                let fout = run_cmd(DISKUTIL_BIN, &["unmount", "force", dev_id]).await?;
+                if !fout.status.success() {
+                    if let Some(ref mp) = current_mp {
+                        let _ = run_cmd(UMOUNT_BIN, &["-f", mp]).await;
+                    }
+                    let _ = run_cmd(UMOUNT_BIN, &["-f", &dev_node]).await;
+                }
+            }
+        }
+
+        match query_disk_info(dev_id).await {
+            Some(info) => {
+                if info.mount_point.is_none() {
+                    info!("unmounted pre-existing mount of {}", dev_id);
+                    return Ok(());
+                }
+                current_mp = info.mount_point;
+            }
+            None => {
+                // `diskutil info` unavailable; check if the old mount point is no longer active.
+                if let Some(ref mp) = current_mp {
+                    let mp_path = PathBuf::from(mp);
+                    let active = tokio::task::spawn_blocking(move || is_mount_point_active(&mp_path))
+                        .await
+                        .unwrap_or(false);
+                    if !active {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    Err(DiskError::new(
+        darwin_errno::EBUSY,
+        format!(
+            "failed to unmount pre-existing mount of {dev_id} (at {:?}) after 5 attempts",
+            current_mp
+        ),
+    ))
+}
+
+#[inline]
+pub fn is_resource_busy_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    let s1 = String::from_utf8_lossy(stdout);
+    let s2 = String::from_utf8_lossy(stderr);
+    let combined = format!("{s1} {s2}").to_ascii_lowercase();
+    combined.contains("resource busy") || combined.contains("ebusy")
+}
+
+#[inline]
+pub fn paths_have_different_dev(mount_meta: &std::fs::Metadata, parent_meta: &std::fs::Metadata) -> bool {
+    mount_meta.dev() != parent_meta.dev()
+}
+
+pub fn is_mount_point_active(mount_path: &Path) -> bool {
+    let Ok(mount_meta) = std::fs::metadata(mount_path) else {
+        return false;
+    };
+    let Some(parent) = mount_path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    paths_have_different_dev(&mount_meta, &parent_meta)
+}
+
+async fn verify_mounted_path(dev_id: &str, expected_mount_path: &Path) -> Option<PathBuf> {
+    let expected_owned = expected_mount_path.to_path_buf();
+    let expected_active =
+        tokio::task::spawn_blocking(move || is_mount_point_active(&expected_owned))
+            .await
+            .unwrap_or(false);
+    if expected_active {
+        return Some(expected_mount_path.to_path_buf());
+    }
+
+    if let Some(info) = query_disk_info(dev_id).await {
+        if let Some(mp) = info.mount_point {
+            let mp_path = PathBuf::from(&mp);
+            let mp_check = mp_path.clone();
+            let active = tokio::task::spawn_blocking(move || is_mount_point_active(&mp_check))
+                .await
+                .unwrap_or(false);
+            if active {
+                return Some(mp_path);
+            }
+        }
+    }
+
+    None
+}
+
+async fn run_cmd_retry_busy(program: &str, args: &[&str]) -> Result<std::process::Output, DiskError> {
+    for attempt in 1..=3 {
+        let out = run_cmd(program, args).await?;
+        if out.status.success() || !is_resource_busy_output(&out.stdout, &out.stderr) || attempt == 3
+        {
+            return Ok(out);
+        }
+        warn!(
+            "{} {} returned Resource busy (attempt {}/3); retrying in 250ms",
+            program,
+            args.join(" "),
+            attempt
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    unreachable!("loop returns on attempt == 3")
+}
+
 async fn mount_single_volume(
     dev_id: &str,
     fs_type: &str,
@@ -1150,21 +1364,32 @@ async fn mount_single_volume(
     mount_args.push(&mnt_str);
 
     if Path::new(MOUNT_BIN).exists() {
-        let out = run_cmd(MOUNT_BIN, &mount_args).await?;
+        let out = run_cmd_retry_busy(MOUNT_BIN, &mount_args).await?;
         if out.status.success() {
-            info!(
-                "mounted {} ({}) via `mount -t {}` opts=[{}] at {}",
-                dev_node, fs, fs, opt_str, mnt_str
+            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                info!(
+                    "mounted {} ({}) via `mount -t {}` opts=[{}] at {}",
+                    dev_node,
+                    fs,
+                    fs,
+                    opt_str,
+                    actual.display()
+                );
+                return Ok(actual);
+            }
+            warn!(
+                "mount -t {} {} exited 0 but {} is not mounted; trying fallback",
+                fs, dev_node, mnt_str
             );
-            return Ok(mount_path.to_path_buf());
+        } else {
+            warn!(
+                "mount -t {} {} failed ({}): {}",
+                fs,
+                dev_node,
+                opt_str,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
-        warn!(
-            "mount -t {} {} failed ({}): {}",
-            fs,
-            dev_node,
-            opt_str,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
     }
 
     // Attempt 2: `/sbin/mount_apfs` or `/sbin/mount_hfs` directly
@@ -1182,21 +1407,31 @@ async fn mount_single_volume(
         direct_args.push(&dev_node);
         direct_args.push(&mnt_str);
 
-        let out = run_cmd(direct_bin, &direct_args).await?;
+        let out = run_cmd_retry_busy(direct_bin, &direct_args).await?;
         if out.status.success() {
-            info!(
-                "mounted {} via {} opts=[{}] at {}",
-                dev_node, direct_bin, opt_str, mnt_str
+            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                info!(
+                    "mounted {} via {} opts=[{}] at {}",
+                    dev_node,
+                    direct_bin,
+                    opt_str,
+                    actual.display()
+                );
+                return Ok(actual);
+            }
+            warn!(
+                "{} {} exited 0 but {} is not mounted; trying fallback",
+                direct_bin, dev_node, mnt_str
             );
-            return Ok(mount_path.to_path_buf());
+        } else {
+            warn!(
+                "{} {} failed ({}): {}",
+                direct_bin,
+                dev_node,
+                opt_str,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
-        warn!(
-            "{} {} failed ({}): {}",
-            direct_bin,
-            dev_node,
-            opt_str,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
     }
 
     // Attempt 3: Fallback to `/usr/sbin/diskutil mount [readOnly] [-mountOptions noowners] -mountPoint <path> <dev>`
@@ -1212,13 +1447,35 @@ async fn mount_single_volume(
     du_args.push(&mnt_str);
     du_args.push(dev_id);
 
-    let out = run_cmd(DISKUTIL_BIN, &du_args).await?;
+    let out = run_cmd_retry_busy(DISKUTIL_BIN, &du_args).await?;
     if out.status.success() {
-        info!(
-            "mounted {} via diskutil mount (read_only={}, noowners={}) at {}",
-            dev_id, read_only, ignore_permissions, mnt_str
+        if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+            if actual != mount_path {
+                warn!(
+                    "diskutil mount -mountPoint {} mounted {} at {} instead",
+                    mnt_str,
+                    dev_id,
+                    actual.display()
+                );
+            } else {
+                info!(
+                    "mounted {} via diskutil mount (read_only={}, noowners={}) at {}",
+                    dev_id, read_only, ignore_permissions, mnt_str
+                );
+            }
+            return Ok(actual);
+        }
+        warn!(
+            "diskutil mount -mountPoint {} {} exited 0 as a no-op (not mounted); trying minimal diskutil mount",
+            mnt_str, dev_id
         );
-        return Ok(mount_path.to_path_buf());
+    } else {
+        warn!(
+            "diskutil mount -mountPoint {} {} failed: {}",
+            mnt_str,
+            dev_id,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
 
     // Attempt 4: Minimal `diskutil mount [readOnly] <dev>` (in case -mountOptions or -mountPoint
@@ -1229,16 +1486,15 @@ async fn mount_single_volume(
     }
     min_args.push(dev_id);
 
-    let min_out = run_cmd(DISKUTIL_BIN, &min_args).await?;
+    let min_out = run_cmd_retry_busy(DISKUTIL_BIN, &min_args).await?;
     if min_out.status.success() {
-        if let Some(info) = query_disk_info(dev_id).await {
-            if let Some(mp) = info.mount_point {
-                warn!(
-                    "mounted {} via fallback diskutil mount at {} (custom mountPoint/options unavailable)",
-                    dev_id, mp
-                );
-                return Ok(PathBuf::from(mp));
-            }
+        if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+            warn!(
+                "mounted {} via fallback diskutil mount at {} (custom mountPoint/options unavailable)",
+                dev_id,
+                actual.display()
+            );
+            return Ok(actual);
         }
     }
 
@@ -1631,5 +1887,52 @@ mod tests {
         assert!(!is_system_apfs_role("None"));
         assert!(!is_system_apfs_role("Data"));
         assert!(!is_system_apfs_role("User"));
+    }
+
+    #[test]
+    fn mount_point_active_and_resource_busy_checks() {
+        // An ordinary subdirectory on the same filesystem shares st_dev with its parent.
+        let pid = std::process::id();
+        let base = std::path::PathBuf::from(format!(
+            "/home/xxnuo/projects/anymacfs/.tmp/agent_mnt_test_{pid}"
+        ));
+        let sub = base.join("vol_1");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!is_mount_point_active(&sub));
+        assert!(!is_mount_point_active(&base.join("nonexistent")));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // `paths_have_different_dev` directly compares st_dev of two metadata records.
+        let root_meta = std::fs::metadata("/").unwrap();
+        assert!(!paths_have_different_dev(&root_meta, &root_meta));
+
+        assert!(is_resource_busy_output(b"", b"mount_hfs: Resource busy\n"));
+        assert!(is_resource_busy_output(b"Volume failed: EBUSY", b""));
+        assert!(!is_resource_busy_output(
+            b"",
+            b"mount_hfs: Operation not permitted"
+        ));
+    }
+
+    #[test]
+    fn unlock_args_and_nomount_fallback() {
+        assert_eq!(
+            unlock_cmd_args("disk3s1", true),
+            vec!["apfs", "unlockVolume", "disk3s1", "-nomount", "-stdinpassphrase"]
+        );
+        assert_eq!(
+            unlock_cmd_args("disk3s1", false),
+            vec!["apfs", "unlockVolume", "disk3s1", "-stdinpassphrase"]
+        );
+
+        assert!(should_retry_unlock_without_nomount(
+            "diskutil: unrecognized option -nomount"
+        ));
+        assert!(should_retry_unlock_without_nomount(
+            "Usage: diskutil apfs unlockVolume ... unknown option -nomount"
+        ));
+        assert!(!should_retry_unlock_without_nomount(
+            "Passphrase incorrect for disk3s1"
+        ));
     }
 }

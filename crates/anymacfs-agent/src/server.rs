@@ -11,7 +11,12 @@ use anymacfs_proto::control::{
     decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, FsckCheckRequest,
     MountVolumesRequest, PingResponse, UnmountAllRequest, UnlockVolumeRequest,
 };
-use anymacfs_proto::fs::darwin_to_linux_errno;
+use anymacfs_proto::fs::{
+    darwin_to_linux_errno, FallocateReq, FlushReq, FsyncReq, GetattrReq, GetxattrReq, LinkReq,
+    ListxattrReq, LookupReq, MkdirReq, MknodReq, OpenReq, OpendirResp, PathTarget, ReadReq,
+    ReaddirPlusReq, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq,
+    StatfsReq, SymlinkReq, WriteHeader,
+};
 use anymacfs_proto::{read_frame_into, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +25,8 @@ use tracing::{debug, error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::diskutil::{self, darwin_errno, DiskError, MountRegistry};
+use crate::fd_pool::os_errno_to_linux;
+use crate::fs_ops::FsState;
 
 const SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024; // 4 MiB
 
@@ -28,6 +35,7 @@ pub struct AgentState {
     pub token: Zeroizing<[u8; 32]>,
     pub iface: String,
     pub mounts: MountRegistry,
+    pub fs: Arc<FsState>,
 }
 
 impl AgentState {
@@ -36,6 +44,7 @@ impl AgentState {
             token,
             iface,
             mounts: MountRegistry::new(),
+            fs: Arc::new(FsState::new()),
         }
     }
 }
@@ -119,8 +128,30 @@ async fn send_error(
     darwin_err: i32,
 ) -> anyhow::Result<()> {
     let linux_err = darwin_to_linux_errno(darwin_err);
+    send_linux_error(stream, opcode, request_id, linux_err).await
+}
+
+async fn send_linux_error(
+    stream: &mut TcpStream,
+    opcode: Opcode,
+    request_id: u64,
+    linux_err: i32,
+) -> anyhow::Result<()> {
     let hdr = FrameHeader::error(opcode, request_id, linux_err);
     write_frame(stream, &hdr, &[]).await?;
+    Ok(())
+}
+
+async fn send_data_ok(
+    stream: &mut TcpStream,
+    opcode: Opcode,
+    request_id: u64,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| anyhow::anyhow!("data response payload exceeds u32::MAX"))?;
+    let hdr = FrameHeader::response(opcode, request_id, len, 0);
+    write_frame(stream, &hdr, payload).await?;
     Ok(())
 }
 
@@ -210,7 +241,7 @@ async fn handle_connection(
                 break;
             }
         } else if hdr.opcode.is_data() {
-            dispatch_data_plane(&mut stream, role, hdr, &buf, &state).await?;
+            dispatch_data_plane(&mut stream, role, hdr, &mut buf, &state).await?;
         } else {
             send_error(&mut stream, hdr.opcode, hdr.request_id, darwin_errno::ENOSYS).await?;
         }
@@ -275,7 +306,10 @@ async fn handle_control_frame(
                 }
             };
             match diskutil::mount_volumes(&state.mounts, &req).await {
-                Ok(resp) => send_json_ok(stream, Opcode::MountVolumes, hdr.request_id, &resp).await?,
+                Ok(resp) => {
+                    state.fs.sync_volumes(&state.mounts);
+                    send_json_ok(stream, Opcode::MountVolumes, hdr.request_id, &resp).await?
+                }
                 Err(e) => send_error_disk(stream, hdr, e).await?,
             }
         }
@@ -292,18 +326,34 @@ async fn handle_control_frame(
                     }
                 }
             };
+            // Flush dirty FDs, close all pinned/cached FDs, and clear dir snapshots before unmountDisk.
+            let fs = Arc::clone(&state.fs);
+            match tokio::task::spawn_blocking(move || fs.pool.drain_and_sync_all()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("drain_and_sync_all reported errno {e} before unmount_all"),
+                Err(e) => warn!("drain_and_sync_all task panicked: {e}"),
+            }
+            state.fs.clear_volumes();
+
             match diskutil::unmount_all(&state.mounts, &req).await {
                 Ok(resp) => send_json_ok(stream, Opcode::UnmountAll, hdr.request_id, &resp).await?,
                 Err(e) => send_error_disk(stream, hdr, e).await?,
             }
         }
         Opcode::SyncAll => {
-            let _ = tokio::task::spawn_blocking(|| unsafe {
-                libc::sync();
-            })
-            .await;
-            let resp_hdr = FrameHeader::response(Opcode::SyncAll, hdr.request_id, 0, 0);
-            write_frame(stream, &resp_hdr, &[]).await?;
+            let fs = Arc::clone(&state.fs);
+            let res = tokio::task::spawn_blocking(move || fs.pool.sync_all_dirty())
+                .await
+                .map_err(|e| anyhow::anyhow!("sync_all_dirty task panicked: {e}"))?;
+            match res {
+                Ok(()) => {
+                    let resp_hdr = FrameHeader::response(Opcode::SyncAll, hdr.request_id, 0, 0);
+                    write_frame(stream, &resp_hdr, &[]).await?;
+                }
+                Err(linux_err) => {
+                    send_linux_error(stream, Opcode::SyncAll, hdr.request_id, linux_err).await?;
+                }
+            }
         }
         Opcode::FsckCheck => {
             let req: FsckCheckRequest = match decode_json(payload) {
@@ -365,16 +415,308 @@ async fn send_error_disk(
     send_error(stream, hdr.opcode, hdr.request_id, err.darwin_errno).await
 }
 
-/// M2 hook: data-plane RPC dispatcher (`0x20..=0x4B`), returning `ENOSYS` stub until
-/// `fd_pool.rs` and `fs_ops.rs` are wired in M2.
+/// Dispatches all `0x20..=0x4B` data-plane opcodes onto `FsState` via `spawn_blocking`.
 async fn dispatch_data_plane(
     stream: &mut TcpStream,
     _role: ChannelRole,
     hdr: FrameHeader,
-    _payload: &[u8],
-    _state: &Arc<AgentState>,
+    payload: &mut Vec<u8>,
+    state: &Arc<AgentState>,
 ) -> anyhow::Result<()> {
-    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::ENOSYS).await
+    let einval = os_errno_to_linux(libc::EINVAL);
+
+    // Hot-path OP_READ uses pooled 1 MiB buffer directly for zero-copy response framing.
+    if hdr.opcode == Opcode::Read {
+        let req = match ReadReq::decode(payload) {
+            Ok(r) => r,
+            Err(_) => return send_linux_error(stream, hdr.opcode, hdr.request_id, einval).await,
+        };
+        let st = Arc::clone(state);
+        let res = tokio::task::spawn_blocking(move || st.fs.read(&req))
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.read task panicked: {e}"))?;
+        return match res {
+            Ok(data) => send_data_ok(stream, hdr.opcode, hdr.request_id, data.as_slice()).await,
+            Err(err) => send_linux_error(stream, hdr.opcode, hdr.request_id, err).await,
+        };
+    }
+
+    // Hot-path OP_WRITE moves reusable connection buffer into `spawn_blocking` and returns it
+    // without allocating or copying the write payload.
+    if hdr.opcode == Opcode::Write {
+        let wh = match WriteHeader::decode(payload) {
+            Ok(w) => w,
+            Err(_) => return send_linux_error(stream, hdr.opcode, hdr.request_id, einval).await,
+        };
+        let owned = std::mem::take(payload);
+        let st = Arc::clone(state);
+        let (returned, res) = tokio::task::spawn_blocking(move || {
+            let r = st.fs.write(&wh, &owned[WriteHeader::ENCODED_LEN..]);
+            (owned, r)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("fs.write task panicked: {e}"))?;
+        *payload = returned;
+        return match res {
+            Ok(resp) => send_data_ok(stream, hdr.opcode, hdr.request_id, &resp.encode()).await,
+            Err(err) => send_linux_error(stream, hdr.opcode, hdr.request_id, err).await,
+        };
+    }
+
+    let st = Arc::clone(state);
+    let op = hdr.opcode;
+    let res: Result<Vec<u8>, i32> = match op {
+        Opcode::Lookup => {
+            let Ok(req) = LookupReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.lookup(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.lookup panicked: {e}"))?
+        }
+        Opcode::Getattr => {
+            let Ok(req) = GetattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.getattr(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.getattr panicked: {e}"))?
+        }
+        Opcode::Setattr => {
+            let Ok(req) = SetattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.setattr(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.setattr panicked: {e}"))?
+        }
+        Opcode::Readlink => {
+            let Ok(req) = PathTarget::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.readlink(&st.mounts, &req).and_then(|r| {
+                    r.encode()
+                        .map_err(|_| os_errno_to_linux(libc::EIO))
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.readlink panicked: {e}"))?
+        }
+        Opcode::Symlink => {
+            let Ok(req) = SymlinkReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.symlink(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.symlink panicked: {e}"))?
+        }
+        Opcode::Mknod => {
+            let Ok(req) = MknodReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.mknod(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.mknod panicked: {e}"))?
+        }
+        Opcode::Mkdir => {
+            let Ok(req) = MkdirReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.mkdir(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.mkdir panicked: {e}"))?
+        }
+        Opcode::Unlink => {
+            let Ok(req) = PathTarget::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.unlink(&st.mounts, &req).map(|()| Vec::new())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.unlink panicked: {e}"))?
+        }
+        Opcode::Rmdir => {
+            let Ok(req) = PathTarget::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.rmdir(&st.mounts, &req).map(|()| Vec::new())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.rmdir panicked: {e}"))?
+        }
+        Opcode::Rename => {
+            let Ok(req) = RenameReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.rename(&st.mounts, &req).map(|()| Vec::new())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.rename panicked: {e}"))?
+        }
+        Opcode::Link => {
+            let Ok(req) = LinkReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.link(&st.mounts, &req).map(|a| a.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.link panicked: {e}"))?
+        }
+        Opcode::Statfs => {
+            let Ok(req) = StatfsReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.statfs(&st.mounts, &req).map(|s| s.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.statfs panicked: {e}"))?
+        }
+        Opcode::Open => {
+            let Ok(req) = OpenReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.open(&st.mounts, &req).map(|r| r.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.open panicked: {e}"))?
+        }
+        Opcode::Flush => {
+            let Ok(req) = FlushReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || st.fs.flush(&req).map(|()| Vec::new()))
+                .await
+                .map_err(|e| anyhow::anyhow!("fs.flush panicked: {e}"))?
+        }
+        Opcode::Release => {
+            let Ok(req) = ReleaseReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || st.fs.release(&req).map(|()| Vec::new()))
+                .await
+                .map_err(|e| anyhow::anyhow!("fs.release panicked: {e}"))?
+        }
+        Opcode::Fsync => {
+            let Ok(req) = FsyncReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || st.fs.fsync(&req).map(|()| Vec::new()))
+                .await
+                .map_err(|e| anyhow::anyhow!("fs.fsync panicked: {e}"))?
+        }
+        Opcode::Fallocate => {
+            let Ok(req) = FallocateReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || st.fs.fallocate(&req).map(|()| Vec::new()))
+                .await
+                .map_err(|e| anyhow::anyhow!("fs.fallocate panicked: {e}"))?
+        }
+        Opcode::Opendir => {
+            let Ok(req) = PathTarget::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs
+                    .opendir(&st.mounts, &req)
+                    .map(|dh| OpendirResp { dh }.encode().to_vec())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.opendir panicked: {e}"))?
+        }
+        Opcode::Readdirplus => {
+            let Ok(req) = ReaddirPlusReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.readdirplus(&req).and_then(|r| {
+                    r.encode()
+                        .map_err(|_| os_errno_to_linux(libc::EIO))
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.readdirplus panicked: {e}"))?
+        }
+        Opcode::Releasedir => {
+            let Ok(req) = ReleasedirReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || st.fs.releasedir(&req).map(|()| Vec::new()))
+                .await
+                .map_err(|e| anyhow::anyhow!("fs.releasedir panicked: {e}"))?
+        }
+        Opcode::Getxattr => {
+            let Ok(req) = GetxattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.getxattr(&st.mounts, &req).and_then(|r| {
+                    r.encode()
+                        .map_err(|_| os_errno_to_linux(libc::EIO))
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.getxattr panicked: {e}"))?
+        }
+        Opcode::Listxattr => {
+            let Ok(req) = ListxattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.listxattr(&st.mounts, &req).and_then(|r| {
+                    r.encode()
+                        .map_err(|_| os_errno_to_linux(libc::EIO))
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.listxattr panicked: {e}"))?
+        }
+        Opcode::Setxattr => {
+            let Ok(req) = SetxattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.setxattr(&st.mounts, &req).map(|()| Vec::new())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.setxattr panicked: {e}"))?
+        }
+        Opcode::Removexattr => {
+            let Ok(req) = RemovexattrReq::decode(payload) else {
+                return send_linux_error(stream, op, hdr.request_id, einval).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                st.fs.removexattr(&st.mounts, &req).map(|()| Vec::new())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("fs.removexattr panicked: {e}"))?
+        }
+        _ => Err(os_errno_to_linux(libc::ENOSYS)),
+    };
+
+    match res {
+        Ok(resp_bytes) => send_data_ok(stream, op, hdr.request_id, &resp_bytes).await,
+        Err(linux_err) => send_linux_error(stream, op, hdr.request_id, linux_err).await,
+    }
 }
 
 /// M3 hook: interactive PTY shell dispatcher (`OP_SHELL_PTY` / `OP_SHELL_RESIZE` / `OP_SHELL_EXIT`),
@@ -656,12 +998,154 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
             write_frame(&mut client, &lookup_hdr, &[]).await.unwrap();
             let (lookup_resp_hdr, _) = read_frame(&mut client).await.unwrap();
             assert!(lookup_resp_hdr.is_error());
-            assert_eq!(
-                lookup_resp_hdr.status_or_aux,
-                darwin_to_linux_errno(darwin_errno::ENOSYS)
-            );
+            assert_eq!(lookup_resp_hdr.status_or_aux, os_errno_to_linux(libc::EINVAL));
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn data_plane_tcp_roundtrip_open_write_read_sync_release() {
+        use anymacfs_proto::fs::{OpenResp, StatAttr, WriteResp, PROTO_O_CREAT, PROTO_O_RDWR};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("server_dp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let token = Zeroizing::new([0x88u8; 32]);
+        let state = Arc::new(AgentState::new(token, "en0".to_string()));
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk9".into(),
+            container_dev: None,
+            dev_id: "disk9s1".into(),
+            name: "RpcVol".into(),
+            uuid: "uuid-9".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(run_server(listener, Arc::clone(&state)));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let auth = AuthRequest::new([0x88u8; 32], ChannelRole::Read).encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let (auth_resp, _) = read_frame(&mut client).await.unwrap();
+        assert!(!auth_resp.is_error());
+
+        // OP_OPEN (create)
+        let open_req = OpenReq {
+            vol_id,
+            rel_path: "hello.txt".into(),
+            flags: PROTO_O_RDWR | PROTO_O_CREAT,
+            mode: 0o644,
+        }
+        .encode()
+        .unwrap();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Open, 2, open_req.len() as u32, 0),
+            &open_req,
+        )
+        .await
+        .unwrap();
+        let (open_hdr, open_body) = read_frame(&mut client).await.unwrap();
+        assert!(!open_hdr.is_error());
+        let open_resp = OpenResp::decode(&open_body).unwrap();
+
+        // OP_WRITE
+        let wh = WriteHeader {
+            vol_id,
+            fh: open_resp.fh,
+            offset: 0,
+            write_flags: 0,
+        }
+        .encode();
+        let mut wr_payload = Vec::with_capacity(wh.len() + 11);
+        wr_payload.extend_from_slice(&wh);
+        wr_payload.extend_from_slice(b"hello world");
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Write, 3, wr_payload.len() as u32, 0),
+            &wr_payload,
+        )
+        .await
+        .unwrap();
+        let (wr_hdr, wr_body) = read_frame(&mut client).await.unwrap();
+        assert!(!wr_hdr.is_error());
+        assert_eq!(WriteResp::decode(&wr_body).unwrap().written, 11);
+
+        // OP_SYNC_ALL flushes dirty fd without closing it
+        write_frame(&mut client, &FrameHeader::request(Opcode::SyncAll, 4, 0, 0), &[])
+            .await
+            .unwrap();
+        let (sync_hdr, _) = read_frame(&mut client).await.unwrap();
+        assert!(!sync_hdr.is_error());
+
+        // OP_READ
+        let rd_req = ReadReq {
+            vol_id,
+            fh: open_resp.fh,
+            offset: 6,
+            size: 32,
+        }
+        .encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Read, 5, rd_req.len() as u32, 0),
+            &rd_req,
+        )
+        .await
+        .unwrap();
+        let (rd_hdr, rd_body) = read_frame(&mut client).await.unwrap();
+        assert!(!rd_hdr.is_error());
+        assert_eq!(rd_body.as_ref(), b"world");
+
+        // OP_LOOKUP
+        let lk_req = PathTarget::new(vol_id, "hello.txt").encode().unwrap();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Lookup, 6, lk_req.len() as u32, 0),
+            &lk_req,
+        )
+        .await
+        .unwrap();
+        let (lk_hdr, lk_body) = read_frame(&mut client).await.unwrap();
+        assert!(!lk_hdr.is_error());
+        assert_eq!(StatAttr::decode(&lk_body).unwrap().size, 11);
+
+        // OP_RELEASE
+        let rel_req = ReleaseReq {
+            vol_id,
+            fh: open_resp.fh,
+            flags: 0,
+        }
+        .encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Release, 7, rel_req.len() as u32, 0),
+            &rel_req,
+        )
+        .await
+        .unwrap();
+        let (rel_hdr, _) = read_frame(&mut client).await.unwrap();
+        assert!(!rel_hdr.is_error());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

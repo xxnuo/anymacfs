@@ -1,4 +1,6 @@
 mod diskutil;
+mod fd_pool;
+mod fs_ops;
 mod server;
 
 use std::net::SocketAddr;

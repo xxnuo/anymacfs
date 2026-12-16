@@ -1,9 +1,14 @@
 mod config;
+mod fuse;
+mod lifecycle;
 mod net;
 mod qemu;
 
 use std::fs;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
@@ -13,7 +18,12 @@ use clap::Parser;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use config::{CacheAction, Cli, Command, MountArgs, RuntimeConfig};
+use config::{CacheAction, Cli, Command, MountArgs, RuntimeConfig, StatusArgs, UnmountArgs};
+use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
+use lifecycle::{
+    query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow, trigger_unmount_via_sock,
+    FuseHandleLike, IoStatsSnapshot, LifecycleError, SessionPhase,
+};
 use qemu::QemuVm;
 
 #[tokio::main]
@@ -52,7 +62,7 @@ async fn main() -> Result<()> {
             if cfg.probe_only {
                 run_m1_probe(&cfg).await
             } else {
-                handle_mount_m1(&cfg).await
+                handle_mount_m2(&cfg).await
             }
         }
         Some(Command::List(args)) => {
@@ -62,17 +72,8 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Some(Command::Unmount(args)) => {
-            println!(
-                "anymacfs unmount（将在 M2/M3 接入运行中实例控制接口，目标: {:?}）",
-                args.target_or_mount
-            );
-            Ok(())
-        }
-        Some(Command::Status(_)) => {
-            println!("anymacfs status（将在 M3 接入控制套接字/API 状态查询）");
-            Ok(())
-        }
+        Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
+        Some(Command::Status(args)) => handle_status(&cfg, &args).await,
         Some(Command::Shell(args)) => {
             println!(
                 "anymacfs shell（将在 M3 接入 PTY / OP_SHELL_PTY，container={}）",
@@ -229,20 +230,154 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
     }
 }
 
-async fn handle_mount_m1(cfg: &RuntimeConfig) -> Result<()> {
+struct FuseSessionAdapter {
+    handle: FuseSessionHandle,
+    ctx_shutting_down: Arc<AtomicBool>,
+}
+
+impl FuseHandleLike for FuseSessionAdapter {
+    fn set_shutting_down(&self, val: bool) {
+        self.ctx_shutting_down.store(val, Ordering::SeqCst);
+        self.handle.set_shutting_down(val);
+    }
+
+    fn unmount(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
+        Box::pin(async move {
+            self.handle
+                .unmount()
+                .await
+                .map_err(|e| LifecycleError::FuseUnmount(e.to_string()))
+        })
+    }
+
+    fn stats(&self) -> IoStatsSnapshot {
+        let s = self.handle.stats();
+        IoStatsSnapshot {
+            read_bytes: s.read_bytes,
+            write_bytes: s.write_bytes,
+            ops_total: s.ops_total,
+        }
+    }
+
+    fn stats_reader(&self) -> Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>> {
+        let counters = Arc::clone(self.handle.counters());
+        Some(Arc::new(move || {
+            let s = counters.snapshot();
+            IoStatsSnapshot {
+                read_bytes: s.read_bytes,
+                write_bytes: s.write_bytes,
+                ops_total: s.ops_total,
+            }
+        }))
+    }
+
+    fn routed_subpaths(&self) -> Vec<(u32, String)> {
+        self.handle
+            .routed_volumes
+            .iter()
+            .map(|v| (v.vol_id, v.mount_subpath.clone()))
+            .collect()
+    }
+}
+
+async fn handle_mount_m2(cfg: &RuntimeConfig) -> Result<()> {
     let Some(ref target) = cfg.target else {
-        bail!("未指定 TARGET。M1 阶段可使用 `anymacfs probe` 或 `anymacfs mount --probe-only` 验证无头引导与 RPC 链路。");
+        bail!("未指定 TARGET。请传入目标块设备或镜像路径（或使用 `anymacfs probe` 进行无盘引导探测）。");
     };
     if !Path::new(target).exists() {
         bail!("目标设备或镜像不存在: {target}");
     }
 
-    info!(
-        target = %target,
-        mount_point = %cfg.mount_point.display(),
-        "M1 阶段执行无头启动与磁盘枚举验证（M2 将接入 FUSE3 数据平面挂载）"
+    run_mount_flow(cfg, |ctx| async move {
+        let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg);
+        let ctx_shutting_down = Arc::clone(&ctx.shutting_down);
+        let handle = mount_and_serve(fuse_cfg, ctx.pool, &ctx.volumes)
+            .await
+            .map_err(|e| LifecycleError::FuseMount(e.to_string()))?;
+        Ok(FuseSessionAdapter {
+            handle,
+            ctx_shutting_down,
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from)
+}
+
+async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
+    let sock_path = resolve_existing_ctrl_sock(cfg);
+    let resp = trigger_unmount_via_sock(&sock_path, args.target_or_mount.as_deref(), false)
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    for w in &resp.warnings {
+        warn!(warning = %w, "卸载警告");
+    }
+    if resp.ok {
+        println!("{}", resp.message);
+        Ok(())
+    } else {
+        bail!("{}", resp.message);
+    }
+}
+
+async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
+    let sock_path = resolve_existing_ctrl_sock(cfg);
+    let st = query_status_via_sock(&sock_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(());
+    }
+
+    let phase_label = match st.phase {
+        SessionPhase::Idle => "空闲 (idle)",
+        SessionPhase::Booting => "启动中 (booting)",
+        SessionPhase::Locked => "等待解锁 (locked)",
+        SessionPhase::Mounted => "已挂载 (mounted)",
+        SessionPhase::Unmounting => "卸载中 (unmounting)",
+        SessionPhase::Error => "错误 (error)",
+    };
+
+    println!("anymacfs 运行状态: {phase_label}");
+    println!("  进程 PID: {}", st.pid);
+    println!("  目标设备: {}", st.target.as_deref().unwrap_or("-"));
+    println!("  挂载路径: {}", st.mount_point.display());
+    println!(
+        "  挂载模式: {} | 忽略权限: {} (PUID={}, PGID={})",
+        if st.read_only { "只读 (RO)" } else { "读写 (RW)" },
+        st.ignore_permissions,
+        st.puid,
+        st.pgid
     );
-    run_m1_probe(cfg).await
+    println!(
+        "  虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
+        st.macos_version, st.disk_bus, st.network_mode, st.mtu, st.fast_boot
+    );
+    if let Some(ref err) = st.error {
+        println!("  最近错误: {err}");
+    }
+    println!("  已挂载卷 ({} 个):", st.volumes.len());
+    for v in &st.volumes {
+        println!(
+            "    - [vol_id={}] {} (/dev/{}, {}, 子路径={}) 总容量={} MiB, 可用={} MiB",
+            v.vol_id,
+            v.name,
+            v.dev,
+            v.fs_type,
+            v.mount_subpath,
+            v.capacity_bytes / (1024 * 1024),
+            v.free_bytes / (1024 * 1024),
+        );
+    }
+    println!(
+        "  I/O 统计: ops={}, 读取={} 字节, 写入={} 字节",
+        st.stats.ops_total, st.stats.read_bytes, st.stats.write_bytes
+    );
+    Ok(())
 }
 
 async fn run_m1_probe(cfg: &RuntimeConfig) -> Result<()> {

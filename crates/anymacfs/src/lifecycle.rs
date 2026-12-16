@@ -1,0 +1,2732 @@
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
+use anymacfs_dmg::ensure_recovery_dmg;
+use anymacfs_proto::control::{
+    ApfsContainerInfo, DiskInfo, ListDisksResponse, MountVolumesRequest, MountedVolume,
+    UnlockVolumeRequest, UnmountAllRequest, UnmountAllResponse, VolumeInfo,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::RuntimeConfig;
+use crate::net::{AgentPool, RpcError};
+use crate::qemu::QemuVm;
+
+pub const MAX_UNLOCK_ATTEMPTS: usize = 3;
+pub const FUSE_UMOUNT_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+pub const FUSE_UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+pub const GUEST_UNMOUNT_TIMEOUT: Duration = Duration::from_millis(15_000);
+pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(150);
+pub const CTRL_UNMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+const BOOT_IMG_EXACT_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum LifecycleError {
+    #[error("未配置目标磁盘或镜像 (TARGET)")]
+    MissingTarget,
+
+    #[error("目标磁盘或镜像不存在: {0}")]
+    TargetNotFound(PathBuf),
+
+    #[error("在虚拟机内未发现匹配的 APFS/HFS+ 目标磁盘: {detail}")]
+    TargetDiskNotFound { detail: String },
+
+    #[error("CoreStorage 卷在当前 macOS Recovery 环境中不受支持；请在 macOS 上转换为 APFS 或直接挂载")]
+    CoreStorageUnsupported,
+
+    #[error("需要加密卷密码: 请设置 KEY_FILE、PASSPHRASE 或使用 -it 交互输入")]
+    PassphraseRequired { dev_id: String },
+
+    #[error("FileVault 加密卷 ({dev_id}) 解锁失败: {reason}")]
+    UnlockAuthFailed { dev_id: String, reason: String },
+
+    #[error("读取密钥文件 '{path}' 失败: {source}")]
+    KeyFileIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("密钥文件 '{0}' 为空")]
+    EmptyKeyFile(PathBuf),
+
+    #[error("未找到匹配 VOLUME={filter} 的可挂载卷 (磁盘 {disk_id})")]
+    VolumeFilterNoMatch { disk_id: String, filter: String },
+
+    #[error("磁盘 {disk_id} 上未挂载任何 APFS/HFS+ 数据卷")]
+    NoMountedVolumes { disk_id: String },
+
+    #[error("准备 Recovery 或 OpenCore 启动镜像失败: {0}")]
+    Dmg(#[from] anymacfs_dmg::DmgError),
+
+    #[error("QEMU 虚拟机启动或运行失败: {0}")]
+    Qemu(#[from] crate::qemu::QemuError),
+
+    #[error("Agent RPC 通信失败: {0}")]
+    Rpc(#[from] RpcError),
+
+    #[error("卸载 Linux FUSE 挂载点失败: {0}")]
+    FuseUnmount(String),
+
+    #[error("挂载 Linux FUSE 失败: {0}")]
+    FuseMount(String),
+
+    #[error("控制套接字已被运行中的 anymacfs 实例占用: {0}")]
+    CtrlSocketOccupied(PathBuf),
+
+    #[error("控制套接字通信失败: {0}")]
+    CtrlSocket(String),
+
+    #[error("操作被信号中断")]
+    Interrupted,
+
+    #[error("I/O 错误: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPhase {
+    Idle,
+    Booting,
+    Locked,
+    Mounted,
+    Unmounting,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStatsSnapshot {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub ops_total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MountedVolumeStatus {
+    pub vol_id: u32,
+    pub name: String,
+    pub uuid: String,
+    pub dev: String,
+    pub fs_type: String,
+    pub role: String,
+    pub encrypted: bool,
+    pub locked: bool,
+    pub mount_subpath: String,
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CtrlStatusResponse {
+    pub phase: SessionPhase,
+    pub pid: u32,
+    pub target: Option<String>,
+    pub mount_point: PathBuf,
+    pub read_only: bool,
+    pub ignore_permissions: bool,
+    pub puid: u32,
+    pub pgid: u32,
+    pub macos_version: String,
+    pub disk_bus: String,
+    pub network_mode: String,
+    pub mtu: u32,
+    pub fast_boot: bool,
+    pub volumes: Vec<MountedVolumeStatus>,
+    pub stats: IoStatsSnapshot,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum CtrlRequest {
+    Status,
+    Unmount {
+        #[serde(default)]
+        target_or_mount: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CtrlUnmountResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnmountReport {
+    pub unmounted_volumes: Vec<String>,
+    pub eject_attempted: bool,
+    pub eject_succeeded: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Selected target physical/virtual disk inside macOS Recovery along with its
+/// associated APFS containers and HFS+ partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetDiskSelection {
+    pub disk: DiskInfo,
+    pub containers: Vec<ApfsContainerInfo>,
+    pub hfs_volumes: Vec<VolumeInfo>,
+}
+
+/// Context passed to the FUSE mount starter callback in `run_mount_flow`.
+#[allow(dead_code)]
+pub struct MountFuseContext {
+    pub cfg: RuntimeConfig,
+    pub pool: Arc<AgentPool>,
+    pub target_disk: DiskInfo,
+    pub volumes: Vec<MountedVolume>,
+    pub shutting_down: Arc<AtomicBool>,
+}
+
+/// Decoupled FUSE handle interface so `lifecycle.rs` coordinates cleanly with
+/// `fuse::FuseSessionHandle` without requiring `main.rs` integration beforehand.
+#[allow(dead_code)]
+pub trait FuseHandleLike: Send + Sync {
+    fn set_shutting_down(&self, val: bool);
+
+    fn unmount(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>>;
+
+    fn stats(&self) -> IoStatsSnapshot {
+        IoStatsSnapshot::default()
+    }
+
+    fn stats_reader(&self) -> Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>> {
+        None
+    }
+
+    fn routed_subpaths(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+}
+
+/// Fallback `FuseHandleLike` implementation that unmounts a Linux FUSE mount point
+/// using `umount2` + `fusermount3 -uz`.
+#[allow(dead_code)]
+pub struct LinuxFuseUnmountHandle {
+    mount_point: PathBuf,
+    shutting_down: Arc<AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl LinuxFuseUnmountHandle {
+    pub fn new(mount_point: impl Into<PathBuf>, shutting_down: Arc<AtomicBool>) -> Self {
+        Self {
+            mount_point: mount_point.into(),
+            shutting_down,
+        }
+    }
+}
+
+impl FuseHandleLike for LinuxFuseUnmountHandle {
+    fn set_shutting_down(&self, val: bool) {
+        self.shutting_down.store(val, Ordering::SeqCst);
+    }
+
+    fn unmount(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
+        Box::pin(async move { unmount_fuse_mountpoint(&self.mount_point).await })
+    }
+}
+
+// ============================================================================
+// 1. Target Disk Selection inside macOS Recovery (`select_target_disk`)
+// ============================================================================
+
+/// Normalizes device identifier like `/dev/disk2`, `/dev/rdisk2`, `rdisk2s1` -> `disk2` / `disk2s1`.
+pub fn normalize_dev_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_dev = trimmed.strip_prefix("/dev/").unwrap_or(trimmed);
+    if let Some(rest) = no_dev.strip_prefix("rdisk") {
+        format!("disk{rest}")
+    } else {
+        no_dev.to_string()
+    }
+}
+
+/// Returns `true` if `dev_id` is `disk_id` itself or a partition slice of it
+/// (`disk2s1` belongs to `disk2`, while `disk10s1` does NOT belong to `disk1`).
+pub fn dev_belongs_to_disk(dev_id: &str, disk_id: &str) -> bool {
+    let dev = normalize_dev_id(dev_id);
+    let disk = normalize_dev_id(disk_id);
+    if dev == disk {
+        return true;
+    }
+    dev.strip_prefix(&disk)
+        .is_some_and(|rest| rest.starts_with('s'))
+}
+
+/// Returns `true` if the APFS role is an internal macOS system role excluded by default.
+pub fn is_system_apfs_role(role: &str) -> bool {
+    role.split(',').any(|part| {
+        matches!(
+            part.trim().to_ascii_lowercase().as_str(),
+            "preboot"
+                | "recovery"
+                | "vm"
+                | "update"
+                | "xart"
+                | "hardware"
+                | "iscpreboot"
+                | "system"
+        )
+    })
+}
+
+fn volume_matches_filter(vol: &VolumeInfo, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    let f_norm = normalize_dev_id(f);
+    vol.name == f
+        || vol.name.eq_ignore_ascii_case(f)
+        || (!vol.uuid.is_empty() && vol.uuid.eq_ignore_ascii_case(f))
+        || vol.dev_id.eq_ignore_ascii_case(&f_norm)
+}
+
+fn is_recovery_or_ram_mount_point(mp: Option<&str>) -> bool {
+    let Some(mp) = mp.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    mp == "/" || mp.starts_with("/System/Volumes/") || mp.starts_with("/private/var/")
+}
+
+fn is_base_system_volume_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "macos base system"
+        || lower == "os x base system"
+        || lower.starts_with("macos base system ")
+        || lower.starts_with("os x base system ")
+}
+
+fn is_excluded_system_or_ram_disk(
+    disk: &DiskInfo,
+    linked_containers: &[ApfsContainerInfo],
+) -> bool {
+    let proto_lower = disk.protocol.trim().to_ascii_lowercase();
+    let media_lower = disk.media_name.trim().to_ascii_lowercase();
+
+    // 1. macOS internal RAM disks / mounted DMG disk images (`Disk Image`).
+    if proto_lower == "disk image"
+        || media_lower == "disk image"
+        || media_lower.contains("apple disk image")
+        || media_lower.contains("ram disk")
+    {
+        return true;
+    }
+
+    // 2. OpenCore `boot.img` (256 MiB EFI disk) or BaseSystem media name.
+    if media_lower.contains("basesystem") || media_lower.contains("base system") {
+        return true;
+    }
+    if disk.size_bytes == BOOT_IMG_EXACT_BYTES
+        && disk.partitions.is_empty()
+        && linked_containers.is_empty()
+    {
+        return true;
+    }
+
+    // 3. Any disk hosting `/` or `/System/Volumes/*` or `macOS Base System`.
+    for part in &disk.partitions {
+        if is_recovery_or_ram_mount_point(part.mount_point.as_deref()) {
+            return true;
+        }
+        if part.fs_type == "hfs"
+            && is_base_system_volume_name(&part.name)
+            && disk.partitions.len() == 1
+            && linked_containers.is_empty()
+        {
+            return true;
+        }
+    }
+
+    for cont in linked_containers {
+        for vol in &cont.volumes {
+            if is_recovery_or_ram_mount_point(vol.mount_point.as_deref())
+                || is_base_system_volume_name(&vol.name)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Inspects `OP_LIST_DISKS` response and selects the attached target disk,
+/// filtering out `boot.img` (256 MiB OpenCore ESP), `BaseSystem.dmg`, and
+/// macOS internal RAM disks (`Disk Image`).
+pub fn select_target_disk(
+    list: &ListDisksResponse,
+    expected_size_bytes: Option<u64>,
+) -> Result<TargetDiskSelection, LifecycleError> {
+    let mut candidates: Vec<(i64, TargetDiskSelection)> = Vec::new();
+    let mut saw_corestorage = false;
+
+    for disk in &list.disks {
+        let linked_containers: Vec<ApfsContainerInfo> = list
+            .containers
+            .iter()
+            .filter(|c| {
+                c.physical_store
+                    .split(',')
+                    .any(|s| !s.is_empty() && dev_belongs_to_disk(s, &disk.dev_id))
+                    || normalize_dev_id(&c.container_dev) == normalize_dev_id(&disk.dev_id)
+            })
+            .cloned()
+            .collect();
+
+        if is_excluded_system_or_ram_disk(disk, &linked_containers) {
+            debug!(
+                dev_id = %disk.dev_id,
+                media = %disk.media_name,
+                protocol = %disk.protocol,
+                size_bytes = disk.size_bytes,
+                "excluding non-target system/boot/RAM disk"
+            );
+            continue;
+        }
+
+        let hfs_volumes: Vec<VolumeInfo> = disk
+            .partitions
+            .iter()
+            .filter(|p| p.fs_type == "hfs")
+            .cloned()
+            .collect();
+
+        let has_apfs_store = disk
+            .partitions
+            .iter()
+            .any(|p| p.fs_type == "apfs_container_store");
+        let has_corestorage = disk
+            .partitions
+            .iter()
+            .any(|p| p.fs_type == "corestorage");
+
+        if linked_containers.is_empty() && hfs_volumes.is_empty() {
+            if has_corestorage {
+                saw_corestorage = true;
+            } else if has_apfs_store {
+                debug!(
+                    dev_id = %disk.dev_id,
+                    "disk has Apple_APFS store partition but no synthesized APFS container yet"
+                );
+            }
+            continue;
+        }
+
+        let mut score: i64 = 0;
+
+        // Exact or sector-aligned size match against host target is the strongest signal.
+        if let Some(expected) = expected_size_bytes {
+            let diff = disk.size_bytes.abs_diff(expected);
+            if diff == 0 {
+                score += 10_000;
+            } else if diff <= 4096 {
+                score += 5_000;
+            }
+        }
+
+        // Prefer disks that actually carry non-system APFS volumes or HFS+ volumes.
+        let has_data_apfs = linked_containers
+            .iter()
+            .flat_map(|c| c.volumes.iter())
+            .any(|v| !is_system_apfs_role(&v.role));
+        if has_data_apfs || !hfs_volumes.is_empty() {
+            score += 1_000;
+        }
+
+        // Prefer NVMe / USB / SATA / removable target buses over generic internal buses.
+        let proto = disk.protocol.to_ascii_lowercase();
+        if proto.contains("nvme") || proto.contains("pci") {
+            score += 200;
+        } else if proto.contains("usb") {
+            score += 180;
+        } else if proto.contains("sata") || proto.contains("ahci") {
+            score += 150;
+        }
+        if disk.removable || disk.ejectable || !disk.internal {
+            score += 50;
+        }
+
+        candidates.push((
+            score,
+            TargetDiskSelection {
+                disk: disk.clone(),
+                containers: linked_containers,
+                hfs_volumes,
+            },
+        ));
+    }
+
+    if candidates.is_empty() {
+        if saw_corestorage {
+            return Err(LifecycleError::CoreStorageUnsupported);
+        }
+        let observed: Vec<String> = list
+            .disks
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} ({}, {}, {} MiB)",
+                    d.dev_id,
+                    d.protocol,
+                    d.media_name,
+                    d.size_bytes / (1024 * 1024)
+                )
+            })
+            .collect();
+        return Err(LifecycleError::TargetDiskNotFound {
+            detail: if observed.is_empty() {
+                "Guest 未报告任何磁盘".to_string()
+            } else {
+                format!("已发现磁盘: [{}]", observed.join(", "))
+            },
+        });
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(candidates.into_iter().next().unwrap().1)
+}
+
+// ============================================================================
+// 2. FileVault Unlock Flow (`unlock_locked_volumes`)
+// ============================================================================
+
+/// Reads `KEY_FILE` secret bytes wrapped in `Zeroizing`.
+/// Strips a single trailing `\n` or `\r\n` if the file is valid UTF-8 text;
+/// preserves raw bytes verbatim for binary key files.
+pub fn load_key_file_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
+    let raw = fs::read(path).map_err(|source| LifecycleError::KeyFileIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut secret = Zeroizing::new(raw);
+
+    if std::str::from_utf8(&secret).is_ok() {
+        if secret.ends_with(b"\r\n") {
+            let new_len = secret.len() - 2;
+            secret.truncate(new_len);
+        } else if secret.ends_with(b"\n") {
+            let new_len = secret.len() - 1;
+            secret.truncate(new_len);
+        }
+    }
+
+    if secret.is_empty() {
+        return Err(LifecycleError::EmptyKeyFile(path.to_path_buf()));
+    }
+
+    Ok(secret)
+}
+
+fn collect_locked_target_volumes<'a>(
+    selection: &'a TargetDiskSelection,
+    volume_filter: Option<&str>,
+) -> Vec<&'a VolumeInfo> {
+    let filter = volume_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+
+    for cont in &selection.containers {
+        for vol in &cont.volumes {
+            if !(vol.encrypted && vol.locked) {
+                continue;
+            }
+            let include = match filter {
+                Some(f) => volume_matches_filter(vol, f),
+                None => !is_system_apfs_role(&vol.role),
+            };
+            if include {
+                out.push(vol);
+            }
+        }
+    }
+
+    for vol in &selection.hfs_volumes {
+        if !(vol.encrypted && vol.locked) {
+            continue;
+        }
+        let include = match filter {
+            Some(f) => volume_matches_filter(vol, f),
+            None => true,
+        };
+        if include {
+            out.push(vol);
+        }
+    }
+
+    out
+}
+
+/// Sends `OP_UNLOCK_VOLUME` to `anymacfs-agent` and maps authentication failures
+/// cleanly without ever logging or retaining the passphrase.
+pub async fn unlock_volume_with_secret(
+    pool: &AgentPool,
+    dev_id: &str,
+    mut secret: Zeroizing<Vec<u8>>,
+) -> Result<(), LifecycleError> {
+    let req = UnlockVolumeRequest::new(dev_id, std::mem::take(&mut *secret));
+    drop(secret);
+
+    let res = pool.unlock_volume(&req).await;
+    drop(req);
+
+    match res {
+        Ok(resp) if resp.unlocked => {
+            info!(dev_id = %resp.dev_id, "FileVault 加密卷解锁成功");
+            Ok(())
+        }
+        Ok(resp) => Err(LifecycleError::UnlockAuthFailed {
+            dev_id: resp.dev_id,
+            reason: resp
+                .message
+                .unwrap_or_else(|| "密码验证失败".to_string()),
+        }),
+        Err(RpcError::RemoteErrno { errno, message, .. })
+            if errno == libc::EACCES || errno == libc::EINVAL =>
+        {
+            Err(LifecycleError::UnlockAuthFailed {
+                dev_id: dev_id.to_string(),
+                reason: message.unwrap_or_else(|| format!("认证被拒绝 (errno={errno})")),
+            })
+        }
+        Err(e) => Err(LifecycleError::Rpc(e)),
+    }
+}
+
+fn is_stdin_tty() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
+}
+
+/// RAII guard that disables `ECHO` on `STDIN_FILENO` and restores original termios
+/// on drop (even across `Ctrl+C` cancellation or unwind).
+struct TermiosEchoGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+    restored: bool,
+}
+
+impl TermiosEchoGuard {
+    fn disable_echo(fd: libc::c_int) -> Result<Self, std::io::Error> {
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut no_echo = original;
+        no_echo.c_lflag &= !libc::ECHO;
+        // Ensure newline still moves cursor if terminal supports ECHONL, while keeping input hidden.
+        no_echo.c_lflag |= libc::ECHONL;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd,
+            original,
+            restored: false,
+        })
+    }
+
+    fn restore(&mut self) {
+        if !self.restored {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            }
+            self.restored = true;
+        }
+    }
+}
+
+impl Drop for TermiosEchoGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Reads a passphrase from TTY stdin with `ECHO` disabled and responsive cancellation
+/// when `cancel` becomes `true` (e.g., on `Ctrl+C` / `SIGTERM`).
+async fn read_passphrase_tty(
+    dev_id: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
+    let prompt = format!("请输入 FileVault 加密卷密码 ({dev_id}): ");
+    {
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(prompt.as_bytes());
+        let _ = stderr.flush();
+    }
+
+    tokio::task::spawn_blocking(move || read_passphrase_tty_blocking(cancel))
+        .await
+        .map_err(|e| {
+            LifecycleError::Io(std::io::Error::other(format!(
+                "TTY password reader task failed: {e}"
+            )))
+        })?
+}
+
+fn read_passphrase_tty_blocking(
+    cancel: Arc<AtomicBool>,
+) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
+    let mut guard = TermiosEchoGuard::disable_echo(libc::STDIN_FILENO)?;
+    let mut buf = Zeroizing::new(Vec::<u8>::with_capacity(128));
+    let mut byte = [0u8; 1];
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            buf.zeroize();
+            guard.restore();
+            let _ = std::io::stderr().write_all(b"\n");
+            return Err(LifecycleError::Interrupted);
+        }
+
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if poll_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            buf.zeroize();
+            guard.restore();
+            return Err(LifecycleError::Io(err));
+        }
+        if poll_rc == 0 {
+            continue;
+        }
+
+        let n = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                byte.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            buf.zeroize();
+            guard.restore();
+            return Err(LifecycleError::Io(err));
+        }
+        if n == 0 {
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] == b'\r' {
+            continue;
+        }
+        buf.push(byte[0]);
+    }
+
+    byte.zeroize();
+    guard.restore();
+    Ok(buf)
+}
+
+/// Checks `TargetDiskSelection` for locked non-system encrypted volumes and unlocks
+/// them following strict precedence:
+/// 1. `cfg.key_file`
+/// 2. `cfg.passphrase`
+/// 3. Interactive TTY prompt (echo disabled via `termios`, max 3 attempts)
+/// 4. Clear error when non-TTY and no secret configured
+pub async fn unlock_locked_volumes(
+    pool: &AgentPool,
+    selection: &TargetDiskSelection,
+    cfg: &RuntimeConfig,
+    cancel_tty: &Arc<AtomicBool>,
+) -> Result<(), LifecycleError> {
+    let locked = collect_locked_target_volumes(selection, cfg.volume.as_deref());
+    if locked.is_empty() {
+        return Ok(());
+    }
+
+    info!(
+        count = locked.len(),
+        "检测到已锁定的 FileVault 加密卷，开始解锁流程"
+    );
+
+    if let Some(ref key_path) = cfg.key_file {
+        let secret = load_key_file_secret(key_path)?;
+        for vol in locked {
+            let attempt_secret = Zeroizing::new(secret.to_vec());
+            unlock_volume_with_secret(pool, &vol.dev_id, attempt_secret).await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(ref pass) = cfg.passphrase {
+        for vol in locked {
+            let attempt_secret = Zeroizing::new(pass.as_bytes().to_vec());
+            unlock_volume_with_secret(pool, &vol.dev_id, attempt_secret).await?;
+        }
+        return Ok(());
+    }
+
+    if !is_stdin_tty() {
+        return Err(LifecycleError::PassphraseRequired {
+            dev_id: locked[0].dev_id.clone(),
+        });
+    }
+
+    for vol in locked {
+        let mut unlocked = false;
+        for attempt in 1..=MAX_UNLOCK_ATTEMPTS {
+            let secret = read_passphrase_tty(&vol.dev_id, Arc::clone(cancel_tty)).await?;
+            match unlock_volume_with_secret(pool, &vol.dev_id, secret).await {
+                Ok(()) => {
+                    unlocked = true;
+                    break;
+                }
+                Err(LifecycleError::UnlockAuthFailed { reason, .. }) => {
+                    if attempt < MAX_UNLOCK_ATTEMPTS {
+                        eprintln!(
+                            "密码错误 ({reason})，请重试（剩余 {} 次机会）",
+                            MAX_UNLOCK_ATTEMPTS - attempt
+                        );
+                    } else {
+                        return Err(LifecycleError::UnlockAuthFailed {
+                            dev_id: vol.dev_id.clone(),
+                            reason: format!("连续 {MAX_UNLOCK_ATTEMPTS} 次密码验证失败"),
+                        });
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if !unlocked {
+            return Err(LifecycleError::UnlockAuthFailed {
+                dev_id: vol.dev_id.clone(),
+                reason: "未能解锁加密卷".to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 3. Volume Mount inside macOS Recovery (`mount_target_volumes`)
+// ============================================================================
+
+/// Calls `OP_MOUNT_VOLUMES` on `AgentPool` and validates that at least one volume
+/// was mounted (returning clear errors on `VOLUME=` mismatch or CoreStorage).
+pub async fn mount_target_volumes(
+    pool: &AgentPool,
+    disk_id: &str,
+    cfg: &RuntimeConfig,
+) -> Result<Vec<MountedVolume>, LifecycleError> {
+    let req = MountVolumesRequest {
+        disk_id: disk_id.to_string(),
+        read_only: cfg.read_only,
+        ignore_permissions: cfg.ignore_permissions,
+        volume_filter: cfg.volume.clone(),
+    };
+
+    let resp = pool.mount_volumes(&req).await.map_err(|e| match e {
+        RpcError::RemoteErrno { errno, .. } if errno == libc::ENOTSUP => {
+            LifecycleError::CoreStorageUnsupported
+        }
+        RpcError::RemoteErrno { errno, .. }
+            if errno == libc::ENOENT && cfg.volume.is_some() =>
+        {
+            LifecycleError::VolumeFilterNoMatch {
+                disk_id: disk_id.to_string(),
+                filter: cfg.volume.clone().unwrap_or_default(),
+            }
+        }
+        other => LifecycleError::Rpc(other),
+    })?;
+
+    if resp.volumes.is_empty() {
+        if let Some(ref filter) = cfg.volume {
+            return Err(LifecycleError::VolumeFilterNoMatch {
+                disk_id: disk_id.to_string(),
+                filter: filter.clone(),
+            });
+        }
+        return Err(LifecycleError::NoMountedVolumes {
+            disk_id: disk_id.to_string(),
+        });
+    }
+
+    Ok(resp.volumes)
+}
+
+// ============================================================================
+// 4. Linux FUSE Unmount Helper (`umount2` + retry + `fusermount3 -uz`)
+// ============================================================================
+
+fn is_mountpoint_active(mount_point: &Path) -> bool {
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let target = mount_point.to_string_lossy();
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|mp| mp == target.as_ref())
+    })
+}
+
+/// Unmounts a Linux FUSE mount point using `umount2(0)`, retrying on `EBUSY`
+/// up to 3 seconds before falling back to `fusermount3 -uz` / `umount -l`.
+pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), LifecycleError> {
+    let mp = mount_point.to_path_buf();
+    let c_path = CString::new(mp.as_os_str().as_bytes()).map_err(|_| {
+        LifecycleError::FuseUnmount(format!("挂载路径包含空字节: {}", mp.display()))
+    })?;
+
+    let start = Instant::now();
+    let last_err: std::io::Error = loop {
+        let rc = unsafe { libc::umount2(c_path.as_ptr(), 0) };
+        if rc == 0 {
+            debug!(mount_point = %mp.display(), "umount2 成功卸载 FUSE 挂载点");
+            return Ok(());
+        }
+
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if matches!(raw, libc::EINVAL | libc::ENOENT) && !is_mountpoint_active(&mp) {
+            debug!(mount_point = %mp.display(), "FUSE 挂载点已处于未挂载状态");
+            return Ok(());
+        }
+
+        if raw != libc::EBUSY || start.elapsed() >= FUSE_UMOUNT_RETRY_TIMEOUT {
+            break err;
+        }
+        tokio::time::sleep(FUSE_UMOUNT_POLL_INTERVAL).await;
+    };
+
+    warn!(
+        mount_point = %mp.display(),
+        error = ?last_err,
+        "umount2 重试超时，回退使用 fusermount3 -uz"
+    );
+
+    if let Ok(out) = Command::new("fusermount3")
+        .args(["-uz"])
+        .arg(&mp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        if out.status.success() || !is_mountpoint_active(&mp) {
+            return Ok(());
+        }
+        warn!(
+            mount_point = %mp.display(),
+            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+            "fusermount3 -uz 返回非零状态"
+        );
+    }
+
+    if let Ok(out) = Command::new("umount")
+        .args(["-l"])
+        .arg(&mp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        if out.status.success() || !is_mountpoint_active(&mp) {
+            return Ok(());
+        }
+    }
+
+    Err(LifecycleError::FuseUnmount(format!(
+        "无法卸载 {}: {:?}",
+        mp.display(),
+        last_err
+    )))
+}
+
+// ============================================================================
+// 5. Shutdown Coordinator & Control Socket (`ctrl.sock`)
+// ============================================================================
+
+/// Coordinates idempotent shutdown across `SIGINT`, `SIGTERM`, and `/run/anymacfs/ctrl.sock`.
+pub struct ShutdownCoordinator {
+    shutting_down: Arc<AtomicBool>,
+    shutdown_requested: AtomicBool,
+    shutdown_completed: AtomicBool,
+    cancel_tty: Arc<AtomicBool>,
+    request_notify: Notify,
+    complete_notify: Notify,
+    status: RwLock<CtrlStatusResponse>,
+    stats_provider: RwLock<Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>>>,
+    unmount_result: Mutex<Option<CtrlUnmountResponse>>,
+}
+
+#[allow(dead_code)]
+impl ShutdownCoordinator {
+    pub fn new(cfg: &RuntimeConfig) -> Arc<Self> {
+        let status = CtrlStatusResponse {
+            phase: SessionPhase::Booting,
+            pid: std::process::id(),
+            target: cfg.target.clone(),
+            mount_point: cfg.mount_point.clone(),
+            read_only: cfg.read_only,
+            ignore_permissions: cfg.ignore_permissions,
+            puid: cfg.puid,
+            pgid: cfg.pgid,
+            macos_version: cfg.macos_version.as_str().to_string(),
+            disk_bus: cfg.disk_bus.resolve_effective().as_str().to_string(),
+            network_mode: "initializing".to_string(),
+            mtu: cfg.agent_mtu,
+            fast_boot: cfg.fast_boot,
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        };
+
+        Arc::new(Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: AtomicBool::new(false),
+            shutdown_completed: AtomicBool::new(false),
+            cancel_tty: Arc::new(AtomicBool::new(false)),
+            request_notify: Notify::new(),
+            complete_notify: Notify::new(),
+            status: RwLock::new(status),
+            stats_provider: RwLock::new(None),
+            unmount_result: Mutex::new(None),
+        })
+    }
+
+    pub fn shutting_down_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutting_down)
+    }
+
+    pub fn cancel_tty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_tty)
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn request_shutdown(&self, reason: &str) {
+        self.cancel_tty.store(true, Ordering::SeqCst);
+        if !self.shutdown_requested.swap(true, Ordering::SeqCst) {
+            info!(reason = %reason, "触发安全关闭序列");
+            self.request_notify.notify_waiters();
+        }
+    }
+
+    pub async fn wait_shutdown_requested(&self) {
+        while !self.shutdown_requested.load(Ordering::SeqCst) {
+            self.request_notify.notified().await;
+        }
+    }
+
+    pub fn mark_shutdown_completed(&self, resp: CtrlUnmountResponse) {
+        if let Ok(mut guard) = self.unmount_result.try_lock() {
+            *guard = Some(resp);
+        }
+        self.shutdown_completed.store(true, Ordering::SeqCst);
+        self.complete_notify.notify_waiters();
+    }
+
+    pub async fn mark_shutdown_completed_async(&self, resp: CtrlUnmountResponse) {
+        {
+            let mut guard = self.unmount_result.lock().await;
+            *guard = Some(resp);
+        }
+        self.shutdown_completed.store(true, Ordering::SeqCst);
+        self.complete_notify.notify_waiters();
+    }
+
+    pub async fn wait_shutdown_completed(&self, timeout: Duration) -> Option<CtrlUnmountResponse> {
+        if !self.shutdown_completed.load(Ordering::SeqCst) {
+            let fut = async {
+                while !self.shutdown_completed.load(Ordering::SeqCst) {
+                    self.complete_notify.notified().await;
+                }
+            };
+            if tokio::time::timeout(timeout, fut).await.is_err() {
+                return None;
+            }
+        }
+        self.unmount_result.lock().await.clone()
+    }
+
+    pub fn set_phase(&self, phase: SessionPhase) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.phase = phase;
+    }
+
+    pub fn set_error(&self, msg: impl Into<String>) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.phase = SessionPhase::Error;
+        guard.error = Some(msg.into());
+    }
+
+    pub fn set_network_info(&self, mode: impl Into<String>, mtu: u32) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.network_mode = mode.into();
+        guard.mtu = mtu;
+    }
+
+    pub fn set_mounted_volumes(&self, volumes: Vec<MountedVolumeStatus>) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.volumes = volumes;
+    }
+
+    pub fn set_stats_provider(
+        &self,
+        provider: Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>,
+    ) {
+        let mut guard = self.stats_provider.write().expect("stats provider lock poisoned");
+        *guard = Some(provider);
+    }
+
+    pub fn snapshot_status(&self) -> CtrlStatusResponse {
+        let mut st = self.status.read().expect("status lock poisoned").clone();
+        if let Some(ref prov) = *self.stats_provider.read().expect("stats provider lock poisoned") {
+            st.stats = prov();
+        }
+        st
+    }
+}
+
+/// Installs `SIGINT` (`ctrl_c`) and `SIGTERM` signal listeners feeding into `coordinator`.
+pub fn spawn_signal_handlers(coordinator: Arc<ShutdownCoordinator>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            loop {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            coordinator.request_shutdown("收到 SIGINT (Ctrl+C)");
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await
+                        } else {
+                            std::future::pending::<Option<()>>().await
+                        }
+                    } => {
+                        coordinator.request_shutdown("收到 SIGTERM");
+                    }
+                }
+                if coordinator.shutdown_completed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                coordinator.request_shutdown("收到 SIGINT (Ctrl+C)");
+            }
+        }
+    })
+}
+
+pub fn ctrl_sock_path(cfg: &RuntimeConfig) -> PathBuf {
+    cfg.run_dir.join("ctrl.sock")
+}
+
+pub fn resolve_existing_ctrl_sock(cfg: &RuntimeConfig) -> PathBuf {
+    let primary = ctrl_sock_path(cfg);
+    if primary.exists() {
+        return primary;
+    }
+    let fallback = PathBuf::from("/run/anymacfs/ctrl.sock");
+    if fallback.exists() {
+        return fallback;
+    }
+    primary
+}
+
+pub struct CtrlSockServer {
+    sock_path: PathBuf,
+    task: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl CtrlSockServer {
+    pub fn bind(
+        sock_path: impl Into<PathBuf>,
+        coordinator: Arc<ShutdownCoordinator>,
+    ) -> Result<Self, LifecycleError> {
+        let sock_path = sock_path.into();
+        if let Some(parent) = sock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        if sock_path.exists() {
+            if StdUnixStream::connect(&sock_path).is_ok() {
+                return Err(LifecycleError::CtrlSocketOccupied(sock_path));
+            }
+            let _ = fs::remove_file(&sock_path);
+        }
+
+        let listener = UnixListener::bind(&sock_path)?;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+
+        let path_for_log = sock_path.clone();
+        let task = tokio::spawn(async move {
+            debug!(sock = %path_for_log.display(), "控制套接字已开始监听");
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let coord = Arc::clone(&coordinator);
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_ctrl_conn(stream, coord).await {
+                                debug!(error = %e, "ctrl.sock 连接处理结束");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "ctrl.sock accept 错误");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            sock_path,
+            task: Some(task),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.sock_path
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+impl Drop for CtrlSockServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn target_or_mount_matches(status: &CtrlStatusResponse, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    if status.mount_point.to_string_lossy() == f {
+        return true;
+    }
+    if status.target.as_deref() == Some(f) {
+        return true;
+    }
+    if let (Ok(canon_f), Ok(canon_mp)) = (fs::canonicalize(f), fs::canonicalize(&status.mount_point)) {
+        if canon_f == canon_mp {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_ctrl_line(line: &str) -> Result<CtrlRequest, String> {
+    let trimmed = line.trim();
+    if trimmed.eq_ignore_ascii_case("status") {
+        return Ok(CtrlRequest::Status);
+    }
+    if trimmed.eq_ignore_ascii_case("unmount") {
+        return Ok(CtrlRequest::Unmount {
+            target_or_mount: None,
+            force: false,
+        });
+    }
+    serde_json::from_str::<CtrlRequest>(trimmed)
+        .map_err(|e| format!("无效的控制命令: {e}"))
+}
+
+async fn handle_ctrl_conn(
+    stream: UnixStream,
+    coordinator: Arc<ShutdownCoordinator>,
+) -> Result<(), LifecycleError> {
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let req = match parse_ctrl_line(&line) {
+        Ok(r) => r,
+        Err(msg) => {
+            let err_resp = CtrlUnmountResponse {
+                ok: false,
+                message: msg,
+                warnings: Vec::new(),
+            };
+            let mut out = serde_json::to_vec(&err_resp)
+                .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+            out.push(b'\n');
+            wr.write_all(&out).await?;
+            wr.flush().await?;
+            return Ok(());
+        }
+    };
+
+    match req {
+        CtrlRequest::Status => {
+            let status = coordinator.snapshot_status();
+            let mut out = serde_json::to_vec(&status)
+                .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+            out.push(b'\n');
+            wr.write_all(&out).await?;
+            wr.flush().await?;
+        }
+        CtrlRequest::Unmount {
+            target_or_mount,
+            force: _,
+        } => {
+            let st = coordinator.snapshot_status();
+            if let Some(ref filter) = target_or_mount {
+                if !target_or_mount_matches(&st, filter) {
+                    let resp = CtrlUnmountResponse {
+                        ok: false,
+                        message: format!(
+                            "未找到匹配 '{filter}' 的运行中挂载实例（当前 target={:?}, mount_point={}）",
+                            st.target,
+                            st.mount_point.display()
+                        ),
+                        warnings: Vec::new(),
+                    };
+                    let mut out = serde_json::to_vec(&resp)
+                        .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+                    out.push(b'\n');
+                    wr.write_all(&out).await?;
+                    wr.flush().await?;
+                    return Ok(());
+                }
+            }
+
+            coordinator.request_shutdown("收到 ctrl.sock unmount 指令");
+            let resp = coordinator
+                .wait_shutdown_completed(CTRL_UNMOUNT_WAIT_TIMEOUT)
+                .await
+                .unwrap_or_else(|| CtrlUnmountResponse {
+                    ok: false,
+                    message: "等待安全卸载完成超时".to_string(),
+                    warnings: Vec::new(),
+                });
+
+            let mut out = serde_json::to_vec(&resp)
+                .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+            out.push(b'\n');
+            wr.write_all(&out).await?;
+            wr.flush().await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Sends an `unmount` request to a running `anymacfs` instance over `ctrl.sock`.
+pub async fn trigger_unmount_via_sock(
+    sock_path: &Path,
+    target_or_mount: Option<&str>,
+    force: bool,
+) -> Result<CtrlUnmountResponse, LifecycleError> {
+    let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+        LifecycleError::CtrlSocket(format!(
+            "无法连接控制套接字 {}: {e}（请确认 anymacfs 正在运行）",
+            sock_path.display()
+        ))
+    })?;
+    let (rd, mut wr) = stream.into_split();
+
+    let req = CtrlRequest::Unmount {
+        target_or_mount: target_or_mount.map(str::to_string),
+        force,
+    };
+    let mut payload =
+        serde_json::to_vec(&req).map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+    payload.push(b'\n');
+    wr.write_all(&payload).await?;
+    wr.flush().await?;
+
+    let mut reader = BufReader::new(rd);
+    let mut resp_line = String::new();
+    let n = tokio::time::timeout(CTRL_UNMOUNT_WAIT_TIMEOUT, reader.read_line(&mut resp_line))
+        .await
+        .map_err(|_| LifecycleError::CtrlSocket("等待 unmount 响应超时".to_string()))??;
+    if n == 0 {
+        return Err(LifecycleError::CtrlSocket(
+            "控制套接字在返回 unmount 结果前已关闭".to_string(),
+        ));
+    }
+
+    serde_json::from_str::<CtrlUnmountResponse>(resp_line.trim())
+        .map_err(|e| LifecycleError::CtrlSocket(format!("解析 unmount 响应失败: {e}")))
+}
+
+/// Queries live session status from a running `anymacfs` instance over `ctrl.sock`.
+pub async fn query_status_via_sock(sock_path: &Path) -> Result<CtrlStatusResponse, LifecycleError> {
+    let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+        LifecycleError::CtrlSocket(format!(
+            "无法连接控制套接字 {}: {e}（当前可能无运行中的 anymacfs 实例）",
+            sock_path.display()
+        ))
+    })?;
+    let (rd, mut wr) = stream.into_split();
+
+    let mut payload = serde_json::to_vec(&CtrlRequest::Status)
+        .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+    payload.push(b'\n');
+    wr.write_all(&payload).await?;
+    wr.flush().await?;
+
+    let mut reader = BufReader::new(rd);
+    let mut resp_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
+        .await
+        .map_err(|_| LifecycleError::CtrlSocket("等待 status 响应超时".to_string()))??;
+    if n == 0 {
+        return Err(LifecycleError::CtrlSocket(
+            "控制套接字未返回状态数据".to_string(),
+        ));
+    }
+
+    serde_json::from_str::<CtrlStatusResponse>(resp_line.trim())
+        .map_err(|e| LifecycleError::CtrlSocket(format!("解析 status 响应失败: {e}")))
+}
+
+// ============================================================================
+// 6. MountSession & Strict Reverse Shutdown (`graceful_shutdown`)
+// ============================================================================
+
+/// Active mount session holding QEMU VM, RPC pool, FUSE handle, and shutdown coordination.
+pub struct MountSession {
+    pub cfg: RuntimeConfig,
+    pub vm: Option<QemuVm>,
+    pub pool: Option<Arc<AgentPool>>,
+    pub target_disk: Option<DiskInfo>,
+    pub volumes: Vec<MountedVolume>,
+    pub fuse_handle: Option<Box<dyn FuseHandleLike>>,
+    pub coordinator: Arc<ShutdownCoordinator>,
+    ctrl_sock: Option<CtrlSockServer>,
+    signal_task: Option<JoinHandle<()>>,
+    completed_report: Arc<Mutex<Option<UnmountReport>>>,
+}
+
+#[allow(dead_code)]
+impl MountSession {
+    pub fn new(
+        cfg: RuntimeConfig,
+        coordinator: Arc<ShutdownCoordinator>,
+        vm: Option<QemuVm>,
+    ) -> Self {
+        Self {
+            cfg,
+            vm,
+            pool: None,
+            target_disk: None,
+            volumes: Vec::new(),
+            fuse_handle: None,
+            coordinator,
+            ctrl_sock: None,
+            signal_task: None,
+            completed_report: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn status(&self) -> CtrlStatusResponse {
+        self.coordinator.snapshot_status()
+    }
+
+    pub fn coordinator(&self) -> &Arc<ShutdownCoordinator> {
+        &self.coordinator
+    }
+
+    /// Executes the strict reverse shutdown sequence (idempotent via `AtomicBool`):
+    /// 1. Set `shutting_down` flag & notify FUSE.
+    /// 2. Send `pool.sync_all()` while FUSE drains.
+    /// 3. Unmount Linux FUSE mount point (`fuse_handle.unmount()`).
+    /// 4. Call `pool.unmount_all(...)` (Guest drains FDs -> `sync()` -> `diskutil unmount` -> `unmountDisk` -> best-effort `eject`).
+    /// 5. Call `vm.shutdown(pool)` (`OP_SHUTDOWN` -> wait -> QMP `system_powerdown` -> `quit`).
+    /// 6. Print `安全弹出完成，可安全拔出硬盘`.
+    pub async fn graceful_shutdown(&mut self) -> Result<UnmountReport, LifecycleError> {
+        // Idempotent guard: double Ctrl+C or concurrent unmount awaits first shutdown.
+        if self.coordinator.shutting_down.swap(true, Ordering::SeqCst) {
+            debug!("graceful_shutdown 已在进行中，等待首次卸载流程完成");
+            let _ = self
+                .coordinator
+                .wait_shutdown_completed(CTRL_UNMOUNT_WAIT_TIMEOUT)
+                .await;
+            if let Some(report) = self.completed_report.lock().await.clone() {
+                return Ok(report);
+            }
+            return Ok(UnmountReport::default());
+        }
+
+        // 1. Set shutting_down state & signal FUSE loop.
+        self.coordinator.set_phase(SessionPhase::Unmounting);
+        self.coordinator.cancel_tty.store(true, Ordering::SeqCst);
+        if let Some(ref handle) = self.fuse_handle {
+            handle.set_shutting_down(true);
+        }
+
+        let mut report = UnmountReport::default();
+        let mut first_err: Option<LifecycleError> = None;
+
+        // 2. Flush dirty guest UBC / FDs before detaching FUSE.
+        if let Some(ref pool) = self.pool {
+            debug!("步骤 2/6: 发送 OP_SYNC_ALL 刷新 Guest 缓存");
+            match tokio::time::timeout(GUEST_SYNC_TIMEOUT, pool.sync_all()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error = %e, "OP_SYNC_ALL 返回错误，继续卸载流程");
+                    report.warnings.push(format!("OP_SYNC_ALL: {e}"));
+                }
+                Err(_) => {
+                    warn!("OP_SYNC_ALL 超时，继续卸载流程");
+                    report.warnings.push("OP_SYNC_ALL 超时".to_string());
+                }
+            }
+        }
+
+        // 3. Unmount Linux FUSE mount point.
+        if let Some(mut handle) = self.fuse_handle.take() {
+            debug!("步骤 3/6: 卸载 Linux FUSE 挂载点");
+            if let Err(e) = handle.unmount().await {
+                warn!(error = %e, "FUSE 挂载点卸载返回错误，尝试兜底卸载");
+                if let Err(fallback_err) = unmount_fuse_mountpoint(&self.cfg.mount_point).await {
+                    report.warnings.push(format!("FUSE 卸载警告: {fallback_err}"));
+                    if first_err.is_none() {
+                        first_err = Some(fallback_err);
+                    }
+                }
+            }
+        }
+
+        // 4. Guest OP_UNMOUNT_ALL (only if volumes were mounted or target disk was selected).
+        if let Some(ref pool) = self.pool {
+            if !self.volumes.is_empty() {
+                debug!("步骤 4/6: 发送 OP_UNMOUNT_ALL 执行 diskutil unmount/unmountDisk/eject");
+                let req = UnmountAllRequest {
+                    force: false,
+                    eject: true,
+                };
+                let guest_res = match tokio::time::timeout(
+                    GUEST_UNMOUNT_TIMEOUT,
+                    pool.unmount_all(&req),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => Ok(r),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "OP_UNMOUNT_ALL 失败，尝试 force=true 重试");
+                        let force_req = UnmountAllRequest {
+                            force: true,
+                            eject: true,
+                        };
+                        tokio::time::timeout(Duration::from_secs(10), pool.unmount_all(&force_req))
+                            .await
+                            .map_err(|_| LifecycleError::FuseUnmount("OP_UNMOUNT_ALL force 超时".into()))
+                            .and_then(|r| r.map_err(LifecycleError::Rpc))
+                    }
+                    Err(_) => {
+                        warn!("OP_UNMOUNT_ALL 超时，尝试 force=true 重试");
+                        let force_req = UnmountAllRequest {
+                            force: true,
+                            eject: true,
+                        };
+                        tokio::time::timeout(Duration::from_secs(10), pool.unmount_all(&force_req))
+                            .await
+                            .map_err(|_| LifecycleError::FuseUnmount("OP_UNMOUNT_ALL force 超时".into()))
+                            .and_then(|r| r.map_err(LifecycleError::Rpc))
+                    }
+                };
+
+                match guest_res {
+                    Ok(resp) => {
+                        apply_unmount_response(&mut report, resp);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Guest OP_UNMOUNT_ALL 失败");
+                        report.warnings.push(format!("Guest unmount_all 失败: {e}"));
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Shut down macOS Recovery VM cleanly (`OP_SHUTDOWN` -> QMP `system_powerdown` -> `quit`).
+        debug!("步骤 5/6: 关闭 QEMU/KVM 虚拟机");
+        let pool_ref = self.pool.take();
+        if let Some(mut vm) = self.vm.take() {
+            vm.shutdown(pool_ref.as_deref()).await;
+        } else if let Some(ref pool) = pool_ref {
+            let _ = pool.shutdown().await;
+        }
+
+        // 6. Completion message & notify any waiting `ctrl.sock` unmount client before removing socket.
+        self.coordinator.set_phase(SessionPhase::Idle);
+        let ok = first_err.is_none();
+        let message = if ok {
+            println!("安全弹出完成，可安全拔出硬盘");
+            info!("安全弹出完成，可安全拔出硬盘");
+            "安全弹出完成，可安全拔出硬盘".to_string()
+        } else {
+            let msg = format!(
+                "安全卸载流程结束但存在警告/错误: {}",
+                first_err.as_ref().map(|e| e.to_string()).unwrap_or_default()
+            );
+            warn!("{}", msg);
+            msg
+        };
+
+        {
+            let mut guard = self.completed_report.lock().await;
+            *guard = Some(report.clone());
+        }
+
+        self.coordinator
+            .mark_shutdown_completed_async(CtrlUnmountResponse {
+                ok,
+                message,
+                warnings: report.warnings.clone(),
+            })
+            .await;
+
+        // Give any ctrl.sock client a brief moment to flush its response before socket removal.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(ref mut srv) = self.ctrl_sock {
+            srv.shutdown();
+        }
+        if let Some(task) = self.signal_task.take() {
+            task.abort();
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(report)
+    }
+}
+
+fn apply_unmount_response(report: &mut UnmountReport, resp: UnmountAllResponse) {
+    for w in &resp.warnings {
+        warn!(warning = %w, "Guest 卸载提示");
+    }
+    report.unmounted_volumes = resp.unmounted_volumes;
+    report.eject_attempted = resp.eject_attempted;
+    report.eject_succeeded = resp.eject_succeeded;
+    report.warnings.extend(resp.warnings);
+}
+
+const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
+
+fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let ext_is_qcow2 = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("qcow2"));
+    if ext_is_qcow2 {
+        return None;
+    }
+
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() && meta.len() > 0 {
+        return Some(meta.len());
+    }
+
+    let mut file = File::open(path).ok()?;
+    if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
+        let mut blk_bytes: u64 = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut blk_bytes) };
+        if rc == 0 && blk_bytes > 0 {
+            return Some(blk_bytes);
+        }
+    }
+
+    // Fallback for special files / block devices if BLKGETSIZE64 is unavailable.
+    let size = file.seek(SeekFrom::End(0)).ok()?;
+    if size > 0 {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+/// Full end-to-end mount lifecycle:
+/// 1. Validate `TARGET`, prepare Recovery DMG + OpenCore `boot.img`, bind `ctrl.sock`, install `SIGINT`/`SIGTERM`.
+/// 2. Boot headless QEMU and wait for `anymacfs-agent` (`OP_AUTH` + `OP_PING`).
+/// 3. `OP_LIST_DISKS` -> `select_target_disk` -> `unlock_locked_volumes` -> `mount_target_volumes`.
+/// 4. Invoke `start_fuse(MountFuseContext)` to mount `/dev/fuse` at `cfg.mount_point`.
+/// 5. Wait for `SIGINT` / `SIGTERM` / `ctrl.sock` `unmount` -> execute `graceful_shutdown()`.
+pub async fn run_mount_flow<F, Fut, H>(
+    cfg: &RuntimeConfig,
+    start_fuse: F,
+) -> Result<(), LifecycleError>
+where
+    F: FnOnce(MountFuseContext) -> Fut,
+    Fut: std::future::Future<Output = Result<H, LifecycleError>>,
+    H: FuseHandleLike + 'static,
+{
+    let Some(ref target_str) = cfg.target else {
+        return Err(LifecycleError::MissingTarget);
+    };
+    let target_path = PathBuf::from(target_str);
+    if !target_path.exists() {
+        return Err(LifecycleError::TargetNotFound(target_path));
+    }
+    let expected_size = probe_expected_raw_target_size(&target_path);
+
+    let coordinator = ShutdownCoordinator::new(cfg);
+    let sock_path = ctrl_sock_path(cfg);
+    let ctrl_sock = CtrlSockServer::bind(&sock_path, Arc::clone(&coordinator))?;
+    let signal_task = spawn_signal_handlers(Arc::clone(&coordinator));
+
+    let recovery = ensure_recovery_dmg(&cfg.cache_dir, cfg.macos_version).await?;
+    let boot_img = ensure_boot_img(&BootImgOptions {
+        cache_dir: cfg.cache_dir.clone(),
+        opencore_dir: cfg.opencore_dir(),
+        config_tmpl_path: None,
+        model: Some(cfg.macos_version.default_model().to_string()),
+        debug: cfg.debug,
+    })?;
+
+    let mut vm = QemuVm::launch(cfg, &recovery, &boot_img).await?;
+    coordinator.set_network_info(vm.net_mode().label(), vm.net_mode().mtu());
+
+    let wait_res = tokio::select! {
+        res = vm.wait_for_agent(AGENT_READY_TIMEOUT) => Some(res),
+        _ = coordinator.wait_shutdown_requested() => None,
+    };
+
+    let mut session = MountSession {
+        cfg: cfg.clone(),
+        vm: Some(vm),
+        pool: None,
+        target_disk: None,
+        volumes: Vec::new(),
+        fuse_handle: None,
+        coordinator: Arc::clone(&coordinator),
+        ctrl_sock: Some(ctrl_sock),
+        signal_task: Some(signal_task),
+        completed_report: Arc::new(Mutex::new(None)),
+    };
+
+    let (pool, ping) = match wait_res {
+        Some(Ok((pool, ping))) => (Arc::new(pool), ping),
+        Some(Err(err)) => {
+            coordinator.set_error(err.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(LifecycleError::Qemu(err));
+        }
+        None => {
+            let _ = session.graceful_shutdown().await;
+            return Err(LifecycleError::Interrupted);
+        }
+    };
+
+    if let Some(ref vm_ref) = session.vm {
+        coordinator.set_network_info(vm_ref.net_mode().label(), ping.mtu);
+    }
+    session.pool = Some(Arc::clone(&pool));
+
+    let disk_list = match pool.list_disks().await {
+        Ok(d) => d,
+        Err(e) => {
+            coordinator.set_error(e.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(LifecycleError::Rpc(e));
+        }
+    };
+
+    let selection = match select_target_disk(&disk_list, expected_size) {
+        Ok(sel) => sel,
+        Err(e) => {
+            coordinator.set_error(e.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(e);
+        }
+    };
+
+    let has_locked = !collect_locked_target_volumes(&selection, cfg.volume.as_deref()).is_empty();
+    if has_locked {
+        coordinator.set_phase(SessionPhase::Locked);
+        if let Err(e) = unlock_locked_volumes(
+            &pool,
+            &selection,
+            cfg,
+            &coordinator.cancel_tty_flag(),
+        )
+        .await
+        {
+            coordinator.set_error(e.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(e);
+        }
+    }
+
+    let mounted_volumes = match mount_target_volumes(&pool, &selection.disk.dev_id, cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            coordinator.set_error(e.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(e);
+        }
+    };
+
+    session.target_disk = Some(selection.disk.clone());
+    session.volumes = mounted_volumes.clone();
+
+    let fuse_ctx = MountFuseContext {
+        cfg: cfg.clone(),
+        pool: Arc::clone(&pool),
+        target_disk: selection.disk.clone(),
+        volumes: mounted_volumes.clone(),
+        shutting_down: coordinator.shutting_down_flag(),
+    };
+
+    let handle = match start_fuse(fuse_ctx).await {
+        Ok(h) => h,
+        Err(e) => {
+            coordinator.set_error(e.to_string());
+            let _ = session.graceful_shutdown().await;
+            return Err(e);
+        }
+    };
+
+    if let Some(reader) = handle.stats_reader() {
+        coordinator.set_stats_provider(reader);
+    }
+    let routed = handle.routed_subpaths();
+    let vol_statuses: Vec<MountedVolumeStatus> = mounted_volumes
+        .iter()
+        .map(|v| {
+            let subpath = routed
+                .iter()
+                .find(|(id, _)| *id == v.vol_id)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| {
+                    if mounted_volumes.len() == 1 {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", v.name)
+                    }
+                });
+            MountedVolumeStatus {
+                vol_id: v.vol_id,
+                name: v.name.clone(),
+                uuid: v.uuid.clone(),
+                dev: v.dev_id.clone(),
+                fs_type: v.fs_type.clone(),
+                role: v.role.clone(),
+                encrypted: false,
+                locked: false,
+                mount_subpath: subpath,
+                capacity_bytes: v.capacity_bytes,
+                free_bytes: v.free_bytes,
+            }
+        })
+        .collect();
+    coordinator.set_mounted_volumes(vol_statuses);
+    coordinator.set_phase(SessionPhase::Mounted);
+
+    let boxed_handle: Box<dyn FuseHandleLike> = Box::new(handle);
+    session.fuse_handle = Some(boxed_handle);
+
+    info!(
+        target = %target_str,
+        mount_point = %cfg.mount_point.display(),
+        volumes = session.volumes.len(),
+        "挂载完成，等待退出信号或 anymacfs unmount 指令"
+    );
+
+    coordinator.wait_shutdown_requested().await;
+    session.graceful_shutdown().await?;
+    Ok(())
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use anymacfs_dmg::MacOsVersion;
+    use anymacfs_proto::control::{AuthRequest, AuthResponse, PingResponse};
+    use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
+    use tokio::net::TcpListener;
+
+    fn test_runtime_config(run_dir: PathBuf, mount_point: PathBuf) -> RuntimeConfig {
+        RuntimeConfig {
+            target: Some("/dev/sdb".to_string()),
+            mount_point,
+            macos_version: MacOsVersion::Sequoia,
+            puid: 1000,
+            pgid: 1000,
+            ignore_permissions: true,
+            read_only: false,
+            passphrase: None,
+            key_file: None,
+            volume: None,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            disk_bus: crate::config::DiskBus::Auto,
+            recovery_bus: crate::config::RecoveryBus::VirtioBlk,
+            fast_boot: false,
+            cache_dir: run_dir.join("cache"),
+            assets_dir: PathBuf::from("assets"),
+            run_dir,
+            debug: false,
+            web_enable: false,
+            web_port: 8080,
+            web_bind: IpAddr::from([127, 0, 0, 1]),
+            web_token: None,
+            web_no_auth: false,
+            agent_mtu: 9000,
+            agent_port: 19999,
+            allow_shared_ro: false,
+            daemon: false,
+            probe_only: false,
+        }
+    }
+
+    fn make_boot_img_disk() -> DiskInfo {
+        DiskInfo {
+            dev_id: "disk0".into(),
+            media_name: "QEMU HARDDISK".into(),
+            size_bytes: BOOT_IMG_EXACT_BYTES,
+            sector_size: 512,
+            protocol: "Virtual Interface".into(),
+            removable: false,
+            internal: true,
+            ejectable: false,
+            partitions: vec![], // EFI partition omitted by agent diskutil.rs
+        }
+    }
+
+    fn make_base_system_disk() -> DiskInfo {
+        DiskInfo {
+            dev_id: "disk1".into(),
+            media_name: "Apple read-only compressed (UDZO)".into(),
+            size_bytes: 2_500_000_000,
+            sector_size: 512,
+            protocol: "Virtual Interface".into(),
+            removable: false,
+            internal: true,
+            ejectable: false,
+            partitions: vec![VolumeInfo {
+                dev_id: "disk1s2".into(),
+                name: "macOS Base System".into(),
+                uuid: "BASE-UUID".into(),
+                fs_type: "hfs".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: Some("/".into()),
+                capacity_bytes: 2_500_000_000,
+                free_bytes: 0,
+            }],
+        }
+    }
+
+    fn make_ram_disk() -> DiskInfo {
+        DiskInfo {
+            dev_id: "disk2".into(),
+            media_name: "Disk Image".into(),
+            size_bytes: 67_108_864,
+            sector_size: 512,
+            protocol: "Disk Image".into(),
+            removable: false,
+            internal: false,
+            ejectable: true,
+            partitions: vec![VolumeInfo {
+                dev_id: "disk2s1".into(),
+                name: "RAMScratch".into(),
+                uuid: "RAM-UUID".into(),
+                fs_type: "hfs".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: Some("/private/var/tmp/scratch".into()),
+                capacity_bytes: 67_108_864,
+                free_bytes: 32_000_000,
+            }],
+        }
+    }
+
+    #[test]
+    fn select_target_disk_filters_boot_basesystem_ramdisk_and_matches_apfs() {
+        let list = ListDisksResponse {
+            disks: vec![
+                make_boot_img_disk(),
+                make_base_system_disk(),
+                make_ram_disk(),
+                DiskInfo {
+                    dev_id: "disk3".into(),
+                    media_name: "QEMU NVMe Ctrl".into(),
+                    size_bytes: 1_073_741_824,
+                    sector_size: 512,
+                    protocol: "PCI-Express".into(),
+                    removable: false,
+                    internal: false,
+                    ejectable: false,
+                    partitions: vec![VolumeInfo {
+                        dev_id: "disk3s2".into(),
+                        name: "disk3s2".into(),
+                        uuid: "".into(),
+                        fs_type: "apfs_container_store".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 1_073_000_000,
+                        free_bytes: 0,
+                    }],
+                },
+            ],
+            containers: vec![ApfsContainerInfo {
+                container_dev: "disk4".into(),
+                uuid: "CONT-1".into(),
+                physical_store: "disk3s2".into(),
+                capacity_bytes: 1_073_000_000,
+                free_bytes: 800_000_000,
+                volumes: vec![
+                    VolumeInfo {
+                        dev_id: "disk4s1".into(),
+                        name: "Preboot".into(),
+                        uuid: "PRE-1".into(),
+                        fs_type: "apfs".into(),
+                        role: "Preboot".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 1_073_000_000,
+                        free_bytes: 800_000_000,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk4s2".into(),
+                        name: "TestVault".into(),
+                        uuid: "VOL-1".into(),
+                        fs_type: "apfs".into(),
+                        role: "Data".into(),
+                        encrypted: true,
+                        locked: true,
+                        mount_point: None,
+                        capacity_bytes: 1_073_000_000,
+                        free_bytes: 800_000_000,
+                    },
+                ],
+            }],
+        };
+
+        let sel = select_target_disk(&list, Some(1_073_741_824)).unwrap();
+        assert_eq!(sel.disk.dev_id, "disk3");
+        assert_eq!(sel.containers.len(), 1);
+        assert_eq!(sel.containers[0].container_dev, "disk4");
+        assert!(sel.hfs_volumes.is_empty());
+    }
+
+    #[test]
+    fn select_target_disk_matches_hfs_and_rejects_corestorage_only() {
+        let hfs_list = ListDisksResponse {
+            disks: vec![
+                make_boot_img_disk(),
+                make_base_system_disk(),
+                DiskInfo {
+                    dev_id: "disk2".into(),
+                    media_name: "QEMU HARDDISK".into(),
+                    size_bytes: 536_870_912,
+                    sector_size: 512,
+                    protocol: "SATA".into(),
+                    removable: false,
+                    internal: false,
+                    ejectable: false,
+                    partitions: vec![VolumeInfo {
+                        dev_id: "disk2s2".into(),
+                        name: "TestHFS".into(),
+                        uuid: "HFS-UUID".into(),
+                        fs_type: "hfs".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 536_000_000,
+                        free_bytes: 400_000_000,
+                    }],
+                },
+            ],
+            containers: vec![],
+        };
+
+        let sel = select_target_disk(&hfs_list, None).unwrap();
+        assert_eq!(sel.disk.dev_id, "disk2");
+        assert_eq!(sel.hfs_volumes.len(), 1);
+        assert_eq!(sel.hfs_volumes[0].name, "TestHFS");
+
+        let cs_list = ListDisksResponse {
+            disks: vec![
+                make_boot_img_disk(),
+                make_base_system_disk(),
+                DiskInfo {
+                    dev_id: "disk2".into(),
+                    media_name: "QEMU HARDDISK".into(),
+                    size_bytes: 536_870_912,
+                    sector_size: 512,
+                    protocol: "SATA".into(),
+                    removable: false,
+                    internal: false,
+                    ejectable: false,
+                    partitions: vec![VolumeInfo {
+                        dev_id: "disk2s2".into(),
+                        name: "LegacyCS".into(),
+                        uuid: "CS-UUID".into(),
+                        fs_type: "corestorage".into(),
+                        role: "None".into(),
+                        encrypted: true,
+                        locked: true,
+                        mount_point: None,
+                        capacity_bytes: 536_000_000,
+                        free_bytes: 0,
+                    }],
+                },
+            ],
+            containers: vec![],
+        };
+
+        let err = select_target_disk(&cs_list, None).unwrap_err();
+        assert!(matches!(err, LifecycleError::CoreStorageUnsupported));
+    }
+
+    #[test]
+    fn keyfile_strips_single_trailing_newline_and_preserves_binary() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-lifecycle-keyfile")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let lf_path = dir.join("pass_lf.txt");
+        fs::write(&lf_path, b"my-secret-pass\n").unwrap();
+        let s1 = load_key_file_secret(&lf_path).unwrap();
+        assert_eq!(s1.as_slice(), b"my-secret-pass");
+
+        let crlf_path = dir.join("pass_crlf.txt");
+        fs::write(&crlf_path, b"my-secret-pass\r\n").unwrap();
+        let s2 = load_key_file_secret(&crlf_path).unwrap();
+        assert_eq!(s2.as_slice(), b"my-secret-pass");
+
+        // Second trailing newline must be preserved (strip only a single trailing newline).
+        let dbl_path = dir.join("pass_dbl.txt");
+        fs::write(&dbl_path, b"my-secret\n\n").unwrap();
+        let s3 = load_key_file_secret(&dbl_path).unwrap();
+        assert_eq!(s3.as_slice(), b"my-secret\n");
+
+        // Invalid UTF-8 binary keyfile keeps trailing 0x0A byte intact.
+        let bin_path = dir.join("pass.bin");
+        fs::write(&bin_path, &[0xFF, 0xFE, 0x00, 0x0A]).unwrap();
+        let s4 = load_key_file_secret(&bin_path).unwrap();
+        assert_eq!(s4.as_slice(), &[0xFF, 0xFE, 0x00, 0x0A]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ctrl_socket_status_and_unmount_roundtrip() {
+        let candidate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/lc-cs")
+            .join(format!("{}", std::process::id()));
+        // Unix domain socket `sun_path` is limited to 108 bytes on Linux.
+        let dir = if candidate_dir.join("ctrl.sock").as_os_str().len() < 96 {
+            candidate_dir
+        } else {
+            PathBuf::from(format!(".tmp/lc-cs-{}", std::process::id()))
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctrl.sock");
+        let cfg = test_runtime_config(dir.clone(), dir.join("mnt"));
+        let coord = ShutdownCoordinator::new(&cfg);
+        coord.set_network_info("tap+vhost-net", 9000);
+        coord.set_mounted_volumes(vec![MountedVolumeStatus {
+            vol_id: 1,
+            name: "TestPlain".into(),
+            uuid: "UUID-1".into(),
+            dev: "disk4s1".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            encrypted: false,
+            locked: false,
+            mount_subpath: "/".into(),
+            capacity_bytes: 1_000_000,
+            free_bytes: 500_000,
+        }]);
+        coord.set_phase(SessionPhase::Mounted);
+
+        let mut srv = CtrlSockServer::bind(&sock, Arc::clone(&coord)).unwrap();
+
+        let status = query_status_via_sock(&sock).await.unwrap();
+        assert_eq!(status.phase, SessionPhase::Mounted);
+        assert_eq!(status.mtu, 9000);
+        assert_eq!(status.volumes.len(), 1);
+        assert_eq!(status.volumes[0].name, "TestPlain");
+
+        let coord_bg = Arc::clone(&coord);
+        tokio::spawn(async move {
+            coord_bg.wait_shutdown_requested().await;
+            coord_bg
+                .mark_shutdown_completed_async(CtrlUnmountResponse {
+                    ok: true,
+                    message: "安全弹出完成，可安全拔出硬盘".into(),
+                    warnings: vec![],
+                })
+                .await;
+        });
+
+        let unmount_resp = trigger_unmount_via_sock(&sock, Some("/dev/sdb"), false)
+            .await
+            .unwrap();
+        assert!(unmount_resp.ok);
+        assert!(unmount_resp.message.contains("安全弹出完成"));
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mount_target_volumes_handles_success_and_filter_errors() {
+        let token = [0x55u8; 32];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let exp = token;
+                tokio::spawn(async move {
+                    let (mut rd, mut wr) = stream.into_split();
+                    while let Ok((hdr, payload)) = read_frame(&mut rd).await {
+                        match hdr.opcode {
+                            Opcode::Auth => {
+                                let req = AuthRequest::decode(&payload).unwrap();
+                                assert_eq!(req.token, exp);
+                                let body = anymacfs_proto::control::encode_json(&AuthResponse {
+                                    accepted: true,
+                                    role: req.role,
+                                    message: None,
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Auth,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::Ping => {
+                                let body = anymacfs_proto::control::encode_json(&PingResponse {
+                                    cpu_cores: 4,
+                                    ram_bytes: 4096 * 1024 * 1024,
+                                    mtu: 9000,
+                                    sysctls: Default::default(),
+                                    agent_version: "0.1.0".into(),
+                                    kernel_release: "23.6.0".into(),
+                                    en0_ip: Some("10.99.0.2".into()),
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Ping,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::MountVolumes => {
+                                let req: MountVolumesRequest =
+                                    anymacfs_proto::control::decode_json(&payload).unwrap();
+                                if req.volume_filter.as_deref() == Some("MissingVol") {
+                                    let rh = FrameHeader::error(
+                                        Opcode::MountVolumes,
+                                        hdr.request_id,
+                                        libc::ENOENT,
+                                    );
+                                    write_frame(&mut wr, &rh, &[]).await.unwrap();
+                                } else {
+                                    let resp = anymacfs_proto::control::MountVolumesResponse {
+                                        volumes: vec![MountedVolume {
+                                            vol_id: 1,
+                                            name: "VolAlpha".into(),
+                                            uuid: "UUID-A".into(),
+                                            fs_type: "apfs".into(),
+                                            role: "Data".into(),
+                                            dev_id: "disk3s1".into(),
+                                            guest_mount_path: "/Volumes/anymacfs_mnt/vol_1".into(),
+                                            capacity_bytes: 1_000_000,
+                                            free_bytes: 900_000,
+                                            block_size: 4096,
+                                            read_only: req.read_only,
+                                        }],
+                                    };
+                                    let body = anymacfs_proto::control::encode_json(&resp).unwrap();
+                                    let rh = FrameHeader::response(
+                                        Opcode::MountVolumes,
+                                        hdr.request_id,
+                                        body.len() as u32,
+                                        0,
+                                    );
+                                    write_frame(&mut wr, &rh, &body).await.unwrap();
+                                }
+                            }
+                            _ => {
+                                let rh = FrameHeader::error(
+                                    hdr.opcode,
+                                    hdr.request_id,
+                                    libc::ENOSYS,
+                                );
+                                write_frame(&mut wr, &rh, &[]).await.unwrap();
+                            }
+                        }
+                        let _ = wr.flush().await;
+                    }
+                });
+            }
+        });
+
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = test_runtime_config(PathBuf::from(".tmp/lc-mnt"), PathBuf::from(".tmp/mnt"));
+        let vols = mount_target_volumes(&pool, "disk2", &cfg).await.unwrap();
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].name, "VolAlpha");
+
+        cfg.volume = Some("MissingVol".into());
+        let err = mount_target_volumes(&pool, "disk2", &cfg).await.unwrap_err();
+        assert!(matches!(err, LifecycleError::VolumeFilterNoMatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_order_and_idempotency() {
+        use std::sync::Mutex as StdMutex;
+
+        struct MockFuse {
+            events: Arc<StdMutex<Vec<&'static str>>>,
+            shutting_down: Arc<AtomicBool>,
+        }
+
+        impl FuseHandleLike for MockFuse {
+            fn set_shutting_down(&self, val: bool) {
+                self.shutting_down.store(val, Ordering::SeqCst);
+                self.events.lock().unwrap().push("fuse_set_shutting_down");
+            }
+
+            fn unmount(
+                &mut self,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    self.events.lock().unwrap().push("fuse_unmount");
+                    Ok(())
+                })
+            }
+        }
+
+        let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let token = [0x77u8; 32];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events_srv = Arc::clone(&events);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let exp = token;
+                let ev = Arc::clone(&events_srv);
+                tokio::spawn(async move {
+                    let (mut rd, mut wr) = stream.into_split();
+                    while let Ok((hdr, payload)) = read_frame(&mut rd).await {
+                        match hdr.opcode {
+                            Opcode::Auth => {
+                                let req = AuthRequest::decode(&payload).unwrap();
+                                assert_eq!(req.token, exp);
+                                let body = anymacfs_proto::control::encode_json(&AuthResponse {
+                                    accepted: true,
+                                    role: req.role,
+                                    message: None,
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Auth,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::Ping => {
+                                let body = anymacfs_proto::control::encode_json(&PingResponse {
+                                    cpu_cores: 4,
+                                    ram_bytes: 4096 * 1024 * 1024,
+                                    mtu: 9000,
+                                    sysctls: Default::default(),
+                                    agent_version: "0.1.0".into(),
+                                    kernel_release: "23.6.0".into(),
+                                    en0_ip: Some("10.99.0.2".into()),
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Ping,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::SyncAll => {
+                                ev.lock().unwrap().push("guest_sync_all");
+                                let rh = FrameHeader::response(
+                                    Opcode::SyncAll,
+                                    hdr.request_id,
+                                    0,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &[]).await.unwrap();
+                            }
+                            Opcode::UnmountAll => {
+                                ev.lock().unwrap().push("guest_unmount_all");
+                                let body = anymacfs_proto::control::encode_json(&UnmountAllResponse {
+                                    unmounted_volumes: vec!["disk3s1".into()],
+                                    eject_attempted: true,
+                                    eject_succeeded: true,
+                                    warnings: vec![],
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::UnmountAll,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::Shutdown => {
+                                ev.lock().unwrap().push("guest_shutdown");
+                                let rh = FrameHeader::response(
+                                    Opcode::Shutdown,
+                                    hdr.request_id,
+                                    0,
+                                    0,
+                                );
+                                let _ = write_frame(&mut wr, &rh, &[]).await;
+                                break;
+                            }
+                            _ => {
+                                let rh = FrameHeader::error(
+                                    hdr.opcode,
+                                    hdr.request_id,
+                                    libc::ENOSYS,
+                                );
+                                write_frame(&mut wr, &rh, &[]).await.unwrap();
+                            }
+                        }
+                        let _ = wr.flush().await;
+                    }
+                });
+            }
+        });
+
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let dir = PathBuf::from(format!(".tmp/lc-gs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_runtime_config(dir.clone(), dir.join("mnt"));
+        let coord = ShutdownCoordinator::new(&cfg);
+
+        let mut session = MountSession {
+            cfg,
+            vm: None,
+            pool: Some(Arc::new(pool)),
+            target_disk: None,
+            volumes: vec![MountedVolume {
+                vol_id: 1,
+                name: "TestPlain".into(),
+                uuid: "U1".into(),
+                fs_type: "apfs".into(),
+                role: "Data".into(),
+                dev_id: "disk3s1".into(),
+                guest_mount_path: "/Volumes/anymacfs_mnt/vol_1".into(),
+                capacity_bytes: 1_000_000,
+                free_bytes: 500_000,
+                block_size: 4096,
+                read_only: false,
+            }],
+            fuse_handle: Some(Box::new(MockFuse {
+                events: Arc::clone(&events),
+                shutting_down: coord.shutting_down_flag(),
+            })),
+            coordinator: Arc::clone(&coord),
+            ctrl_sock: None,
+            signal_task: None,
+            completed_report: Arc::new(Mutex::new(None)),
+        };
+
+        let report1 = session.graceful_shutdown().await.unwrap();
+        assert_eq!(report1.unmounted_volumes, vec!["disk3s1".to_string()]);
+        assert!(report1.eject_succeeded);
+
+        // Second call must be idempotent and NOT re-run any RPC/unmount step.
+        let report2 = session.graceful_shutdown().await.unwrap();
+        assert_eq!(report2.unmounted_volumes, vec!["disk3s1".to_string()]);
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "fuse_set_shutting_down",
+                "guest_sync_all",
+                "fuse_unmount",
+                "guest_unmount_all",
+                "guest_shutdown",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_locked_volumes_uses_keyfile_and_rejects_non_tty() {
+        let token = [0x33u8; 32];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let exp = token;
+                tokio::spawn(async move {
+                    let (mut rd, mut wr) = stream.into_split();
+                    while let Ok((hdr, payload)) = read_frame(&mut rd).await {
+                        match hdr.opcode {
+                            Opcode::Auth => {
+                                let req = AuthRequest::decode(&payload).unwrap();
+                                assert_eq!(req.token, exp);
+                                let body = anymacfs_proto::control::encode_json(&AuthResponse {
+                                    accepted: true,
+                                    role: req.role,
+                                    message: None,
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Auth,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::Ping => {
+                                let body = anymacfs_proto::control::encode_json(&PingResponse {
+                                    cpu_cores: 4,
+                                    ram_bytes: 4096 * 1024 * 1024,
+                                    mtu: 9000,
+                                    sysctls: Default::default(),
+                                    agent_version: "0.1.0".into(),
+                                    kernel_release: "23.6.0".into(),
+                                    en0_ip: Some("10.99.0.2".into()),
+                                })
+                                .unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::Ping,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::UnlockVolume => {
+                                let req = UnlockVolumeRequest::decode_binary(&payload).unwrap();
+                                if req.passphrase == b"anymacfs-test-pass" {
+                                    let body = anymacfs_proto::control::encode_json(
+                                        &anymacfs_proto::control::UnlockVolumeResponse {
+                                            dev_id: req.dev_id.clone(),
+                                            unlocked: true,
+                                            message: Some("unlocked".into()),
+                                        },
+                                    )
+                                    .unwrap();
+                                    let rh = FrameHeader::response(
+                                        Opcode::UnlockVolume,
+                                        hdr.request_id,
+                                        body.len() as u32,
+                                        0,
+                                    );
+                                    write_frame(&mut wr, &rh, &body).await.unwrap();
+                                } else {
+                                    let rh = FrameHeader::error(
+                                        Opcode::UnlockVolume,
+                                        hdr.request_id,
+                                        libc::EACCES,
+                                    );
+                                    write_frame(&mut wr, &rh, &[]).await.unwrap();
+                                }
+                            }
+                            _ => {
+                                let rh = FrameHeader::error(
+                                    hdr.opcode,
+                                    hdr.request_id,
+                                    libc::ENOSYS,
+                                );
+                                write_frame(&mut wr, &rh, &[]).await.unwrap();
+                            }
+                        }
+                        let _ = wr.flush().await;
+                    }
+                });
+            }
+        });
+
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-lifecycle-unlock")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("fv.key");
+        fs::write(&key_path, b"anymacfs-test-pass\n").unwrap();
+
+        let selection = TargetDiskSelection {
+            disk: DiskInfo {
+                dev_id: "disk2".into(),
+                media_name: "Test".into(),
+                size_bytes: 1_073_741_824,
+                sector_size: 512,
+                protocol: "NVMe".into(),
+                removable: false,
+                internal: false,
+                ejectable: false,
+                partitions: vec![],
+            },
+            containers: vec![ApfsContainerInfo {
+                container_dev: "disk3".into(),
+                uuid: "C1".into(),
+                physical_store: "disk2s2".into(),
+                capacity_bytes: 1_000_000_000,
+                free_bytes: 800_000_000,
+                volumes: vec![VolumeInfo {
+                    dev_id: "disk3s1".into(),
+                    name: "TestVault".into(),
+                    uuid: "V1".into(),
+                    fs_type: "apfs".into(),
+                    role: "Data".into(),
+                    encrypted: true,
+                    locked: true,
+                    mount_point: None,
+                    capacity_bytes: 1_000_000_000,
+                    free_bytes: 800_000_000,
+                }],
+            }],
+            hfs_volumes: vec![],
+        };
+
+        let mut cfg = test_runtime_config(dir.clone(), dir.join("mnt"));
+        cfg.key_file = Some(key_path);
+        unlock_locked_volumes(&pool, &selection, &cfg, &Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+
+        // Wrong passphrase must fail with UnlockAuthFailed.
+        cfg.key_file = None;
+        cfg.passphrase = Some(crate::config::SecretString::new("wrong-pass"));
+        let err = unlock_locked_volumes(&pool, &selection, &cfg, &Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LifecycleError::UnlockAuthFailed { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
