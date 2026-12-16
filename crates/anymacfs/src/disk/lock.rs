@@ -1,0 +1,1275 @@
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Error)]
+pub enum DiskSafetyError {
+    #[error("目标路径不存在或无法访问 ({path}): {source}")]
+    TargetAccess {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error(
+        "目标 {target} 已被另一个 anymacfs 实例占用 ({holder})，禁止双挂载以免损坏 APFS 文件系统 (锁文件: {lock_path})"
+    )]
+    LockOccupied {
+        target: String,
+        lock_path: PathBuf,
+        holder: String,
+    },
+
+    #[error("宿主机挂载冲突: {detail}")]
+    HostMountConflict {
+        target: String,
+        mount_point: String,
+        detail: String,
+    },
+
+    #[error("挂载点 {mount_point} 已被活动文件系统占用 (fstype={fstype}, source={mount_source})，拒绝覆写")]
+    MountPointBusy {
+        mount_point: PathBuf,
+        fstype: String,
+        mount_source: String,
+    },
+
+    #[error("挂载点路径存在但不是目录: {0}")]
+    MountPointNotDirectory(PathBuf),
+
+    #[error("清理残留 FUSE 挂载点 {mount_point} 失败: {reason}")]
+    StaleFuseCleanup {
+        mount_point: PathBuf,
+        reason: String,
+    },
+
+    #[error("安全锁文件操作失败 ({path}): {source}")]
+    LockIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("读取内核挂载信息失败: {0}")]
+    MountInfoIo(#[from] std::io::Error),
+}
+
+/// RAII guard holding an exclusive (`LOCK_EX`) or shared (`LOCK_SH`) `flock(2)`
+/// on `$CACHE_DIR/.locks/<id>.lock`. Releases the lock automatically on `Drop`.
+#[derive(Debug)]
+pub struct TargetLockGuard {
+    file: File,
+    lock_path: PathBuf,
+    target: String,
+    shared: bool,
+}
+
+impl TargetLockGuard {
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+}
+
+impl Drop for TargetLockGuard {
+    fn drop(&mut self) {
+        let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            debug!(
+                lock_path = %self.lock_path.display(),
+                error = %err,
+                "释放 flock 锁返回错误"
+            );
+        } else {
+            debug!(
+                lock_path = %self.lock_path.display(),
+                target = %self.target,
+                shared = self.shared,
+                "已释放目标设备安全锁"
+            );
+        }
+    }
+}
+
+/// Acquires an advisory `flock(2)` on `$CACHE_DIR/.locks/<id>.lock` derived from
+/// `st_rdev` (for block devices) or `(st_dev, st_ino)` (for disk images).
+///
+/// Uses `LOCK_EX | LOCK_NB` by default; downgrades to `LOCK_SH | LOCK_NB` only
+/// when `read_only && allow_shared_ro`.
+pub fn acquire_target_lock(
+    cache_dir: &Path,
+    target: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<TargetLockGuard, DiskSafetyError> {
+    let resolved = fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+    let meta = fs::metadata(&resolved).map_err(|source| DiskSafetyError::TargetAccess {
+        path: target.to_string(),
+        source,
+    })?;
+
+    let lock_id = if meta.file_type().is_block_device() {
+        let rdev = meta.rdev();
+        let major = libc::major(rdev);
+        let minor = libc::minor(rdev);
+        format!("blk_{major}_{minor}")
+    } else {
+        format!("file_{}_{}", meta.dev(), meta.ino())
+    };
+
+    let locks_dir = cache_dir.join(".locks");
+    fs::create_dir_all(&locks_dir).map_err(|source| DiskSafetyError::LockIo {
+        path: locks_dir.clone(),
+        source,
+    })?;
+
+    let lock_path = locks_dir.join(format!("{lock_id}.lock"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| DiskSafetyError::LockIo {
+            path: lock_path.clone(),
+            source,
+        })?;
+
+    let shared = read_only && allow_shared_ro;
+    let op = if shared {
+        libc::LOCK_SH | libc::LOCK_NB
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            let holder = read_lock_holder_summary(&lock_path);
+            return Err(DiskSafetyError::LockOccupied {
+                target: target.to_string(),
+                lock_path,
+                holder,
+            });
+        }
+        return Err(DiskSafetyError::LockIo {
+            path: lock_path,
+            source: err,
+        });
+    }
+
+    let pid = std::process::id();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mode_label = if shared { "shared_ro" } else { "exclusive" };
+    let record = format!(
+        "pid={pid}\ntarget={}\nmode={mode_label}\nacquired_at={ts}\n",
+        resolved.display()
+    );
+
+    if !shared {
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(record.as_bytes());
+        let _ = file.flush();
+    } else {
+        // Under shared lock, only populate metadata if the lockfile is currently empty
+        // so concurrent shared readers do not corrupt each other's metadata reads.
+        let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if cur_len == 0 {
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(record.as_bytes());
+            let _ = file.flush();
+        }
+    }
+
+    info!(
+        lock_path = %lock_path.display(),
+        target = %target,
+        mode = mode_label,
+        "已获取目标设备安全锁"
+    );
+
+    Ok(TargetLockGuard {
+        file,
+        lock_path,
+        target: target.to_string(),
+        shared,
+    })
+}
+
+fn read_lock_holder_summary(lock_path: &Path) -> String {
+    let Ok(mut content) = fs::read_to_string(lock_path) else {
+        return "占用者信息未知".to_string();
+    };
+    content = content.trim().to_string();
+    if content.is_empty() {
+        return "占用者信息未知".to_string();
+    }
+    let mut pid = None;
+    let mut mode = None;
+    let mut target = None;
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("mode=") {
+            mode = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("target=") {
+            target = Some(v.trim());
+        }
+    }
+    match (pid, mode, target) {
+        (Some(p), Some(m), Some(t)) => format!("PID={p}, 模式={m}, 目标={t}"),
+        (Some(p), Some(m), None) => format!("PID={p}, 模式={m}"),
+        (Some(p), None, _) => format!("PID={p}"),
+        _ => content.replace('\n', ", "),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TargetWatchSet {
+    canonical_target: PathBuf,
+    is_block_device: bool,
+    dev_names: HashSet<String>,
+    dev_paths: HashSet<String>,
+    dev_maj_min: HashSet<(u32, u32)>,
+    file_dev_ino: Option<(u64, u64)>,
+}
+
+/// Checks `/proc/self/mountinfo`, `/proc/mounts`, and `/sys/block/loop*/loop/backing_file`
+/// to reject mounting if `target`, any child partition, or any loop device backed by
+/// `target` is already mounted on the host or container.
+///
+/// Only permits an existing read-only mount when `read_only && allow_shared_ro`
+/// AND the existing mount itself is `ro`.
+pub fn check_host_mount_conflicts(
+    target: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<(), DiskSafetyError> {
+    let resolved = fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+    let meta = fs::metadata(&resolved).map_err(|source| DiskSafetyError::TargetAccess {
+        path: target.to_string(),
+        source,
+    })?;
+
+    let is_block = meta.file_type().is_block_device();
+    let rdev = if is_block { Some(meta.rdev()) } else { None };
+    let file_dev_ino = if !is_block {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    };
+
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if mountinfo.is_empty() && mounts.is_empty() {
+        return Err(DiskSafetyError::MountInfoIo(std::io::Error::other(
+            "无法读取 /proc/self/mountinfo 与 /proc/mounts",
+        )));
+    }
+
+    let watch = build_target_watch_set(
+        target,
+        &resolved,
+        is_block,
+        rdev,
+        file_dev_ino,
+        Path::new("/sys/block"),
+    );
+
+    check_host_mount_conflicts_with_inputs(
+        target,
+        &watch,
+        &mountinfo,
+        &mounts,
+        read_only,
+        allow_shared_ro,
+    )
+}
+
+fn build_target_watch_set(
+    raw_target: &str,
+    canonical_target: &Path,
+    is_block_device: bool,
+    rdev: Option<u64>,
+    file_dev_ino: Option<(u64, u64)>,
+    sys_block_root: &Path,
+) -> TargetWatchSet {
+    let mut dev_names = HashSet::new();
+    let mut dev_paths = HashSet::new();
+    let mut dev_maj_min = HashSet::new();
+
+    dev_paths.insert(raw_target.to_string());
+    dev_paths.insert(canonical_target.to_string_lossy().to_string());
+
+    if is_block_device {
+        if let Some(r) = rdev {
+            dev_maj_min.insert((libc::major(r) as u32, libc::minor(r) as u32));
+        }
+        if let Some(base_name) = canonical_target.file_name().and_then(|s| s.to_str()) {
+            collect_block_and_partitions(base_name, sys_block_root, &mut dev_names, &mut dev_paths, &mut dev_maj_min);
+        }
+    } else {
+        // Image file: inspect `/sys/block/loop*/loop/backing_file`
+        if let Ok(entries) = fs::read_dir(sys_block_root) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let Some(name) = entry.file_name().into_string().ok() else {
+                    continue;
+                };
+                if !name.starts_with("loop") {
+                    continue;
+                }
+                let backing_path = entry.path().join("loop/backing_file");
+                let Ok(raw_bf) = fs::read_to_string(&backing_path) else {
+                    continue;
+                };
+                let bf_trimmed = raw_bf
+                    .trim_end_matches(['\n', '\r'])
+                    .trim_end_matches(" (deleted)")
+                    .trim();
+                if bf_trimmed.is_empty() {
+                    continue;
+                }
+
+                if backing_file_matches_target(
+                    bf_trimmed,
+                    raw_target,
+                    canonical_target,
+                    file_dev_ino,
+                ) {
+                    collect_block_and_partitions(
+                        &name,
+                        sys_block_root,
+                        &mut dev_names,
+                        &mut dev_paths,
+                        &mut dev_maj_min,
+                    );
+                }
+            }
+        }
+    }
+
+    TargetWatchSet {
+        canonical_target: canonical_target.to_path_buf(),
+        is_block_device,
+        dev_names,
+        dev_paths,
+        dev_maj_min,
+        file_dev_ino,
+    }
+}
+
+fn backing_file_matches_target(
+    backing_file: &str,
+    raw_target: &str,
+    canonical_target: &Path,
+    file_dev_ino: Option<(u64, u64)>,
+) -> bool {
+    if backing_file == raw_target || Path::new(backing_file) == canonical_target {
+        return true;
+    }
+    if let Ok(bf_canon) = fs::canonicalize(backing_file) {
+        if bf_canon == canonical_target {
+            return true;
+        }
+        if let (Some(target_id), Ok(bf_meta)) = (file_dev_ino, fs::metadata(&bf_canon)) {
+            if (bf_meta.dev(), bf_meta.ino()) == target_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_block_and_partitions(
+    base_name: &str,
+    sys_block_root: &Path,
+    dev_names: &mut HashSet<String>,
+    dev_paths: &mut HashSet<String>,
+    dev_maj_min: &mut HashSet<(u32, u32)>,
+) {
+    dev_names.insert(base_name.to_string());
+    dev_paths.insert(format!("/dev/{base_name}"));
+
+    let base_sys = sys_block_root.join(base_name);
+    if let Some(mm) = read_sysfs_maj_min(&base_sys.join("dev")) {
+        dev_maj_min.insert(mm);
+    }
+
+    if let Ok(entries) = fs::read_dir(&base_sys) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let Some(part_name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if part_name == base_name || !part_name.starts_with(base_name) {
+                continue;
+            }
+            let part_dir = entry.path();
+            if part_dir.join("partition").is_file() {
+                dev_names.insert(part_name.clone());
+                dev_paths.insert(format!("/dev/{part_name}"));
+                if let Some(mm) = read_sysfs_maj_min(&part_dir.join("dev")) {
+                    dev_maj_min.insert(mm);
+                }
+            }
+        }
+    }
+}
+
+fn read_sysfs_maj_min(path: &Path) -> Option<(u32, u32)> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_maj_min(raw.trim())
+}
+
+fn parse_maj_min(raw: &str) -> Option<(u32, u32)> {
+    let (maj_s, min_s) = raw.split_once(':')?;
+    let maj = maj_s.trim().parse::<u32>().ok()?;
+    let min = min_s.trim().parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
+fn source_matches_watch(source: &str, watch: &TargetWatchSet) -> bool {
+    if watch.dev_paths.contains(source) {
+        return true;
+    }
+
+    let trimmed_dev = source.strip_prefix("/dev/").unwrap_or(source);
+    if watch.dev_names.contains(trimmed_dev) {
+        return true;
+    }
+
+    // Check child partition naming pattern (e.g. sdb -> sdb1, nvme0n1 -> nvme0n1p1, loop0 -> loop0p1)
+    if let Some(src_dev_name) = source.strip_prefix("/dev/") {
+        for base in &watch.dev_names {
+            if is_child_partition_name(src_dev_name, base) {
+                return true;
+            }
+        }
+    }
+
+    if !watch.is_block_device {
+        if let Some(target_id) = watch.file_dev_ino {
+            if let Ok(meta) = fs::metadata(source) {
+                if (meta.dev(), meta.ino()) == target_id {
+                    return true;
+                }
+            }
+        }
+        if Path::new(source) == watch.canonical_target {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Checks if `candidate` (e.g. `sdb1` or `nvme0n1p1`) is a partition of `base` (`sdb`, `nvme0n1`).
+fn is_child_partition_name(candidate: &str, base: &str) -> bool {
+    let Some(suffix) = candidate.strip_prefix(base) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    let ends_with_digit = base.as_bytes().last().is_some_and(|b| b.is_ascii_digit());
+    if ends_with_digit {
+        suffix
+            .strip_prefix('p')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        suffix.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MountEntry {
+    maj_min: Option<(u32, u32)>,
+    root: String,
+    mount_point: String,
+    fstype: String,
+    source: String,
+    is_ro: bool,
+    subvol: Option<String>,
+}
+
+fn parse_mountinfo_entries(content: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_cols = left.split_whitespace();
+        let _id = left_cols.next();
+        let _parent = left_cols.next();
+        let maj_min = left_cols.next().and_then(parse_maj_min);
+        let root_esc = left_cols.next().unwrap_or("/");
+        let Some(mp_esc) = left_cols.next() else {
+            continue;
+        };
+        let mount_opts = left_cols.next().unwrap_or("");
+
+        let mut right_cols = right.split_whitespace();
+        let fstype = right_cols.next().unwrap_or("").to_string();
+        let source_esc = right_cols.next().unwrap_or("");
+        let super_opts = right_cols.next().unwrap_or("");
+
+        let is_ro = mount_opts.split(',').any(|o| o == "ro")
+            || super_opts.split(',').any(|o| o == "ro");
+        let subvol = super_opts
+            .split(',')
+            .find_map(|o| o.strip_prefix("subvol="))
+            .map(|sv| normalize_str_path(&unescape_proc_field(sv)));
+
+        entries.push(MountEntry {
+            maj_min,
+            root: normalize_str_path(&unescape_proc_field(root_esc)),
+            mount_point: unescape_proc_field(mp_esc),
+            fstype,
+            source: unescape_proc_field(source_esc),
+            is_ro,
+            subvol,
+        });
+    }
+    entries
+}
+
+fn parse_proc_mounts_entries(content: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(source_esc) = cols.next() else {
+            continue;
+        };
+        let Some(mp_esc) = cols.next() else {
+            continue;
+        };
+        let fstype = cols.next().unwrap_or("").to_string();
+        let opts = cols.next().unwrap_or("");
+        let is_ro = opts.split(',').any(|o| o == "ro");
+        let subvol = opts
+            .split(',')
+            .find_map(|o| o.strip_prefix("subvol="))
+            .map(|sv| normalize_str_path(&unescape_proc_field(sv)));
+
+        entries.push(MountEntry {
+            maj_min: None,
+            root: "/".to_string(),
+            mount_point: unescape_proc_field(mp_esc),
+            fstype,
+            source: unescape_proc_field(source_esc),
+            is_ro,
+            subvol,
+        });
+    }
+    entries
+}
+
+fn check_host_mount_conflicts_with_inputs(
+    raw_target: &str,
+    watch: &TargetWatchSet,
+    mountinfo_content: &str,
+    mounts_content: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<(), DiskSafetyError> {
+    let mut all_entries = parse_mountinfo_entries(mountinfo_content);
+    all_entries.extend(parse_proc_mounts_entries(mounts_content));
+
+    for entry in all_entries {
+        let maj_min_match = entry
+            .maj_min
+            .is_some_and(|mm| watch.dev_maj_min.contains(&mm));
+        let source_match = source_matches_watch(&entry.source, watch);
+
+        if !maj_min_match && !source_match {
+            continue;
+        }
+
+        if read_only && allow_shared_ro && entry.is_ro {
+            debug!(
+                target = %raw_target,
+                source = %entry.source,
+                mount_point = %entry.mount_point,
+                "目标在宿主机以只读模式挂载且允许共享只读 (ALLOW_SHARED_RO=true)，放行"
+            );
+            continue;
+        }
+
+        let mode_str = if entry.is_ro { "只读 (ro)" } else { "读写 (rw)" };
+        let detail = if read_only && allow_shared_ro && !entry.is_ro {
+            format!(
+                "设备 {} ({}) 当前已在 {} 以 {} 模式挂载，即使启用 ALLOW_SHARED_RO 也不允许与宿主机读写挂载并发访问",
+                entry.source, raw_target, entry.mount_point, mode_str
+            )
+        } else {
+            format!(
+                "目标 {} 的关联设备 ({}) 已在宿主机/容器 {} 处挂载 ({}, fstype={})；请先卸载后再使用 anymacfs",
+                raw_target, entry.source, entry.mount_point, mode_str, entry.fstype
+            )
+        };
+
+        return Err(DiskSafetyError::HostMountConflict {
+            target: raw_target.to_string(),
+            mount_point: entry.mount_point,
+            detail,
+        });
+    }
+
+    Ok(())
+}
+
+/// Checks `mount_point` for stale/dead FUSE endpoints (`ENOTCONN` or orphaned `fuse`
+/// entries) and cleans them up with `umount2(..., MNT_DETACH)` + `fusermount3 -uz`.
+///
+/// Refuses to overwrite if `mount_point` is currently occupied by an active, healthy
+/// filesystem mount.
+pub fn cleanup_stale_fuse_mount(mount_point: &Path) -> Result<(), DiskSafetyError> {
+    let c_path = path_to_cstring(mount_point).ok_or_else(|| DiskSafetyError::StaleFuseCleanup {
+        mount_point: mount_point.to_path_buf(),
+        reason: "挂载路径包含 NUL 字节".to_string(),
+    })?;
+
+    let lstat_res = probe_lstat(&c_path);
+    let statfs_res = probe_statfs(&c_path);
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+
+    let action = classify_mount_point_state(mount_point, &mountinfo, lstat_res, statfs_res)?;
+    match action {
+        MountPointAction::Clean => {}
+        MountPointAction::Busy { fstype, mount_source } => {
+            return Err(DiskSafetyError::MountPointBusy {
+                mount_point: mount_point.to_path_buf(),
+                fstype,
+                mount_source,
+            });
+        }
+        MountPointAction::NeedsStaleCleanup => {
+            warn!(
+                mount_point = %mount_point.display(),
+                "检测到残留死 FUSE 挂载点 (ENOTCONN)，开始执行自愈清理"
+            );
+            perform_stale_fuse_cleanup(mount_point, &c_path)?;
+        }
+    }
+
+    fs::create_dir_all(mount_point).map_err(|reason| DiskSafetyError::StaleFuseCleanup {
+        mount_point: mount_point.to_path_buf(),
+        reason: format!("创建/确认挂载目录失败: {reason}"),
+    })?;
+
+    // Final health verification after cleanup/creation
+    if let Err(errno) = probe_lstat(&c_path) {
+        let err = std::io::Error::from_raw_os_error(errno);
+        return Err(DiskSafetyError::StaleFuseCleanup {
+            mount_point: mount_point.to_path_buf(),
+            reason: format!("清理后 lstat 校验仍失败: {err}"),
+        });
+    }
+
+    let meta = fs::symlink_metadata(mount_point).map_err(|e| DiskSafetyError::StaleFuseCleanup {
+        mount_point: mount_point.to_path_buf(),
+        reason: format!("读取挂载点属性失败: {e}"),
+    })?;
+    if !meta.is_dir() {
+        return Err(DiskSafetyError::MountPointNotDirectory(
+            mount_point.to_path_buf(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MountPointAction {
+    Clean,
+    NeedsStaleCleanup,
+    Busy { fstype: String, mount_source: String },
+}
+
+fn is_fuse_fstype(fstype: &str) -> bool {
+    fstype == "fuse"
+        || fstype.starts_with("fuse.")
+        || fstype == "fuse3"
+        || fstype == "fuseblk"
+}
+
+fn classify_mount_point_state(
+    mount_point: &Path,
+    mountinfo_content: &str,
+    lstat_res: Result<libc::mode_t, i32>,
+    statfs_res: Result<(), i32>,
+) -> Result<MountPointAction, DiskSafetyError> {
+    let norm_target = normalize_mount_path(mount_point);
+    let matching_entries: Vec<MountEntry> = parse_mountinfo_entries(mountinfo_content)
+        .into_iter()
+        .filter(|e| normalize_str_path(&e.mount_point) == norm_target)
+        .collect();
+
+    let is_enotconn = matches!(lstat_res, Err(libc::ENOTCONN))
+        || matches!(statfs_res, Err(libc::ENOTCONN));
+
+    if is_enotconn {
+        return Ok(MountPointAction::NeedsStaleCleanup);
+    }
+
+    if let Some(last_entry) = matching_entries.last() {
+        if is_fuse_fstype(&last_entry.fstype) {
+            if lstat_res.is_err() || statfs_res.is_err() {
+                return Ok(MountPointAction::NeedsStaleCleanup);
+            }
+            return Ok(MountPointAction::Busy {
+                fstype: last_entry.fstype.clone(),
+                mount_source: last_entry.source.clone(),
+            });
+        }
+
+        // Guard against stacked mounts where a FUSE layer sits beneath a non-FUSE entry.
+        if let Some(fuse_entry) = matching_entries.iter().rev().find(|e| is_fuse_fstype(&e.fstype)) {
+            if lstat_res.is_err() || statfs_res.is_err() {
+                return Ok(MountPointAction::NeedsStaleCleanup);
+            }
+            return Ok(MountPointAction::Busy {
+                fstype: fuse_entry.fstype.clone(),
+                mount_source: fuse_entry.source.clone(),
+            });
+        }
+
+        let is_whole_or_subvol_root = last_entry.root == "/"
+            || last_entry.subvol.as_deref() == Some(last_entry.root.as_str());
+        if is_whole_or_subvol_root {
+            return Ok(MountPointAction::Busy {
+                fstype: last_entry.fstype.clone(),
+                mount_source: last_entry.source.clone(),
+            });
+        }
+
+        // Subdirectory bind mount (e.g. Docker `-v <host_dir>:/mnt/apfs:rshared`):
+        // safe to mount onto as long as the target path is a healthy directory.
+        return match lstat_res {
+            Ok(mode) => {
+                if (mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err(DiskSafetyError::MountPointNotDirectory(
+                        mount_point.to_path_buf(),
+                    ));
+                }
+                Ok(MountPointAction::Clean)
+            }
+            Err(libc::ENOENT) => Ok(MountPointAction::Clean),
+            Err(errno) => Err(DiskSafetyError::StaleFuseCleanup {
+                mount_point: mount_point.to_path_buf(),
+                reason: format!(
+                    "探测挂载点失败: {}",
+                    std::io::Error::from_raw_os_error(errno)
+                ),
+            }),
+        };
+    }
+
+    match lstat_res {
+        Ok(mode) => {
+            if (mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(DiskSafetyError::MountPointNotDirectory(
+                    mount_point.to_path_buf(),
+                ));
+            }
+            Ok(MountPointAction::Clean)
+        }
+        Err(libc::ENOENT) => Ok(MountPointAction::Clean),
+        Err(errno) => Err(DiskSafetyError::StaleFuseCleanup {
+            mount_point: mount_point.to_path_buf(),
+            reason: format!(
+                "探测挂载点失败: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ),
+        }),
+    }
+}
+
+fn perform_stale_fuse_cleanup(mount_point: &Path, c_path: &CString) -> Result<(), DiskSafetyError> {
+    // 1. Direct kernel lazy detach via umount2(MNT_DETACH)
+    let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+    if rc == 0 {
+        debug!(mount_point = %mount_point.display(), "umount2(MNT_DETACH) 成功清理残留挂载点");
+    } else {
+        let err = std::io::Error::last_os_error();
+        debug!(
+            mount_point = %mount_point.display(),
+            error = %err,
+            "umount2(MNT_DETACH) 未直接成功，尝试 fusermount3 -uz"
+        );
+    }
+
+    // 2. Also invoke fusermount3 -uz if still mounted/ENOTCONN (or unprivileged environment)
+    if still_stale_or_mounted_fuse(mount_point, c_path) {
+        let fm_res = Command::new("fusermount3")
+            .arg("-uz")
+            .arg(mount_point)
+            .output();
+        match fm_res {
+            Ok(out) if out.status.success() => {
+                debug!(mount_point = %mount_point.display(), "fusermount3 -uz 清理成功");
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                debug!(
+                    mount_point = %mount_point.display(),
+                    stderr = %stderr.trim(),
+                    "fusermount3 -uz 返回非零状态，尝试 umount -l 兜底"
+                );
+                let _ = Command::new("umount").arg("-l").arg(mount_point).output();
+            }
+            Err(_) => {
+                let _ = Command::new("umount").arg("-l").arg(mount_point).output();
+            }
+        }
+    }
+
+    if still_stale_or_mounted_fuse(mount_point, c_path) {
+        return Err(DiskSafetyError::StaleFuseCleanup {
+            mount_point: mount_point.to_path_buf(),
+            reason: "已尝试 umount2(MNT_DETACH) 与 fusermount3 -uz，挂载点仍处于异常或占用状态"
+                .to_string(),
+        });
+    }
+
+    info!(mount_point = %mount_point.display(), "残留 FUSE 挂载点已清理恢复");
+    Ok(())
+}
+
+fn still_stale_or_mounted_fuse(mount_point: &Path, c_path: &CString) -> bool {
+    if matches!(probe_lstat(c_path), Err(libc::ENOTCONN))
+        || matches!(probe_statfs(c_path), Err(libc::ENOTCONN))
+    {
+        return true;
+    }
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let norm = normalize_mount_path(mount_point);
+    parse_mountinfo_entries(&mountinfo)
+        .into_iter()
+        .any(|e| normalize_str_path(&e.mount_point) == norm && is_fuse_fstype(&e.fstype))
+}
+
+fn probe_lstat(c_path: &CString) -> Result<libc::mode_t, i32> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
+    if rc == 0 {
+        Ok(st.st_mode)
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    }
+}
+
+fn probe_statfs(c_path: &CString) -> Result<(), i32> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    }
+}
+
+fn path_to_cstring(p: &Path) -> Option<CString> {
+    CString::new(p.as_os_str().as_bytes()).ok()
+}
+
+fn normalize_mount_path(p: &Path) -> String {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    normalize_str_path(&abs.to_string_lossy())
+}
+
+fn normalize_str_path(s: &str) -> String {
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unescape_proc_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(oct, 8) {
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// Keep `Read` imported cleanly if used in future extensions.
+#[allow(dead_code)]
+fn _read_trait_check<R: Read>(_: R) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(".tmp").join(format!("anymacfs-test-lock-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn flock_exclusive_blocks_second_exclusive_and_shared() {
+        let dir = make_temp_dir("flock_ex");
+        let cache_dir = dir.join("cache");
+        let img = dir.join("disk.img");
+        fs::write(&img, vec![0u8; 4096]).unwrap();
+        let target = img.to_string_lossy().to_string();
+
+        let guard1 = acquire_target_lock(&cache_dir, &target, false, false).unwrap();
+        assert!(!guard1.is_shared());
+        assert!(guard1.lock_path().is_file());
+
+        // Second exclusive lock MUST fail with LockOccupied
+        let err = acquire_target_lock(&cache_dir, &target, false, false).unwrap_err();
+        match err {
+            DiskSafetyError::LockOccupied { holder, .. } => {
+                assert!(holder.contains("PID="));
+            }
+            other => panic!("expected LockOccupied, got {other:?}"),
+        }
+
+        // Shared RO lock MUST also fail while exclusive lock is held
+        let err_sh = acquire_target_lock(&cache_dir, &target, true, true).unwrap_err();
+        assert!(matches!(err_sh, DiskSafetyError::LockOccupied { .. }));
+
+        // Dropping guard releases lock, allowing subsequent lock
+        drop(guard1);
+        let guard2 = acquire_target_lock(&cache_dir, &target, false, false).unwrap();
+        drop(guard2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flock_shared_ro_allows_multiple_readers_but_blocks_exclusive() {
+        let dir = make_temp_dir("flock_sh");
+        let cache_dir = dir.join("cache");
+        let img = dir.join("disk.img");
+        fs::write(&img, vec![0u8; 4096]).unwrap();
+        let target = img.to_string_lossy().to_string();
+
+        // read_only=true, allow_shared_ro=false MUST still take exclusive lock
+        let ex_only = acquire_target_lock(&cache_dir, &target, true, false).unwrap();
+        assert!(!ex_only.is_shared());
+        assert!(matches!(
+            acquire_target_lock(&cache_dir, &target, true, true),
+            Err(DiskSafetyError::LockOccupied { .. })
+        ));
+        drop(ex_only);
+
+        // read_only=true, allow_shared_ro=true takes LOCK_SH
+        let sh1 = acquire_target_lock(&cache_dir, &target, true, true).unwrap();
+        assert!(sh1.is_shared());
+        let sh2 = acquire_target_lock(&cache_dir, &target, true, true).unwrap();
+        assert!(sh2.is_shared());
+
+        // Exclusive writer MUST fail while shared readers exist
+        let err_ex = acquire_target_lock(&cache_dir, &target, false, false).unwrap_err();
+        assert!(matches!(err_ex, DiskSafetyError::LockOccupied { .. }));
+
+        drop(sh1);
+        drop(sh2);
+        let _guard = acquire_target_lock(&cache_dir, &target, false, false).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mountinfo_and_mounts_detect_block_partition_and_respect_shared_ro() {
+        let dir = make_temp_dir("mountinfo_blk");
+        let sys_block = dir.join("sys_block");
+        fs::create_dir_all(sys_block.join("sdb/sdb1")).unwrap();
+        fs::write(sys_block.join("sdb/dev"), "8:16\n").unwrap();
+        fs::write(sys_block.join("sdb/sdb1/partition"), "1\n").unwrap();
+        fs::write(sys_block.join("sdb/sdb1/dev"), "8:17\n").unwrap();
+
+        let watch = build_target_watch_set(
+            "/dev/sdb",
+            Path::new("/dev/sdb"),
+            true,
+            None,
+            None,
+            &sys_block,
+        );
+
+        let mountinfo_rw = "120 29 8:17 / /mnt/usb rw,relatime shared:50 - apfs /dev/sdb1 rw\n";
+        let mounts_rw = "/dev/sdb1 /mnt/usb apfs rw,relatime 0 0\n";
+
+        // Default RW mount -> conflict
+        assert!(matches!(
+            check_host_mount_conflicts_with_inputs(
+                "/dev/sdb",
+                &watch,
+                mountinfo_rw,
+                mounts_rw,
+                false,
+                false,
+            ),
+            Err(DiskSafetyError::HostMountConflict { .. })
+        ));
+
+        // Even with allow_shared_ro=true, host is RW -> MUST reject
+        assert!(matches!(
+            check_host_mount_conflicts_with_inputs(
+                "/dev/sdb",
+                &watch,
+                mountinfo_rw,
+                mounts_rw,
+                true,
+                true,
+            ),
+            Err(DiskSafetyError::HostMountConflict { .. })
+        ));
+
+        // Host mounted RO: default RO without allow_shared_ro -> reject; with allow_shared_ro -> allow
+        let mountinfo_ro = "120 29 8:17 / /mnt/usb ro,relatime shared:50 - hfsplus /dev/sdb1 ro\n";
+        let mounts_ro = "/dev/sdb1 /mnt/usb hfsplus ro,relatime 0 0\n";
+        assert!(matches!(
+            check_host_mount_conflicts_with_inputs(
+                "/dev/sdb",
+                &watch,
+                mountinfo_ro,
+                mounts_ro,
+                true,
+                false,
+            ),
+            Err(DiskSafetyError::HostMountConflict { .. })
+        ));
+        assert!(check_host_mount_conflicts_with_inputs(
+            "/dev/sdb",
+            &watch,
+            mountinfo_ro,
+            mounts_ro,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // Partition naming check: sdb10 is child of sdb, but sdb1 is NOT child of sda, nvme0n1p1 is child of nvme0n1
+        assert!(is_child_partition_name("sdb10", "sdb"));
+        assert!(!is_child_partition_name("sdb1", "sda"));
+        assert!(is_child_partition_name("nvme0n1p2", "nvme0n1"));
+        assert!(!is_child_partition_name("nvme0n10", "nvme0n1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_backing_file_conflict_detection_catches_mounted_image() {
+        let dir = make_temp_dir("loop_backing");
+        let sys_block = dir.join("sys_block");
+        let img = dir.join("apfs_plain.img");
+        fs::write(&img, vec![0u8; 4096]).unwrap();
+        let img_canon = fs::canonicalize(&img).unwrap();
+        let meta = fs::metadata(&img_canon).unwrap();
+
+        fs::create_dir_all(sys_block.join("loop3/loop")).unwrap();
+        fs::create_dir_all(sys_block.join("loop3/loop3p1")).unwrap();
+        fs::write(sys_block.join("loop3/dev"), "7:3\n").unwrap();
+        fs::write(
+            sys_block.join("loop3/loop/backing_file"),
+            format!("{}\n", img_canon.display()),
+        )
+        .unwrap();
+        fs::write(sys_block.join("loop3/loop3p1/partition"), "1\n").unwrap();
+        fs::write(sys_block.join("loop3/loop3p1/dev"), "259:4\n").unwrap();
+
+        let watch = build_target_watch_set(
+            &img.to_string_lossy(),
+            &img_canon,
+            false,
+            None,
+            Some((meta.dev(), meta.ino())),
+            &sys_block,
+        );
+        assert!(watch.dev_names.contains("loop3"));
+        assert!(watch.dev_names.contains("loop3p1"));
+        assert!(watch.dev_maj_min.contains(&(259, 4)));
+
+        let mountinfo = "155 29 259:4 / /mnt/loop\\040test rw,relatime - hfsplus /dev/loop3p1 rw\n";
+        let err = check_host_mount_conflicts_with_inputs(
+            &img.to_string_lossy(),
+            &watch,
+            mountinfo,
+            "",
+            false,
+            false,
+        )
+        .unwrap_err();
+        match err {
+            DiskSafetyError::HostMountConflict { mount_point, .. } => {
+                assert_eq!(mount_point, "/mnt/loop test");
+            }
+            other => panic!("expected HostMountConflict, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_fuse_mount_classification_distinguishes_enotconn_and_live_mounts() {
+        let mp = Path::new("/mnt/apfs");
+
+        // 1. ENOTCONN on lstat -> NeedsStaleCleanup
+        let act_enotconn = classify_mount_point_state(
+            mp,
+            "142 29 0:55 / /mnt/apfs rw - fuse.anymacfs anymacfs rw\n",
+            Err(libc::ENOTCONN),
+            Err(libc::ENOTCONN),
+        )
+        .unwrap();
+        assert_eq!(act_enotconn, MountPointAction::NeedsStaleCleanup);
+
+        // 2. Live FUSE mount (lstat & statfs succeed) -> Busy (refuse overwrite)
+        let act_live_fuse = classify_mount_point_state(
+            mp,
+            "142 29 0:55 / /mnt/apfs rw - fuse.anymacfs anymacfs rw\n",
+            Ok(libc::S_IFDIR | 0o755),
+            Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(act_live_fuse, MountPointAction::Busy { .. }));
+
+        // 3. Live non-FUSE mount (ext4) -> Busy (refuse overwrite)
+        let act_ext4 = classify_mount_point_state(
+            mp,
+            "143 29 8:17 / /mnt/apfs rw - ext4 /dev/sdb1 rw\n",
+            Ok(libc::S_IFDIR | 0o755),
+            Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(act_ext4, MountPointAction::Busy { .. }));
+
+        // 4. Clean empty directory -> Clean
+        let act_clean = classify_mount_point_state(
+            mp,
+            "29 24 0:26 / /proc rw - proc proc rw\n",
+            Ok(libc::S_IFDIR | 0o755),
+            Ok(()),
+        )
+        .unwrap();
+        assert_eq!(act_clean, MountPointAction::Clean);
+
+        // 5. Docker rshared bind mounts (btrfs subvol subdir & ext4 subdir) -> Clean
+        let docker_btrfs_bind = "919 906 0:35 /@home/xxnuo/projects/anymacfs/.tmp/e2e-mnt /mnt/apfs rw,noatime shared:111 - btrfs /dev/nvme0n1p2 rw,compress=zstd:3,ssd,discard=async,nospace_cache,subvolid=395,subvol=/@home\n";
+        assert_eq!(
+            classify_mount_point_state(
+                mp,
+                docker_btrfs_bind,
+                Ok(libc::S_IFDIR | 0o755),
+                Ok(()),
+            )
+            .unwrap(),
+            MountPointAction::Clean
+        );
+
+        let docker_ext4_bind = "921 906 8:2 /home/user/e2e-mnt /mnt/apfs rw,relatime shared:12 - ext4 /dev/sda2 rw\n";
+        assert_eq!(
+            classify_mount_point_state(
+                mp,
+                docker_ext4_bind,
+                Ok(libc::S_IFDIR | 0o755),
+                Ok(()),
+            )
+            .unwrap(),
+            MountPointAction::Clean
+        );
+
+        // 6. Direct btrfs subvolume root mount (subvol == root) -> Busy
+        let btrfs_subvol_root = "920 906 0:35 /@data /mnt/apfs rw,noatime - btrfs /dev/nvme0n1p2 rw,subvol=/@data\n";
+        assert!(matches!(
+            classify_mount_point_state(
+                mp,
+                btrfs_subvol_root,
+                Ok(libc::S_IFDIR | 0o755),
+                Ok(()),
+            )
+            .unwrap(),
+            MountPointAction::Busy { .. }
+        ));
+
+        // 7. Docker bind mount with live FUSE stacked on top -> Busy
+        let bind_plus_live_fuse = format!(
+            "{docker_btrfs_bind}950 919 0:55 / /mnt/apfs rw,nosuid,nodev - fuse.anymacfs anymacfs rw\n"
+        );
+        assert!(matches!(
+            classify_mount_point_state(
+                mp,
+                &bind_plus_live_fuse,
+                Ok(libc::S_IFDIR | 0o755),
+                Ok(()),
+            )
+            .unwrap(),
+            MountPointAction::Busy { .. }
+        ));
+
+        // 8. Docker bind mount with dead FUSE (ENOTCONN) stacked on top -> NeedsStaleCleanup
+        assert_eq!(
+            classify_mount_point_state(
+                mp,
+                &bind_plus_live_fuse,
+                Err(libc::ENOTCONN),
+                Err(libc::ENOTCONN),
+            )
+            .unwrap(),
+            MountPointAction::NeedsStaleCleanup
+        );
+
+        // 9. Real directory cleanup_stale_fuse_mount creates directory cleanly
+        let dir = make_temp_dir("stale_real");
+        let new_mp = dir.join("mnt_apfs");
+        cleanup_stale_fuse_mount(&new_mp).unwrap();
+        assert!(new_mp.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

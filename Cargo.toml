@@ -50,6 +50,8 @@ base64 = "0.22"
 crc32fast = "1"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
 
 [profile.release]
 lto = true

@@ -620,7 +620,7 @@ pub fn build_qemu_args(
         RecoveryBus::VirtioBlk => {
             args.push("-drive".into());
             args.push(format!(
-                "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={}",
+                "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={},readonly=on",
                 spec.boot_img.display(),
                 boot_aio.as_str()
             ));
@@ -641,7 +641,7 @@ pub fn build_qemu_args(
 
             args.push("-drive".into());
             args.push(format!(
-                "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={}",
+                "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={},readonly=on",
                 spec.boot_img.display(),
                 boot_aio.as_str()
             ));
@@ -932,6 +932,7 @@ mod tests {
         assert!(joined.contains("q35,accel=kvm,kernel-irqchip=on"));
         assert!(joined.contains("isa-applesmc,osk="));
         assert!(joined.contains("format=dmg,readonly=on"));
+        assert!(args.iter().any(|a| a.starts_with("id=opencore,") && a.ends_with(",readonly=on")));
         assert!(joined.contains("readonly=on"));
         assert!(joined.contains("nvme,drive=target,serial=ANYMACFS01,logical_block_size=512,physical_block_size=4096"));
         assert!(joined.contains("mount_tag=anymacfs"));

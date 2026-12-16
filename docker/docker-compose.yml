@@ -1,0 +1,72 @@
+services:
+  anymacfs:
+    image: ${ANYMACFS_IMAGE:-anymacfs:latest}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ${ANYMACFS_CONTAINER_NAME:-anymacfs}
+
+    # 仅使用精确最小权限，无需 privileged: true
+    devices:
+      - /dev/kvm:/dev/kvm
+      - /dev/fuse:/dev/fuse
+      - /dev/net/tun:/dev/net/tun
+      # 物理块设备直通示例（按需取消注释或配合 TARGET 使用）：
+      # - /dev/sdb:/dev/sdb
+      # - /dev/nvme1n1:/dev/nvme1n1
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    security_opt:
+      - apparmor:unconfined
+      # 可选：若需解锁 FUSE io_uring 或规避受限容器 seccomp 拦截，可启用以下配置：
+      # - seccomp:unconfined
+
+    # 优雅停机：通知 anymacfs 刷写缓存、卸载 FUSE、弹出 APFS 卷并安全关闭 macOS Recovery VM
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+
+    # 若需交互输入 FileVault 密码，配合 docker compose run -it 使用
+    stdin_open: true
+    tty: true
+
+    ports:
+      # 仅绑定宿主机回环地址，容器内 WEB_BIND 默认 0.0.0.0 以便端口转发生效
+      - "127.0.0.1:${WEB_PORT:-8080}:${WEB_PORT:-8080}"
+
+    volumes:
+      # Recovery BaseSystem.dmg、OpenCore boot.img 与 FAST_BOOT 快照持久化缓存
+      - ${ANYMACFS_CACHE_DIR:-anymacfs-cache}:/cache
+      # 宿主机 FUSE3 挂载点：需要宿主机所在挂载点支持 shared/rshared 传播（如 mount --make-rshared <dir>）
+      - ${HOST_MOUNT_POINT:-./mnt/apfs}:/mnt/apfs:rshared
+      # 镜像目录挂载示例（当 TARGET=/disks/disk.img 时取消注释）：
+      # - ${HOST_DISK_DIR:-./disks}:/disks
+      # 密钥文件只读挂载示例（当 KEY_FILE=/run/anymacfs/keyfile 时取消注释）：
+      # - ${HOST_KEY_FILE:-./keyfile}:/run/anymacfs/keyfile:ro
+
+    environment:
+      TARGET: ${TARGET:-}
+      MOUNT_POINT: /mnt/apfs
+      CACHE_DIR: /cache
+      MACOS_VERSION: ${MACOS_VERSION:-sequoia}
+      PUID: ${PUID:-0}
+      PGID: ${PGID:-0}
+      IGNORE_PERMISSIONS: ${IGNORE_PERMISSIONS:-true}
+      READ_ONLY: ${READ_ONLY:-false}
+      VOLUME: ${VOLUME:-}
+      KEY_FILE: ${KEY_FILE:-}
+      PASSPHRASE: ${PASSPHRASE:-}
+      FAST_BOOT: ${FAST_BOOT:-false}
+      DISK_BUS: ${DISK_BUS:-auto}
+      RECOVERY_BUS: ${RECOVERY_BUS:-virtio-blk}
+      CPU_CORES: ${CPU_CORES:-4}
+      RAM_SIZE: ${RAM_SIZE:-4G}
+      WEB_ENABLE: ${WEB_ENABLE:-true}
+      WEB_BIND: ${WEB_BIND:-0.0.0.0}
+      WEB_PORT: ${WEB_PORT:-8080}
+      WEB_TOKEN: ${WEB_TOKEN:-}
+      WEB_NO_AUTH: ${WEB_NO_AUTH:-false}
+      DEBUG: ${DEBUG:-false}
+
+volumes:
+  anymacfs-cache:

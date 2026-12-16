@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ pub enum QemuError {
     AgentRpc(#[from] RpcError),
 }
 
+static VM_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct QemuVm {
     run_dir: PathBuf,
     qmp_sock: PathBuf,
@@ -60,6 +62,7 @@ pub struct QemuVm {
     child: Option<Child>,
     serial_tail_stop: Arc<AtomicBool>,
     serial_tail_task: Option<JoinHandle<()>>,
+    cleaned_up: bool,
 }
 
 impl std::fmt::Debug for QemuVm {
@@ -102,7 +105,8 @@ impl QemuVm {
             )
         })?;
 
-        let instance_id = format!("vm-{}", std::process::id());
+        let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let instance_id = format!("vm-{}-{seq}", std::process::id());
         let run_dir = cfg.run_dir.join(&instance_id);
         let share_9p_dir = run_dir.join("9p");
         fs::create_dir_all(&share_9p_dir)?;
@@ -217,6 +221,7 @@ impl QemuVm {
             child: Some(child),
             serial_tail_stop,
             serial_tail_task,
+            cleaned_up: false,
         })
     }
 
@@ -317,9 +322,18 @@ impl QemuVm {
         match res {
             Ok(ok) => Ok(ok),
             Err(e) => {
+                let serial_tail = read_log_tail(&self.serial_log, 2048);
+                let stderr_tail = read_log_tail(&self.stderr_log, 2048);
+                warn!(
+                    error = %e,
+                    ignore_msrs = ?self.probes.ignore_msrs,
+                    serial_tail = %if serial_tail.is_empty() { "<empty>" } else { &serial_tail },
+                    stderr_tail = %if stderr_tail.is_empty() { "<empty>" } else { &stderr_tail },
+                    "wait_for_agent failed; dumping guest serial & qemu stderr tails"
+                );
                 if self.probes.ignore_msrs == Some(false) {
                     warn!(
-                        "agent readiness failed while /sys/module/kvm/parameters/ignore_msrs=N; check {} or enable ignore_msrs=1",
+                        "agent readiness failed while /sys/module/kvm/parameters/ignore_msrs=N; check {} or enable ignore_msrs=1 (echo 1 | sudo tee /sys/module/kvm/parameters/ignore_msrs)",
                         self.serial_log.display()
                     );
                 }
@@ -345,25 +359,36 @@ impl QemuVm {
             if let Err(e) = pool.shutdown().await {
                 warn!(error = %e, "OP_SHUTDOWN returned error; proceeding to wait/QMP fallback");
             }
-        }
-
-        if self.wait_child_exit(Duration::from_secs(5)).await {
-            self.cleanup_resources();
-            return;
-        }
-
-        if let Ok(mut qmp) = self.connect_qmp(Duration::from_secs(2)).await {
-            debug!("sending QMP system_powerdown");
-            let _ = qmp.system_powerdown().await;
             if self.wait_child_exit(Duration::from_secs(5)).await {
                 self.cleanup_resources();
                 return;
             }
-            debug!("sending QMP quit");
-            let _ = qmp.quit().await;
-            if self.wait_child_exit(Duration::from_secs(3)).await {
+            if let Ok(mut qmp) = self.connect_qmp(Duration::from_secs(2)).await {
+                debug!("sending QMP system_powerdown");
+                let _ = qmp.system_powerdown().await;
+                if self.wait_child_exit(Duration::from_secs(5)).await {
+                    self.cleanup_resources();
+                    return;
+                }
+                debug!("sending QMP quit");
+                let _ = qmp.quit().await;
+                if self.wait_child_exit(Duration::from_secs(3)).await {
+                    self.cleanup_resources();
+                    return;
+                }
+            }
+        } else {
+            if self.wait_child_exit(Duration::from_millis(10)).await {
                 self.cleanup_resources();
                 return;
+            }
+            if let Ok(mut qmp) = self.connect_qmp(Duration::from_secs(1)).await {
+                debug!("sending QMP quit to unresponsive cold-boot QEMU");
+                let _ = qmp.quit().await;
+                if self.wait_child_exit(Duration::from_secs(2)).await {
+                    self.cleanup_resources();
+                    return;
+                }
             }
         }
 
@@ -395,6 +420,10 @@ impl QemuVm {
     }
 
     fn cleanup_resources(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
         self.token.zeroize();
         self.tap.teardown();
         // Always remove env.sh / 9p staging directory first so AGENT_TOKEN never lingers on disk.

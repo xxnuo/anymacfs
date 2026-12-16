@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::net::SocketAddr;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anymacfs_proto::control::{
     decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, FsckCheckRequest,
-    MountVolumesRequest, PingResponse, UnmountAllRequest, UnlockVolumeRequest,
+    MountVolumesRequest, PingResponse, ShellExit, ShellPtyOpen, ShellResize, UnmountAllRequest,
+    UnlockVolumeRequest,
 };
 use anymacfs_proto::fs::{
     darwin_to_linux_errno, FallocateReq, FlushReq, FsyncReq, GetattrReq, GetxattrReq, LinkReq,
@@ -17,10 +19,12 @@ use anymacfs_proto::fs::{
     ReaddirPlusReq, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq,
     StatfsReq, SymlinkReq, WriteHeader,
 };
-use anymacfs_proto::{read_frame_into, write_frame, FrameHeader, Opcode};
+use anymacfs_proto::{read_frame, read_frame_into, write_frame, FrameHeader, Opcode};
+use tokio::io::unix::AsyncFd;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -29,6 +33,7 @@ use crate::fd_pool::os_errno_to_linux;
 use crate::fs_ops::FsState;
 
 const SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024; // 4 MiB
+const MAX_ACTIVE_PTYS: usize = 8;
 
 /// Shared runtime configuration & state passed to all connection handlers.
 pub struct AgentState {
@@ -36,6 +41,7 @@ pub struct AgentState {
     pub iface: String,
     pub mounts: MountRegistry,
     pub fs: Arc<FsState>,
+    pub pty_slots: Arc<Semaphore>,
 }
 
 impl AgentState {
@@ -45,6 +51,7 @@ impl AgentState {
             iface,
             mounts: MountRegistry::new(),
             fs: Arc::new(FsState::new()),
+            pty_slots: Arc::new(Semaphore::new(MAX_ACTIVE_PTYS)),
         }
     }
 }
@@ -235,7 +242,9 @@ async fn handle_connection(
             Err(e) => return Err(e.into()),
         };
 
-        if hdr.opcode.is_control() {
+        if role == ChannelRole::Shell && hdr.opcode == Opcode::ShellPty {
+            return run_shell_pty_session(stream, hdr, &buf, &state).await;
+        } else if hdr.opcode.is_control() {
             let should_close = handle_control_frame(&mut stream, role, hdr, &mut buf, &state).await?;
             if should_close {
                 break;
@@ -719,14 +728,447 @@ async fn dispatch_data_plane(
     }
 }
 
-/// M3 hook: interactive PTY shell dispatcher (`OP_SHELL_PTY` / `OP_SHELL_RESIZE` / `OP_SHELL_EXIT`),
-/// returning `ENOSYS` stub until M3.
+/// Rejects `OP_SHELL_PTY` / `OP_SHELL_RESIZE` / `OP_SHELL_EXIT` when sent outside an active
+/// `ChannelRole::Shell` PTY session.
 async fn dispatch_shell_pty(
     stream: &mut TcpStream,
     hdr: FrameHeader,
     _payload: &[u8],
 ) -> anyhow::Result<()> {
-    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::ENOSYS).await
+    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EACCES).await
+}
+
+fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn apply_pty_winsize(master_fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
+    let ws = libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn spawn_pty_shell(
+    cols: u16,
+    rows: u16,
+    cmd: Option<&str>,
+) -> std::io::Result<(OwnedFd, std::process::Child)> {
+    let mut ws = libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let mut master_raw: libc::c_int = -1;
+    let mut slave_raw: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_raw,
+            &mut slave_raw,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    set_cloexec(master_fd.as_raw_fd())?;
+    set_cloexec(slave_fd.as_raw_fd())?;
+    let _ = apply_pty_winsize(master_fd.as_raw_fd(), cols, rows);
+
+    let mut command = std::process::Command::new("/bin/sh");
+    if let Some(c) = cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        command.args(["-c", c]);
+    } else {
+        command.arg("-i");
+    }
+    if std::env::var_os("TERM").is_none() {
+        command.env("TERM", "xterm-256color");
+    }
+
+    let s_raw = slave_fd.as_raw_fd();
+    let m_raw = master_fd.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(s_raw, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(s_raw, libc::STDIN_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(s_raw, libc::STDOUT_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(s_raw, libc::STDERR_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if s_raw > libc::STDERR_FILENO {
+                libc::close(s_raw);
+            }
+            if m_raw > libc::STDERR_FILENO && m_raw != s_raw {
+                libc::close(m_raw);
+            }
+            Ok(())
+        });
+    }
+
+    let child = command.spawn()?;
+    drop(slave_fd);
+    set_nonblocking(master_fd.as_raw_fd())?;
+    Ok((master_fd, child))
+}
+
+async fn write_all_pty(pty: &AsyncFd<OwnedFd>, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let mut guard = pty.writable().await?;
+        match guard.try_io(|inner| {
+            let n = unsafe {
+                libc::write(
+                    inner.as_raw_fd(),
+                    data.as_ptr().cast::<libc::c_void>(),
+                    data.len(),
+                )
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "PTY master write returned 0",
+                ));
+            }
+            Ok(Ok(n)) => {
+                data = &data[n..];
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn try_read_pty_nonblocking(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
+    }
+}
+
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+}
+
+async fn run_shell_pty_session(
+    mut stream: TcpStream,
+    hdr: FrameHeader,
+    payload: &[u8],
+    state: &Arc<AgentState>,
+) -> anyhow::Result<()> {
+    let Ok(_permit) = state.pty_slots.clone().try_acquire_owned() else {
+        warn!("OP_SHELL_PTY rejected: max concurrent PTY limit ({MAX_ACTIVE_PTYS}) reached");
+        send_error(&mut stream, Opcode::ShellPty, hdr.request_id, darwin_errno::EBUSY).await?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    };
+
+    let open_req: ShellPtyOpen = if payload.is_empty() {
+        ShellPtyOpen {
+            cols: 80,
+            rows: 24,
+            cmd: None,
+        }
+    } else {
+        match decode_json(payload) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("invalid OP_SHELL_PTY JSON: {}", e);
+                send_error(
+                    &mut stream,
+                    Opcode::ShellPty,
+                    hdr.request_id,
+                    darwin_errno::EINVAL,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
+
+    let (master_fd, mut child) =
+        match spawn_pty_shell(open_req.cols, open_req.rows, open_req.cmd.as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                error!("failed to spawn PTY shell: {}", e);
+                let errno = e.raw_os_error().unwrap_or(darwin_errno::EIO);
+                send_linux_error(&mut stream, Opcode::ShellPty, hdr.request_id, errno).await?;
+                return Ok(());
+            }
+        };
+
+    #[allow(deprecated)]
+    let pty = AsyncFd::new(master_fd)?;
+
+    // Signal PTY ready before entering full-duplex stream mode.
+    let ready_hdr = FrameHeader::response(Opcode::ShellPty, hdr.request_id, 0, 0);
+    write_frame(&mut stream, &ready_hdr, &[]).await?;
+    stream.flush().await?;
+
+    let (mut tcp_rd, mut tcp_wr) = stream.into_split();
+    let (tx_in, mut rx_in) = mpsc::channel::<Result<(FrameHeader, bytes::Bytes), anymacfs_proto::ProtoError>>(32);
+
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame(&mut tcp_rd).await;
+            let is_err = res.is_err();
+            if tx_in.send(res).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+
+    let mut read_buf = vec![0u8; 32 * 1024];
+    let mut exit_code: Option<i32> = None;
+    let mut client_disconnected = false;
+    let mut poll_child = tokio::time::interval(Duration::from_millis(150));
+    poll_child.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+
+            maybe_frame = rx_in.recv() => {
+                match maybe_frame {
+                    Some(Ok((in_hdr, in_payload))) => {
+                        match in_hdr.opcode {
+                            Opcode::ShellPty => {
+                                if !in_payload.is_empty() {
+                                    if let Err(e) = write_all_pty(&pty, &in_payload).await {
+                                        debug!("PTY master write ended: {}", e);
+                                        break;
+                                    }
+                                }
+                            }
+                            Opcode::ShellResize => {
+                                match ShellResize::decode(&in_payload) {
+                                    Ok(sz) => {
+                                        if let Err(e) = apply_pty_winsize(pty.as_raw_fd(), sz.cols, sz.rows) {
+                                            debug!("TIOCSWINSZ failed: {}", e);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        debug!("invalid OP_SHELL_RESIZE payload: {}", e);
+                                    }
+                                }
+                            }
+                            Opcode::ShellExit => {
+                                debug!("client requested OP_SHELL_EXIT");
+                                client_disconnected = true;
+                                break;
+                            }
+                            other => {
+                                debug!("unexpected opcode {:?} on Shell channel", other);
+                            }
+                        }
+                    }
+                    Some(Err(anymacfs_proto::ProtoError::Io(e)))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        client_disconnected = true;
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        debug!("Shell TCP read error: {}", e);
+                        client_disconnected = true;
+                        break;
+                    }
+                    None => {
+                        client_disconnected = true;
+                        break;
+                    }
+                }
+            }
+
+            ready_res = pty.readable() => {
+                let mut guard = match ready_res {
+                    Ok(g) => g,
+                    Err(e) => {
+                        debug!("PTY AsyncFd readable error: {}", e);
+                        break;
+                    }
+                };
+                let mut pty_eof = false;
+                loop {
+                    match guard.try_io(|inner| try_read_pty_nonblocking(inner.as_raw_fd(), &mut read_buf)) {
+                        Ok(Ok(0)) => {
+                            pty_eof = true;
+                            break;
+                        }
+                        Ok(Ok(n)) => {
+                            let out_hdr = FrameHeader::request(Opcode::ShellPty, 0, n as u32, 0);
+                            if write_frame(&mut tcp_wr, &out_hdr, &read_buf[..n]).await.is_err() {
+                                client_disconnected = true;
+                                break;
+                            }
+                        }
+                        Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => {
+                            // EIO on PTY master is standard EOF when all slave FDs close.
+                            pty_eof = true;
+                            break;
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            debug!("PTY master read error: {}", e);
+                            pty_eof = true;
+                            break;
+                        }
+                        Err(_would_block) => {
+                            break;
+                        }
+                    }
+                }
+                let _ = tcp_wr.flush().await;
+                if client_disconnected || pty_eof {
+                    break;
+                }
+            }
+
+            _ = poll_child.tick() => {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_code = Some(exit_status_code(status));
+                        // Drain any remaining buffered bytes from PTY master.
+                        loop {
+                            match try_read_pty_nonblocking(pty.as_raw_fd(), &mut read_buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let out_hdr = FrameHeader::request(Opcode::ShellPty, 0, n as u32, 0);
+                                    if write_frame(&mut tcp_wr, &out_hdr, &read_buf[..n]).await.is_err() {
+                                        client_disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tcp_wr.flush().await;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        debug!("PTY child try_wait error: {}", e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+
+    if client_disconnected {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+            }
+        }
+        // Wait briefly in blocking pool, escalating to SIGKILL if shell ignores SIGHUP.
+        let _ = tokio::task::spawn_blocking(move || {
+            for _ in 0..10 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .await;
+    } else {
+        let code = match exit_code {
+            Some(c) => c,
+            None => tokio::task::spawn_blocking(move || {
+                match child.wait() {
+                    Ok(st) => exit_status_code(st),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        1
+                    }
+                }
+            })
+            .await
+            .unwrap_or(1),
+        };
+        if let Ok(exit_body) = encode_json(&ShellExit { code }) {
+            let exit_hdr = FrameHeader::request(
+                Opcode::ShellExit,
+                0,
+                exit_body.len() as u32,
+                code,
+            );
+            let _ = write_frame(&mut tcp_wr, &exit_hdr, &exit_body).await;
+            let _ = tcp_wr.flush().await;
+        }
+    }
+
+    let _ = tcp_wr.shutdown().await;
+    Ok(())
 }
 
 // ============================================================================
@@ -1147,5 +1589,179 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shell_pty_interactive_resize_and_cmd_roundtrip() {
+        let token = Zeroizing::new([0x99u8; 32]);
+        let state = Arc::new(AgentState::new(token, "en0".to_string()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(run_server(listener, Arc::clone(&state)));
+
+        // 1. Non-Shell channel must reject OP_SHELL_PTY with EACCES.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new([0x99u8; 32], ChannelRole::Ctrl).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let (resp, _) = read_frame(&mut client).await.unwrap();
+            assert!(!resp.is_error());
+
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellPty, 2, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+            let (err_hdr, _) = read_frame(&mut client).await.unwrap();
+            assert!(err_hdr.is_error());
+            assert_eq!(
+                err_hdr.status_or_aux,
+                darwin_to_linux_errno(darwin_errno::EACCES)
+            );
+        }
+
+        // 2. Shell channel with explicit `cmd` and exit code.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new([0x99u8; 32], ChannelRole::Shell).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let (resp, _) = read_frame(&mut client).await.unwrap();
+            assert!(!resp.is_error());
+
+            let open = encode_json(&ShellPtyOpen {
+                cols: 90,
+                rows: 30,
+                cmd: Some("echo CMD_HELLO_PTY && exit 7".to_string()),
+            })
+            .unwrap();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellPty, 2, open.len() as u32, 0),
+                &open,
+            )
+            .await
+            .unwrap();
+            let (ready_hdr, _) = read_frame(&mut client).await.unwrap();
+            assert_eq!(ready_hdr.opcode, Opcode::ShellPty);
+            assert!(!ready_hdr.is_error());
+
+            let mut captured = Vec::new();
+            let mut got_exit: Option<i32> = None;
+            loop {
+                let Ok((hdr, body)) = read_frame(&mut client).await else {
+                    break;
+                };
+                match hdr.opcode {
+                    Opcode::ShellPty => captured.extend_from_slice(&body),
+                    Opcode::ShellExit => {
+                        let exit: ShellExit = decode_json(&body).unwrap();
+                        got_exit = Some(exit.code);
+                        break;
+                    }
+                    other => panic!("unexpected opcode {other:?}"),
+                }
+            }
+            let text = String::from_utf8_lossy(&captured);
+            assert!(text.contains("CMD_HELLO_PTY"), "output was: {text:?}");
+            assert_eq!(got_exit, Some(7));
+        }
+
+        // 3. Interactive Shell channel with OP_SHELL_RESIZE + stdin + exit.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new([0x99u8; 32], ChannelRole::Shell).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let _ = read_frame(&mut client).await.unwrap();
+
+            let open = encode_json(&ShellPtyOpen {
+                cols: 80,
+                rows: 24,
+                cmd: None,
+            })
+            .unwrap();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellPty, 2, open.len() as u32, 0),
+                &open,
+            )
+            .await
+            .unwrap();
+            let (ready_hdr, _) = read_frame(&mut client).await.unwrap();
+            assert!(!ready_hdr.is_error());
+
+            // Resize to 105x42.
+            let resize = ShellResize {
+                cols: 105,
+                rows: 42,
+            }
+            .encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellResize, 3, resize.len() as u32, 0),
+                &resize,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Send command to verify size and exit cleanly.
+            let cmd = b"stty size && echo INTERACTIVE_OK && exit 5\n";
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellPty, 4, cmd.len() as u32, 0),
+                cmd,
+            )
+            .await
+            .unwrap();
+
+            let mut captured = Vec::new();
+            let mut got_exit: Option<i32> = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(res) =
+                    tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client)).await
+                else {
+                    break;
+                };
+                let Ok((hdr, body)) = res else {
+                    break;
+                };
+                match hdr.opcode {
+                    Opcode::ShellPty => captured.extend_from_slice(&body),
+                    Opcode::ShellExit => {
+                        let exit: ShellExit = decode_json(&body).unwrap();
+                        got_exit = Some(exit.code);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let text = String::from_utf8_lossy(&captured);
+            assert!(text.contains("42 105"), "expected resized '42 105', got: {text:?}");
+            assert!(text.contains("INTERACTIVE_OK"), "output was: {text:?}");
+            assert_eq!(got_exit, Some(5));
+        }
+
+        srv.abort();
     }
 }

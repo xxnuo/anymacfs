@@ -37,6 +37,7 @@ pub const FUSE_UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const GUEST_UNMOUNT_TIMEOUT: Duration = Duration::from_millis(15_000);
 pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(150);
+pub const COLD_BOOT_RETRY_TIMEOUT: Duration = Duration::from_secs(110);
 pub const CTRL_UNMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BOOT_IMG_EXACT_BYTES: u64 = 256 * 1024 * 1024;
@@ -100,6 +101,9 @@ pub enum LifecycleError {
 
     #[error("操作被信号中断")]
     Interrupted,
+
+    #[error("目标安全检查/锁冲突失败: {0}")]
+    DiskSafety(#[from] crate::disk::DiskSafetyError),
 
     #[error("I/O 错误: {0}")]
     Io(#[from] std::io::Error),
@@ -169,6 +173,35 @@ pub enum CtrlRequest {
         #[serde(default)]
         force: bool,
     },
+    GuestAgentInfo,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize)]
+pub struct CtrlGuestAgentInfoResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub addr: Option<String>,
+    #[serde(default)]
+    pub token_hex: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl Drop for CtrlGuestAgentInfoResponse {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for CtrlGuestAgentInfoResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtrlGuestAgentInfoResponse")
+            .field("ok", &self.ok)
+            .field("addr", &self.addr)
+            .field("token_hex", &self.token_hex.as_ref().map(|_| "<redacted>"))
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -996,7 +1029,14 @@ pub struct ShutdownCoordinator {
     complete_notify: Notify,
     status: RwLock<CtrlStatusResponse>,
     stats_provider: RwLock<Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>>>,
+    agent_endpoint: RwLock<Option<(std::net::SocketAddr, [u8; 32])>>,
     unmount_result: Mutex<Option<CtrlUnmountResponse>>,
+}
+
+impl Drop for ShutdownCoordinator {
+    fn drop(&mut self) {
+        self.clear_agent_endpoint();
+    }
 }
 
 #[allow(dead_code)]
@@ -1030,6 +1070,7 @@ impl ShutdownCoordinator {
             complete_notify: Notify::new(),
             status: RwLock::new(status),
             stats_provider: RwLock::new(None),
+            agent_endpoint: RwLock::new(None),
             unmount_result: Mutex::new(None),
         })
     }
@@ -1119,6 +1160,26 @@ impl ShutdownCoordinator {
     ) {
         let mut guard = self.stats_provider.write().expect("stats provider lock poisoned");
         *guard = Some(provider);
+    }
+
+    pub fn set_agent_endpoint(&self, addr: std::net::SocketAddr, token: [u8; 32]) {
+        let mut guard = self.agent_endpoint.write().expect("agent endpoint lock poisoned");
+        if let Some((_, ref mut old_tok)) = *guard {
+            old_tok.zeroize();
+        }
+        *guard = Some((addr, token));
+    }
+
+    pub fn clear_agent_endpoint(&self) {
+        let mut guard = self.agent_endpoint.write().expect("agent endpoint lock poisoned");
+        if let Some((_, ref mut old_tok)) = *guard {
+            old_tok.zeroize();
+        }
+        *guard = None;
+    }
+
+    pub fn get_agent_endpoint(&self) -> Option<(std::net::SocketAddr, [u8; 32])> {
+        *self.agent_endpoint.read().expect("agent endpoint lock poisoned")
     }
 
     pub fn snapshot_status(&self) -> CtrlStatusResponse {
@@ -1370,6 +1431,33 @@ async fn handle_ctrl_conn(
             wr.write_all(&out).await?;
             wr.flush().await?;
         }
+        CtrlRequest::GuestAgentInfo => {
+            let resp = match coordinator.get_agent_endpoint() {
+                Some((addr, mut tok)) => {
+                    let hex_tok = hex::encode(tok);
+                    tok.zeroize();
+                    CtrlGuestAgentInfoResponse {
+                        ok: true,
+                        addr: Some(addr.to_string()),
+                        token_hex: Some(hex_tok),
+                        message: None,
+                    }
+                }
+                None => CtrlGuestAgentInfoResponse {
+                    ok: false,
+                    addr: None,
+                    token_hex: None,
+                    message: Some("Guest Agent 当前未就绪或已关闭".to_string()),
+                },
+            };
+            let mut out = Zeroizing::new(
+                serde_json::to_vec(&resp)
+                    .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?,
+            );
+            out.push(b'\n');
+            wr.write_all(&out).await?;
+            wr.flush().await?;
+        }
     }
 
     Ok(())
@@ -1445,11 +1533,105 @@ pub async fn query_status_via_sock(sock_path: &Path) -> Result<CtrlStatusRespons
         .map_err(|e| LifecycleError::CtrlSocket(format!("解析 status 响应失败: {e}")))
 }
 
+/// Queries the active Guest Agent TCP endpoint and token from a running `anymacfs` instance
+/// over local `0600` `ctrl.sock` for `anymacfs shell`.
+pub async fn query_guest_agent_info_via_sock(
+    sock_path: &Path,
+) -> Result<(std::net::SocketAddr, [u8; 32]), LifecycleError> {
+    let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+        LifecycleError::CtrlSocket(format!(
+            "无法连接控制套接字 {}: {e}（请确认 anymacfs 正在运行）",
+            sock_path.display()
+        ))
+    })?;
+    let (rd, mut wr) = stream.into_split();
+
+    let mut payload = serde_json::to_vec(&CtrlRequest::GuestAgentInfo)
+        .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
+    payload.push(b'\n');
+    wr.write_all(&payload).await?;
+    wr.flush().await?;
+
+    let mut reader = BufReader::new(rd);
+    let mut resp_line = Zeroizing::new(String::new());
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
+        .await
+        .map_err(|_| LifecycleError::CtrlSocket("等待 guest_agent_info 响应超时".to_string()))??;
+    if n == 0 {
+        return Err(LifecycleError::CtrlSocket(
+            "控制套接字未返回 Guest Agent 信息".to_string(),
+        ));
+    }
+
+    let resp: CtrlGuestAgentInfoResponse = serde_json::from_str(resp_line.trim())
+        .map_err(|e| LifecycleError::CtrlSocket(format!("解析 guest_agent_info 响应失败: {e}")))?;
+    if !resp.ok {
+        return Err(LifecycleError::CtrlSocket(
+            resp.message
+                .clone()
+                .unwrap_or_else(|| "Guest Agent 当前不可用".to_string()),
+        ));
+    }
+
+    let addr_str = resp
+        .addr
+        .as_deref()
+        .ok_or_else(|| LifecycleError::CtrlSocket("响应缺少 addr 字段".to_string()))?;
+    let addr: std::net::SocketAddr = addr_str
+        .parse()
+        .map_err(|e| LifecycleError::CtrlSocket(format!("无效的 Agent 地址 '{addr_str}': {e}")))?;
+
+    let tok_hex = resp
+        .token_hex
+        .as_deref()
+        .ok_or_else(|| LifecycleError::CtrlSocket("响应缺少 token 字段".to_string()))?;
+    let decoded = Zeroizing::new(
+        hex::decode(tok_hex)
+            .map_err(|e| LifecycleError::CtrlSocket(format!("解析 Agent 令牌失败: {e}")))?,
+    );
+    if decoded.len() != 32 {
+        return Err(LifecycleError::CtrlSocket(format!(
+            "Agent 令牌长度异常: {}",
+            decoded.len()
+        )));
+    }
+    let mut token = [0u8; 32];
+    token.copy_from_slice(&decoded);
+    Ok((addr, token))
+}
+
 // ============================================================================
 // 6. MountSession & Strict Reverse Shutdown (`graceful_shutdown`)
 // ============================================================================
 
-/// Active mount session holding QEMU VM, RPC pool, FUSE handle, and shutdown coordination.
+/// Lifecycle observer callbacks used by `WebAppState` / management mode to mirror live
+/// mount state, `AgentPool`, and `ShutdownCoordinator`.
+pub trait LifecycleObserver: Send + Sync {
+    fn on_coordinator(&self, _coordinator: Arc<ShutdownCoordinator>) {}
+    fn on_status_changed(&self, _status: CtrlStatusResponse) {}
+    fn on_agent_pool_ready(&self, _pool: Arc<AgentPool>) {}
+    fn on_agent_pool_closed(&self) {}
+}
+
+pub struct MountFlowOptions {
+    pub observer: Option<Arc<dyn LifecycleObserver>>,
+    pub unlock_notify: Option<Arc<Notify>>,
+    pub wait_for_web_unlock: bool,
+    pub install_signal_handlers: bool,
+}
+
+impl Default for MountFlowOptions {
+    fn default() -> Self {
+        Self {
+            observer: None,
+            unlock_notify: None,
+            wait_for_web_unlock: false,
+            install_signal_handlers: true,
+        }
+    }
+}
+
+/// Active mount session holding QEMU VM, RPC pool, FUSE handle, target flock guard, and shutdown coordination.
 pub struct MountSession {
     pub cfg: RuntimeConfig,
     pub vm: Option<QemuVm>,
@@ -1458,8 +1640,11 @@ pub struct MountSession {
     pub volumes: Vec<MountedVolume>,
     pub fuse_handle: Option<Box<dyn FuseHandleLike>>,
     pub coordinator: Arc<ShutdownCoordinator>,
+    target_lock: Option<crate::disk::TargetLockGuard>,
+    observer: Option<Arc<dyn LifecycleObserver>>,
     ctrl_sock: Option<CtrlSockServer>,
     signal_task: Option<JoinHandle<()>>,
+    stats_sync_task: Option<JoinHandle<()>>,
     completed_report: Arc<Mutex<Option<UnmountReport>>>,
 }
 
@@ -1478,8 +1663,11 @@ impl MountSession {
             volumes: Vec::new(),
             fuse_handle: None,
             coordinator,
+            target_lock: None,
+            observer: None,
             ctrl_sock: None,
             signal_task: None,
+            stats_sync_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -1514,7 +1702,13 @@ impl MountSession {
         }
 
         // 1. Set shutting_down state & signal FUSE loop.
+        if let Some(task) = self.stats_sync_task.take() {
+            task.abort();
+        }
         self.coordinator.set_phase(SessionPhase::Unmounting);
+        if let Some(ref obs) = self.observer {
+            obs.on_status_changed(self.coordinator.snapshot_status());
+        }
         self.coordinator.cancel_tty.store(true, Ordering::SeqCst);
         if let Some(ref handle) = self.fuse_handle {
             handle.set_shutting_down(true);
@@ -1609,6 +1803,10 @@ impl MountSession {
 
         // 5. Shut down macOS Recovery VM cleanly (`OP_SHUTDOWN` -> QMP `system_powerdown` -> `quit`).
         debug!("步骤 5/6: 关闭 QEMU/KVM 虚拟机");
+        self.coordinator.clear_agent_endpoint();
+        if let Some(ref obs) = self.observer {
+            obs.on_agent_pool_closed();
+        }
         let pool_ref = self.pool.take();
         if let Some(mut vm) = self.vm.take() {
             vm.shutdown(pool_ref.as_deref()).await;
@@ -1616,8 +1814,16 @@ impl MountSession {
             let _ = pool.shutdown().await;
         }
 
+        // Release target flock strictly AFTER QEMU exits so no concurrent container can open the image early.
+        drop(self.target_lock.take());
+
         // 6. Completion message & notify any waiting `ctrl.sock` unmount client before removing socket.
-        self.coordinator.set_phase(SessionPhase::Idle);
+        if first_err.is_none() {
+            self.coordinator.set_phase(SessionPhase::Idle);
+        }
+        if let Some(ref obs) = self.observer {
+            obs.on_status_changed(self.coordinator.snapshot_status());
+        }
         let ok = first_err.is_none();
         let message = if ok {
             println!("安全弹出完成，可安全拔出硬盘");
@@ -1709,13 +1915,28 @@ fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
 }
 
 /// Full end-to-end mount lifecycle:
-/// 1. Validate `TARGET`, prepare Recovery DMG + OpenCore `boot.img`, bind `ctrl.sock`, install `SIGINT`/`SIGTERM`.
-/// 2. Boot headless QEMU and wait for `anymacfs-agent` (`OP_AUTH` + `OP_PING`).
-/// 3. `OP_LIST_DISKS` -> `select_target_disk` -> `unlock_locked_volumes` -> `mount_target_volumes`.
-/// 4. Invoke `start_fuse(MountFuseContext)` to mount `/dev/fuse` at `cfg.mount_point`.
-/// 5. Wait for `SIGINT` / `SIGTERM` / `ctrl.sock` `unmount` -> execute `graceful_shutdown()`.
+/// 1. Acquire cross-container `flock`, check `/proc/mounts` conflicts, heal stale FUSE mountpoints.
+/// 2. Prepare Recovery DMG + OpenCore `boot.img`, bind `ctrl.sock`, install `SIGINT`/`SIGTERM`.
+/// 3. Boot headless QEMU and wait for `anymacfs-agent` (`OP_AUTH` + `OP_PING`).
+/// 4. `OP_LIST_DISKS` -> `select_target_disk` -> `unlock_locked_volumes` -> `mount_target_volumes`.
+/// 5. Invoke `start_fuse(MountFuseContext)` to mount `/dev/fuse` at `cfg.mount_point`.
+/// 6. Wait for `SIGINT` / `SIGTERM` / `ctrl.sock` `unmount` -> execute `graceful_shutdown()`.
+#[allow(dead_code)]
 pub async fn run_mount_flow<F, Fut, H>(
     cfg: &RuntimeConfig,
+    start_fuse: F,
+) -> Result<(), LifecycleError>
+where
+    F: FnOnce(MountFuseContext) -> Fut,
+    Fut: std::future::Future<Output = Result<H, LifecycleError>>,
+    H: FuseHandleLike + 'static,
+{
+    run_mount_flow_with_options(cfg, MountFlowOptions::default(), start_fuse).await
+}
+
+pub async fn run_mount_flow_with_options<F, Fut, H>(
+    cfg: &RuntimeConfig,
+    opts: MountFlowOptions,
     start_fuse: F,
 ) -> Result<(), LifecycleError>
 where
@@ -1730,12 +1951,35 @@ where
     if !target_path.exists() {
         return Err(LifecycleError::TargetNotFound(target_path));
     }
+
+    // M3 Safety Gates BEFORE starting QEMU or touching ctrl.sock:
+    // 1) Cross-container advisory flock in `$CACHE_DIR/.locks/`
+    // 2) Host `/proc/mounts` & `/proc/self/mountinfo` conflict rejection
+    // 3) Stale `ENOTCONN` FUSE mountpoint self-healing
+    let lock_guard = crate::disk::acquire_target_lock(
+        &cfg.cache_dir,
+        target_str,
+        cfg.read_only,
+        cfg.allow_shared_ro,
+    )?;
+    crate::disk::check_host_mount_conflicts(target_str, cfg.read_only, cfg.allow_shared_ro)?;
+    crate::disk::cleanup_stale_fuse_mount(&cfg.mount_point)?;
+
     let expected_size = probe_expected_raw_target_size(&target_path);
 
     let coordinator = ShutdownCoordinator::new(cfg);
+    if let Some(ref obs) = opts.observer {
+        obs.on_coordinator(Arc::clone(&coordinator));
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
+
     let sock_path = ctrl_sock_path(cfg);
     let ctrl_sock = CtrlSockServer::bind(&sock_path, Arc::clone(&coordinator))?;
-    let signal_task = spawn_signal_handlers(Arc::clone(&coordinator));
+    let signal_task = if opts.install_signal_handlers {
+        Some(spawn_signal_handlers(Arc::clone(&coordinator)))
+    } else {
+        None
+    };
 
     let recovery = ensure_recovery_dmg(&cfg.cache_dir, cfg.macos_version).await?;
     let boot_img = ensure_boot_img(&BootImgOptions {
@@ -1746,24 +1990,85 @@ where
         debug: cfg.debug,
     })?;
 
-    let mut vm = QemuVm::launch(cfg, &recovery, &boot_img).await?;
-    coordinator.set_network_info(vm.net_mode().label(), vm.net_mode().mtu());
+    let mut vm_opt = Some(QemuVm::launch(cfg, &recovery, &boot_img).await?);
+    if let Some(ref vm) = vm_opt {
+        coordinator.set_network_info(vm.net_mode().label(), vm.net_mode().mtu());
+    }
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
 
-    let wait_res = tokio::select! {
-        res = vm.wait_for_agent(AGENT_READY_TIMEOUT) => Some(res),
-        _ = coordinator.wait_shutdown_requested() => None,
+    let first_timeout = if cfg.fast_boot {
+        AGENT_READY_TIMEOUT
+    } else {
+        COLD_BOOT_RETRY_TIMEOUT
     };
+
+    let mut wait_res = {
+        let vm = vm_opt.as_mut().expect("vm must exist");
+        tokio::select! {
+            res = vm.wait_for_agent(first_timeout) => Some(res),
+            _ = coordinator.wait_shutdown_requested() => None,
+        }
+    };
+
+    if !cfg.fast_boot && !coordinator.is_shutdown_requested() {
+        if let Some(Err(crate::qemu::QemuError::AgentRpc(RpcError::Timeout(ref reason)))) = wait_res {
+            warn!(
+                reason = %reason,
+                "冷启动首轮等待 Agent 就绪超时 (110s)，清理旧 QEMU 实例并自动重试一次"
+            );
+            if let Some(mut old_vm) = vm_opt.take() {
+                old_vm.shutdown(None).await;
+                drop(old_vm);
+            }
+
+            if coordinator.is_shutdown_requested() {
+                wait_res = None;
+            } else {
+                match QemuVm::launch(cfg, &recovery, &boot_img).await {
+                    Ok(mut new_vm) => {
+                        coordinator
+                            .set_network_info(new_vm.net_mode().label(), new_vm.net_mode().mtu());
+                        if let Some(ref obs) = opts.observer {
+                            obs.on_status_changed(coordinator.snapshot_status());
+                        }
+                        wait_res = tokio::select! {
+                            res = new_vm.wait_for_agent(AGENT_READY_TIMEOUT) => Some(res),
+                            _ = coordinator.wait_shutdown_requested() => None,
+                        };
+                        vm_opt = Some(new_vm);
+                    }
+                    Err(e) => {
+                        coordinator.set_error(e.to_string());
+                        if let Some(ref obs) = opts.observer {
+                            obs.on_status_changed(coordinator.snapshot_status());
+                        }
+                        if let Some(task) = signal_task {
+                            task.abort();
+                        }
+                        drop(ctrl_sock);
+                        drop(lock_guard);
+                        return Err(LifecycleError::Qemu(e));
+                    }
+                }
+            }
+        }
+    }
 
     let mut session = MountSession {
         cfg: cfg.clone(),
-        vm: Some(vm),
+        vm: vm_opt,
         pool: None,
         target_disk: None,
         volumes: Vec::new(),
         fuse_handle: None,
         coordinator: Arc::clone(&coordinator),
+        target_lock: Some(lock_guard),
+        observer: opts.observer.clone(),
         ctrl_sock: Some(ctrl_sock),
-        signal_task: Some(signal_task),
+        signal_task,
+        stats_sync_task: None,
         completed_report: Arc::new(Mutex::new(None)),
     };
 
@@ -1771,6 +2076,9 @@ where
         Some(Ok((pool, ping))) => (Arc::new(pool), ping),
         Some(Err(err)) => {
             coordinator.set_error(err.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
             return Err(LifecycleError::Qemu(err));
         }
@@ -1782,13 +2090,21 @@ where
 
     if let Some(ref vm_ref) = session.vm {
         coordinator.set_network_info(vm_ref.net_mode().label(), ping.mtu);
+        coordinator.set_agent_endpoint(vm_ref.agent_addr(), vm_ref.agent_token());
     }
     session.pool = Some(Arc::clone(&pool));
+    if let Some(ref obs) = opts.observer {
+        obs.on_agent_pool_ready(Arc::clone(&pool));
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
 
     let disk_list = match pool.list_disks().await {
         Ok(d) => d,
         Err(e) => {
             coordinator.set_error(e.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
             return Err(LifecycleError::Rpc(e));
         }
@@ -1798,25 +2114,100 @@ where
         Ok(sel) => sel,
         Err(e) => {
             coordinator.set_error(e.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
             return Err(e);
         }
     };
 
-    let has_locked = !collect_locked_target_volumes(&selection, cfg.volume.as_deref()).is_empty();
-    if has_locked {
+    let locked_vols = collect_locked_target_volumes(&selection, cfg.volume.as_deref());
+    if !locked_vols.is_empty() {
         coordinator.set_phase(SessionPhase::Locked);
-        if let Err(e) = unlock_locked_volumes(
-            &pool,
-            &selection,
-            cfg,
-            &coordinator.cancel_tty_flag(),
-        )
-        .await
-        {
-            coordinator.set_error(e.to_string());
+        let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
+            .iter()
+            .map(|v| MountedVolumeStatus {
+                vol_id: 0,
+                name: v.name.clone(),
+                uuid: v.uuid.clone(),
+                dev: v.dev_id.clone(),
+                fs_type: v.fs_type.clone(),
+                role: v.role.clone(),
+                encrypted: v.encrypted,
+                locked: v.locked,
+                mount_subpath: "/".to_string(),
+                capacity_bytes: v.capacity_bytes,
+                free_bytes: v.free_bytes,
+            })
+            .collect();
+        coordinator.set_mounted_volumes(locked_statuses);
+        if let Some(ref obs) = opts.observer {
+            obs.on_status_changed(coordinator.snapshot_status());
+        }
+
+        let has_inline_or_tty =
+            cfg.key_file.is_some() || cfg.passphrase.is_some() || is_stdin_tty();
+        if has_inline_or_tty {
+            if let Err(e) = unlock_locked_volumes(
+                &pool,
+                &selection,
+                cfg,
+                &coordinator.cancel_tty_flag(),
+            )
+            .await
+            {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(e);
+            }
+        } else if opts.wait_for_web_unlock {
+            let unlock_notify = opts
+                .unlock_notify
+                .clone()
+                .unwrap_or_else(|| Arc::new(Notify::new()));
+            info!("检测到已锁定的 FileVault 加密卷，等待 WebUI / API (`POST /api/v1/unlock`) 解锁");
+            loop {
+                tokio::select! {
+                    _ = unlock_notify.notified() => {
+                        match pool.list_disks().await {
+                            Ok(latest) => {
+                                let still_locked = select_target_disk(&latest, expected_size)
+                                    .map(|sel| !collect_locked_target_volumes(&sel, cfg.volume.as_deref()).is_empty())
+                                    .unwrap_or(false);
+                                if !still_locked {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                coordinator.set_error(e.to_string());
+                                if let Some(ref obs) = opts.observer {
+                                    obs.on_status_changed(coordinator.snapshot_status());
+                                }
+                                let _ = session.graceful_shutdown().await;
+                                return Err(LifecycleError::Rpc(e));
+                            }
+                        }
+                    }
+                    _ = coordinator.wait_shutdown_requested() => {
+                        let _ = session.graceful_shutdown().await;
+                        return Err(LifecycleError::Interrupted);
+                    }
+                }
+            }
+        } else {
+            let err = LifecycleError::PassphraseRequired {
+                dev_id: locked_vols[0].dev_id.clone(),
+            };
+            coordinator.set_error(err.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
-            return Err(e);
+            return Err(err);
         }
     }
 
@@ -1824,6 +2215,9 @@ where
         Ok(v) => v,
         Err(e) => {
             coordinator.set_error(e.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
             return Err(e);
         }
@@ -1844,6 +2238,9 @@ where
         Ok(h) => h,
         Err(e) => {
             coordinator.set_error(e.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
             let _ = session.graceful_shutdown().await;
             return Err(e);
         }
@@ -1884,6 +2281,22 @@ where
         .collect();
     coordinator.set_mounted_volumes(vol_statuses);
     coordinator.set_phase(SessionPhase::Mounted);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+        let obs_bg = Arc::clone(obs);
+        let coord_bg = Arc::clone(&coordinator);
+        session.stats_sync_task = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if coord_bg.is_shutdown_requested() {
+                    break;
+                }
+                obs_bg.on_status_changed(coord_bg.snapshot_status());
+            }
+        }));
+    }
 
     let boxed_handle: Box<dyn FuseHandleLike> = Box::new(handle);
     session.fuse_handle = Some(boxed_handle);
@@ -2540,8 +2953,11 @@ mod tests {
                 shutting_down: coord.shutting_down_flag(),
             })),
             coordinator: Arc::clone(&coord),
+            target_lock: None,
+            observer: None,
             ctrl_sock: None,
             signal_task: None,
+            stats_sync_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         };
 

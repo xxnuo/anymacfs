@@ -10,8 +10,10 @@ description = "Headless Linux orchestrator CLI, QEMU/KVM launcher, TAP/TCP pool,
 anymacfs-proto.workspace = true
 anymacfs-dmg.workspace = true
 anyhow.workspace = true
+axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 libc.workspace = true
 rand.workspace = true
@@ -25,4 +27,6 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = "0.29"

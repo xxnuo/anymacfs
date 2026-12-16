@@ -15,7 +15,7 @@ WORK_DIR="$REPO_ROOT/.tmp/e2e-work-$$"
 MNT_DIR="$REPO_ROOT/.tmp/e2e-mnt"
 REGEN_DISKS=0
 RUN_M3_TESTS="${RUN_M3_TESTS:-0}"
-BOOT_TIMEOUT_SECS="${E2E_BOOT_TIMEOUT_SECS:-150}"
+BOOT_TIMEOUT_SECS="${E2E_BOOT_TIMEOUT_SECS:-240}"
 PASS_SECRET="anymacfs-test-pass"
 
 usage() {
@@ -86,15 +86,16 @@ fail() {
 }
 
 force_unmount_mnt() {
-  if grep -Fqs " $MNT_DIR " /proc/self/mountinfo 2>/dev/null || mountpoint -q "$MNT_DIR" 2>/dev/null; then
-    fusermount3 -uz "$MNT_DIR" 2>/dev/null || umount -l "$MNT_DIR" 2>/dev/null || true
-    if grep -Fqs " $MNT_DIR " /proc/self/mountinfo 2>/dev/null && [[ -n "${IMAGE:-}" ]]; then
+  local target_mnt="${1:-$MNT_DIR}"
+  if grep -Fqs " $target_mnt " /proc/self/mountinfo 2>/dev/null || mountpoint -q "$target_mnt" 2>/dev/null; then
+    fusermount3 -uz "$target_mnt" 2>/dev/null || umount -l "$target_mnt" 2>/dev/null || true
+    if grep -Fqs " $target_mnt " /proc/self/mountinfo 2>/dev/null && [[ -n "${IMAGE:-}" ]]; then
       docker run --rm --privileged --entrypoint /bin/sh \
         -v "$REPO_ROOT/.tmp:$REPO_ROOT/.tmp:rshared" \
-        "$IMAGE" -c "fusermount3 -uz '$MNT_DIR' 2>/dev/null || umount -l '$MNT_DIR' 2>/dev/null || true" >/dev/null 2>&1 || true
+        "$IMAGE" -c "fusermount3 -uz '$target_mnt' 2>/dev/null || umount -l '$target_mnt' 2>/dev/null || true" >/dev/null 2>&1 || true
     fi
   else
-    fusermount3 -uz "$MNT_DIR" 2>/dev/null || true
+    fusermount3 -uz "$target_mnt" 2>/dev/null || true
   fi
 }
 
@@ -103,7 +104,11 @@ cleanup() {
   if [[ -n "$ACTIVE_CONTAINER" ]]; then
     docker rm -f "$ACTIVE_CONTAINER" >/dev/null 2>&1 || true
   fi
-  force_unmount_mnt
+  force_unmount_mnt "$MNT_DIR"
+  local stale_mnt="$WORK_DIR/stale-parent/apfs"
+  if [[ -e "$stale_mnt" ]] || grep -Fqs " $stale_mnt " /proc/self/mountinfo 2>/dev/null; then
+    force_unmount_mnt "$stale_mnt"
+  fi
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -113,13 +118,13 @@ resolve_docker_image() {
     docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "Docker image not found: $IMAGE"
     return 0
   fi
-  for cand in "anymacfs:latest" "anymacfs:m2" "anymacfs:m1"; do
+  for cand in "anymacfs:latest" "anymacfs:m3" "anymacfs:m2" "anymacfs:m1"; do
     if docker image inspect "$cand" >/dev/null 2>&1; then
       IMAGE="$cand"
       return 0
     fi
   done
-  fail "no anymacfs Docker image found (tried anymacfs:latest, anymacfs:m2, anymacfs:m1)"
+  fail "no anymacfs Docker image found (tried anymacfs:latest, anymacfs:m3, anymacfs:m2, anymacfs:m1)"
 }
 
 resolve_cache_dir() {
@@ -284,6 +289,7 @@ stop_mount_container() {
   local ctr_name="$1"
   local sig="${2:-SIGTERM}"
   local check_secret="${3:-0}"
+  local target_mnt="${4:-$MNT_DIR}"
 
   log "sending $sig to $ctr_name for clean unmount..."
   docker kill --signal="$sig" "$ctr_name" >/dev/null
@@ -296,8 +302,8 @@ stop_mount_container() {
     fail "clean $sig shutdown expected exit 0, got $rc"
   fi
 
-  if mountpoint -q "$MNT_DIR" 2>/dev/null || grep -Fqs " $MNT_DIR " /proc/self/mountinfo 2>/dev/null; then
-    fail "mountpoint $MNT_DIR is still mounted after container exit"
+  if mountpoint -q "$target_mnt" 2>/dev/null || grep -Fqs " $target_mnt " /proc/self/mountinfo 2>/dev/null; then
+    fail "mountpoint $target_mnt is still mounted after container exit"
   fi
 
   if [[ "$check_secret" -eq 1 ]]; then
@@ -724,6 +730,7 @@ EOF
 # ---------------------------------------------------------------------------
 # Main Execution
 # ---------------------------------------------------------------------------
+force_unmount_mnt
 mkdir -p "$WORK_DIR" "$MNT_DIR"
 resolve_docker_image
 resolve_cache_dir
@@ -849,12 +856,433 @@ verify_all_images_fsck
 # ---------------------------------------------------------------------------
 # 9. Gated M3 Sections (enabled via --with-m3 or RUN_M3_TESTS=1 for M3-Integrator)
 # ---------------------------------------------------------------------------
+run_m3_suite() {
+  log "=== Check 9 (M3): VM-free list, flock, /proc/mounts, stale FUSE, WebUI/Terminal/LLM API ==="
+
+  # 9.1 VM-free `anymacfs list --json`
+  docker run --rm -v "$DISK_WORK_DIR:/disks" "$IMAGE" list --json \
+    /disks/apfs_plain.img /disks/apfs_fv.img /disks/hfs_plain.img \
+    | uv run python -c '
+import json, sys
+disks = json.load(sys.stdin)
+by_path = {d["path"]: d for d in disks}
+for p in ["/disks/apfs_plain.img", "/disks/apfs_fv.img", "/disks/hfs_plain.img"]:
+    assert p in by_path, f"missing {p} in list output"
+    assert by_path[p]["has_apple_fs"], f"expected has_apple_fs=true for {p}"
+assert any(pt["fs_kind"] == "apfs" for pt in by_path["/disks/apfs_plain.img"]["partitions"])
+assert any(pt["fs_kind"] == "hfs_plus" for pt in by_path["/disks/hfs_plain.img"]["partitions"])
+'
+  pass "M3.1 anymacfs list --json recognized APFS/FileVault/HFS+ images without VM boot"
+
+  # 9.2 Concurrent `flock` negative test across two containers sharing CACHE_DIR
+  log "=== Check 9.2 (M3): cross-container flock conflict rejection ==="
+  start_mount_container "anymacfs-e2e-flock-a-$$" "/disks/apfs_plain.img" \
+    -e "PUID=$HOST_UID" -e "PGID=$HOST_GID"
+
+  local flock_rc=0
+  local flock_out=""
+  flock_out="$(timeout 20 docker run --rm --name "anymacfs-e2e-flock-b-$$" \
+    --device /dev/kvm --device /dev/fuse --device /dev/net/tun \
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt apparmor:unconfined \
+    -v "$CACHE_DIR:/cache" \
+    -v "$DISK_WORK_DIR:/disks" \
+    -e "TARGET=/disks/apfs_plain.img" \
+    -e "MOUNT_POINT=/tmp/mnt-flock-b" \
+    -e "MACOS_VERSION=$MACOS_VERSION" \
+    -e "WEB_ENABLE=false" \
+    "$IMAGE" mount 2>&1)" || flock_rc=$?
+
+  if [[ "$flock_rc" -eq 0 || "$flock_rc" -eq 124 ]]; then
+    fail "concurrent mount container B should have exited non-zero immediately (rc=$flock_rc, out=$flock_out)"
+  fi
+  [[ -f "$MNT_DIR/persist_apfs_plain.txt" ]] || fail "container A mount was disrupted by container B"
+  pass "M3.2 concurrent flock rejected second container (rc=$flock_rc) while keeping first mount intact"
+  stop_mount_container "anymacfs-e2e-flock-a-$$" "SIGTERM" 0
+
+  # 9.3 /proc/mounts conflict rejection (loop-mounted image inside isolated privileged container)
+  log "=== Check 9.3 (M3): /proc/mounts loop conflict check ==="
+  local conflict_rc=0
+  docker run --rm --privileged --entrypoint /bin/sh \
+    -v "$CACHE_DIR:/cache" \
+    "$IMAGE" -c '
+      set -eu
+      dd if=/dev/zero of=/tmp/conflict.img bs=1M count=4 status=none
+      mformat -i /tmp/conflict.img -F ::
+      mkdir -p /tmp/loopmnt /tmp/testmnt
+      LOOP_DEV=""
+      cleanup_loop() {
+        umount /tmp/loopmnt 2>/dev/null || true
+        if [ -n "$LOOP_DEV" ]; then
+          losetup -d "$LOOP_DEV" 2>/dev/null || true
+        fi
+      }
+      trap cleanup_loop EXIT
+      LOOP_DEV="$(losetup -f)"
+      losetup "$LOOP_DEV" /tmp/conflict.img
+      mount -t vfat "$LOOP_DEV" /tmp/loopmnt
+
+      rc1=0
+      timeout 15 /usr/local/bin/anymacfs mount /tmp/conflict.img /tmp/testmnt >/tmp/c1.log 2>&1 || rc1=$?
+      if [ "$rc1" -eq 0 ] || [ "$rc1" -eq 124 ]; then
+        echo "ERROR: expected anymacfs mount /tmp/conflict.img to fail immediately (rc=$rc1)" >&2
+        cat /tmp/c1.log >&2 || true
+        exit 99
+      fi
+
+      rc2=0
+      timeout 15 /usr/local/bin/anymacfs mount "$LOOP_DEV" /tmp/testmnt >/tmp/c2.log 2>&1 || rc2=$?
+      if [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ]; then
+        echo "ERROR: expected anymacfs mount $LOOP_DEV to fail immediately (rc=$rc2)" >&2
+        cat /tmp/c2.log >&2 || true
+        exit 98
+      fi
+      exit 0
+    ' || conflict_rc=$?
+  [[ "$conflict_rc" -eq 0 ]] || fail "/proc/mounts loop conflict test failed (rc=$conflict_rc)"
+  pass "M3.3 /proc/mounts loop conflict check rejected already-mounted image and loop device"
+
+  # 9.4 Stale ENOTCONN FUSE self-healing test (bind-mount parent dir so :rshared survives umount2)
+  log "=== Check 9.4 (M3): stale ENOTCONN FUSE mount self-healing ==="
+  local stale_parent="$WORK_DIR/stale-parent"
+  local stale_mnt="$stale_parent/apfs"
+  mkdir -p "$stale_mnt"
+
+  local stale1_args=(
+    run -d
+    --name "anymacfs-e2e-stale1-$$"
+    --device /dev/kvm --device /dev/fuse --device /dev/net/tun
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt apparmor:unconfined
+    -v "$CACHE_DIR:/cache"
+    -v "$DISK_WORK_DIR:/disks"
+    -v "$stale_parent:$stale_parent:rshared"
+    -e "TARGET=/disks/apfs_plain.img"
+    -e "MOUNT_POINT=$stale_mnt"
+    -e "MACOS_VERSION=$MACOS_VERSION"
+    -e "PUID=$HOST_UID" -e "PGID=$HOST_GID"
+    -e "READ_ONLY=true"
+    -e "WEB_ENABLE=false"
+  )
+  if [[ -e /dev/vhost-net ]]; then
+    stale1_args+=(--device /dev/vhost-net)
+  fi
+  ACTIVE_CONTAINER="anymacfs-e2e-stale1-$$"
+  docker "${stale1_args[@]}" "$IMAGE" mount >/dev/null
+
+  local stale1_ok=0
+  for _ in $(seq 1 "$BOOT_TIMEOUT_SECS"); do
+    if ! docker ps -q --filter "name=^anymacfs-e2e-stale1-$$\$" | grep -q .; then
+      docker logs "anymacfs-e2e-stale1-$$" >&2 || true
+      fail "stale1 container exited prematurely"
+    fi
+    if mountpoint -q "$stale_mnt" 2>/dev/null && ls -la "$stale_mnt" >/dev/null 2>&1; then
+      stale1_ok=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "$stale1_ok" -eq 1 ]] || fail "timed out waiting for stale1 mount at $stale_mnt"
+
+  docker kill --signal=SIGKILL "anymacfs-e2e-stale1-$$" >/dev/null
+  docker wait "anymacfs-e2e-stale1-$$" >/dev/null || true
+  docker rm -f "anymacfs-e2e-stale1-$$" >/dev/null 2>&1 || true
+  ACTIVE_CONTAINER=""
+
+  if ls "$stale_mnt" >/dev/null 2>&1; then
+    fail "expected $stale_mnt to return ENOTCONN after SIGKILL of stale1"
+  else
+    log "confirmed stale FUSE endpoint (ENOTCONN) at $stale_mnt after SIGKILL"
+  fi
+
+  # Deliberately start second container WITHOUT calling force_unmount_mnt on host!
+  local stale_docker_args=(
+    run -d
+    --name "anymacfs-e2e-stale2-$$"
+    --device /dev/kvm --device /dev/fuse --device /dev/net/tun
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt apparmor:unconfined
+    -v "$CACHE_DIR:/cache"
+    -v "$DISK_WORK_DIR:/disks"
+    -v "$stale_parent:$stale_parent:rshared"
+    -e "TARGET=/disks/apfs_plain.img"
+    -e "MOUNT_POINT=$stale_mnt"
+    -e "MACOS_VERSION=$MACOS_VERSION"
+    -e "PUID=$HOST_UID" -e "PGID=$HOST_GID"
+    -e "READ_ONLY=true"
+    -e "WEB_ENABLE=false"
+  )
+  if [[ -e /dev/vhost-net ]]; then
+    stale_docker_args+=(--device /dev/vhost-net)
+  fi
+  ACTIVE_CONTAINER="anymacfs-e2e-stale2-$$"
+  docker "${stale_docker_args[@]}" "$IMAGE" mount >/dev/null
+
+  local stale_ok=0
+  for _ in $(seq 1 "$BOOT_TIMEOUT_SECS"); do
+    if ! docker ps -q --filter "name=^anymacfs-e2e-stale2-$$\$" | grep -q .; then
+      docker logs "anymacfs-e2e-stale2-$$" >&2 || true
+      fail "stale recovery container exited prematurely"
+    fi
+    if mountpoint -q "$stale_mnt" 2>/dev/null && ls "$stale_mnt" >/dev/null 2>&1 \
+      && { [[ -f "$stale_mnt/persist_apfs_plain.txt" ]] || [[ -d "$stale_mnt/.fseventsd" ]]; }; then
+      stale_ok=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "$stale_ok" -eq 1 ]] || fail "timed out waiting for stale FUSE self-healing mount at $stale_mnt"
+  pass "M3.4 stale ENOTCONN FUSE mount self-healed and remounted cleanly"
+  stop_mount_container "anymacfs-e2e-stale2-$$" "SIGTERM" 0 "$stale_mnt"
+  rm -rf "$stale_parent"
+
+  # 9.5 `anymacfs web` end-to-end: WebUI HTML, Token Auth, LLM Docs, Mount/RW, Container+Guest WS PTY, Unmount->Idle
+  log "=== Check 9.5 (M3): anymacfs web end-to-end (API, Auth, Docs, Mount, WS PTY, Unmount->Idle) ==="
+  force_unmount_mnt
+  mkdir -p "$MNT_DIR"
+
+  local web_ctr="anymacfs-e2e-web-$$"
+  local web_port=18080
+  local web_tok="m3-secret-tok"
+  local web_args=(
+    run -d
+    --name "$web_ctr"
+    --device /dev/kvm --device /dev/fuse --device /dev/net/tun
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt apparmor:unconfined
+    -p "127.0.0.1:${web_port}:${web_port}"
+    -v "$CACHE_DIR:/cache"
+    -v "$DISK_WORK_DIR:/disks"
+    -v "$MNT_DIR:$MNT_DIR:rshared"
+    -e "MACOS_VERSION=$MACOS_VERSION"
+    -e "WEB_BIND=0.0.0.0"
+    -e "WEB_PORT=$web_port"
+    -e "WEB_TOKEN=$web_tok"
+  )
+  if [[ -e /dev/vhost-net ]]; then
+    web_args+=(--device /dev/vhost-net)
+  fi
+  ACTIVE_CONTAINER="$web_ctr"
+  docker "${web_args[@]}" "$IMAGE" web >/dev/null
+
+  uv run python - "$web_port" "$web_tok" "$MNT_DIR" "$HOST_UID" "$HOST_GID" "$BOOT_TIMEOUT_SECS" <<'PY'
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+
+port = int(sys.argv[1])
+token = sys.argv[2]
+mnt_dir = sys.argv[3]
+puid = int(sys.argv[4])
+pgid = int(sys.argv[5])
+boot_timeout = int(sys.argv[6])
+base_url = f"http://127.0.0.1:{port}"
+
+def http_req(path, method="GET", body=None, use_auth=True):
+    headers = {}
+    data = None
+    if use_auth:
+        headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+# Wait for /api/v1/health
+deadline = time.time() + 15
+while True:
+    try:
+        st, _ = http_req("/api/v1/health", use_auth=False)
+        if st == 200:
+            break
+    except Exception:
+        pass
+    if time.time() > deadline:
+        raise AssertionError("WebUI /api/v1/health did not become ready")
+    time.sleep(0.2)
+
+# Verify WebUI HTML + LLM Docs + OpenAPI
+st, idx_html = http_req("/", use_auth=False)
+assert st == 200 and '<div id="root"' in idx_html and "assets/" in idx_html, f"unexpected index HTML: {st}"
+
+st, llms = http_req("/llms.txt", use_auth=False)
+assert st == 200 and "anymacfs" in llms
+
+st, openapi_raw = http_req("/openapi.json", use_auth=False)
+assert st == 200
+openapi = json.loads(openapi_raw)
+assert "openapi" in openapi and "/api/v1/mount" in openapi.get("paths", {})
+
+st, docs_md = http_req("/api/v1/docs", use_auth=False)
+assert st == 200 and "/api/v1/mount" in docs_md
+
+st, guide_raw = http_req("/api/v1/llm-guide", use_auth=False)
+assert st == 200 and "tools" in json.loads(guide_raw)
+
+# Verify Bearer auth enforcement
+st, _ = http_req("/api/v1/status", use_auth=False)
+assert st == 401, f"expected 401 without token, got {st}"
+
+st, status_raw = http_req("/api/v1/status", use_auth=True)
+assert st == 200
+assert json.loads(status_raw)["state"] == "idle"
+
+# Verify /api/v1/disks lists /disks images
+st, disks_raw = http_req("/api/v1/disks", use_auth=True)
+assert st == 200
+disks = json.loads(disks_raw)["disks"]
+assert any(d["path"] == "/disks/apfs_plain.img" for d in disks), f"missing /disks/apfs_plain.img in {disks}"
+
+# Trigger mount via POST /api/v1/mount
+st, mount_raw = http_req(
+    "/api/v1/mount",
+    method="POST",
+    body={
+        "target": "/disks/apfs_plain.img",
+        "mount_point": mnt_dir,
+        "puid": puid,
+        "pgid": pgid,
+        "ignore_permissions": True,
+    },
+    use_auth=True,
+)
+assert st in (200, 202), f"POST /api/v1/mount failed: {st} {mount_raw}"
+
+# Poll until state == mounted
+mount_deadline = time.time() + boot_timeout
+while True:
+    st, sraw = http_req("/api/v1/status", use_auth=True)
+    assert st == 200
+    sjson = json.loads(sraw)
+    if sjson["state"] == "mounted":
+        break
+    if sjson["state"] == "error":
+        raise AssertionError(f"web mount entered error state: {sjson.get('error')}")
+    if time.time() > mount_deadline:
+        raise AssertionError(f"timed out waiting for web mount; last status={sjson}")
+    time.sleep(1.0)
+
+# Verify host :rshared RW
+persist_file = os.path.join(mnt_dir, "persist_apfs_plain.txt")
+assert os.path.isfile(persist_file), f"missing {persist_file}"
+probe_file = os.path.join(mnt_dir, "web_rw_probe.txt")
+with open(probe_file, "w") as f:
+    f.write("web_ok\n")
+with open(probe_file, "r") as f:
+    assert f.read() == "web_ok\n"
+os.remove(probe_file)
+
+# Pure-stdlib RFC6455 WebSocket helper to test /ws/terminal?target=container|guest
+def run_ws_command(ws_path, command_str, expected_substr):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=15)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {ws_path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError("EOF during WS handshake")
+        buf += chunk
+    head, extra = buf.split(b"\r\n\r\n", 1)
+    assert b"101 Switching Protocols" in head, f"WS handshake failed: {head!r}"
+
+    def send_text(text):
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        else:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        sock.sendall(bytes(header) + masked)
+
+    def send_close():
+        mask = os.urandom(4)
+        sock.sendall(bytes([0x88, 0x80]) + mask)
+
+    send_text(command_str + "\n")
+
+    rbuf = bytearray(extra)
+    collected = bytearray()
+    ws_deadline = time.time() + 15
+    while time.time() < ws_deadline:
+        while len(rbuf) >= 2:
+            b0, b1 = rbuf[0], rbuf[1]
+            opcode = b0 & 0x0F
+            length = b1 & 0x7F
+            off = 2
+            if length == 126:
+                if len(rbuf) < 4:
+                    break
+                length = struct.unpack("!H", rbuf[2:4])[0]
+                off = 4
+            elif length == 127:
+                if len(rbuf) < 10:
+                    break
+                length = struct.unpack("!Q", rbuf[2:10])[0]
+                off = 10
+            if len(rbuf) < off + length:
+                break
+            payload = bytes(rbuf[off : off + length])
+            del rbuf[: off + length]
+            if opcode in (1, 2):
+                collected.extend(payload)
+                if expected_substr.encode("utf-8") in collected:
+                    send_close()
+                    sock.close()
+                    return
+            elif opcode == 8:
+                break
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        rbuf.extend(chunk)
+    sock.close()
+    raise AssertionError(f"WS {ws_path} did not echo {expected_substr!r}; got {collected!r}")
+
+run_ws_command(f"/ws/terminal?target=container&token={token}", "echo __CTR_WS_OK__", "__CTR_WS_OK__")
+run_ws_command(f"/ws/terminal?target=guest&token={token}", "uname -s", "Darwin")
+
+# Unmount via POST /api/v1/unmount and assert return to idle
+st, um_raw = http_req("/api/v1/unmount", method="POST", body={"stop_vm": True}, use_auth=True)
+assert st == 200, f"POST /api/v1/unmount failed: {st} {um_raw}"
+um_json = json.loads(um_raw)
+assert um_json["ok"] is True and um_json["state"] == "idle", f"unexpected unmount resp: {um_json}"
+
+st, sraw = http_req("/api/v1/status", use_auth=True)
+assert st == 200 and json.loads(sraw)["state"] == "idle"
+PY
+
+  if mountpoint -q "$MNT_DIR" 2>/dev/null; then
+    fail "$MNT_DIR still mounted after POST /api/v1/unmount"
+  fi
+  stop_mount_container "$web_ctr" "SIGTERM" 0
+  pass "M3.5 anymacfs web end-to-end passed (WebUI, Auth, Docs, Mount, Container+Guest WS PTY, Unmount->Idle)"
+}
+
 if [[ "$RUN_M3_TESTS" -eq 1 ]]; then
-  log "=== M3 Gated Checks: list, flock, /proc/mounts, stale FUSE, WebUI/Terminal/LLM API ==="
-  docker run --rm -v "$DISK_WORK_DIR:/disks" "$IMAGE" list --json /disks/apfs_plain.img /disks/apfs_fv.img /disks/hfs_plain.img \
-    | uv run python -c "import json,sys; d=json.load(sys.stdin); assert len(d)>=3"
-  pass "M3 anymacfs list --json recognized test images without VM boot"
-  # Additional M3 assertions (flock negative test, WebUI/Terminal/LLM API) to be wired by M3-Integrator.
+  run_m3_suite
 else
   log "NOTE: M3 checks (anymacfs list, flock, stale FUSE, WebUI/Terminal/LLM API) skipped (pass --with-m3 to enable)."
 fi

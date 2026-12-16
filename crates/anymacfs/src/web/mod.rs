@@ -1,0 +1,1411 @@
+pub mod api;
+pub mod assets;
+pub mod docs;
+pub mod terminal;
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anymacfs_proto::control::{ListDisksResponse, UnlockVolumeResponse};
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, Semaphore};
+use tracing::info;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::RuntimeConfig;
+use crate::lifecycle::{CtrlStatusResponse, IoStatsSnapshot, MountedVolumeStatus, SessionPhase};
+use crate::net::PooledConn;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const MAX_LOG_LINES: usize = 2000;
+const MAX_WEB_PTYS: usize = 8;
+
+#[allow(dead_code)]
+#[derive(Debug, Error)]
+pub enum WebControllerError {
+    #[error("{0}")]
+    BadRequest(String),
+
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
+    Unauthorized(String),
+
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl WebControllerError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::BadRequest(_) => "bad_request",
+            Self::Conflict(_) => "conflict",
+            Self::Unauthorized(_) => "unauthorized",
+            Self::ServiceUnavailable(_) => "service_unavailable",
+            Self::Internal(_) => "internal_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostPartitionInfo {
+    pub index: u32,
+    pub name: String,
+    pub type_guid: String,
+    pub fs_type: String,
+    pub start_lba: u64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostDiskInfo {
+    pub path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub model: String,
+    pub removable: bool,
+    pub read_only: bool,
+    pub mounted_on_host: bool,
+    pub has_apple_fs: bool,
+    #[serde(default)]
+    pub partitions: Vec<HostPartitionInfo>,
+    pub recommended_mount_cmd: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiskListResult {
+    pub disks: Vec<HostDiskInfo>,
+    #[serde(default)]
+    pub guest_disks: Option<ListDisksResponse>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct MountParams {
+    pub target: String,
+    #[serde(default)]
+    pub mount_point: Option<PathBuf>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub ignore_permissions: Option<bool>,
+    #[serde(default)]
+    pub puid: Option<u32>,
+    #[serde(default)]
+    pub pgid: Option<u32>,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub fast_boot: Option<bool>,
+    #[serde(default)]
+    pub macos_version: Option<String>,
+    #[serde(default)]
+    pub disk_bus: Option<String>,
+}
+
+impl MountParams {
+    /// Extracts the passphrase wrapped in `Zeroizing<String>`, clearing the field in `self`.
+    pub fn take_passphrase_zeroizing(&mut self) -> Option<Zeroizing<String>> {
+        self.passphrase.take().map(Zeroizing::new)
+    }
+}
+
+impl fmt::Debug for MountParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountParams")
+            .field("target", &self.target)
+            .field("mount_point", &self.mount_point)
+            .field("read_only", &self.read_only)
+            .field("ignore_permissions", &self.ignore_permissions)
+            .field("puid", &self.puid)
+            .field("pgid", &self.pgid)
+            .field("volume", &self.volume)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("key_file", &self.key_file)
+            .field("fast_boot", &self.fast_boot)
+            .field("macos_version", &self.macos_version)
+            .field("disk_bus", &self.disk_bus)
+            .finish()
+    }
+}
+
+impl Drop for MountParams {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.passphrase {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct UnlockParams {
+    #[serde(alias = "dev_id")]
+    pub device: String,
+    pub passphrase: String,
+}
+
+impl UnlockParams {
+    /// Extracts the passphrase wrapped in `Zeroizing<String>`, clearing the field in `self`.
+    pub fn take_passphrase_zeroizing(&mut self) -> Zeroizing<String> {
+        let mut s = std::mem::take(&mut self.passphrase);
+        let out = Zeroizing::new(s.clone());
+        s.zeroize();
+        out
+    }
+}
+
+impl fmt::Debug for UnlockParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockParams")
+            .field("device", &self.device)
+            .field("passphrase", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for UnlockParams {
+    fn drop(&mut self) {
+        self.passphrase.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnmountParams {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default = "default_true")]
+    pub stop_vm: bool,
+}
+
+impl Default for UnmountParams {
+    fn default() -> Self {
+        Self {
+            force: false,
+            stop_vm: true,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnmountResult {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Decoupled controller interface injected by `main.rs` (M3-Integrator) so `web/`
+/// does not directly depend on CLI wiring while cleanly driving disk scan, mount,
+/// FileVault unlock, reverse unmount, and guest `OP_SHELL_PTY`.
+pub trait MountController: Send + Sync {
+    fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>>;
+
+    fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>>;
+
+    fn unlock(
+        &self,
+        params: UnlockParams,
+    ) -> BoxFuture<'_, Result<UnlockVolumeResponse, WebControllerError>>;
+
+    fn unmount(
+        &self,
+        params: UnmountParams,
+    ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>>;
+
+    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>>;
+}
+
+/// Minimal fallback controller for standalone testing or unmounted previews.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct NoopMountController;
+
+impl MountController for NoopMountController {
+    fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>> {
+        Box::pin(async { Ok(DiskListResult::default()) })
+    }
+
+    fn mount(&self, _params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "未注入挂载控制器".to_string(),
+            ))
+        })
+    }
+
+    fn unlock(
+        &self,
+        _params: UnlockParams,
+    ) -> BoxFuture<'_, Result<UnlockVolumeResponse, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "当前无等待解锁的虚拟机会话".to_string(),
+            ))
+        })
+    }
+
+    fn unmount(
+        &self,
+        _params: UnmountParams,
+    ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
+        Box::pin(async {
+            Ok(UnmountResult {
+                ok: true,
+                message: "当前未挂载任何磁盘".to_string(),
+                warnings: Vec::new(),
+            })
+        })
+    }
+
+    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSessionSnapshot {
+    pub state: SessionPhase,
+    pub phase: SessionPhase,
+    pub pid: u32,
+    pub target: Option<String>,
+    pub mount_point: PathBuf,
+    pub host_usage_hint: String,
+    pub read_only: bool,
+    pub ignore_permissions: bool,
+    pub puid: u32,
+    pub pgid: u32,
+    pub macos_version: String,
+    pub disk_bus: String,
+    pub network_mode: String,
+    pub mtu: u32,
+    pub fast_boot: bool,
+    pub volumes: Vec<MountedVolumeStatus>,
+    pub stats: IoStatsSnapshot,
+    pub error: Option<String>,
+    pub auth_required: bool,
+    pub web_mode: bool,
+}
+
+impl WebSessionSnapshot {
+    pub fn from_runtime_config(
+        cfg: &RuntimeConfig,
+        initial_phase: SessionPhase,
+        auth_required: bool,
+        web_mode: bool,
+    ) -> Self {
+        Self {
+            state: initial_phase,
+            phase: initial_phase,
+            pid: std::process::id(),
+            target: cfg.target.clone(),
+            mount_point: cfg.mount_point.clone(),
+            host_usage_hint: format!(
+                "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
+                cfg.mount_point.display()
+            ),
+            read_only: cfg.read_only,
+            ignore_permissions: cfg.ignore_permissions,
+            puid: cfg.puid,
+            pgid: cfg.pgid,
+            macos_version: cfg.macos_version.as_str().to_string(),
+            disk_bus: cfg.disk_bus.resolve_effective().as_str().to_string(),
+            network_mode: if initial_phase == SessionPhase::Idle {
+                "idle".to_string()
+            } else {
+                "initializing".to_string()
+            },
+            mtu: cfg.agent_mtu,
+            fast_boot: cfg.fast_boot,
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+            auth_required,
+            web_mode,
+        }
+    }
+
+    pub fn set_phase(&mut self, phase: SessionPhase) {
+        self.state = phase;
+        self.phase = phase;
+    }
+
+    pub fn apply_ctrl_status(&mut self, st: CtrlStatusResponse) {
+        self.state = st.phase;
+        self.phase = st.phase;
+        self.pid = st.pid;
+        self.target = st.target;
+        self.mount_point = st.mount_point.clone();
+        self.host_usage_hint = format!(
+            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
+            st.mount_point.display()
+        );
+        self.read_only = st.read_only;
+        self.ignore_permissions = st.ignore_permissions;
+        self.puid = st.puid;
+        self.pgid = st.pgid;
+        self.macos_version = st.macos_version;
+        self.disk_bus = st.disk_bus;
+        self.network_mode = st.network_mode;
+        self.mtu = st.mtu;
+        self.fast_boot = st.fast_boot;
+        self.volumes = st.volumes;
+        self.stats = st.stats;
+        self.error = st.error;
+    }
+
+    pub fn reset_to_idle(&mut self, cfg: &RuntimeConfig) {
+        self.set_phase(SessionPhase::Idle);
+        self.target = None;
+        self.mount_point = cfg.mount_point.clone();
+        self.host_usage_hint = format!(
+            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
+            cfg.mount_point.display()
+        );
+        self.read_only = cfg.read_only;
+        self.ignore_permissions = cfg.ignore_permissions;
+        self.puid = cfg.puid;
+        self.pgid = cfg.pgid;
+        self.macos_version = cfg.macos_version.as_str().to_string();
+        self.disk_bus = cfg.disk_bus.resolve_effective().as_str().to_string();
+        self.network_mode = "idle".to_string();
+        self.mtu = cfg.agent_mtu;
+        self.fast_boot = cfg.fast_boot;
+        self.volumes.clear();
+        self.stats = IoStatsSnapshot::default();
+        self.error = None;
+    }
+}
+
+#[derive(Clone)]
+pub struct WebAuthPolicy {
+    pub auth_required: bool,
+    pub expected_token: Option<Zeroizing<String>>,
+    pub auto_generated: bool,
+}
+
+impl fmt::Debug for WebAuthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebAuthPolicy")
+            .field("auth_required", &self.auth_required)
+            .field(
+                "expected_token",
+                &self.expected_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("auto_generated", &self.auto_generated)
+            .finish()
+    }
+}
+
+impl WebAuthPolicy {
+    pub fn from_config(cfg: &RuntimeConfig, print_generated: bool) -> Self {
+        if let Some(ref tok) = cfg.web_token {
+            if !tok.is_empty() {
+                return Self {
+                    auth_required: true,
+                    expected_token: Some(Zeroizing::new(tok.expose().to_string())),
+                    auto_generated: false,
+                };
+            }
+        }
+
+        if cfg.web_bind.is_loopback() || cfg.web_no_auth {
+            return Self {
+                auth_required: false,
+                expected_token: None,
+                auto_generated: false,
+            };
+        }
+
+        // Non-loopback bind without WEB_TOKEN and without WEB_NO_AUTH=true:
+        // generate a 32-hex-char CSPRNG Bearer Token and display it once.
+        let mut raw = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let generated = hex::encode(raw);
+        if print_generated {
+            println!("WebUI 访问令牌 (WEB_TOKEN): {generated}");
+        }
+
+        Self {
+            auth_required: true,
+            expected_token: Some(Zeroizing::new(generated)),
+            auto_generated: true,
+        }
+    }
+
+    pub fn verify(&self, candidate: Option<&str>) -> bool {
+        if !self.auth_required {
+            return true;
+        }
+        let Some(ref expected) = self.expected_token else {
+            return false;
+        };
+        let Some(got) = candidate else {
+            return false;
+        };
+        constant_time_eq_str(expected.as_str(), got)
+    }
+}
+
+#[inline]
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Clone)]
+pub struct WebAppState {
+    pub config: RuntimeConfig,
+    pub snapshot: Arc<RwLock<WebSessionSnapshot>>,
+    pub controller: Arc<dyn MountController>,
+    pub auth: WebAuthPolicy,
+    pub logs: Arc<RwLock<VecDeque<String>>>,
+    pub pty_slots: Arc<Semaphore>,
+}
+
+impl fmt::Debug for WebAppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebAppState")
+            .field("web_bind", &self.config.web_bind)
+            .field("web_port", &self.config.web_port)
+            .field("auth", &self.auth)
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+impl WebAppState {
+    pub fn new(
+        config: RuntimeConfig,
+        initial_phase: SessionPhase,
+        web_mode: bool,
+        controller: Arc<dyn MountController>,
+    ) -> Self {
+        let auth = WebAuthPolicy::from_config(&config, true);
+        let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
+            &config,
+            initial_phase,
+            auth.auth_required,
+            web_mode,
+        )));
+        Self {
+            config,
+            snapshot,
+            controller,
+            auth,
+            logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
+            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+        }
+    }
+
+    pub fn with_auth_policy(
+        config: RuntimeConfig,
+        initial_phase: SessionPhase,
+        web_mode: bool,
+        controller: Arc<dyn MountController>,
+        auth: WebAuthPolicy,
+    ) -> Self {
+        let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
+            &config,
+            initial_phase,
+            auth.auth_required,
+            web_mode,
+        )));
+        Self {
+            config,
+            snapshot,
+            controller,
+            auth,
+            logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
+            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+        }
+    }
+
+    pub async fn push_log(&self, line: impl Into<String>) {
+        let sanitized = sanitize_log_line(&line.into());
+        let mut guard = self.logs.write().await;
+        if guard.len() >= MAX_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(sanitized);
+    }
+
+    pub async fn tail_logs(&self, tail: usize) -> Vec<String> {
+        let guard = self.logs.read().await;
+        let len = guard.len();
+        let skip = len.saturating_sub(tail.min(MAX_LOG_LINES));
+        guard.iter().skip(skip).cloned().collect()
+    }
+}
+
+fn sanitize_log_line(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for key in ["passphrase", "PASSPHRASE", "WEB_TOKEN", "web_token", "token"] {
+        if let Some(pos) = out.find(key) {
+            let after = &out[pos + key.len()..];
+            if after.starts_with('=') || after.starts_with(':') {
+                out.truncate(pos + key.len() + 1);
+                out.push_str("<redacted>");
+            }
+        }
+    }
+    out
+}
+
+fn extract_bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
+    if let Some(val) = headers.get(header::AUTHORIZATION) {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                return Some(trimmed[7..].trim());
+            }
+        }
+    }
+    if let Some(proto) = headers.get("sec-websocket-protocol") {
+        if let Ok(s) = proto.to_str() {
+            for part in s.split(',').map(str::trim) {
+                if let Some(tok) = part.strip_prefix("bearer.") {
+                    if !tok.is_empty() {
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn require_auth(
+    State(state): State<WebAppState>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.auth.auth_required {
+        return next.run(req).await;
+    }
+
+    let candidate = extract_bearer_from_headers(req.headers())
+        .or_else(|| query.get("token").map(String::as_str));
+
+    if state.auth.verify(candidate) {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "unauthorized",
+            "message": "缺少或无效的 WEB_TOKEN 认证令牌（请使用 Authorization: Bearer <token> 或 ?token=<token>）",
+        })),
+    )
+        .into_response()
+}
+
+pub fn build_router(state: WebAppState) -> Router {
+    let protected_api = Router::new()
+        .route("/api/v1/status", get(api::get_status))
+        .route("/api/v1/disks", get(api::get_disks))
+        .route("/api/v1/mount", post(api::post_mount))
+        .route("/api/v1/unlock", post(api::post_unlock))
+        .route("/api/v1/unmount", post(api::post_unmount))
+        .route("/api/v1/eject", post(api::post_unmount))
+        .route("/api/v1/usage", get(api::get_usage))
+        .route("/api/v1/logs", get(api::get_logs))
+        .route("/ws/terminal", get(terminal::ws_terminal))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ));
+
+    let public_routes = Router::new()
+        .route("/api/v1/health", get(api::get_health))
+        .route("/llms.txt", get(docs::get_llms_txt))
+        .route("/openapi.json", get(docs::get_openapi_json))
+        .route("/api/v1/docs", get(docs::get_docs))
+        .route("/api/v1/llm-guide", get(docs::get_llm_guide))
+        .route("/", get(assets::serve_index))
+        .route("/assets/{*path}", get(assets::serve_asset_path))
+        .fallback(get(assets::serve_fallback));
+
+    Router::new()
+        .merge(protected_api)
+        .merge(public_routes)
+        .with_state(state)
+}
+
+#[allow(dead_code)]
+pub async fn serve_web(state: WebAppState) -> anyhow::Result<()> {
+    let addr = SocketAddr::new(state.config.web_bind, state.config.web_port);
+    let listener = TcpListener::bind(addr).await?;
+    serve_web_with_listener(listener, state).await
+}
+
+pub async fn serve_web_with_listener(
+    listener: TcpListener,
+    state: WebAppState,
+) -> anyhow::Result<()> {
+    let local_addr = listener.local_addr()?;
+    if !state.auth.auth_required {
+        if state.config.web_no_auth {
+            info!(
+                addr = %local_addr,
+                "WebUI 管理服务已启动（WEB_NO_AUTH=true，已显式禁用令牌认证）"
+            );
+        } else {
+            info!(
+                addr = %local_addr,
+                "WebUI 管理服务已启动（绑定回环地址，免密本地访问）"
+            );
+        }
+    } else {
+        info!(
+            addr = %local_addr,
+            auto_token = state.auth.auto_generated,
+            "WebUI 管理服务已启动（已启用 Bearer Token 认证）"
+        );
+    }
+
+    let app = build_router(state);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use anymacfs_dmg::MacOsVersion;
+    use anymacfs_proto::control::{
+        decode_json as proto_decode_json, encode_json as proto_encode_json, AuthRequest,
+        AuthResponse, ChannelRole, ShellExit, ShellPtyOpen, ShellResize,
+    };
+    use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Mutex as AsyncMutex;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    use crate::config::{DiskBus, RecoveryBus, SecretString};
+
+    fn test_cfg(bind: IpAddr, token: Option<&str>, no_auth: bool) -> RuntimeConfig {
+        RuntimeConfig {
+            target: None,
+            mount_point: PathBuf::from("/mnt/apfs"),
+            macos_version: MacOsVersion::Sequoia,
+            puid: 1000,
+            pgid: 1000,
+            ignore_permissions: true,
+            read_only: false,
+            passphrase: None,
+            key_file: None,
+            volume: None,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            disk_bus: DiskBus::Auto,
+            recovery_bus: RecoveryBus::VirtioBlk,
+            fast_boot: false,
+            cache_dir: PathBuf::from(".tmp/cache"),
+            assets_dir: PathBuf::from("assets"),
+            run_dir: PathBuf::from(".tmp/run"),
+            debug: false,
+            web_enable: true,
+            web_port: 8080,
+            web_bind: bind,
+            web_token: token.map(SecretString::new),
+            web_no_auth: no_auth,
+            agent_mtu: 9000,
+            agent_port: 19999,
+            allow_shared_ro: false,
+            daemon: false,
+            probe_only: false,
+        }
+    }
+
+    struct MockWebController {
+        snapshot: Arc<RwLock<WebSessionSnapshot>>,
+        mount_called: AtomicBool,
+        unmount_called: AtomicBool,
+        guest_shell_addr: AsyncMutex<Option<SocketAddr>>,
+        guest_token: [u8; 32],
+    }
+
+    impl MockWebController {
+        fn new(snapshot: Arc<RwLock<WebSessionSnapshot>>) -> Self {
+            Self {
+                snapshot,
+                mount_called: AtomicBool::new(false),
+                unmount_called: AtomicBool::new(false),
+                guest_shell_addr: AsyncMutex::new(None),
+                guest_token: [0x5Au8; 32],
+            }
+        }
+    }
+
+    impl MountController for MockWebController {
+        fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>> {
+            Box::pin(async {
+                Ok(DiskListResult {
+                    disks: vec![HostDiskInfo {
+                        path: "/dev/sdb".into(),
+                        kind: "block".into(),
+                        size_bytes: 1_073_741_824,
+                        model: "Mock APFS SSD".into(),
+                        removable: true,
+                        read_only: false,
+                        mounted_on_host: false,
+                        has_apple_fs: true,
+                        partitions: vec![HostPartitionInfo {
+                            index: 2,
+                            name: "TestPlain".into(),
+                            type_guid: "7C3457EF-0000-11AA-AA11-00306543ECAC".into(),
+                            fs_type: "apfs".into(),
+                            start_lba: 409640,
+                            size_bytes: 1_000_000_000,
+                        }],
+                        recommended_mount_cmd: "anymacfs mount /dev/sdb /mnt/apfs".into(),
+                    }],
+                    guest_disks: None,
+                })
+            })
+        }
+
+        fn mount(&self, mut params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
+            self.mount_called.store(true, Ordering::SeqCst);
+            let _pw = params.take_passphrase_zeroizing();
+            let snap = Arc::clone(&self.snapshot);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let mut g = snap.write().await;
+                g.set_phase(SessionPhase::Mounted);
+                g.network_mode = "tap+vhost-net".into();
+                g.volumes = vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    name: "TestPlain".into(),
+                    uuid: "UUID-MOCK".into(),
+                    dev: "disk2s1".into(),
+                    fs_type: "apfs".into(),
+                    role: "Data".into(),
+                    encrypted: false,
+                    locked: false,
+                    mount_subpath: "/".into(),
+                    capacity_bytes: 1_000_000_000,
+                    free_bytes: 800_000_000,
+                }];
+                Ok(())
+            })
+        }
+
+        fn unlock(
+            &self,
+            mut params: UnlockParams,
+        ) -> BoxFuture<'_, Result<UnlockVolumeResponse, WebControllerError>> {
+            let pw = params.take_passphrase_zeroizing();
+            let dev = params.device.clone();
+            Box::pin(async move {
+                Ok(UnlockVolumeResponse {
+                    dev_id: dev,
+                    unlocked: pw.as_str() == "correct-pass",
+                    message: None,
+                })
+            })
+        }
+
+        fn unmount(
+            &self,
+            _params: UnmountParams,
+        ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
+            self.unmount_called.store(true, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(UnmountResult {
+                    ok: true,
+                    message: "安全弹出完成，可安全拔出硬盘".into(),
+                    warnings: vec![],
+                })
+            })
+        }
+
+        fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
+            let token = self.guest_token;
+            Box::pin(async move {
+                let addr = { *self.guest_shell_addr.lock().await };
+                let Some(addr) = addr else {
+                    return Err(WebControllerError::ServiceUnavailable(
+                        "macOS Recovery 虚拟机未运行".into(),
+                    ));
+                };
+                PooledConn::connect_and_auth(
+                    addr,
+                    token,
+                    ChannelRole::Shell,
+                    Duration::from_secs(3),
+                )
+                .await
+                .map_err(|e| WebControllerError::ServiceUnavailable(e.to_string()))
+            })
+        }
+    }
+
+    async fn spawn_test_server(
+        cfg: RuntimeConfig,
+    ) -> (SocketAddr, WebAppState, Arc<MockWebController>) {
+        let auth = WebAuthPolicy::from_config(&cfg, false);
+        let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
+            &cfg,
+            SessionPhase::Idle,
+            auth.auth_required,
+            true,
+        )));
+        let ctrl = Arc::new(MockWebController::new(Arc::clone(&snapshot)));
+        let state = WebAppState {
+            config: cfg,
+            snapshot,
+            controller: ctrl.clone(),
+            auth,
+            logs: Arc::new(RwLock::new(VecDeque::new())),
+            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_clone = state.clone();
+        tokio::spawn(async move {
+            let _ = serve_web_with_listener(listener, st_clone).await;
+        });
+        (addr, state, ctrl)
+    }
+
+    #[test]
+    fn auth_policy_and_constant_time_eq() {
+        assert!(constant_time_eq_str("abc123", "abc123"));
+        assert!(!constant_time_eq_str("abc123", "abc124"));
+        assert!(!constant_time_eq_str("abc123", "abc1234"));
+
+        // Loopback without WEB_TOKEN => no auth
+        let p1 = WebAuthPolicy::from_config(
+            &test_cfg(IpAddr::from([127, 0, 0, 1]), None, false),
+            false,
+        );
+        assert!(!p1.auth_required);
+        assert!(p1.verify(None));
+
+        // Non-loopback without WEB_TOKEN and !web_no_auth => auto-generated 32-hex token
+        let p2 = WebAuthPolicy::from_config(
+            &test_cfg(IpAddr::from([0, 0, 0, 0]), None, false),
+            false,
+        );
+        assert!(p2.auth_required);
+        assert!(p2.auto_generated);
+        let tok = p2.expected_token.as_ref().unwrap().as_str();
+        assert_eq!(tok.len(), 32);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(p2.verify(Some(tok)));
+        assert!(!p2.verify(Some("wrong")));
+        assert!(!p2.verify(None));
+
+        // Non-loopback with WEB_NO_AUTH=true => no auth
+        let p3 = WebAuthPolicy::from_config(
+            &test_cfg(IpAddr::from([0, 0, 0, 0]), None, true),
+            false,
+        );
+        assert!(!p3.auth_required);
+
+        // Explicit WEB_TOKEN on loopback => auth required
+        let p4 = WebAuthPolicy::from_config(
+            &test_cfg(IpAddr::from([127, 0, 0, 1]), Some("secret-tok"), false),
+            false,
+        );
+        assert!(p4.auth_required);
+        assert!(!p4.auto_generated);
+        assert!(p4.verify(Some("secret-tok")));
+        assert!(!p4.verify(Some("other")));
+    }
+
+    #[tokio::test]
+    async fn api_auth_mount_conflict_unmount_docs_and_usage() {
+        let cfg = test_cfg(IpAddr::from([0, 0, 0, 0]), Some("my-web-token"), false);
+        let (addr, state, ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Public endpoints do not require auth
+        let health_bytes = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["auth_required"], true);
+
+        let llms = client
+            .get(format!("{base}/llms.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(llms.status(), StatusCode::OK);
+        let llms_txt = llms.text().await.unwrap();
+        assert!(llms_txt.contains("anymacfs"));
+        assert!(llms_txt.contains("/api/v1/eject"));
+
+        let openapi_bytes = client
+            .get(format!("{base}/openapi.json"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let openapi: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
+        assert_eq!(openapi["openapi"], "3.1.0");
+        assert!(openapi["paths"]["/api/v1/mount"].is_object());
+        assert!(openapi["paths"]["/ws/terminal"].is_object());
+
+        let guide_bytes = client
+            .get(format!("{base}/api/v1/llm-guide"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let guide: serde_json::Value = serde_json::from_slice(&guide_bytes).unwrap();
+        assert!(guide["tools"].as_array().unwrap().len() >= 5);
+
+        let root_resp = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+
+        // Protected endpoint without token -> 401
+        let unauth = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Protected endpoint with Bearer token -> 200
+        let status_bytes = client
+            .get(format!("{base}/api/v1/status"))
+            .bearer_auth("my-web-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status["state"], "idle");
+        assert_eq!(status["auth_required"], true);
+
+        // Disks endpoint
+        let disks_bytes = client
+            .get(format!("{base}/api/v1/disks"))
+            .bearer_auth("my-web-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let disks: DiskListResult = serde_json::from_slice(&disks_bytes).unwrap();
+        assert_eq!(disks.disks.len(), 1);
+        assert_eq!(disks.disks[0].path, "/dev/sdb");
+
+        // Mount -> 202 Accepted
+        let mount_resp = client
+            .post(format!("{base}/api/v1/mount"))
+            .bearer_auth("my-web-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "/dev/sdb",
+                    "read_only": false,
+                    "passphrase": "secret-fv-password"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mount_resp.status(), StatusCode::ACCEPTED);
+
+        // Second mount while Booting/Mounted -> 409 Conflict
+        let conflict_resp = client
+            .post(format!("{base}/api/v1/mount"))
+            .bearer_auth("my-web-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "target": "/dev/sdc" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(ctrl.mount_called.load(Ordering::SeqCst));
+        let st_mounted = state.snapshot.read().await.clone();
+        assert_eq!(st_mounted.state, SessionPhase::Mounted);
+
+        // Usage guide
+        let usage_bytes = client
+            .get(format!("{base}/api/v1/usage"))
+            .bearer_auth("my-web-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let usage: serde_json::Value = serde_json::from_slice(&usage_bytes).unwrap();
+        assert_eq!(usage["host_propagation"], "rshared");
+        assert!(!usage["commands"].as_array().unwrap().is_empty());
+
+        // Unlock endpoint
+        let unlock_bad = client
+            .post(format!("{base}/api/v1/unlock"))
+            .bearer_auth("my-web-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(
+                    &serde_json::json!({ "device": "disk2s1", "passphrase": "wrong" }),
+                )
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlock_bad.status(), StatusCode::UNAUTHORIZED);
+
+        let unlock_ok = client
+            .post(format!("{base}/api/v1/unlock"))
+            .bearer_auth("my-web-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(
+                    &serde_json::json!({ "device": "disk2s1", "passphrase": "correct-pass" }),
+                )
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlock_ok.status(), StatusCode::OK);
+
+        // Unmount / eject -> resets back to idle in web mode
+        let eject_bytes = client
+            .post(format!("{base}/api/v1/eject"))
+            .bearer_auth("my-web-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let eject_resp: serde_json::Value = serde_json::from_slice(&eject_bytes).unwrap();
+        assert_eq!(eject_resp["ok"], true);
+        assert_eq!(eject_resp["state"], "idle");
+        assert!(ctrl.unmount_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ws_terminal_container_and_guest_roundtrip() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), Some("ws-tok"), false);
+        let (addr, _state, ctrl) = spawn_test_server(cfg).await;
+
+        // 1. Unauthorized WS connection rejected
+        let unauth_ws = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=container"
+        ))
+        .await;
+        assert!(unauth_ws.is_err());
+
+        // 2. Container PTY WS roundtrip (resize + command + exit)
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=container&cols=80&rows=24&token=ws-tok"
+        ))
+        .await
+        .unwrap();
+
+        ws.send(WsMsg::Text(
+            r#"{"type":"resize","cols":110,"rows":35}"#.into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ws.send(WsMsg::Text(
+            "stty size && echo WS_CONTAINER_OK && exit 6\n".into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut exit_code = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            else {
+                break;
+            };
+            match msg {
+                WsMsg::Binary(b) => out.extend_from_slice(&b),
+                WsMsg::Text(t) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                        if v["type"] == "exit" {
+                            exit_code = v["code"].as_i64();
+                            break;
+                        }
+                    }
+                }
+                WsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("35 110"), "expected '35 110', got: {text:?}");
+        assert!(text.contains("WS_CONTAINER_OK"), "got: {text:?}");
+        assert_eq!(exit_code, Some(6));
+
+        // 3. Guest PTY WS when VM not running -> readable error + graceful close
+        let (mut ws_err, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=guest&token=ws-tok"
+        ))
+        .await
+        .unwrap();
+        let first = ws_err.next().await.unwrap().unwrap();
+        match first {
+            WsMsg::Text(t) => {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                assert_eq!(v["type"], "error");
+            }
+            other => panic!("expected error text frame, got {other:?}"),
+        }
+
+        // 4. Guest PTY WS bridged to mock OP_SHELL_PTY server
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let expected_tok = ctrl.guest_token;
+        *ctrl.guest_shell_addr.lock().await = Some(mock_addr);
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = mock_listener.accept().await else {
+                return;
+            };
+            let (hdr, body) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(hdr.opcode, Opcode::Auth);
+            let auth = AuthRequest::decode(&body).unwrap();
+            assert_eq!(auth.token, expected_tok);
+            assert_eq!(auth.role, ChannelRole::Shell);
+            let ar = proto_encode_json(&AuthResponse {
+                accepted: true,
+                role: ChannelRole::Shell,
+                message: None,
+            })
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &FrameHeader::response(Opcode::Auth, hdr.request_id, ar.len() as u32, 0),
+                &ar,
+            )
+            .await
+            .unwrap();
+
+            let (sh_hdr, sh_body) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(sh_hdr.opcode, Opcode::ShellPty);
+            let open: ShellPtyOpen = proto_decode_json(&sh_body).unwrap();
+            assert_eq!(open.cols, 95);
+            assert_eq!(open.rows, 30);
+            write_frame(
+                &mut stream,
+                &FrameHeader::response(Opcode::ShellPty, sh_hdr.request_id, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+
+            // Expect resize frame then stdin frame
+            let (rz_hdr, rz_body) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(rz_hdr.opcode, Opcode::ShellResize);
+            let rz = ShellResize::decode(&rz_body).unwrap();
+            assert_eq!(rz.cols, 120);
+            assert_eq!(rz.rows, 40);
+
+            let (in_hdr, in_body) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(in_hdr.opcode, Opcode::ShellPty);
+            assert_eq!(in_body.as_ref(), b"diskutil list\n");
+
+            let out_bytes = b"GUEST_DISKUTIL_OK\n";
+            write_frame(
+                &mut stream,
+                &FrameHeader::request(Opcode::ShellPty, 1, out_bytes.len() as u32, 0),
+                out_bytes,
+            )
+            .await
+            .unwrap();
+
+            let ex = proto_encode_json(&ShellExit { code: 0 }).unwrap();
+            write_frame(
+                &mut stream,
+                &FrameHeader::request(Opcode::ShellExit, 2, ex.len() as u32, 0),
+                &ex,
+            )
+            .await
+            .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let (mut ws_guest, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=guest&cols=95&rows=30&token=ws-tok"
+        ))
+        .await
+        .unwrap();
+        ws_guest
+            .send(WsMsg::Text(
+                r#"{"type":"resize","cols":120,"rows":40}"#.into(),
+            ))
+            .await
+            .unwrap();
+        ws_guest
+            .send(WsMsg::Text("diskutil list\n".into()))
+            .await
+            .unwrap();
+
+        let mut guest_out = Vec::new();
+        let mut guest_exit = None;
+        while let Some(Ok(msg)) = ws_guest.next().await {
+            match msg {
+                WsMsg::Binary(b) => guest_out.extend_from_slice(&b),
+                WsMsg::Text(t) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                        if v["type"] == "exit" {
+                            guest_exit = v["code"].as_i64();
+                            break;
+                        }
+                    }
+                }
+                WsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&guest_out), "GUEST_DISKUTIL_OK\n");
+        assert_eq!(guest_exit, Some(0));
+    }
+
+    #[tokio::test]
+    async fn cli_container_shell_executes_command_with_exit_code() {
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            terminal::run_cli_container_shell(Some("exit 9")),
+        )
+        .await
+        .expect("run_cli_container_shell timed out")
+        .unwrap();
+        assert_eq!(code, 9);
+    }
+
+    #[tokio::test]
+    async fn assets_static_serving_and_traversal_block() {
+        let dir = PathBuf::from(".tmp/test-web-assets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<html><body>OK_SPA</body></html>").unwrap();
+        std::fs::write(dir.join("assets/app.js"), "console.log('ok');").unwrap();
+        std::env::set_var("ANYMACFS_WEB_DIR", &dir);
+
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, false);
+        let (addr, _, _) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let r_idx = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(r_idx.status(), StatusCode::OK);
+        assert!(r_idx.text().await.unwrap().contains("OK_SPA"));
+
+        let r_js = client
+            .get(format!("http://{addr}/assets/app.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_js.status(), StatusCode::OK);
+        assert_eq!(
+            r_js.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+
+        // Test raw HTTP path traversal without client-side URL normalization
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(
+                b"GET /assets/%2e%2e/index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            tcp.read_to_end(&mut buf).await.unwrap();
+            let resp_head = String::from_utf8_lossy(&buf);
+            assert!(
+                resp_head.starts_with("HTTP/1.1 403"),
+                "expected 403 Forbidden, got: {resp_head}"
+            );
+        }
+
+        std::env::remove_var("ANYMACFS_WEB_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

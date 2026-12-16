@@ -1,30 +1,50 @@
 mod config;
+mod disk;
 mod fuse;
 mod lifecycle;
 mod net;
 mod qemu;
+mod web;
 
 use std::fs;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::{ensure_recovery_dmg, MacOsVersion};
+use anymacfs_proto::control::{ChannelRole, UnlockVolumeRequest, UnlockVolumeResponse};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, RwLock};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroize;
 
-use config::{CacheAction, Cli, Command, MountArgs, RuntimeConfig, StatusArgs, UnmountArgs};
+use config::{
+    CacheAction, Cli, Command, DiskBus, MountArgs, RuntimeConfig, SecretString, StatusArgs,
+    UnmountArgs, WebArgs,
+};
+use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
-    query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow, trigger_unmount_via_sock,
-    FuseHandleLike, IoStatsSnapshot, LifecycleError, SessionPhase,
+    query_guest_agent_info_via_sock, query_status_via_sock, resolve_existing_ctrl_sock,
+    run_mount_flow_with_options, trigger_unmount_via_sock, CtrlStatusResponse, FuseHandleLike,
+    IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions, SessionPhase,
+    ShutdownCoordinator,
 };
+use net::{AgentPool, PooledConn, RpcError};
 use qemu::QemuVm;
+use web::{
+    serve_web_with_listener, BoxFuture, DiskListResult, HostDiskInfo, HostPartitionInfo,
+    MountController, MountParams, UnlockParams, UnmountParams, UnmountResult, WebAppState,
+    WebControllerError,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -62,33 +82,14 @@ async fn main() -> Result<()> {
             if cfg.probe_only {
                 run_m1_probe(&cfg).await
             } else {
-                handle_mount_m2(&cfg).await
+                handle_mount(&cfg).await
             }
         }
-        Some(Command::List(args)) => {
-            println!(
-                "anymacfs list（将在 M3 接入 sysfs + GPT 扫描，当前参数: json={}, paths={:?}）",
-                args.json, args.paths
-            );
-            Ok(())
-        }
+        Some(Command::List(args)) => handle_list(&args),
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
-        Some(Command::Shell(args)) => {
-            println!(
-                "anymacfs shell（将在 M3 接入 PTY / OP_SHELL_PTY，container={}）",
-                args.container
-            );
-            Ok(())
-        }
-        Some(Command::Web(args)) => {
-            println!(
-                "anymacfs web（将在 M3 接入 Axum WebUI/API 服务，bind={}:{}）",
-                args.bind.unwrap_or(cfg.web_bind),
-                args.port.unwrap_or(cfg.web_port)
-            );
-            Ok(())
-        }
+        Some(Command::Shell(args)) => handle_shell(&cfg, &args).await,
+        Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
         Some(Command::Bench(args)) => {
             println!(
                 "anymacfs bench（将在 M4 接入性能基准测试套件，target={:?}）",
@@ -113,6 +114,747 @@ fn init_tracing(debug: bool) {
         .with_target(false)
         .try_init();
 }
+
+fn handle_list(args: &config::ListArgs) -> Result<()> {
+    let disks = list_disks(&args.paths)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&disks)?);
+    } else {
+        println!("{}", format_disk_table(&disks));
+    }
+    Ok(())
+}
+
+async fn handle_shell(cfg: &RuntimeConfig, args: &config::ShellArgs) -> Result<()> {
+    let code = if args.container {
+        web::terminal::run_cli_container_shell(args.cmd.as_deref()).await?
+    } else {
+        let sock_path = resolve_existing_ctrl_sock(cfg);
+        let (addr, mut token) = query_guest_agent_info_via_sock(&sock_path)
+            .await
+            .map_err(anyhow::Error::from)?;
+        let conn_res =
+            PooledConn::connect_and_auth(addr, token, ChannelRole::Shell, Duration::from_secs(10))
+                .await;
+        token.zeroize();
+        let conn = conn_res.context("连接 Guest Recovery Shell 失败")?;
+        web::terminal::run_cli_guest_shell_with_conn(conn, args.cmd.as_deref()).await?
+    };
+
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Live Web Controller & Lifecycle Observer Bridge
+// ============================================================================
+
+struct LiveWebController {
+    base_cfg: RuntimeConfig,
+    web_mode: bool,
+    web_state: OnceLock<WebAppState>,
+    coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
+    pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+    unlock_notify: Arc<Notify>,
+}
+
+impl LiveWebController {
+    fn new(base_cfg: RuntimeConfig, web_mode: bool) -> Arc<Self> {
+        Arc::new(Self {
+            base_cfg,
+            web_mode,
+            web_state: OnceLock::new(),
+            coordinator: Arc::new(RwLock::new(None)),
+            pool: Arc::new(RwLock::new(None)),
+            unlock_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    fn bind_web_state(&self, state: WebAppState) {
+        let _ = self.web_state.set(state);
+    }
+
+    fn build_observer(&self) -> Arc<dyn LifecycleObserver> {
+        Arc::new(WebLifecycleObserver {
+            base_cfg: self.base_cfg.clone(),
+            web_mode: self.web_mode,
+            web_state: self.web_state.get().cloned(),
+            coordinator: Arc::clone(&self.coordinator),
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    fn build_mount_cfg(&self, mut params: MountParams) -> Result<RuntimeConfig, WebControllerError> {
+        let target = params.target.trim().to_string();
+        if target.is_empty() {
+            return Err(WebControllerError::BadRequest(
+                "请求参数 target 不能为空".to_string(),
+            ));
+        }
+
+        let mut cfg = self.base_cfg.clone();
+        cfg.target = Some(target);
+        if let Some(mp) = params.mount_point.take() {
+            cfg.mount_point = mp;
+        }
+        if let Some(ro) = params.read_only {
+            cfg.read_only = ro;
+        }
+        if let Some(ip) = params.ignore_permissions {
+            cfg.ignore_permissions = ip;
+        }
+        if let Some(puid) = params.puid {
+            cfg.puid = puid;
+        }
+        if let Some(pgid) = params.pgid {
+            cfg.pgid = pgid;
+        }
+        if let Some(vol) = params.volume.take() {
+            let trimmed = vol.trim().to_string();
+            cfg.volume = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(kf) = params.key_file.take() {
+            cfg.key_file = Some(kf);
+        }
+        if let Some(mut pass) = params.take_passphrase_zeroizing() {
+            if !pass.is_empty() {
+                let s = std::mem::take(&mut *pass);
+                cfg.passphrase = Some(SecretString::new(s));
+            }
+        }
+        if let Some(fb) = params.fast_boot {
+            cfg.fast_boot = fb;
+        }
+        if let Some(ref mv) = params.macos_version {
+            let trimmed = mv.trim();
+            if !trimmed.is_empty() {
+                cfg.macos_version = MacOsVersion::from_str(trimmed)
+                    .map_err(|e| WebControllerError::BadRequest(format!("无效的 macOS 版本 '{trimmed}': {e}")))?;
+            }
+        }
+        if let Some(ref bus) = params.disk_bus {
+            let trimmed = bus.trim();
+            if !trimmed.is_empty() {
+                cfg.disk_bus = <DiskBus as FromStr>::from_str(trimmed)
+                    .map_err(|e| WebControllerError::BadRequest(format!("无效的磁盘总线 '{trimmed}': {e}")))?;
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    async fn shutdown_active_on_exit(&self) {
+        let coord = self.coordinator.read().await.clone();
+        if let Some(c) = coord {
+            c.request_shutdown("Web 服务进程收到退出信号");
+            let _ = c.wait_shutdown_completed(Duration::from_secs(45)).await;
+        }
+    }
+}
+
+struct WebLifecycleObserver {
+    base_cfg: RuntimeConfig,
+    web_mode: bool,
+    web_state: Option<WebAppState>,
+    coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
+    pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+}
+
+impl LifecycleObserver for WebLifecycleObserver {
+    fn on_coordinator(&self, coordinator: Arc<ShutdownCoordinator>) {
+        let updated = if let Ok(mut guard) = self.coordinator.try_write() {
+            *guard = Some(Arc::clone(&coordinator));
+            true
+        } else {
+            false
+        };
+        if !updated {
+            let lock = Arc::clone(&self.coordinator);
+            tokio::spawn(async move {
+                *lock.write().await = Some(coordinator);
+            });
+        }
+    }
+
+    fn on_status_changed(&self, status: CtrlStatusResponse) {
+        let Some(ref state) = self.web_state else {
+            return;
+        };
+        let is_idle = status.phase == SessionPhase::Idle;
+        let updated = if let Ok(mut snap) = state.snapshot.try_write() {
+            if is_idle && self.web_mode {
+                snap.reset_to_idle(&self.base_cfg);
+            } else {
+                snap.apply_ctrl_status(status.clone());
+            }
+            true
+        } else {
+            false
+        };
+        if !updated {
+            let state = state.clone();
+            let base_cfg = self.base_cfg.clone();
+            let web_mode = self.web_mode;
+            tokio::spawn(async move {
+                let mut snap = state.snapshot.write().await;
+                if is_idle && web_mode {
+                    snap.reset_to_idle(&base_cfg);
+                } else {
+                    snap.apply_ctrl_status(status);
+                }
+            });
+        }
+    }
+
+    fn on_agent_pool_ready(&self, pool: Arc<AgentPool>) {
+        let updated = if let Ok(mut guard) = self.pool.try_write() {
+            *guard = Some(Arc::clone(&pool));
+            true
+        } else {
+            false
+        };
+        if !updated {
+            let lock = Arc::clone(&self.pool);
+            tokio::spawn(async move {
+                *lock.write().await = Some(pool);
+            });
+        }
+    }
+
+    fn on_agent_pool_closed(&self) {
+        let pool_cleared = if let Ok(mut guard) = self.pool.try_write() {
+            *guard = None;
+            true
+        } else {
+            false
+        };
+        if !pool_cleared {
+            let lock = Arc::clone(&self.pool);
+            tokio::spawn(async move {
+                *lock.write().await = None;
+            });
+        }
+
+        let coord_cleared = if let Ok(mut guard) = self.coordinator.try_write() {
+            *guard = None;
+            true
+        } else {
+            false
+        };
+        if !coord_cleared {
+            let lock = Arc::clone(&self.coordinator);
+            tokio::spawn(async move {
+                *lock.write().await = None;
+            });
+        }
+    }
+}
+
+fn collect_scan_extra_paths(base_cfg: &RuntimeConfig) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("/disks")];
+    if let Ok(extra_dirs) = std::env::var("ANYMACFS_SCAN_DIRS") {
+        for part in extra_dirs.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            scan_dirs.push(PathBuf::from(part));
+        }
+    }
+    if let Some(ref target) = base_cfg.target {
+        let tp = PathBuf::from(target);
+        if tp.is_file() {
+            paths.push(tp);
+        }
+    }
+    for dir in scan_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut dir_files = Vec::new();
+            for entry in entries.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "img" | "raw" | "qcow2" | "dmg" | "bin" | "dd") {
+                    dir_files.push(p);
+                }
+            }
+            dir_files.sort();
+            paths.extend(dir_files);
+        }
+    }
+    paths
+}
+
+fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
+    let mounted_on_host = check_host_mount_conflicts(&d.path, false, false).is_err();
+    let kind = match d.kind {
+        disk::DiskKind::BlockDevice => "block",
+        disk::DiskKind::RawImage => "raw",
+        disk::DiskKind::Qcow2Image => "qcow2",
+        disk::DiskKind::DmgImage => "dmg",
+        disk::DiskKind::ImageFile => "image",
+    }
+    .to_string();
+
+    let model = match (&d.vendor, &d.model) {
+        (Some(v), Some(m)) => format!("{v} {m}"),
+        (None, Some(m)) => m.clone(),
+        (Some(v), None) => v.clone(),
+        (None, None) => d.name.clone(),
+    };
+
+    let partitions = d
+        .partitions
+        .into_iter()
+        .map(|p| HostPartitionInfo {
+            index: p.index,
+            name: p.name.unwrap_or_default(),
+            type_guid: p.type_guid.unwrap_or_default(),
+            fs_type: p.fs_label,
+            start_lba: p.start_lba,
+            size_bytes: p.size_bytes,
+        })
+        .collect();
+
+    let recommended_mount_cmd = d
+        .mount_command
+        .unwrap_or_else(|| format!("anymacfs mount {} /mnt/apfs", d.path));
+
+    HostDiskInfo {
+        path: d.path,
+        kind,
+        size_bytes: d.size_bytes,
+        model,
+        removable: d.removable,
+        read_only: d.read_only,
+        mounted_on_host,
+        has_apple_fs: d.has_apple_fs,
+        partitions,
+        recommended_mount_cmd,
+    }
+}
+
+impl MountController for LiveWebController {
+    fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>> {
+        Box::pin(async move {
+            let extra_paths = collect_scan_extra_paths(&self.base_cfg);
+            let discovered = tokio::task::spawn_blocking(move || list_disks(&extra_paths))
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("磁盘扫描任务失败: {e}")))?
+                .map_err(|e| WebControllerError::Internal(format!("扫描磁盘失败: {e}")))?;
+
+            let disks = discovered
+                .into_iter()
+                .map(map_discovered_to_host_disk)
+                .collect();
+
+            let pool_opt = self.pool.read().await.clone();
+            let guest_disks = if let Some(pool) = pool_opt {
+                pool.list_disks().await.ok()
+            } else {
+                None
+            };
+
+            Ok(DiskListResult { disks, guest_disks })
+        })
+    }
+
+    fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
+        Box::pin(async move {
+            {
+                let guard = self.coordinator.read().await;
+                if guard.is_some() {
+                    return Err(WebControllerError::Conflict(
+                        "当前已有运行中的挂载会话，请先安全卸载".to_string(),
+                    ));
+                }
+            }
+
+            let mount_cfg = self.build_mount_cfg(params)?;
+            let opts = MountFlowOptions {
+                observer: Some(self.build_observer()),
+                unlock_notify: Some(Arc::clone(&self.unlock_notify)),
+                wait_for_web_unlock: true,
+                install_signal_handlers: !self.web_mode,
+            };
+
+            let res = run_mount_flow_with_options(&mount_cfg, opts, start_fuse_adapter).await;
+
+            // Ensure controller handles are cleared even if startup failed before graceful_shutdown.
+            *self.pool.write().await = None;
+            *self.coordinator.write().await = None;
+
+            match res {
+                Ok(()) => Ok(()),
+                Err(LifecycleError::Interrupted) => {
+                    if let Some(state) = self.web_state.get() {
+                        if self.web_mode {
+                            state.snapshot.write().await.reset_to_idle(&self.base_cfg);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(LifecycleError::DiskSafety(e)) => {
+                    Err(WebControllerError::Conflict(e.to_string()))
+                }
+                Err(LifecycleError::MissingTarget | LifecycleError::TargetNotFound(_)) => {
+                    Err(WebControllerError::BadRequest(res.unwrap_err().to_string()))
+                }
+                Err(e) => Err(WebControllerError::Internal(e.to_string())),
+            }
+        })
+    }
+
+    fn unlock(
+        &self,
+        mut params: UnlockParams,
+    ) -> BoxFuture<'_, Result<UnlockVolumeResponse, WebControllerError>> {
+        Box::pin(async move {
+            let pool = self
+                .pool
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| {
+                    WebControllerError::ServiceUnavailable(
+                        "当前没有等待解锁的运行中虚拟机".to_string(),
+                    )
+                })?;
+
+            let mut secret = params.take_passphrase_zeroizing();
+            let req = UnlockVolumeRequest::new(params.device.clone(), secret.as_bytes().to_vec());
+            secret.zeroize();
+
+            let res = pool.unlock_volume(&req).await;
+            drop(req);
+
+            match res {
+                Ok(resp) => {
+                    if resp.unlocked {
+                        self.unlock_notify.notify_waiters();
+                    }
+                    Ok(resp)
+                }
+                Err(RpcError::RemoteErrno { errno, message, .. })
+                    if errno == libc::EACCES || errno == libc::EINVAL =>
+                {
+                    Ok(UnlockVolumeResponse {
+                        dev_id: params.device.clone(),
+                        unlocked: false,
+                        message: Some(
+                            message.unwrap_or_else(|| format!("密码错误或被拒绝 (errno={errno})")),
+                        ),
+                    })
+                }
+                Err(e) => Err(WebControllerError::Internal(format!(
+                    "发送解锁指令失败: {e}"
+                ))),
+            }
+        })
+    }
+
+    fn unmount(
+        &self,
+        _params: UnmountParams,
+    ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
+        Box::pin(async move {
+            let coord = self.coordinator.read().await.clone();
+            let Some(coord) = coord else {
+                return Ok(UnmountResult {
+                    ok: true,
+                    message: "当前未挂载任何磁盘".to_string(),
+                    warnings: Vec::new(),
+                });
+            };
+
+            coord.request_shutdown("收到 Web API 安全卸载/弹出请求");
+            let resp = coord
+                .wait_shutdown_completed(Duration::from_secs(45))
+                .await
+                .ok_or_else(|| {
+                    WebControllerError::Internal("等待安全卸载完成超时".to_string())
+                })?;
+
+            Ok(UnmountResult {
+                ok: resp.ok,
+                message: resp.message,
+                warnings: resp.warnings,
+            })
+        })
+    }
+
+    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
+        Box::pin(async move {
+            let pool = self
+                .pool
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| {
+                    WebControllerError::ServiceUnavailable(
+                        "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
+                    )
+                })?;
+
+            pool.open_shell_conn(Duration::from_secs(10))
+                .await
+                .map_err(|e| WebControllerError::ServiceUnavailable(format!(
+                    "打开 Guest Recovery 终端通道失败: {e}"
+                )))
+        })
+    }
+}
+
+async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
+    if let Some(bind) = args.bind {
+        cfg.web_bind = bind;
+    }
+    if let Some(port) = args.port {
+        if port == 0 {
+            bail!("--web-port 不能为 0");
+        }
+        cfg.web_port = port;
+    }
+    if args.no_auth {
+        cfg.web_no_auth = true;
+    }
+
+    let addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("绑定 WebUI 监听地址 {addr} 失败"))?;
+
+    let controller = LiveWebController::new(cfg.clone(), true);
+    let state = WebAppState::new(
+        cfg.clone(),
+        SessionPhase::Idle,
+        true,
+        Arc::clone(&controller) as Arc<dyn MountController>,
+    );
+    controller.bind_web_state(state.clone());
+
+    let mut web_task = tokio::spawn(async move { serve_web_with_listener(listener, state).await });
+
+    tokio::select! {
+        res = &mut web_task => {
+            res.context("WebUI 服务任务异常退出")??;
+        }
+        _ = wait_shutdown_signal() => {
+            info!("收到退出信号，正在安全关闭 Web 管理服务与活动挂载");
+            controller.shutdown_active_on_exit().await;
+            web_task.abort();
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Mount / Unmount / Status Commands
+// ============================================================================
+
+struct FuseSessionAdapter {
+    handle: FuseSessionHandle,
+    ctx_shutting_down: Arc<AtomicBool>,
+}
+
+impl FuseHandleLike for FuseSessionAdapter {
+    fn set_shutting_down(&self, val: bool) {
+        self.ctx_shutting_down.store(val, Ordering::SeqCst);
+        self.handle.set_shutting_down(val);
+    }
+
+    fn unmount(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
+        Box::pin(async move {
+            self.handle
+                .unmount()
+                .await
+                .map_err(|e| LifecycleError::FuseUnmount(e.to_string()))
+        })
+    }
+
+    fn stats(&self) -> IoStatsSnapshot {
+        let s = self.handle.stats();
+        IoStatsSnapshot {
+            read_bytes: s.read_bytes,
+            write_bytes: s.write_bytes,
+            ops_total: s.ops_total,
+        }
+    }
+
+    fn stats_reader(&self) -> Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>> {
+        let counters = Arc::clone(self.handle.counters());
+        Some(Arc::new(move || {
+            let s = counters.snapshot();
+            IoStatsSnapshot {
+                read_bytes: s.read_bytes,
+                write_bytes: s.write_bytes,
+                ops_total: s.ops_total,
+            }
+        }))
+    }
+
+    fn routed_subpaths(&self) -> Vec<(u32, String)> {
+        self.handle
+            .routed_volumes
+            .iter()
+            .map(|v| (v.vol_id, v.mount_subpath.clone()))
+            .collect()
+    }
+}
+
+async fn start_fuse_adapter(
+    ctx: lifecycle::MountFuseContext,
+) -> Result<FuseSessionAdapter, LifecycleError> {
+    let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg);
+    let ctx_shutting_down = Arc::clone(&ctx.shutting_down);
+    let handle = mount_and_serve(fuse_cfg, ctx.pool, &ctx.volumes)
+        .await
+        .map_err(|e| LifecycleError::FuseMount(e.to_string()))?;
+    Ok(FuseSessionAdapter {
+        handle,
+        ctx_shutting_down,
+    })
+}
+
+async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
+    let Some(ref target) = cfg.target else {
+        bail!("未指定 TARGET。请传入目标块设备或镜像路径（或使用 `anymacfs web` 启动管理面板，或 `anymacfs probe` 进行无盘引导探测）。");
+    };
+    if !Path::new(target).exists() {
+        bail!("目标设备或镜像不存在: {target}");
+    }
+
+    let mut web_task = None;
+    let mut opts = MountFlowOptions::default();
+
+    if cfg.web_enable {
+        let addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let controller = LiveWebController::new(cfg.clone(), false);
+                let state = WebAppState::new(
+                    cfg.clone(),
+                    SessionPhase::Booting,
+                    false,
+                    Arc::clone(&controller) as Arc<dyn MountController>,
+                );
+                controller.bind_web_state(state.clone());
+                opts.observer = Some(controller.build_observer());
+                opts.unlock_notify = Some(Arc::clone(&controller.unlock_notify));
+                web_task = Some(tokio::spawn(async move {
+                    if let Err(e) = serve_web_with_listener(listener, state).await {
+                        warn!(error = %e, "伴随 WebUI 服务异常结束");
+                    }
+                }));
+            }
+            Err(e) => {
+                warn!(
+                    addr = %addr,
+                    error = %e,
+                    "伴随 WebUI 端口绑定失败，将继续运行 CLI 挂载"
+                );
+            }
+        }
+    }
+
+    let res = run_mount_flow_with_options(cfg, opts, start_fuse_adapter).await;
+    if let Some(task) = web_task {
+        task.abort();
+    }
+
+    res.map_err(anyhow::Error::from)
+}
+
+async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
+    let sock_path = resolve_existing_ctrl_sock(cfg);
+    let resp = trigger_unmount_via_sock(&sock_path, args.target_or_mount.as_deref(), false)
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    for w in &resp.warnings {
+        warn!(warning = %w, "卸载警告");
+    }
+    if resp.ok {
+        println!("{}", resp.message);
+        Ok(())
+    } else {
+        bail!("{}", resp.message);
+    }
+}
+
+async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
+    let sock_path = resolve_existing_ctrl_sock(cfg);
+    let st = query_status_via_sock(&sock_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(());
+    }
+
+    let phase_label = match st.phase {
+        SessionPhase::Idle => "空闲 (idle)",
+        SessionPhase::Booting => "启动中 (booting)",
+        SessionPhase::Locked => "等待解锁 (locked)",
+        SessionPhase::Mounted => "已挂载 (mounted)",
+        SessionPhase::Unmounting => "卸载中 (unmounting)",
+        SessionPhase::Error => "错误 (error)",
+    };
+
+    println!("anymacfs 运行状态: {phase_label}");
+    println!("  进程 PID: {}", st.pid);
+    println!("  目标设备: {}", st.target.as_deref().unwrap_or("-"));
+    println!("  挂载路径: {}", st.mount_point.display());
+    println!(
+        "  挂载模式: {} | 忽略权限: {} (PUID={}, PGID={})",
+        if st.read_only { "只读 (RO)" } else { "读写 (RW)" },
+        st.ignore_permissions,
+        st.puid,
+        st.pgid
+    );
+    println!(
+        "  虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
+        st.macos_version, st.disk_bus, st.network_mode, st.mtu, st.fast_boot
+    );
+    if let Some(ref err) = st.error {
+        println!("  最近错误: {err}");
+    }
+    println!("  已挂载卷 ({} 个):", st.volumes.len());
+    for v in &st.volumes {
+        println!(
+            "    - [vol_id={}] {} (/dev/{}, {}, 子路径={}) 总容量={} MiB, 可用={} MiB",
+            v.vol_id,
+            v.name,
+            v.dev,
+            v.fs_type,
+            v.mount_subpath,
+            v.capacity_bytes / (1024 * 1024),
+            v.free_bytes / (1024 * 1024),
+        );
+    }
+    println!(
+        "  I/O 统计: ops={}, 读取={} 字节, 写入={} 字节",
+        st.stats.ops_total, st.stats.read_bytes, st.stats.write_bytes
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Cache & M1 Probe Commands
+// ============================================================================
 
 async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
     match action {
@@ -228,156 +970,6 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
             Ok(())
         }
     }
-}
-
-struct FuseSessionAdapter {
-    handle: FuseSessionHandle,
-    ctx_shutting_down: Arc<AtomicBool>,
-}
-
-impl FuseHandleLike for FuseSessionAdapter {
-    fn set_shutting_down(&self, val: bool) {
-        self.ctx_shutting_down.store(val, Ordering::SeqCst);
-        self.handle.set_shutting_down(val);
-    }
-
-    fn unmount(
-        &mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
-        Box::pin(async move {
-            self.handle
-                .unmount()
-                .await
-                .map_err(|e| LifecycleError::FuseUnmount(e.to_string()))
-        })
-    }
-
-    fn stats(&self) -> IoStatsSnapshot {
-        let s = self.handle.stats();
-        IoStatsSnapshot {
-            read_bytes: s.read_bytes,
-            write_bytes: s.write_bytes,
-            ops_total: s.ops_total,
-        }
-    }
-
-    fn stats_reader(&self) -> Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>> {
-        let counters = Arc::clone(self.handle.counters());
-        Some(Arc::new(move || {
-            let s = counters.snapshot();
-            IoStatsSnapshot {
-                read_bytes: s.read_bytes,
-                write_bytes: s.write_bytes,
-                ops_total: s.ops_total,
-            }
-        }))
-    }
-
-    fn routed_subpaths(&self) -> Vec<(u32, String)> {
-        self.handle
-            .routed_volumes
-            .iter()
-            .map(|v| (v.vol_id, v.mount_subpath.clone()))
-            .collect()
-    }
-}
-
-async fn handle_mount_m2(cfg: &RuntimeConfig) -> Result<()> {
-    let Some(ref target) = cfg.target else {
-        bail!("未指定 TARGET。请传入目标块设备或镜像路径（或使用 `anymacfs probe` 进行无盘引导探测）。");
-    };
-    if !Path::new(target).exists() {
-        bail!("目标设备或镜像不存在: {target}");
-    }
-
-    run_mount_flow(cfg, |ctx| async move {
-        let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg);
-        let ctx_shutting_down = Arc::clone(&ctx.shutting_down);
-        let handle = mount_and_serve(fuse_cfg, ctx.pool, &ctx.volumes)
-            .await
-            .map_err(|e| LifecycleError::FuseMount(e.to_string()))?;
-        Ok(FuseSessionAdapter {
-            handle,
-            ctx_shutting_down,
-        })
-    })
-    .await
-    .map_err(anyhow::Error::from)
-}
-
-async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
-    let sock_path = resolve_existing_ctrl_sock(cfg);
-    let resp = trigger_unmount_via_sock(&sock_path, args.target_or_mount.as_deref(), false)
-        .await
-        .map_err(anyhow::Error::from)?;
-
-    for w in &resp.warnings {
-        warn!(warning = %w, "卸载警告");
-    }
-    if resp.ok {
-        println!("{}", resp.message);
-        Ok(())
-    } else {
-        bail!("{}", resp.message);
-    }
-}
-
-async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
-    let sock_path = resolve_existing_ctrl_sock(cfg);
-    let st = query_status_via_sock(&sock_path)
-        .await
-        .map_err(anyhow::Error::from)?;
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&st)?);
-        return Ok(());
-    }
-
-    let phase_label = match st.phase {
-        SessionPhase::Idle => "空闲 (idle)",
-        SessionPhase::Booting => "启动中 (booting)",
-        SessionPhase::Locked => "等待解锁 (locked)",
-        SessionPhase::Mounted => "已挂载 (mounted)",
-        SessionPhase::Unmounting => "卸载中 (unmounting)",
-        SessionPhase::Error => "错误 (error)",
-    };
-
-    println!("anymacfs 运行状态: {phase_label}");
-    println!("  进程 PID: {}", st.pid);
-    println!("  目标设备: {}", st.target.as_deref().unwrap_or("-"));
-    println!("  挂载路径: {}", st.mount_point.display());
-    println!(
-        "  挂载模式: {} | 忽略权限: {} (PUID={}, PGID={})",
-        if st.read_only { "只读 (RO)" } else { "读写 (RW)" },
-        st.ignore_permissions,
-        st.puid,
-        st.pgid
-    );
-    println!(
-        "  虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
-        st.macos_version, st.disk_bus, st.network_mode, st.mtu, st.fast_boot
-    );
-    if let Some(ref err) = st.error {
-        println!("  最近错误: {err}");
-    }
-    println!("  已挂载卷 ({} 个):", st.volumes.len());
-    for v in &st.volumes {
-        println!(
-            "    - [vol_id={}] {} (/dev/{}, {}, 子路径={}) 总容量={} MiB, 可用={} MiB",
-            v.vol_id,
-            v.name,
-            v.dev,
-            v.fs_type,
-            v.mount_subpath,
-            v.capacity_bytes / (1024 * 1024),
-            v.free_bytes / (1024 * 1024),
-        );
-    }
-    println!(
-        "  I/O 统计: ops={}, 读取={} 字节, 写入={} 字节",
-        st.stats.ops_total, st.stats.read_bytes, st.stats.write_bytes
-    );
-    Ok(())
 }
 
 async fn run_m1_probe(cfg: &RuntimeConfig) -> Result<()> {

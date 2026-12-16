@@ -44,6 +44,22 @@ RUN cargo build --release -p anymacfs --target x86_64-unknown-linux-musl \
     && test -s /out/anymacfs-agent
 
 # -----------------------------------------------------------------------------
+# Stage 1b: webui-builder
+# Builds the React + TypeScript + xterm.js WebUI bundle with pnpm (never bun).
+# -----------------------------------------------------------------------------
+FROM node:22-alpine AS webui-builder
+
+RUN corepack enable && corepack prepare pnpm@10 --activate
+
+WORKDIR /webui
+COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY webui/ ./
+RUN pnpm run build \
+    && test -s /webui/dist/index.html
+
+# -----------------------------------------------------------------------------
 # Stage 2: qemu-builder
 # Builds minimal x86_64-softmmu + qemu-img on Alpine 3.21 with KVM, vhost-net,
 # virtio-9p, linux-aio, io_uring, slirp, dmg (zlib/bzip2), and zstd.
@@ -204,6 +220,7 @@ COPY --from=qemu-builder /out/usr/local/bin/ /usr/local/bin/
 COPY --from=qemu-builder /out/usr/local/share/qemu/ /usr/local/share/qemu/
 COPY --from=rust-builder /out/anymacfs /usr/local/bin/anymacfs
 COPY --from=rust-builder /out/anymacfs-agent /usr/local/share/anymacfs/guest/anymacfs-agent
+COPY --from=webui-builder /webui/dist /usr/local/share/anymacfs/webui
 COPY --from=assets /assets/guest/launch.sh /usr/local/share/anymacfs/guest/launch.sh
 COPY --from=assets /out/opencore/ /usr/local/share/anymacfs/opencore/
 COPY --from=assets /out/ovmf/ /usr/local/share/anymacfs/ovmf/
