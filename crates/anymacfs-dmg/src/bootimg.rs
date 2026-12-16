@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -712,6 +712,260 @@ fn copy_host_dir_to_fat<T: fatfs::ReadWriteSeek>(
     Ok(())
 }
 
+fn collect_fat32_chain(fat0: &[u8], start_cluster: u32, max_cluster: u32) -> Result<Vec<u32>> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = start_cluster;
+
+    while (2..=max_cluster).contains(&cur) {
+        if !seen.insert(cur) {
+            return Err(DmgError::BootImg(format!(
+                "FAT32 cluster chain cycle detected at cluster {cur}"
+            )));
+        }
+        chain.push(cur);
+
+        let off = (cur as usize) * 4;
+        if off + 4 > fat0.len() {
+            return Err(DmgError::BootImg(format!(
+                "FAT32 cluster {cur} out of FAT bounds"
+            )));
+        }
+        let next = u32::from_le_bytes(fat0[off..off + 4].try_into().unwrap()) & 0x0FFF_FFFF;
+        if next >= 0x0FFF_FFF8 || next == 0 {
+            break;
+        }
+        if next == 0x0FFF_FFF7 {
+            return Err(DmgError::BootImg(format!(
+                "FAT32 bad cluster encountered at {cur}"
+            )));
+        }
+        cur = next;
+    }
+
+    if chain.is_empty() {
+        return Err(DmgError::BootImg(format!(
+            "invalid FAT32 start cluster {start_cluster}"
+        )));
+    }
+    Ok(chain)
+}
+
+fn write_fat_entry_all_copies(
+    file: &mut File,
+    fat0: &mut [u8],
+    fat0_offset: u64,
+    fat_bytes: u64,
+    nfats: u64,
+    cluster: u32,
+    new_val_28bit: u32,
+) -> Result<()> {
+    let off = (cluster as usize) * 4;
+    let prev = u32::from_le_bytes(fat0[off..off + 4].try_into().unwrap());
+    let updated = (prev & 0xF000_0000) | (new_val_28bit & 0x0FFF_FFFF);
+    let bytes = updated.to_le_bytes();
+    fat0[off..off + 4].copy_from_slice(&bytes);
+
+    for fat_idx in 0..nfats {
+        file.seek(SeekFrom::Start(
+            fat0_offset + fat_idx * fat_bytes + off as u64,
+        ))?;
+        file.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+/// Repairs two `fatfs 0.3` spec deviations after `unmount()`:
+/// 1. Strips spurious `0x0F` LFN entries emitted before `.` and `..` in every subdirectory,
+///    compacting the directory stream so slot 0 is `.          ` and slot 1 is `..         `.
+/// 2. Scans FAT0 and populates `FSI_Free_Count` and `FSI_Nxt_Free` in the FSInfo sector.
+fn fixup_fat32_after_unmount(file: &mut File, partition_offset: u64) -> Result<()> {
+    let mut bpb = [0u8; 512];
+    file.seek(SeekFrom::Start(partition_offset))?;
+    file.read_exact(&mut bpb)?;
+
+    let bps = u16::from_le_bytes(bpb[11..13].try_into().unwrap()) as u64;
+    let spc = bpb[13] as u64;
+    let rsvd = u16::from_le_bytes(bpb[14..16].try_into().unwrap()) as u64;
+    let nfats = bpb[16] as u64;
+    let tot_sec32 = u32::from_le_bytes(bpb[32..36].try_into().unwrap()) as u64;
+    let fat_sz32 = u32::from_le_bytes(bpb[36..40].try_into().unwrap()) as u64;
+    let root_clus = u32::from_le_bytes(bpb[44..48].try_into().unwrap());
+    let fsinfo_sec = u16::from_le_bytes(bpb[48..50].try_into().unwrap()) as u64;
+
+    if bps < 512 || spc == 0 || nfats == 0 || fat_sz32 == 0 || root_clus < 2 {
+        return Err(DmgError::BootImg("invalid FAT32 BPB parameters".into()));
+    }
+
+    let fat_bytes = fat_sz32 * bps;
+    let fat0_offset = partition_offset + rsvd * bps;
+    let data_offset = partition_offset + (rsvd + nfats * fat_sz32) * bps;
+    let cluster_bytes = (spc * bps) as usize;
+    let total_data_sectors = tot_sec32
+        .checked_sub(rsvd + nfats * fat_sz32)
+        .ok_or_else(|| DmgError::BootImg("FAT32 geometry underflow".into()))?;
+    let total_data_clusters = (total_data_sectors / spc) as u32;
+    let max_cluster = total_data_clusters + 1;
+
+    let mut fat0 = vec![0u8; fat_bytes as usize];
+    file.seek(SeekFrom::Start(fat0_offset))?;
+    file.read_exact(&mut fat0)?;
+
+    let mut visited_dirs = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited_dirs.insert(root_clus);
+    queue.push_back((root_clus, true, false));
+
+    while let Some((dir_clus, is_root, parent_is_root)) = queue.pop_front() {
+        let chain = collect_fat32_chain(&fat0, dir_clus, max_cluster)?;
+        let mut dir_buf = vec![0u8; chain.len() * cluster_bytes];
+
+        for (i, &c) in chain.iter().enumerate() {
+            let c_off = data_offset + ((c - 2) as u64) * (cluster_bytes as u64);
+            file.seek(SeekFrom::Start(c_off))?;
+            file.read_exact(&mut dir_buf[i * cluster_bytes..(i + 1) * cluster_bytes])?;
+        }
+
+        if !is_root {
+            let mut compacted: Vec<u8> = Vec::with_capacity(dir_buf.len());
+            let mut pending_lfn: Vec<[u8; 32]> = Vec::new();
+            let mut orig_used_len = 0usize;
+
+            for slot in dir_buf.chunks_exact(32) {
+                if slot[0] == 0x00 {
+                    break;
+                }
+                orig_used_len += 32;
+
+                if slot[0] != 0xE5 && slot[11] == 0x0F {
+                    pending_lfn.push(slot.try_into().unwrap());
+                    continue;
+                }
+
+                let is_dot = slot[0] != 0xE5
+                    && (slot[11] & 0x10) != 0
+                    && &slot[0..11] == b".          ";
+                let is_dotdot = slot[0] != 0xE5
+                    && (slot[11] & 0x10) != 0
+                    && &slot[0..11] == b"..         ";
+
+                if is_dot || is_dotdot {
+                    // Discard spurious LFN entries emitted before '.' and '..'
+                    pending_lfn.clear();
+                    let mut entry: [u8; 32] = slot.try_into().unwrap();
+                    if is_dotdot && parent_is_root {
+                        // FAT32 spec: '..' pointing to the root directory must have cluster 0
+                        entry[20..22].fill(0);
+                        entry[26..28].fill(0);
+                    }
+                    compacted.extend_from_slice(&entry);
+                } else {
+                    for lfn in pending_lfn.drain(..) {
+                        compacted.extend_from_slice(&lfn);
+                    }
+                    compacted.extend_from_slice(slot);
+                }
+            }
+            for lfn in pending_lfn.drain(..) {
+                compacted.extend_from_slice(&lfn);
+            }
+
+            if compacted.len() != orig_used_len || compacted != dir_buf[..orig_used_len] {
+                let needed_clusters = compacted.len().div_ceil(cluster_bytes).max(1);
+                let mut new_buf = vec![0u8; needed_clusters * cluster_bytes];
+                new_buf[..compacted.len()].copy_from_slice(&compacted);
+
+                for (i, &c) in chain[..needed_clusters].iter().enumerate() {
+                    let c_off = data_offset + ((c - 2) as u64) * (cluster_bytes as u64);
+                    file.seek(SeekFrom::Start(c_off))?;
+                    file.write_all(&new_buf[i * cluster_bytes..(i + 1) * cluster_bytes])?;
+                }
+
+                if needed_clusters < chain.len() {
+                    write_fat_entry_all_copies(
+                        file,
+                        &mut fat0,
+                        fat0_offset,
+                        fat_bytes,
+                        nfats,
+                        chain[needed_clusters - 1],
+                        0x0FFF_FFFF,
+                    )?;
+                    for &freed_c in &chain[needed_clusters..] {
+                        write_fat_entry_all_copies(
+                            file,
+                            &mut fat0,
+                            fat0_offset,
+                            fat_bytes,
+                            nfats,
+                            freed_c,
+                            0,
+                        )?;
+                    }
+                }
+                dir_buf = new_buf;
+            }
+        }
+
+        for slot in dir_buf.chunks_exact(32) {
+            if slot[0] == 0x00 {
+                break;
+            }
+            if slot[0] == 0xE5 || slot[11] == 0x0F {
+                continue;
+            }
+            if (slot[11] & 0x10) != 0
+                && (slot[11] & 0x08) == 0
+                && &slot[0..11] != b".          "
+                && &slot[0..11] != b"..         "
+            {
+                let hi = u16::from_le_bytes([slot[20], slot[21]]) as u32;
+                let lo = u16::from_le_bytes([slot[26], slot[27]]) as u32;
+                let sub_clus = (hi << 16) | lo;
+                if sub_clus >= 2 && visited_dirs.insert(sub_clus) {
+                    queue.push_back((sub_clus, false, is_root));
+                }
+            }
+        }
+    }
+
+    // Recompute exact FSInfo free_count and nxt_free from FAT0
+    let mut free_count: u32 = 0;
+    let mut nxt_free: Option<u32> = None;
+    for c in 2..=max_cluster {
+        let off = (c as usize) * 4;
+        let val = u32::from_le_bytes(fat0[off..off + 4].try_into().unwrap()) & 0x0FFF_FFFF;
+        if val == 0 {
+            free_count += 1;
+            if nxt_free.is_none() {
+                nxt_free = Some(c);
+            }
+        }
+    }
+
+    let fsinfo_offset = partition_offset + fsinfo_sec * bps;
+    let mut fsinfo = [0u8; 512];
+    file.seek(SeekFrom::Start(fsinfo_offset))?;
+    file.read_exact(&mut fsinfo)?;
+
+    let lead_sig = u32::from_le_bytes(fsinfo[0..4].try_into().unwrap());
+    let struc_sig = u32::from_le_bytes(fsinfo[484..488].try_into().unwrap());
+    let trail_sig = u32::from_le_bytes(fsinfo[508..512].try_into().unwrap());
+    if lead_sig != 0x4161_5252 || struc_sig != 0x6141_7272 || trail_sig != 0xAA55_0000 {
+        return Err(DmgError::BootImg(
+            "invalid FAT32 FSInfo sector signatures".into(),
+        ));
+    }
+
+    fsinfo[488..492].copy_from_slice(&free_count.to_le_bytes());
+    fsinfo[492..496].copy_from_slice(&nxt_free.unwrap_or(0xFFFF_FFFF).to_le_bytes());
+
+    file.seek(SeekFrom::Start(fsinfo_offset))?;
+    file.write_all(&fsinfo)?;
+
+    Ok(())
+}
+
 /// Builds (or reuses cached) 256 MiB GPT + FAT32 OpenCore `boot.img` purely in Rust
 /// (Protective MBR + Primary/Backup GPT + `fatfs` FAT32 volume, zero external tools or loop devices).
 pub fn ensure_boot_img(opts: &BootImgOptions) -> Result<BootImgArtifacts> {
@@ -817,6 +1071,7 @@ pub fn ensure_boot_img(opts: &BootImgOptions) -> Result<BootImgArtifacts> {
             copy_host_dir_to_fat(&work_efi, &efi_dir)?;
         }
         fat_fs.unmount()?;
+        fixup_fat32_after_unmount(&mut file, PARTITION_OFFSET)?;
         file.sync_all()?;
     }
 
