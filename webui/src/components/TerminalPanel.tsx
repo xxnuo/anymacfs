@@ -10,9 +10,13 @@ type ConnState = 'disconnected' | 'connecting' | 'connected' | 'error';
 
 interface TerminalPanelProps {
   guestAvailable: boolean;
+  runtimeMode?: string;
 }
 
-export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) => {
+export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable, runtimeMode }) => {
+  const isNative = runtimeMode === 'native';
+  const hostShellLabel = isNative ? '宿主机终端 (Host Shell)' : '容器终端 (Container Shell)';
+
   const [target, setTarget] = useState<ShellTarget>('container');
   const [connState, setConnState] = useState<ConnState>('disconnected');
   const [statusNote, setStatusNote] = useState<string>('尚未连接终端会话');
@@ -22,8 +26,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) 
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const targetRef = useRef<ShellTarget>(target);
+  const isNativeRef = useRef<boolean>(isNative);
 
   targetRef.current = target;
+  isNativeRef.current = isNative;
 
   const sendResize = useCallback((cols: number, rows: number) => {
     const ws = wsRef.current;
@@ -74,7 +80,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) 
       setConnState('connecting');
       setStatusNote(
         selectedTarget === 'container'
-          ? '正在连接容器终端 (Container Shell)...'
+          ? isNativeRef.current
+            ? '正在连接宿主机终端 (Host Shell)...'
+            : '正在连接容器终端 (Container Shell)...'
           : '正在连接 macOS Recovery 终端 (Guest Shell)...'
       );
 
@@ -87,7 +95,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) 
         setConnState('connected');
         setStatusNote(
           selectedTarget === 'container'
-            ? '已连接至容器 Linux PTY'
+            ? isNativeRef.current
+              ? '已连接至宿主机 Linux PTY'
+              : '已连接至容器 Linux PTY'
             : '已连接至 macOS Recovery PTY'
         );
         try {
@@ -250,7 +260,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) 
                 className={`seg-btn ${target === 'container' ? 'active' : ''}`}
                 onClick={() => handleSwitchTarget('container')}
               >
-                容器终端 (Container Shell)
+                {hostShellLabel}
               </button>
               <button
                 type="button"
@@ -324,7 +334,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({ guestAvailable }) 
           <span className="mono">{statusNote}</span>
           <span className="muted-text">
             {target === 'container'
-              ? '常用检查：ls -la /mnt/apfs · mount · df -h · anymacfs status'
+              ? isNative
+                ? '常用检查：ls -la ~/anymacfs-mnt · mount · df -h · anymacfs status'
+                : '常用检查：ls -la /mnt/apfs · mount · df -h · anymacfs status'
               : '常用检查：diskutil list · diskutil apfs list · fsck_apfs -n'}
           </span>
         </div>

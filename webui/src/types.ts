@@ -48,6 +48,8 @@ export interface StatusResponse {
   error?: string | null;
   auth_required?: boolean;
   web_mode?: boolean;
+  runtime_mode?: 'native' | 'container' | string;
+  kvm_available?: boolean;
 }
 
 export interface DiskPartition {

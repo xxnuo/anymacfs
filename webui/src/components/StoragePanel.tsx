@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
   DiskEntry,
   DisksResponse,
   MountRequest,
   StatusResponse,
+  UsageCommand,
   UsageResponse,
 } from '../types';
 import { formatBytes, normalizeFsLabel } from '../utils';
@@ -46,6 +47,9 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   const [macosVersion, setMacosVersion] = useState('sequoia');
   const [diskBus, setDiskBus] = useState('auto');
 
+  const formTouched = useRef(false);
+  const formInitialized = useRef(false);
+
   const [mountBusy, setMountBusy] = useState(false);
   const [unmountBusy, setUnmountBusy] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err' | 'warn'; text: string } | null>(
@@ -67,6 +71,18 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   const isLocked = stateLower === 'locked';
   const isBooting = stateLower === 'booting' || stateLower === 'unmounting';
   const canMount = stateLower === 'idle' || stateLower === 'error';
+  const isNative = status?.runtime_mode === 'native';
+
+  useEffect(() => {
+    if (!status || formInitialized.current || formTouched.current) return;
+    formInitialized.current = true;
+    if (status.mount_point) setMountPoint(status.mount_point);
+    setPuid(String(status.puid));
+    setPgid(String(status.pgid));
+    if (status.macos_version) setMacosVersion(status.macos_version);
+    if (status.disk_bus) setDiskBus(status.disk_bus);
+    if (typeof status.fast_boot === 'boolean') setFastBoot(status.fast_boot);
+  }, [status]);
 
   const scanDisks = useCallback(async () => {
     setDisksLoading(true);
@@ -154,11 +170,11 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
 
       const payload: MountRequest = {
         target: trimmedTarget,
-        mount_point: mountPoint.trim() || '/mnt/apfs',
+        mount_point: mountPoint.trim() || status?.mount_point || '/mnt/apfs',
         read_only: readOnly,
         ignore_permissions: ignorePermissions,
-        puid: Number.isFinite(parsedPuid) ? parsedPuid : 0,
-        pgid: Number.isFinite(parsedPgid) ? parsedPgid : 0,
+        puid: Number.isFinite(parsedPuid) ? parsedPuid : (status?.puid ?? 0),
+        pgid: Number.isFinite(parsedPgid) ? parsedPgid : (status?.pgid ?? 0),
         volume: volume.trim() ? volume.trim() : null,
         passphrase: secretPassphrase ? secretPassphrase : null,
         key_file: keyFile.trim() ? keyFile.trim() : null,
@@ -249,7 +265,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   const effectiveVolumes = status?.volumes ?? [];
 
   const volumeHostPaths = useMemo(() => {
-    const base = effectiveMountPoint.replace(/\/+$/, '') || '/mnt/apfs';
+    const base = effectiveMountPoint.replace(/\/+$/, '') || status?.mount_point || '/mnt/apfs';
     if (effectiveVolumes.length === 0) {
       return [{ name: '默认挂载根目录', path: base, readOnly: effectiveReadOnly }];
     }
@@ -265,16 +281,16 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         readOnly: effectiveReadOnly,
       };
     });
-  }, [effectiveMountPoint, effectiveVolumes, effectiveReadOnly]);
+  }, [effectiveMountPoint, effectiveVolumes, effectiveReadOnly, status?.mount_point]);
 
   const primaryHostPath = volumeHostPaths[0]?.path || effectiveMountPoint;
 
-  const hostCommands = useMemo(() => {
+  const hostCommands = useMemo<UsageCommand[]>(() => {
     if (usage?.commands && usage.commands.length > 0) {
       return usage.commands;
     }
-    const base = effectiveMountPoint.replace(/\/+$/, '') || '/mnt/apfs';
-    return [
+    const base = effectiveMountPoint.replace(/\/+$/, '') || status?.mount_point || '/mnt/apfs';
+    const common = [
       {
         label_zh: '查看挂载目录与权限',
         command: `ls -la ${primaryHostPath}`,
@@ -287,15 +303,42 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         label_zh: '使用 rsync 安全同步文件',
         command: `rsync -avh --progress ./data/ ${primaryHostPath}/`,
       },
+    ];
+    if (isNative) {
+      return [
+        ...common,
+        {
+          label_zh: '安全卸载并退出 VM',
+          command: 'anymacfs unmount',
+        },
+      ];
+    }
+    return [
+      ...common,
       {
         label_zh: 'Docker 宿主机目录传播 (:rshared)',
         command: `docker run --rm -it --device /dev/kvm --device /dev/fuse --device /dev/net/tun --cap-add SYS_ADMIN --cap-add NET_ADMIN -v ${base}:${base}:rshared -v /cache:/cache anymacfs`,
       },
     ];
-  }, [usage?.commands, effectiveMountPoint, primaryHostPath]);
+  }, [usage?.commands, effectiveMountPoint, primaryHostPath, isNative, status?.mount_point]);
 
   return (
     <div className="page-stack">
+      {status?.kvm_available === false && (
+        <div className="alert alert-warn">
+          <IconAlert size={16} />
+          <div>
+            <strong>/dev/kvm 不可用或当前用户无读写权限</strong>
+            <div>
+              无法启用 KVM 硬件加速。请检查设备权限 <code>ls -l /dev/kvm</code>，将当前用户加入{' '}
+              <code>kvm</code> 组 <code>sudo usermod -aG kvm $USER</code>（重新登录后生效）或临时授权{' '}
+              <code>sudo chmod 666 /dev/kvm</code>，并确认 BIOS/UEFI 已开启 <code>VT-x</code> /{' '}
+              <code>AMD-V</code> 虚拟化。
+            </div>
+          </div>
+        </div>
+      )}
+
       {actionMsg && (
         <div
           className={`alert ${
@@ -690,13 +733,18 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               </div>
 
               <div className="field">
-                <label htmlFor="mount-point">容器挂载点 (MOUNT_POINT)</label>
+                <label htmlFor="mount-point">
+                  {isNative ? '挂载点 (MOUNT_POINT)' : '容器挂载点 (MOUNT_POINT)'}
+                </label>
                 <input
                   id="mount-point"
                   className="input mono"
                   value={mountPoint}
-                  onChange={(e) => setMountPoint(e.target.value)}
-                  placeholder="/mnt/apfs"
+                  onChange={(e) => {
+                    formTouched.current = true;
+                    setMountPoint(e.target.value);
+                  }}
+                  placeholder={status?.mount_point || '/mnt/apfs'}
                 />
               </div>
 
@@ -717,7 +765,10 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   id="mount-macos"
                   className="input"
                   value={macosVersion}
-                  onChange={(e) => setMacosVersion(e.target.value)}
+                  onChange={(e) => {
+                    formTouched.current = true;
+                    setMacosVersion(e.target.value);
+                  }}
                 >
                   <option value="sequoia">macOS Sequoia (15)</option>
                   <option value="sonoma">macOS Sonoma (14)</option>
@@ -731,7 +782,10 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   id="mount-bus"
                   className="input"
                   value={diskBus}
-                  onChange={(e) => setDiskBus(e.target.value)}
+                  onChange={(e) => {
+                    formTouched.current = true;
+                    setDiskBus(e.target.value);
+                  }}
                 >
                   <option value="auto">auto（自动选择最优总线）</option>
                   <option value="nvme">nvme（高速直通）</option>
@@ -770,7 +824,10 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   <input
                     type="checkbox"
                     checked={fastBoot}
-                    onChange={(e) => setFastBoot(e.target.checked)}
+                    onChange={(e) => {
+                      formTouched.current = true;
+                      setFastBoot(e.target.checked);
+                    }}
                   />
                   <span>
                     <strong>快速启动 (FAST_BOOT)</strong>
@@ -789,7 +846,10 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                       min={0}
                       className="input mono"
                       value={puid}
-                      onChange={(e) => setPuid(e.target.value)}
+                      onChange={(e) => {
+                        formTouched.current = true;
+                        setPuid(e.target.value);
+                      }}
                     />
                   </div>
                   <div className="field">
@@ -800,7 +860,10 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                       min={0}
                       className="input mono"
                       value={pgid}
-                      onChange={(e) => setPgid(e.target.value)}
+                      onChange={(e) => {
+                        formTouched.current = true;
+                        setPgid(e.target.value);
+                      }}
                     />
                   </div>
                 </>
@@ -860,7 +923,9 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   <p className="card-subtitle">
                     {usage?.summary_zh ||
                       status?.host_usage_hint ||
-                      '通过 FUSE3 + :rshared 挂载传播，宿主机可直接原生读写以下目录路径。'}
+                      (isNative
+                        ? '通过 Linux 原生 FUSE3 挂载，宿主机可直接原生读写以下目录路径。'
+                        : '通过 FUSE3 + :rshared 挂载传播，宿主机可直接原生读写以下目录路径。')}
                   </p>
                 </div>
               </div>
@@ -883,7 +948,9 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               </div>
               <div className="stat-box">
                 <span className="stat-label">挂载传播方式</span>
-                <span className="stat-value mono">{usage?.host_propagation || 'rshared'}</span>
+                <span className="stat-value mono">
+                  {usage?.host_propagation || (isNative ? 'direct' : 'rshared')}
+                </span>
               </div>
             </div>
 
@@ -939,7 +1006,11 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
             <div className="card-header">
               <div>
                 <h2 className="card-title">运行日志（已脱敏）</h2>
-                <p className="card-subtitle">查看容器、QEMU 与 macOS Guest 挂载状态输出。</p>
+                <p className="card-subtitle">
+                  {isNative
+                    ? '查看宿主机运行时、QEMU 与 macOS Guest 挂载状态输出。'
+                    : '查看容器、QEMU 与 macOS Guest 挂载状态输出。'}
+                </p>
               </div>
               <div className="btn-row">
                 {showLogs && (

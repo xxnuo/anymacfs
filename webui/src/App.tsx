@@ -185,7 +185,7 @@ export const App: React.FC = () => {
 
         {terminalMounted && (
           <div className={activeTab === 'terminal' ? '' : 'tab-hidden'}>
-            <TerminalPanel guestAvailable={guestAvailable} />
+            <TerminalPanel guestAvailable={guestAvailable} runtimeMode={status?.runtime_mode} />
           </div>
         )}
 
