@@ -225,7 +225,7 @@ pub enum Command {
     Shell(ShellArgs),
 
     /// Start the WebUI / REST API / Web Terminal management server
-    #[command(visible_alias = "serve")]
+    #[command(visible_aliases = ["serve", "app"])]
     Web(WebArgs),
 
     /// Manage cached Apple Recovery DMGs, boot.img, and FAST_BOOT snapshots
@@ -236,6 +236,22 @@ pub enum Command {
 
     /// M1 PoC probe: pull/verify Recovery DMG, boot headless VM, run OP_AUTH + OP_PING + OP_LIST_DISKS + OP_SHUTDOWN
     Probe(ProbeArgs),
+
+    /// Internal streaming zstd helper for QEMU snapshot save/restore
+    #[command(name = "__internal-zstd", hide = true)]
+    InternalZstd(InternalZstdArgs),
+}
+
+#[derive(Debug, Args, Default, Clone)]
+#[group(required = true, multiple = false)]
+pub struct InternalZstdArgs {
+    /// Compress stdin stream to output file
+    #[arg(long, value_name = "OUT")]
+    pub compress: Option<PathBuf>,
+
+    /// Decompress input file to stdout stream
+    #[arg(long, value_name = "IN")]
+    pub decompress: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -348,7 +364,7 @@ pub struct WebArgs {
     pub bind: Option<IpAddr>,
 
     /// HTTP listen port (env: WEB_PORT)
-    #[arg(long)]
+    #[arg(long, visible_alias = "web-port")]
     pub port: Option<u16>,
 
     /// Disable bearer token authentication (env: WEB_NO_AUTH)
@@ -486,6 +502,26 @@ impl RuntimeConfig {
     pub fn from_env_and_cli(cli: &Cli, mount_args: Option<&MountArgs>) -> Result<Self, ConfigError> {
         let mount = mount_args.unwrap_or(&cli.default_mount);
 
+        let container = is_container_env();
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+
+        let cache_dir = cli
+            .cache_dir
+            .clone()
+            .or_else(|| env_nonempty("CACHE_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| resolve_default_cache_dir(container, env_nonempty));
+
+        let assets_dir = cli
+            .assets_dir
+            .clone()
+            .or_else(|| env_nonempty("ASSETS_DIR").map(PathBuf::from))
+            .unwrap_or_else(default_assets_dir);
+
+        let run_dir = env_nonempty("RUN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| resolve_default_run_dir(container, euid, &cache_dir, env_nonempty));
+
         let target = mount
             .target
             .clone()
@@ -495,7 +531,7 @@ impl RuntimeConfig {
             .mount_point
             .clone()
             .or_else(|| env_nonempty("MOUNT_POINT").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/mnt/apfs"));
+            .unwrap_or_else(|| resolve_default_mount_point(container, euid, env_nonempty));
 
         let macos_version = if let Some(v) = mount.macos_version {
             v.into()
@@ -510,11 +546,11 @@ impl RuntimeConfig {
 
         let puid = match mount.puid {
             Some(v) => v,
-            None => parse_env_u32("PUID", 0)?,
+            None => resolve_default_id("PUID", "SUDO_UID", container, euid)?,
         };
         let pgid = match mount.pgid {
             Some(v) => v,
-            None => parse_env_u32("PGID", 0)?,
+            None => resolve_default_id("PGID", "SUDO_GID", container, egid)?,
         };
 
         let ignore_permissions = match mount.ignore_permissions {
@@ -575,22 +611,6 @@ impl RuntimeConfig {
         };
 
         let fast_boot = mount.fast_boot || parse_env_bool("FAST_BOOT", false)?;
-
-        let cache_dir = cli
-            .cache_dir
-            .clone()
-            .or_else(|| env_nonempty("CACHE_DIR").map(PathBuf::from))
-            .unwrap_or_else(default_cache_dir);
-
-        let assets_dir = cli
-            .assets_dir
-            .clone()
-            .or_else(|| env_nonempty("ASSETS_DIR").map(PathBuf::from))
-            .unwrap_or_else(default_assets_dir);
-
-        let run_dir = env_nonempty("RUN_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_run_dir);
 
         let debug = cli.debug || parse_env_bool("DEBUG", false)?;
 
@@ -673,20 +693,184 @@ impl RuntimeConfig {
         })
     }
 
-    pub fn opencore_dir(&self) -> PathBuf {
+    fn assets_dir_is_explicit(&self) -> bool {
+        env_nonempty("ASSETS_DIR").is_some() || self.assets_dir != default_assets_dir()
+    }
+
+    fn extracted_runtime_root(&self) -> Option<PathBuf> {
+        crate::embedded::ensure_runtime_extracted(&self.cache_dir)
+            .ok()
+            .flatten()
+            .map(|r| r.root)
+    }
+
+    pub fn ensure_runtime_ready(&self) -> Result<(), anyhow::Error> {
+        crate::embedded::ensure_runtime_extracted(&self.cache_dir)?;
+        Ok(())
+    }
+
+    pub fn resolve_qemu_bin(&self) -> PathBuf {
+        if let Some(p) = env_nonempty("ANYMACFS_QEMU_BIN") {
+            return PathBuf::from(p);
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let candidate = root.join("bin/qemu-system-x86_64");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let sys_bin = Path::new("/usr/local/bin/qemu-system-x86_64");
+        if sys_bin.is_file() {
+            return sys_bin.to_path_buf();
+        }
+        PathBuf::from("qemu-system-x86_64")
+    }
+
+    pub fn resolve_qemu_datadir(&self) -> Option<PathBuf> {
+        if let Some(p) = env_nonempty("ANYMACFS_QEMU_DATADIR") {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let dir = root.join("share/qemu");
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+        let sys_dir = Path::new("/usr/local/share/qemu");
+        if sys_dir.is_dir() {
+            return Some(sys_dir.to_path_buf());
+        }
+        None
+    }
+
+    pub fn resolve_opencore_dir(&self) -> PathBuf {
+        if self.assets_dir_is_explicit() && self.assets_dir.join("opencore/EFI").is_dir() {
+            return self.assets_dir.join("opencore");
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let dir = root.join("opencore");
+            if dir.is_dir() {
+                return dir;
+            }
+        }
         self.assets_dir.join("opencore")
     }
 
-    pub fn launch_script_path(&self) -> PathBuf {
-        let p = self.assets_dir.join("guest").join("launch.sh");
-        if p.is_file() {
-            p
-        } else {
-            PathBuf::from("assets/guest/launch.sh")
-        }
+    pub fn opencore_dir(&self) -> PathBuf {
+        self.resolve_opencore_dir()
     }
 
-    pub fn agent_binary_path(&self) -> Option<PathBuf> {
+    pub fn resolve_config_plist_tmpl(&self) -> Option<PathBuf> {
+        if self
+            .resolve_opencore_dir()
+            .join("config.plist.tmpl")
+            .is_file()
+        {
+            return None;
+        }
+        if crate::embedded::CONFIG_PLIST_TMPL.is_some() {
+            return crate::embedded::ensure_builtin_assets(&self.cache_dir)
+                .ok()
+                .map(|d| d.join("config.plist.tmpl"));
+        }
+        None
+    }
+
+    pub fn resolve_ovmf_pair(
+        &self,
+    ) -> Result<crate::qemu::args::OvmfPair, crate::qemu::args::QemuArgsError> {
+        if let (Some(code), Some(vars)) = (
+            env_nonempty("ANYMACFS_OVMF_CODE"),
+            env_nonempty("ANYMACFS_OVMF_VARS"),
+        ) {
+            let code_p = PathBuf::from(code);
+            let vars_p = PathBuf::from(vars);
+            if code_p.is_file() && vars_p.is_file() {
+                return Ok(crate::qemu::args::OvmfPair {
+                    code: code_p,
+                    vars: vars_p,
+                });
+            }
+        }
+        if self.assets_dir_is_explicit() {
+            let code_p = self.assets_dir.join("ovmf/OVMF_CODE.fd");
+            let vars_p = self.assets_dir.join("ovmf/OVMF_VARS.fd");
+            if code_p.is_file() && vars_p.is_file() {
+                return Ok(crate::qemu::args::OvmfPair {
+                    code: code_p,
+                    vars: vars_p,
+                });
+            }
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let code_p = root.join("ovmf/OVMF_CODE.fd");
+            let vars_p = root.join("ovmf/OVMF_VARS.fd");
+            if code_p.is_file() && vars_p.is_file() {
+                return Ok(crate::qemu::args::OvmfPair {
+                    code: code_p,
+                    vars: vars_p,
+                });
+            }
+        }
+        crate::qemu::args::find_ovmf_pair(&self.assets_dir)
+    }
+
+    pub fn resolve_launch_script(&self) -> PathBuf {
+        let explicit_p = self.assets_dir.join("guest/launch.sh");
+        if self.assets_dir_is_explicit() && explicit_p.is_file() {
+            return explicit_p;
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let p = root.join("guest/launch.sh");
+            if p.is_file() {
+                return p;
+            }
+        }
+        if explicit_p.is_file() {
+            return explicit_p;
+        }
+        let repo_p = PathBuf::from("assets/guest/launch.sh");
+        if repo_p.is_file() {
+            return repo_p;
+        }
+        if crate::embedded::LAUNCH_SH.is_some() {
+            if let Ok(dir) = crate::embedded::ensure_builtin_assets(&self.cache_dir) {
+                let p = dir.join("launch.sh");
+                if p.is_file() {
+                    return p;
+                }
+            }
+        }
+        explicit_p
+    }
+
+    #[allow(dead_code)]
+    pub fn launch_script_path(&self) -> PathBuf {
+        self.resolve_launch_script()
+    }
+
+    pub fn resolve_agent_binary(&self) -> Option<PathBuf> {
+        if let Some(p) = env_nonempty("ANYMACFS_AGENT_BIN") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        if self.assets_dir_is_explicit() {
+            let explicit_p = self.assets_dir.join("guest/anymacfs-agent");
+            if explicit_p.is_file() {
+                return Some(explicit_p);
+            }
+        }
+        if let Some(root) = self.extracted_runtime_root() {
+            let p = root.join("guest/anymacfs-agent");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
         let candidates = [
             self.assets_dir.join("guest").join("anymacfs-agent"),
             self.assets_dir.join("anymacfs-agent"),
@@ -697,6 +881,102 @@ impl RuntimeConfig {
         ];
         candidates.into_iter().find(|p| p.is_file())
     }
+
+    #[allow(dead_code)]
+    pub fn agent_binary_path(&self) -> Option<PathBuf> {
+        self.resolve_agent_binary()
+    }
+}
+
+pub fn is_container_env() -> bool {
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || Path::new("/cache").exists()
+}
+
+pub fn probe_kvm_rw() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
+fn resolve_default_id(
+    primary_env: &'static str,
+    sudo_env: &'static str,
+    container_mode: bool,
+    current_id: u32,
+) -> Result<u32, ConfigError> {
+    if let Some(raw) = env_nonempty(primary_env) {
+        return raw.parse::<u32>().map_err(|e| ConfigError::InvalidValue {
+            key: primary_env,
+            reason: format!("invalid u32 '{raw}': {e}"),
+        });
+    }
+    if container_mode {
+        return Ok(0);
+    }
+    if let Some(raw) = env_nonempty(sudo_env) {
+        return raw.parse::<u32>().map_err(|e| ConfigError::InvalidValue {
+            key: sudo_env,
+            reason: format!("invalid u32 '{raw}': {e}"),
+        });
+    }
+    Ok(current_id)
+}
+
+fn resolve_default_cache_dir<F>(container_mode: bool, get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if container_mode {
+        return default_cache_dir();
+    }
+    if let Some(xdg) = get_env("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join("anymacfs");
+    }
+    if let Some(home) = get_env("HOME") {
+        return PathBuf::from(home).join(".cache").join("anymacfs");
+    }
+    PathBuf::from(".tmp/cache")
+}
+
+fn resolve_default_run_dir<F>(
+    container_mode: bool,
+    euid: u32,
+    cache_dir: &Path,
+    get_env: F,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if container_mode {
+        return default_run_dir();
+    }
+    if euid == 0 {
+        return PathBuf::from("/run/anymacfs");
+    }
+    if let Some(xdg_rt) = get_env("XDG_RUNTIME_DIR") {
+        return PathBuf::from(xdg_rt).join("anymacfs");
+    }
+    cache_dir.join("run")
+}
+
+fn resolve_default_mount_point<F>(container_mode: bool, euid: u32, get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if container_mode || euid == 0 {
+        return PathBuf::from("/mnt/apfs");
+    }
+    if let Some(xdg_rt) = get_env("XDG_RUNTIME_DIR") {
+        return PathBuf::from(xdg_rt).join("anymacfs").join("mnt");
+    }
+    if let Some(home) = get_env("HOME") {
+        return PathBuf::from(home).join("anymacfs-mnt");
+    }
+    PathBuf::from("./anymacfs-mnt")
 }
 
 pub fn parse_ram_size_mib(raw: &str) -> Result<u64, ConfigError> {
@@ -885,6 +1165,143 @@ mod tests {
 
         let cli3 = Cli::try_parse_from(["anymacfs", "serve"]).unwrap();
         assert!(matches!(cli3.command, Some(Command::Web(_))));
+
+        let cli4 = Cli::try_parse_from(["anymacfs", "app", "--web-port", "9090"]).unwrap();
+        assert!(matches!(
+            cli4.command,
+            Some(Command::Web(WebArgs {
+                port: Some(9090),
+                ..
+            }))
+        ));
+
+        let cli5 = Cli::try_parse_from(["anymacfs", "__internal-zstd", "--compress", "/tmp/a.zst"]).unwrap();
+        assert!(matches!(
+            cli5.command,
+            Some(Command::InternalZstd(InternalZstdArgs {
+                compress: Some(_),
+                decompress: None,
+            }))
+        ));
+
+        let cli6 = Cli::try_parse_from(["anymacfs", "__internal-zstd", "--decompress", "/tmp/a.zst"]).unwrap();
+        assert!(matches!(
+            cli6.command,
+            Some(Command::InternalZstd(InternalZstdArgs {
+                compress: None,
+                decompress: Some(_),
+            }))
+        ));
+
+        assert!(Cli::try_parse_from(["anymacfs", "__internal-zstd"]).is_err());
+        assert!(Cli::try_parse_from([
+            "anymacfs",
+            "__internal-zstd",
+            "--compress",
+            "a",
+            "--decompress",
+            "b"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn xdg_and_container_default_path_resolution() {
+        let env_full = |k: &str| -> Option<String> {
+            match k {
+                "XDG_CACHE_HOME" => Some("/home/u/.xdg-cache".into()),
+                "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+                "HOME" => Some("/home/u".into()),
+                _ => None,
+            }
+        };
+        let env_home_only = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some("/home/u".into()),
+                _ => None,
+            }
+        };
+        let env_none = |_: &str| -> Option<String> { None };
+
+        // Container defaults
+        assert_eq!(
+            resolve_default_mount_point(true, 1000, env_full),
+            PathBuf::from("/mnt/apfs")
+        );
+        assert_eq!(
+            resolve_default_cache_dir(true, env_full),
+            default_cache_dir()
+        );
+        assert_eq!(
+            resolve_default_run_dir(true, 1000, Path::new("/cache"), env_full),
+            default_run_dir()
+        );
+
+        // Native non-root with XDG
+        let native_cache = resolve_default_cache_dir(false, env_full);
+        assert_eq!(native_cache, PathBuf::from("/home/u/.xdg-cache/anymacfs"));
+        assert_eq!(
+            resolve_default_run_dir(false, 1000, &native_cache, env_full),
+            PathBuf::from("/run/user/1000/anymacfs")
+        );
+        assert_eq!(
+            resolve_default_mount_point(false, 1000, env_full),
+            PathBuf::from("/run/user/1000/anymacfs/mnt")
+        );
+
+        // Native non-root without XDG (HOME fallback)
+        let home_cache = resolve_default_cache_dir(false, env_home_only);
+        assert_eq!(home_cache, PathBuf::from("/home/u/.cache/anymacfs"));
+        assert_eq!(
+            resolve_default_run_dir(false, 1000, &home_cache, env_home_only),
+            PathBuf::from("/home/u/.cache/anymacfs/run")
+        );
+        assert_eq!(
+            resolve_default_mount_point(false, 1000, env_home_only),
+            PathBuf::from("/home/u/anymacfs-mnt")
+        );
+
+        // Native non-root without XDG or HOME
+        let bare_cache = resolve_default_cache_dir(false, env_none);
+        assert_eq!(bare_cache, PathBuf::from(".tmp/cache"));
+        assert_eq!(
+            resolve_default_run_dir(false, 1000, &bare_cache, env_none),
+            PathBuf::from(".tmp/cache/run")
+        );
+        assert_eq!(
+            resolve_default_mount_point(false, 1000, env_none),
+            PathBuf::from("./anymacfs-mnt")
+        );
+
+        // Native root
+        assert_eq!(
+            resolve_default_run_dir(false, 0, &native_cache, env_full),
+            PathBuf::from("/run/anymacfs")
+        );
+        assert_eq!(
+            resolve_default_mount_point(false, 0, env_full),
+            PathBuf::from("/mnt/apfs")
+        );
+    }
+
+    #[test]
+    fn runtime_config_native_uid_gid_matches_process_when_not_container() {
+        let cli = Cli::try_parse_from(["anymacfs"]).unwrap();
+        let cfg = RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        if is_container_env() {
+            assert_eq!(cfg.mount_point, PathBuf::from("/mnt/apfs"));
+        } else {
+            let expected_uid = env_nonempty("PUID")
+                .or_else(|| env_nonempty("SUDO_UID"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| unsafe { libc::geteuid() });
+            let expected_gid = env_nonempty("PGID")
+                .or_else(|| env_nonempty("SUDO_GID"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| unsafe { libc::getegid() });
+            assert_eq!(cfg.puid, expected_uid);
+            assert_eq!(cfg.pgid, expected_gid);
+        }
     }
 
     #[test]

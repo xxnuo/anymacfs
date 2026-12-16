@@ -108,6 +108,7 @@ pub struct QemuLaunchSpec {
     pub target: Option<TargetDiskSpec>,
     pub fast_boot: bool,
     pub incoming_exec: Option<String>,
+    pub qemu_datadir: Option<PathBuf>,
     pub debug: bool,
 }
 
@@ -132,7 +133,7 @@ pub fn decode_smc_osk() -> String {
 }
 
 pub fn probe_host(ram_mib: u64) -> HostProbes {
-    let kvm_available = Path::new("/dev/kvm").exists();
+    let kvm_available = crate::config::probe_kvm_rw();
     let ignore_msrs = probe_ignore_msrs();
     let clocksource = probe_clocksource();
     let io_uring_allowed = probe_io_uring_setup();
@@ -632,6 +633,13 @@ pub fn build_qemu_args(
 
     let mut args = Vec::with_capacity(64);
 
+    if let Some(ref dir) = spec.qemu_datadir {
+        if dir.is_dir() {
+            args.push("-L".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+    }
+
     // Base machine & headless settings
     let accel = if probes.kvm_available { "kvm" } else { "tcg" };
     args.push("-machine".into());
@@ -1059,6 +1067,7 @@ mod tests {
             }),
             fast_boot: false,
             incoming_exec: None,
+            qemu_datadir: Some(dir.clone()),
             debug: false,
         };
 
@@ -1074,6 +1083,7 @@ mod tests {
 
         let args = build_qemu_args(&spec, &probes).unwrap();
         let joined = args.join(" ");
+        assert!(args.windows(2).any(|w| w[0] == "-L" && w[1] == dir.to_string_lossy()));
         assert!(joined.contains("q35,accel=kvm,kernel-irqchip=on"));
         assert!(joined.contains("isa-applesmc,osk="));
         assert!(joined.contains("format=dmg,readonly=on"));
@@ -1150,11 +1160,13 @@ mod tests {
             target: None,
             fast_boot: true,
             incoming_exec: None,
+            qemu_datadir: None,
             debug: false,
         };
 
         let mut restore_spec = save_spec.clone();
-        restore_spec.incoming_exec = Some("exec:zstd -dc '/cache/snapshots/vmstate.zst'".into());
+        restore_spec.incoming_exec =
+            Some("exec:'/usr/local/bin/anymacfs' __internal-zstd --decompress '/cache/snapshots/vmstate.zst'".into());
         // Even if target were accidentally populated on restore_spec, CLI must omit it for QMP hotplug.
         restore_spec.target = Some(TargetDiskSpec {
             path: target_img,
@@ -1172,7 +1184,7 @@ mod tests {
         assert_eq!(restore_args[save_args.len()], "-incoming");
         assert_eq!(
             restore_args[save_args.len() + 1],
-            "exec:zstd -dc '/cache/snapshots/vmstate.zst'"
+            "exec:'/usr/local/bin/anymacfs' __internal-zstd --decompress '/cache/snapshots/vmstate.zst'"
         );
 
         let restore_joined = restore_args.join(" ");

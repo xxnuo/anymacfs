@@ -1,6 +1,7 @@
 mod bench;
 mod config;
 mod disk;
+mod embedded;
 mod fuse;
 mod lifecycle;
 mod net;
@@ -8,6 +9,7 @@ mod qemu;
 mod web;
 
 use std::fs;
+use std::io::{BufReader, BufWriter, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -28,8 +30,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    BenchArgs, CacheAction, Cli, Command, DiskBus, MountArgs, RuntimeConfig, SecretString,
-    StatusArgs, UnmountArgs, WebArgs,
+    is_container_env, probe_kvm_rw, BenchArgs, CacheAction, Cli, Command, DiskBus,
+    InternalZstdArgs, MountArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
 };
 use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
@@ -47,10 +49,60 @@ use web::{
     WebControllerError,
 };
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if let Some(Command::InternalZstd(ref args)) = cli.command {
+        return run_internal_zstd(args);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("创建 Tokio 运行时失败")?;
+    rt.block_on(async_main(cli))
+}
+
+fn run_internal_zstd(args: &InternalZstdArgs) -> Result<()> {
+    if let Some(ref out_path) = args.compress {
+        let out_file = fs::File::create(out_path)
+            .with_context(|| format!("创建 zstd 输出文件失败: {}", out_path.display()))?;
+        let mut encoder = zstd::stream::Encoder::new(BufWriter::new(out_file), 1)
+            .context("初始化 zstd 编码器失败")?;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
+        if threads > 1 {
+            let _ = encoder.multithread(threads);
+        }
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        std::io::copy(&mut reader, &mut encoder).context("zstd 流式压缩失败")?;
+        let mut writer = encoder.finish().context("完成 zstd 压缩流失败")?;
+        writer.flush().context("刷新 zstd 输出缓冲失败")?;
+        writer
+            .get_ref()
+            .sync_all()
+            .context("落盘 zstd 输出文件失败")?;
+        return Ok(());
+    }
+
+    if let Some(ref in_path) = args.decompress {
+        let in_file = fs::File::open(in_path)
+            .with_context(|| format!("打开 zstd 输入文件失败: {}", in_path.display()))?;
+        let mut decoder = zstd::stream::Decoder::new(BufReader::new(in_file))
+            .context("初始化 zstd 解码器失败")?;
+        let stdout = std::io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        std::io::copy(&mut decoder, &mut writer).context("zstd 流式解压失败")?;
+        writer.flush().context("刷新 stdout 解压缓冲失败")?;
+        return Ok(());
+    }
+
+    bail!("__internal-zstd 需要指定 --compress <OUT> 或 --decompress <IN>");
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     let (mount_args_override, is_probe_cmd) = match &cli.command {
         Some(Command::Mount(m)) => (Some(m.clone()), false),
         Some(Command::Probe(p)) => {
@@ -79,11 +131,20 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Cache(cache_args)) => handle_cache(&cfg, cache_args.action).await,
         Some(Command::Probe(_)) => run_m1_probe(&cfg).await,
-        Some(Command::Mount(_)) | None => {
+        Some(Command::Mount(_)) => {
             if cfg.probe_only {
                 run_m1_probe(&cfg).await
             } else {
                 handle_mount(&cfg).await
+            }
+        }
+        None => {
+            if cfg.probe_only {
+                run_m1_probe(&cfg).await
+            } else if cfg.target.is_some() {
+                handle_mount(&cfg).await
+            } else {
+                handle_web(&mut cfg, &WebArgs::default()).await
             }
         }
         Some(Command::List(args)) => handle_list(&args),
@@ -92,6 +153,7 @@ async fn main() -> Result<()> {
         Some(Command::Shell(args)) => handle_shell(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
         Some(Command::Bench(args)) => handle_bench(&cfg, &args),
+        Some(Command::InternalZstd(_)) => unreachable!("__internal-zstd handled synchronously"),
     }
 }
 
@@ -638,10 +700,32 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
         cfg.web_no_auth = true;
     }
 
+    cfg.ensure_runtime_ready()
+        .context("准备内置运行时组件失败")?;
+    let kvm_available = probe_kvm_rw();
+    let mode_label = if is_container_env() {
+        "container"
+    } else {
+        "native"
+    };
+
     let addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("绑定 WebUI 监听地址 {addr} 失败"))?;
+
+    println!("=== anymacfs Web 应用已启动 ===");
+    println!("  运行模式: {mode_label}");
+    println!("  WebUI 地址: http://{addr}");
+    println!("  缓存目录 (CACHE_DIR): {}", cfg.cache_dir.display());
+    println!("  运行目录 (RUN_DIR): {}", cfg.run_dir.display());
+    println!("  默认挂载点 (MOUNT_POINT): {}", cfg.mount_point.display());
+    println!("  默认映射属主 (PUID/PGID): {}/{}", cfg.puid, cfg.pgid);
+    if kvm_available {
+        println!("  KVM 硬件加速: 可用 (/dev/kvm 读写正常)");
+    } else {
+        println!("  KVM 硬件加速: 不可用 (/dev/kvm 无读写权限或未启用；请检查 `ls -l /dev/kvm` 或执行 `sudo usermod -aG kvm $USER` / `sudo chmod 666 /dev/kvm`)");
+    }
 
     let controller = LiveWebController::new(cfg.clone(), true);
     let state = WebAppState::new(
@@ -948,7 +1032,7 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
             let boot_img = ensure_boot_img(&BootImgOptions {
                 cache_dir: pull_cfg.cache_dir.clone(),
                 opencore_dir: pull_cfg.opencore_dir(),
-                config_tmpl_path: None,
+                config_tmpl_path: pull_cfg.resolve_config_plist_tmpl(),
                 model: Some(pull_cfg.macos_version.default_model().to_string()),
                 debug: pull_cfg.debug,
             })
@@ -1045,7 +1129,7 @@ async fn run_m1_probe(cfg: &RuntimeConfig) -> Result<()> {
     let boot_img = ensure_boot_img(&BootImgOptions {
         cache_dir: cfg.cache_dir.clone(),
         opencore_dir: cfg.opencore_dir(),
-        config_tmpl_path: None,
+        config_tmpl_path: cfg.resolve_config_plist_tmpl(),
         model: Some(cfg.macos_version.default_model().to_string()),
         debug: cfg.debug,
     })

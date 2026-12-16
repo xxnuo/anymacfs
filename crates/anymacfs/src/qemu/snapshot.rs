@@ -492,36 +492,47 @@ pub fn shell_single_quote(s: &str) -> String {
     out
 }
 
-pub fn build_save_migrate_uri(tmp_vmstate_path: &Path) -> String {
+pub fn build_save_migrate_uri_with_exe(exe: &Path, tmp_vmstate_path: &Path) -> String {
     format!(
-        "exec:zstd -1 -T0 > {}",
+        "exec:{} __internal-zstd --compress {}",
+        shell_single_quote(&exe.to_string_lossy()),
         shell_single_quote(&tmp_vmstate_path.to_string_lossy())
     )
 }
 
-pub fn build_restore_incoming_uri(vmstate_path: &Path) -> String {
+pub fn build_restore_incoming_uri_with_exe(exe: &Path, vmstate_path: &Path) -> String {
     format!(
-        "exec:zstd -dc {}",
+        "exec:{} __internal-zstd --decompress {}",
+        shell_single_quote(&exe.to_string_lossy()),
         shell_single_quote(&vmstate_path.to_string_lossy())
     )
 }
 
+pub fn build_save_migrate_uri(tmp_vmstate_path: &Path) -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("anymacfs"));
+    build_save_migrate_uri_with_exe(&exe, tmp_vmstate_path)
+}
+
+pub fn build_restore_incoming_uri(vmstate_path: &Path) -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("anymacfs"));
+    build_restore_incoming_uri_with_exe(&exe, vmstate_path)
+}
+
 pub fn check_zstd_available() -> Result<(), SnapshotError> {
-    let out = Command::new("zstd")
-        .arg("--version")
-        .output()
-        .map_err(|e| SnapshotError::ZstdUnavailable(format!("failed executing zstd: {e}")))?;
-    if !out.status.success() {
+    let exe = std::env::current_exe().map_err(|e| {
+        SnapshotError::ZstdUnavailable(format!("failed resolving current executable: {e}"))
+    })?;
+    if !exe.is_file() {
         return Err(SnapshotError::ZstdUnavailable(format!(
-            "zstd --version exited with {}",
-            out.status
+            "current executable is not a regular file: {}",
+            exe.display()
         )));
     }
     Ok(())
 }
 
-pub fn probe_qemu_version() -> Option<String> {
-    let out = Command::new("qemu-system-x86_64")
+pub fn probe_qemu_version(qemu_bin: &Path) -> Option<String> {
+    let out = Command::new(qemu_bin)
         .arg("--version")
         .output()
         .ok()?;
@@ -738,14 +749,51 @@ mod tests {
 
     #[test]
     fn shell_quoting_and_zstd_uris() {
+        let exe = Path::new("/opt/bin/anymacfs");
         assert_eq!(
-            build_save_migrate_uri(Path::new("/cache/snapshots/a/vmstate.zst.tmp")),
-            "exec:zstd -1 -T0 > '/cache/snapshots/a/vmstate.zst.tmp'"
+            build_save_migrate_uri_with_exe(exe, Path::new("/cache/snapshots/a/vmstate.zst.tmp")),
+            "exec:'/opt/bin/anymacfs' __internal-zstd --compress '/cache/snapshots/a/vmstate.zst.tmp'"
         );
         assert_eq!(
-            build_restore_incoming_uri(Path::new("/cache/snapshots/a'b/vmstate.zst")),
-            "exec:zstd -dc '/cache/snapshots/a'\\''b/vmstate.zst'"
+            build_restore_incoming_uri_with_exe(exe, Path::new("/cache/snapshots/a'b/vmstate.zst")),
+            "exec:'/opt/bin/anymacfs' __internal-zstd --decompress '/cache/snapshots/a'\\''b/vmstate.zst'"
         );
+
+        let quoted_exe = Path::new("/tmp/it's/anymacfs");
+        assert_eq!(
+            build_save_migrate_uri_with_exe(quoted_exe, Path::new("/tmp/out.zst")),
+            "exec:'/tmp/it'\\''s/anymacfs' __internal-zstd --compress '/tmp/out.zst'"
+        );
+        assert!(check_zstd_available().is_ok());
+    }
+
+    #[test]
+    fn builtin_zstd_stream_roundtrip() {
+        use std::io::{BufReader, BufWriter, Cursor};
+
+        let tmp = test_tmp_dir("zstd-roundtrip");
+        let zst_path = tmp.join("state.zst");
+        let payload = b"anymacfs-vmstate-payload-".repeat(4096);
+
+        {
+            let file = File::create(&zst_path).unwrap();
+            let mut encoder = zstd::stream::Encoder::new(BufWriter::new(file), 1).unwrap();
+            let _ = encoder.multithread(2);
+            std::io::copy(&mut Cursor::new(&payload), &mut encoder).unwrap();
+            let mut inner = encoder.finish().unwrap();
+            inner.flush().unwrap();
+            inner.get_ref().sync_all().unwrap();
+        }
+
+        let mut decoded = Vec::new();
+        {
+            let file = File::open(&zst_path).unwrap();
+            let mut decoder = zstd::stream::Decoder::new(BufReader::new(file)).unwrap();
+            std::io::copy(&mut decoder, &mut decoded).unwrap();
+        }
+        assert_eq!(decoded, payload);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

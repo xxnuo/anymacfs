@@ -22,11 +22,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::RuntimeConfig;
-use crate::net::{AgentPool, NetMode, RpcError, TapHandle, DEFAULT_TAP_IFACE};
+use crate::config::{is_container_env, RuntimeConfig};
+use crate::net::{AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_add, build_qemu_args, detect_disk_format,
-    find_ovmf_pair, is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
+    is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
     select_aio_and_cache, HostProbes, QemuArgsError, QemuLaunchSpec, TargetDiskSpec,
     HOTPLUG_BLOCKDEV_NODE,
 };
@@ -119,9 +119,10 @@ impl QemuVm {
 
         let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
         let snap_dir = snapshot_dir(&cfg.cache_dir, cfg.macos_version, norm_cores, cfg.ram_mib);
-        let qemu_ver = probe_qemu_version();
+        let qemu_bin = cfg.resolve_qemu_bin();
+        let qemu_ver = probe_qemu_version(&qemu_bin);
 
-        let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+        let tap = TapHandle::setup_for_env(is_container_env(), cfg.agent_mtu, cfg.agent_port);
         let expected = SnapshotExpectation::new(
             cfg.macos_version,
             norm_cores,
@@ -297,7 +298,9 @@ impl QemuVm {
             warn!("/dev/kvm is not accessible; QEMU will fall back to slow TCG emulation");
         }
 
-        let ovmf = find_ovmf_pair(&cfg.assets_dir)?;
+        let ovmf = cfg.resolve_ovmf_pair()?;
+        let qemu_bin = cfg.resolve_qemu_bin();
+        let qemu_datadir = cfg.resolve_qemu_datadir();
 
         let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let instance_id = format!("vm-{}-{seq}", std::process::id());
@@ -316,7 +319,7 @@ impl QemuVm {
                 (Zeroizing::new(snap_token), Some(incoming_uri))
             }
             None => {
-                let launch_src = cfg.launch_script_path();
+                let launch_src = cfg.resolve_launch_script();
                 if !launch_src.is_file() {
                     return Err(QemuError::MissingAsset(format!(
                         "guest launch.sh not found at {} (set ASSETS_DIR or run from repo root)",
@@ -324,14 +327,15 @@ impl QemuVm {
                     )));
                 }
 
-                let agent_src = cfg.agent_binary_path().ok_or_else(|| {
+                let agent_src = cfg.resolve_agent_binary().ok_or_else(|| {
                     QemuError::MissingAsset(
                         "anymacfs-agent Mach-O binary not found (build via `cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin.13.0` or set ASSETS_DIR)".into(),
                     )
                 })?;
 
                 fs::copy(&ovmf.vars, &run_ovmf_vars)?;
-                let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+                let tap =
+                    TapHandle::setup_for_env(is_container_env(), cfg.agent_mtu, cfg.agent_port);
                 let tap_mode = tap.mode.clone();
                 guard.set_tap(tap);
 
@@ -398,12 +402,13 @@ impl QemuVm {
             target: target_spec,
             fast_boot,
             incoming_exec: incoming_exec.clone(),
+            qemu_datadir,
             debug: cfg.debug,
         };
 
         let qemu_args = build_qemu_args(&launch_spec, &probes)?;
         debug!(
-            bin = "qemu-system-x86_64",
+            bin = %qemu_bin.display(),
             args = %qemu_args.join(" "),
             "spawning headless QEMU VM"
         );
@@ -414,7 +419,7 @@ impl QemuVm {
             .truncate(true)
             .open(&stderr_log)?;
 
-        let child = Command::new("qemu-system-x86_64")
+        let child = Command::new(&qemu_bin)
             .args(&qemu_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
