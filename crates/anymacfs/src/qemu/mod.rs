@@ -1,5 +1,6 @@
 pub mod args;
 pub mod qmp;
+pub mod snapshot;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,10 +25,18 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::RuntimeConfig;
 use crate::net::{AgentPool, NetMode, RpcError, TapHandle, DEFAULT_TAP_IFACE};
 use args::{
-    build_qemu_args, detect_disk_format, find_ovmf_pair, probe_block_sector_sizes, probe_host,
-    HostProbes, QemuArgsError, QemuLaunchSpec, TargetDiskSpec,
+    build_hotplug_blockdev_add, build_hotplug_device_add, build_qemu_args, detect_disk_format,
+    find_ovmf_pair, is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
+    select_aio_and_cache, HostProbes, QemuArgsError, QemuLaunchSpec, TargetDiskSpec,
+    HOTPLUG_BLOCKDEV_NODE,
 };
-use qmp::QmpClient;
+use qmp::{QmpClient, QmpError};
+use snapshot::{
+    build_restore_incoming_uri, build_save_migrate_uri, check_zstd_available, copy_file_atomic,
+    probe_qemu_version, read_snapshot_token, snapshot_dir, validate_snapshot,
+    write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError, SnapshotExpectation,
+    SnapshotPaths, VMSTATE_FILENAME,
+};
 
 #[allow(dead_code)]
 #[derive(Debug, Error)]
@@ -46,6 +55,12 @@ pub enum QemuError {
 
     #[error("agent RPC failure during VM boot: {0}")]
     AgentRpc(#[from] RpcError),
+
+    #[error("QMP error: {0}")]
+    Qmp(#[from] QmpError),
+
+    #[error("snapshot error: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 static VM_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -62,6 +77,7 @@ pub struct QemuVm {
     child: Option<Child>,
     serial_tail_stop: Arc<AtomicBool>,
     serial_tail_task: Option<JoinHandle<()>>,
+    target_hotplugged: Arc<tokio::sync::Mutex<bool>>,
     cleaned_up: bool,
 }
 
@@ -84,26 +100,204 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<Self, QemuError> {
+        Self::launch_internal(cfg, recovery, boot_img, false, cfg.fast_boot, None).await
+    }
+
+    /// Launches a `FAST_BOOT=1` VM:
+    /// - If a matching snapshot (`vmstate.zst` + `OVMF_VARS.fd` + `0600` `snapshot.token` + `snapshot.meta.json`)
+    ///   exists, restores RAM/device state via `-incoming "exec:zstd -dc ..."`, hotplugs `cfg.target`
+    ///   onto `xhci.0` via QMP `blockdev-add` + `device_add`, resumes with `cont`, and returns `(vm, true)`.
+    /// - Otherwise cold-boots once without `target` (`STAGE_TO_RAM=1` unmounts 9p in guest), waits for
+    ///   `wait_for_agent`, pauses VM via `stop`, migrates state to `vmstate.zst`, atomically persists
+    ///   snapshot artifacts, hotplugs `cfg.target` (if any), resumes with `cont`, and returns `(vm, false)`.
+    pub async fn launch_fast_boot(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+    ) -> Result<(Self, bool), QemuError> {
+        check_zstd_available()?;
+
+        let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
+        let snap_dir = snapshot_dir(&cfg.cache_dir, cfg.macos_version, norm_cores, cfg.ram_mib);
+        let qemu_ver = probe_qemu_version();
+
+        let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+        let expected = SnapshotExpectation::new(
+            cfg.macos_version,
+            norm_cores,
+            cfg.ram_mib,
+            boot_img.identity.mac.clone(),
+            boot_img.signature.clone(),
+            &tap.mode,
+            cfg.agent_port,
+            cfg.recovery_bus,
+            qemu_ver.clone(),
+        );
+
+        match validate_snapshot(&snap_dir, &expected) {
+            Ok(_meta) => {
+                info!(
+                    dir = %snap_dir.display(),
+                    net = tap.mode.label(),
+                    "matched valid FAST_BOOT snapshot; restoring VM state via zstd"
+                );
+                match Self::try_restore_snapshot(cfg, recovery, boot_img, tap, &snap_dir).await {
+                    Ok(vm) => return Ok((vm, true)),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            dir = %snap_dir.display(),
+                            "FAST_BOOT snapshot restore failed; removing stale snapshot and rebuilding via cold boot"
+                        );
+                        let _ = fs::remove_dir_all(&snap_dir);
+                    }
+                }
+            }
+            Err(reason) => {
+                drop(tap);
+                info!(
+                    dir = %snap_dir.display(),
+                    reason = %reason,
+                    "no reusable FAST_BOOT snapshot; cold-booting to create snapshot"
+                );
+            }
+        }
+
+        // Snapshot miss or invalidated: cold-boot without target disk (STAGE_TO_RAM=1),
+        // wait for agent, freeze and save vmstate.zst, then hotplug target and resume.
+        let mut vm = Self::launch_internal(cfg, recovery, boot_img, true, true, None).await?;
+        let first_wait = vm.wait_for_agent(Duration::from_secs(110)).await;
+        let pool_res = match first_wait {
+            Ok(ok) => Ok(ok),
+            Err(QemuError::AgentRpc(RpcError::Timeout(reason))) => {
+                warn!(
+                    reason = %reason,
+                    "FAST_BOOT cold-boot agent wait timed out (110s); retrying once"
+                );
+                vm.shutdown(None).await;
+                vm = Self::launch_internal(cfg, recovery, boot_img, true, true, None).await?;
+                vm.wait_for_agent(Duration::from_secs(150)).await
+            }
+            Err(e) => Err(e),
+        };
+
+        let (pool, _ping) = match pool_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                vm.shutdown(None).await;
+                return Err(e);
+            }
+        };
+
+        // Close probe TCP connections before freezing VM RAM so vmstate.zst contains zero stale client sockets.
+        drop(pool);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut qmp = match vm.connect_qmp(Duration::from_secs(10)).await {
+            Ok(c) => c,
+            Err(e) => {
+                vm.shutdown(None).await;
+                return Err(QemuError::Qmp(e));
+            }
+        };
+
+        if let Err(e) = save_vm_snapshot(&mut vm, &mut qmp, cfg, boot_img, &snap_dir, qemu_ver).await
+        {
+            vm.shutdown(None).await;
+            return Err(e);
+        }
+
+        if cfg.target.is_some() {
+            if let Err(e) = hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes).await {
+                vm.shutdown(None).await;
+                return Err(e);
+            }
+            *vm.target_hotplugged.lock().await = true;
+        }
+
+        if let Err(e) = qmp.cont().await {
+            vm.shutdown(None).await;
+            return Err(QemuError::Qmp(e));
+        }
+
+        Ok((vm, false))
+    }
+
+    /// Hotplugs `cfg.target` onto `xhci.0` as `usb-storage` (`target_usb`) backed by QMP
+    /// `blockdev-add` (`target_blk`). Idempotent if already attached, and safe both before and
+    /// after `wait_for_agent`.
+    pub async fn hotplug_target(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
+        if cfg.target.is_none() {
+            return Ok(());
+        }
+        let mut attached = self.target_hotplugged.lock().await;
+        if *attached {
+            return Ok(());
+        }
+        let mut qmp = self.connect_qmp(Duration::from_secs(10)).await?;
+        hotplug_target_on_qmp(&mut qmp, cfg, &self.probes).await?;
+        *attached = true;
+        Ok(())
+    }
+
+    async fn try_restore_snapshot(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+        tap: TapHandle,
+        snap_dir: &Path,
+    ) -> Result<Self, QemuError> {
+        let paths = SnapshotPaths::from_dir(snap_dir);
+        let token = read_snapshot_token(&paths.token)?;
+        let incoming_uri = build_restore_incoming_uri(&paths.vmstate_zst);
+
+        let mut vm = Self::launch_internal(
+            cfg,
+            recovery,
+            boot_img,
+            true,
+            true,
+            Some((tap, &paths.ovmf_vars, *token, incoming_uri)),
+        )
+        .await?;
+
+        let res: Result<(), QemuError> = async {
+            let mut qmp = vm.connect_qmp(Duration::from_secs(15)).await?;
+            wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(60), true).await?;
+
+            if cfg.target.is_some() {
+                hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes).await?;
+                *vm.target_hotplugged.lock().await = true;
+            }
+
+            qmp.cont().await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = res {
+            vm.shutdown(None).await;
+            return Err(e);
+        }
+
+        Ok(vm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_internal(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+        omit_target: bool,
+        fast_boot: bool,
+        restore_ctx: Option<(TapHandle, &Path, [u8; 32], String)>,
+    ) -> Result<Self, QemuError> {
         let probes = probe_host(cfg.ram_mib);
         if !probes.kvm_available {
             warn!("/dev/kvm is not accessible; QEMU will fall back to slow TCG emulation");
         }
 
         let ovmf = find_ovmf_pair(&cfg.assets_dir)?;
-
-        let launch_src = cfg.launch_script_path();
-        if !launch_src.is_file() {
-            return Err(QemuError::MissingAsset(format!(
-                "guest launch.sh not found at {} (set ASSETS_DIR or run from repo root)",
-                launch_src.display()
-            )));
-        }
-
-        let agent_src = cfg.agent_binary_path().ok_or_else(|| {
-            QemuError::MissingAsset(
-                "anymacfs-agent Mach-O binary not found (build via `cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin.13.0` or set ASSETS_DIR)".into(),
-            )
-        })?;
 
         let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let instance_id = format!("vm-{}-{seq}", std::process::id());
@@ -112,23 +306,47 @@ impl QemuVm {
         fs::create_dir_all(&share_9p_dir)?;
 
         let run_ovmf_vars = run_dir.join("OVMF_VARS.fd");
-        fs::copy(&ovmf.vars, &run_ovmf_vars)?;
 
-        let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+        let (tap, token, incoming_exec) = match restore_ctx {
+            Some((tap, snap_ovmf_vars, snap_token, incoming_uri)) => {
+                // Copy snapshot OVMF_VARS.fd into ephemeral run_dir so original snapshot stays untouched.
+                fs::copy(snap_ovmf_vars, &run_ovmf_vars)?;
+                (tap, snap_token, Some(incoming_uri))
+            }
+            None => {
+                let launch_src = cfg.launch_script_path();
+                if !launch_src.is_file() {
+                    return Err(QemuError::MissingAsset(format!(
+                        "guest launch.sh not found at {} (set ASSETS_DIR or run from repo root)",
+                        launch_src.display()
+                    )));
+                }
 
-        let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
+                let agent_src = cfg.agent_binary_path().ok_or_else(|| {
+                    QemuError::MissingAsset(
+                        "anymacfs-agent Mach-O binary not found (build via `cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin.13.0` or set ASSETS_DIR)".into(),
+                    )
+                })?;
 
-        stage_9p_dir(
-            &share_9p_dir,
-            &launch_src,
-            &agent_src,
-            &token,
-            &tap.mode,
-            cfg.agent_port,
-            cfg.debug,
-            cfg.fast_boot,
-        )?;
+                fs::copy(&ovmf.vars, &run_ovmf_vars)?;
+                let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+
+                let mut token = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut token);
+
+                stage_9p_dir(
+                    &share_9p_dir,
+                    &launch_src,
+                    &agent_src,
+                    &token,
+                    &tap.mode,
+                    cfg.agent_port,
+                    cfg.debug,
+                    fast_boot,
+                )?;
+                (tap, token, None)
+            }
+        };
 
         let qmp_sock = run_dir.join("qmp.sock");
         let serial_log = run_dir.join("serial.log");
@@ -136,18 +354,23 @@ impl QemuVm {
         let _ = fs::remove_file(&qmp_sock);
         File::create(&serial_log)?;
 
-        let target_spec = cfg.target.as_ref().map(|t| {
-            let p = PathBuf::from(t);
-            let format = detect_disk_format(&p).to_string();
-            let sector_sizes = probe_block_sector_sizes(&p);
-            TargetDiskSpec {
-                path: p,
-                format,
-                bus: cfg.disk_bus,
-                read_only: cfg.read_only,
-                sector_sizes,
-            }
-        });
+        let target_spec = if omit_target {
+            None
+        } else {
+            cfg.target.as_ref().map(|t| {
+                let p = PathBuf::from(t);
+                let format = detect_disk_format(&p).to_string();
+                let sector_sizes = probe_block_sector_sizes(&p);
+                TargetDiskSpec {
+                    path: p,
+                    format,
+                    bus: cfg.disk_bus,
+                    read_only: cfg.read_only,
+                    sector_sizes,
+                }
+            })
+        };
+        let target_already_attached = target_spec.is_some();
 
         let launch_spec = QemuLaunchSpec {
             macos_version: cfg.macos_version,
@@ -164,8 +387,8 @@ impl QemuVm {
             serial_log: serial_log.clone(),
             net_mode: tap.mode.clone(),
             target: target_spec,
-            fast_boot: cfg.fast_boot,
-            incoming_exec: None,
+            fast_boot,
+            incoming_exec: incoming_exec.clone(),
             debug: cfg.debug,
         };
 
@@ -195,6 +418,7 @@ impl QemuVm {
             macos = %cfg.macos_version,
             net = tap.mode.label(),
             mtu = tap.mode.mtu(),
+            incoming = incoming_exec.is_some(),
             run_dir = %run_dir.display(),
             "spawned headless QEMU/KVM instance"
         );
@@ -221,6 +445,7 @@ impl QemuVm {
             child: Some(child),
             serial_tail_stop,
             serial_tail_task,
+            target_hotplugged: Arc::new(tokio::sync::Mutex::new(target_already_attached)),
             cleaned_up: false,
         })
     }
@@ -442,6 +667,172 @@ impl Drop for QemuVm {
         }
         self.cleanup_resources();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_vm_snapshot(
+    vm: &mut QemuVm,
+    qmp: &mut QmpClient,
+    cfg: &RuntimeConfig,
+    boot_img: &BootImgArtifacts,
+    snap_dir: &Path,
+    qemu_version: Option<String>,
+) -> Result<(), QemuError> {
+    fs::create_dir_all(snap_dir)?;
+    let paths = SnapshotPaths::from_dir(snap_dir);
+
+    // Ensure no stale vmstate.zst remains valid if we fail mid-save.
+    let _ = fs::remove_file(&paths.vmstate_zst);
+
+    let tmp_vmstate = snap_dir.join(format!("{VMSTATE_FILENAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_vmstate);
+
+    info!(dir = %snap_dir.display(), "pausing VM and saving FAST_BOOT snapshot via QMP migrate");
+    qmp.stop().await?;
+
+    let migrate_uri = build_save_migrate_uri(&tmp_vmstate);
+    if let Err(e) = qmp.migrate(&migrate_uri).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Qmp(e));
+    }
+
+    if let Err(e) = wait_for_migrate_done(vm, qmp, Duration::from_secs(120), false).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(e);
+    }
+
+    let tmp_len = fs::metadata(&tmp_vmstate).map(|m| m.len()).unwrap_or(0);
+    if tmp_len == 0 {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(
+            "zstd snapshot stream produced an empty vmstate file".into(),
+        )));
+    }
+
+    let run_ovmf_vars = vm.run_dir.join("OVMF_VARS.fd");
+    if let Err(e) = copy_file_atomic(&run_ovmf_vars, &paths.ovmf_vars) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    if let Err(e) = write_snapshot_token_atomic(snap_dir, &vm.token) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
+    let meta = SnapshotExpectation::new(
+        cfg.macos_version,
+        norm_cores,
+        cfg.ram_mib,
+        boot_img.identity.mac.clone(),
+        boot_img.signature.clone(),
+        &vm.tap.mode,
+        cfg.agent_port,
+        cfg.recovery_bus,
+        qemu_version,
+    )
+    .to_meta();
+    if let Err(e) = write_snapshot_meta_atomic(snap_dir, &meta) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    fs::rename(&tmp_vmstate, &paths.vmstate_zst)?;
+
+    info!(
+        dir = %snap_dir.display(),
+        vmstate_mib = tmp_len / (1024 * 1024),
+        "saved FAST_BOOT snapshot successfully"
+    );
+    Ok(())
+}
+
+async fn wait_for_migrate_done(
+    vm: &mut QemuVm,
+    qmp: &mut QmpClient,
+    timeout: Duration,
+    allow_empty_paused: bool,
+) -> Result<(), QemuError> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Err(detail) = vm.check_alive() {
+            return Err(QemuError::PrematureExit {
+                status: "exited".into(),
+                detail,
+            });
+        }
+
+        let mig = qmp.query_migrate().await?;
+        let status = mig.get("status").and_then(|v| v.as_str());
+        match status {
+            Some("completed") => return Ok(()),
+            Some("failed") | Some("cancelled") => {
+                let desc = mig
+                    .get("error-desc")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown migration error")
+                    .to_string();
+                return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(desc)));
+            }
+            None if allow_empty_paused => {
+                let qs = qmp.query_status().await?;
+                if !qs.running && (qs.status == "paused" || qs.status == "prelaunch") {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+
+        if start.elapsed() >= timeout {
+            return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(format!(
+                "query-migrate timed out after {timeout:?} (last status={status:?})"
+            ))));
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn hotplug_target_on_qmp(
+    qmp: &mut QmpClient,
+    cfg: &RuntimeConfig,
+    probes: &HostProbes,
+) -> Result<(), QemuError> {
+    let Some(ref target_str) = cfg.target else {
+        return Ok(());
+    };
+    let target_path = PathBuf::from(target_str);
+    let format = detect_disk_format(&target_path).to_string();
+    let sector_sizes = probe_block_sector_sizes(&target_path);
+    let (aio, cache_mode) = select_aio_and_cache(&target_path, probes.io_uring_allowed);
+    let is_blk = is_block_device(&target_path);
+    let cache_direct = cache_mode == "none";
+
+    let blockdev_opts =
+        build_hotplug_blockdev_add(&target_path, &format, cfg.read_only, aio, cache_direct, is_blk);
+    let device_opts = build_hotplug_device_add(sector_sizes.as_ref());
+
+    qmp.blockdev_add(blockdev_opts).await?;
+    if let Err(e) = qmp.device_add(device_opts).await {
+        let _ = qmp
+            .execute(
+                "blockdev-del",
+                Some(serde_json::json!({ "node-name": HOTPLUG_BLOCKDEV_NODE })),
+            )
+            .await;
+        return Err(QemuError::Qmp(e));
+    }
+
+    info!(
+        target = %target_str,
+        format = %format,
+        read_only = cfg.read_only,
+        aio = aio.as_str(),
+        is_block_device = is_blk,
+        "hotplugged target disk onto xhci.0 via QMP"
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,3 +1,4 @@
+mod bench;
 mod config;
 mod disk;
 mod fuse;
@@ -27,8 +28,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    CacheAction, Cli, Command, DiskBus, MountArgs, RuntimeConfig, SecretString, StatusArgs,
-    UnmountArgs, WebArgs,
+    BenchArgs, CacheAction, Cli, Command, DiskBus, MountArgs, RuntimeConfig, SecretString,
+    StatusArgs, UnmountArgs, WebArgs,
 };
 use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
@@ -90,13 +91,7 @@ async fn main() -> Result<()> {
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
         Some(Command::Shell(args)) => handle_shell(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
-        Some(Command::Bench(args)) => {
-            println!(
-                "anymacfs bench（将在 M4 接入性能基准测试套件，target={:?}）",
-                args.target
-            );
-            Ok(())
-        }
+        Some(Command::Bench(args)) => handle_bench(&cfg, &args),
     }
 }
 
@@ -891,6 +886,30 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
             } else {
                 println!("  - OpenCore boot.img: 未构建");
             }
+
+            let snapshots = qemu::snapshot::list_snapshots(&cfg.cache_dir)
+                .context("扫描 FAST_BOOT 快照目录失败")?;
+            if snapshots.is_empty() {
+                println!("  - FAST_BOOT 快照: 暂无");
+            } else {
+                println!("  - FAST_BOOT 快照 ({} 项):", snapshots.len());
+                for snap in snapshots {
+                    let state_mb = snap.vmstate_bytes / (1024 * 1024);
+                    let status = if snap.complete_files {
+                        "完整"
+                    } else {
+                        "不完整"
+                    };
+                    let detail = match snap.meta {
+                        Some(m) => format!(
+                            "{} / {} vCPU / {} MiB RAM / 创建于 {}",
+                            m.macos_version, m.cpu_cores, m.ram_mib, m.created_at
+                        ),
+                        None => snap.dir_name.clone(),
+                    };
+                    println!("    * [{}] {} ({} MiB)", status, detail, state_mb);
+                }
+            }
             Ok(())
         }
         CacheAction::Pull {
@@ -936,14 +955,28 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
         CacheAction::Clear { macos_version, all } => {
             if let Some(v) = macos_version {
                 let ver: MacOsVersion = v.into();
+                let removed_snaps = qemu::snapshot::clear_snapshots(&cfg.cache_dir, Some(ver))
+                    .context("清理指定版本快照片段失败")?;
                 let dir = cfg.cache_dir.join(ver.as_str());
                 if dir.exists() {
                     fs::remove_dir_all(&dir)?;
-                    println!("已清理 {} 缓存: {}", ver, dir.display());
+                    println!(
+                        "已清理 {} 缓存及 {} 个关联快照: {}",
+                        ver,
+                        removed_snaps,
+                        dir.display()
+                    );
                 } else {
-                    println!("{} 缓存不存在: {}", ver, dir.display());
+                    println!(
+                        "{} 缓存不存在 (已清理 {} 个关联快照): {}",
+                        ver,
+                        removed_snaps,
+                        dir.display()
+                    );
                 }
             } else if all {
+                let removed_snaps = qemu::snapshot::clear_snapshots(&cfg.cache_dir, None)
+                    .context("清理全部快照片段失败")?;
                 if cfg.cache_dir.exists() {
                     for entry in fs::read_dir(&cfg.cache_dir)? {
                         let entry = entry?;
@@ -954,9 +987,15 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
                             fs::remove_file(&path)?;
                         }
                     }
-                    println!("已清空缓存目录: {}", cfg.cache_dir.display());
+                    println!(
+                        "已清空缓存目录 (含 {} 个 FAST_BOOT 快照): {}",
+                        removed_snaps,
+                        cfg.cache_dir.display()
+                    );
                 }
             } else {
+                let removed_snaps = qemu::snapshot::clear_snapshots(&cfg.cache_dir, None)
+                    .context("清理 FAST_BOOT 快照失败")?;
                 for name in ["boot.img", "boot.sig", ".tmp"] {
                     let p = cfg.cache_dir.join(name);
                     if p.is_dir() {
@@ -965,7 +1004,10 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
                         fs::remove_file(&p)?;
                     }
                 }
-                println!("已清理 boot.img 与临时缓存（如需清空 Recovery DMG 请加 --all 或 --macos-version）");
+                println!(
+                    "已清理 boot.img、{} 个 FAST_BOOT 快照与临时缓存（如需清空 Recovery DMG 请加 --all 或 --macos-version）",
+                    removed_snaps
+                );
             }
             Ok(())
         }
@@ -1079,6 +1121,38 @@ async fn run_m1_probe(cfg: &RuntimeConfig) -> Result<()> {
     vm.shutdown(Some(&pool)).await;
     info!("安全关闭虚拟机完成");
     Ok(())
+}
+
+fn handle_bench(cfg: &RuntimeConfig, args: &BenchArgs) -> Result<()> {
+    let target_dir = match args.target.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw),
+        _ => cfg.mount_point.clone(),
+    };
+
+    if target_dir.is_dir() {
+        let opts = bench::BenchOptions {
+            mount_point: target_dir,
+            seq_mb: args.seq_mb,
+            rand_ios: args.rand_ios,
+            meta_files: args.meta_files,
+            json: args.json,
+        };
+        let report = bench::run_local_bench(&opts)?;
+        bench::print_bench_report(&report, opts.json)?;
+        return Ok(());
+    }
+
+    if target_dir.exists() {
+        bail!(
+            "'{}' 是镜像或块设备而非已挂载目录；请先使用 `anymacfs mount` 挂载后再对挂载点运行 `anymacfs bench`，或执行 `tests/bench.sh` 进行全链路性能测试",
+            target_dir.display()
+        );
+    }
+
+    bail!(
+        "基准测试目录不存在: {}；请先挂载目标磁盘或传入已挂载目录路径",
+        target_dir.display()
+    );
 }
 
 async fn wait_shutdown_signal() {

@@ -355,6 +355,15 @@ pub fn build_cpu_arg(
     macos_version: MacOsVersion,
     kvm_available: bool,
 ) -> String {
+    build_cpu_arg_with_migratable(cpu, macos_version, kvm_available, false)
+}
+
+fn build_cpu_arg_with_migratable(
+    cpu: &HostCpuInfo,
+    macos_version: MacOsVersion,
+    kvm_available: bool,
+    migratable: bool,
+) -> String {
     if !cpu.flags.contains("avx2") {
         warn!("host CPU lacks AVX2; macOS 14+ may require Haswell/Skylake-compatible CPUID");
     }
@@ -393,6 +402,9 @@ pub fn build_cpu_arg(
                 "movbe",
                 "rdrand",
             ] {
+                if f == "invtsc" && migratable {
+                    continue;
+                }
                 if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
                     parts.push(format!("+{f}"));
                 } else {
@@ -441,6 +453,9 @@ pub fn build_cpu_arg(
                 "ssse3", "sse4.2", "popcnt", "avx", "avx2", "aes", "fma", "bmi1", "bmi2", "smep",
                 "xsave", "xsaveopt", "xgetbv1", "movbe", "rdrand",
             ] {
+                if f == "invtsc" && migratable {
+                    continue;
+                }
                 if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
                     parts.push(format!("+{f}"));
                 }
@@ -512,6 +527,67 @@ pub fn find_ovmf_pair(assets_dir: &Path) -> Result<OvmfPair, QemuArgsError> {
     Err(QemuArgsError::OvmfNotFound { searched })
 }
 
+pub const HOTPLUG_BLOCKDEV_NODE: &str = "target_blk";
+pub const HOTPLUG_USB_DEVICE_ID: &str = "target_usb";
+pub const HOTPLUG_USB_BUS: &str = "xhci.0";
+
+pub fn is_block_device(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| (m.mode() & libc::S_IFMT) == libc::S_IFBLK)
+        .unwrap_or(false)
+}
+
+pub fn build_hotplug_blockdev_add(
+    path: &Path,
+    format: &str,
+    read_only: bool,
+    aio: AioBackend,
+    cache_direct: bool,
+    is_blk: bool,
+) -> serde_json::Value {
+    let file_driver = if is_blk { "host_device" } else { "file" };
+    let mut obj = serde_json::json!({
+        "node-name": HOTPLUG_BLOCKDEV_NODE,
+        "driver": format,
+        "read-only": read_only,
+        "file": {
+            "driver": file_driver,
+            "filename": path.to_string_lossy(),
+            "aio": aio.as_str(),
+            "cache": {
+                "direct": cache_direct,
+                "no-flush": false
+            }
+        }
+    });
+    if !read_only {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("discard".to_string(), serde_json::json!("unmap"));
+        }
+    }
+    obj
+}
+
+pub fn build_hotplug_device_add(sector_sizes: Option<&SectorSizes>) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "driver": "usb-storage",
+        "id": HOTPLUG_USB_DEVICE_ID,
+        "bus": HOTPLUG_USB_BUS,
+        "drive": HOTPLUG_BLOCKDEV_NODE,
+        "removable": true
+    });
+    if let Some(s) = sector_sizes {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("logical_block_size".to_string(), serde_json::json!(s.logical));
+            map.insert(
+                "physical_block_size".to_string(),
+                serde_json::json!(s.physical),
+            );
+        }
+    }
+    obj
+}
+
 pub fn detect_disk_format(path: &Path) -> &'static str {
     if path
         .extension()
@@ -578,10 +654,11 @@ pub fn build_qemu_args(
     args.push(format!("isa-applesmc,osk={}", decode_smc_osk()));
 
     args.push("-cpu".into());
-    args.push(build_cpu_arg(
+    args.push(build_cpu_arg_with_migratable(
         &probes.cpu,
         spec.macos_version,
         probes.kvm_available,
+        spec.fast_boot || spec.incoming_exec.is_some(),
     ));
 
     args.push("-smp".into());
@@ -658,72 +735,76 @@ pub fn build_qemu_args(
         }
     }
 
-    // Target disk (optional when running --probe-only or FAST_BOOT snapshot creation)
+    // Target disk (optional when running --probe-only, FAST_BOOT snapshot creation, or -incoming restore)
     let mut xhci_attached = false;
-    if let Some(ref target) = spec.target {
-        let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
-        let mut drive_arg = format!(
-            "id=target,if=none,file={},format={},cache={t_cache},aio={}",
-            target.path.display(),
-            target.format,
-            t_aio.as_str()
-        );
-        if target.read_only {
-            drive_arg.push_str(",readonly=on");
-        } else {
-            drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
-        }
-        args.push("-drive".into());
-        args.push(drive_arg);
+    if spec.incoming_exec.is_none() {
+        if let Some(ref target) = spec.target {
+            let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
+            let mut drive_arg = format!(
+                "id=target,if=none,file={},format={},cache={t_cache},aio={}",
+                target.path.display(),
+                target.format,
+                t_aio.as_str()
+            );
+            if target.read_only {
+                drive_arg.push_str(",readonly=on");
+            } else {
+                drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+            }
+            args.push("-drive".into());
+            args.push(drive_arg);
 
-        let block_props = target
-            .sector_sizes
-            .as_ref()
-            .map(|s| {
-                format!(
-                    ",logical_block_size={},physical_block_size={}",
-                    s.logical, s.physical
-                )
-            })
-            .unwrap_or_default();
+            let block_props = target
+                .sector_sizes
+                .as_ref()
+                .map(|s| {
+                    format!(
+                        ",logical_block_size={},physical_block_size={}",
+                        s.logical, s.physical
+                    )
+                })
+                .unwrap_or_default();
 
-        let effective_bus = target.bus.resolve_effective();
-        match effective_bus {
-            DiskBus::Nvme | DiskBus::Auto => {
-                args.push("-device".into());
-                args.push(format!("nvme,drive=target,serial=ANYMACFS01{block_props}"));
-            }
-            DiskBus::VirtioBlk => {
-                args.push("-object".into());
-                args.push("iothread,id=io0".into());
-                args.push("-device".into());
-                args.push(format!(
-                    "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
-                ));
-            }
-            DiskBus::Sata => {
-                args.push("-device".into());
-                args.push("ich9-ahci,id=ahci_target".into());
-                args.push("-device".into());
-                args.push(format!(
-                    "ide-hd,bus=ahci_target.0,drive=target{block_props}"
-                ));
-            }
-            DiskBus::Usb => {
-                args.push("-device".into());
-                args.push("nec-usb-xhci,id=xhci".into());
-                args.push("-global".into());
-                args.push("nec-usb-xhci.msi=off".into());
-                args.push("-device".into());
-                args.push(format!(
-                    "usb-storage,bus=xhci.0,drive=target,removable=on{block_props}"
-                ));
-                xhci_attached = true;
+            let effective_bus = target.bus.resolve_effective();
+            match effective_bus {
+                DiskBus::Nvme | DiskBus::Auto => {
+                    args.push("-device".into());
+                    args.push(format!("nvme,drive=target,serial=ANYMACFS01{block_props}"));
+                }
+                DiskBus::VirtioBlk => {
+                    args.push("-object".into());
+                    args.push("iothread,id=io0".into());
+                    args.push("-device".into());
+                    args.push(format!(
+                        "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
+                    ));
+                }
+                DiskBus::Sata => {
+                    args.push("-device".into());
+                    args.push("ich9-ahci,id=ahci_target".into());
+                    args.push("-device".into());
+                    args.push(format!(
+                        "ide-hd,bus=ahci_target.0,drive=target{block_props}"
+                    ));
+                }
+                DiskBus::Usb => {
+                    args.push("-device".into());
+                    args.push("nec-usb-xhci,id=xhci".into());
+                    args.push("-global".into());
+                    args.push("nec-usb-xhci.msi=off".into());
+                    args.push("-device".into());
+                    args.push(format!(
+                        "usb-storage,bus=xhci.0,drive=target,removable=on{block_props}"
+                    ));
+                    xhci_attached = true;
+                }
             }
         }
+    } else if spec.target.is_some() {
+        debug!("incoming snapshot restore mode: omitting CLI target disk (hotplugged via QMP)");
     }
 
-    if spec.fast_boot && !xhci_attached {
+    if (spec.fast_boot || spec.incoming_exec.is_some()) && !xhci_attached {
         args.push("-device".into());
         args.push("nec-usb-xhci,id=xhci".into());
         args.push("-global".into());
@@ -954,5 +1035,151 @@ mod tests {
         assert!(no_vhost_args.contains("rx_queue_size=256,tx_queue_size=256"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_qemu_args_fast_boot_save_and_incoming_restore_match_topology() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-incoming")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let dmg = dir.join("BaseSystem.dmg");
+        let target_img = dir.join("target.img");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &dmg, &target_img] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        let save_spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code: ovmf_code.clone(),
+            ovmf_vars: ovmf_vars.clone(),
+            boot_img: boot_img.clone(),
+            recovery_dmg: dmg.clone(),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Slirp {
+                host_ip: "127.0.0.1".into(),
+                host_port: 19999,
+                guest_ip: "10.99.0.2".into(),
+                guest_port: 19999,
+                netmask: "255.255.255.0".into(),
+                mtu: 1500,
+            },
+            target: None,
+            fast_boot: true,
+            incoming_exec: None,
+            debug: false,
+        };
+
+        let mut restore_spec = save_spec.clone();
+        restore_spec.incoming_exec = Some("exec:zstd -dc '/cache/snapshots/vmstate.zst'".into());
+        // Even if target were accidentally populated on restore_spec, CLI must omit it for QMP hotplug.
+        restore_spec.target = Some(TargetDiskSpec {
+            path: target_img,
+            format: "raw".into(),
+            bus: DiskBus::Usb,
+            read_only: false,
+            sector_sizes: None,
+        });
+
+        let save_args = build_qemu_args(&save_spec, &probes).unwrap();
+        let restore_args = build_qemu_args(&restore_spec, &probes).unwrap();
+
+        assert_eq!(&restore_args[..save_args.len()], &save_args[..]);
+        assert_eq!(restore_args.len(), save_args.len() + 2);
+        assert_eq!(restore_args[save_args.len()], "-incoming");
+        assert_eq!(
+            restore_args[save_args.len() + 1],
+            "exec:zstd -dc '/cache/snapshots/vmstate.zst'"
+        );
+
+        let restore_joined = restore_args.join(" ");
+        assert!(restore_joined.contains("nec-usb-xhci,id=xhci"));
+        assert!(restore_joined.contains("nec-usb-xhci.msi=off"));
+        assert!(restore_joined.contains("virtio-9p-pci,fsdev=fsdev0,mount_tag=anymacfs"));
+        assert!(!restore_joined.contains("id=target,"));
+        assert!(!restore_joined.contains("+invtsc"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotplug_qmp_payloads_match_qemu_schema() {
+        let rw_file = build_hotplug_blockdev_add(
+            Path::new("/disks/apfs.img"),
+            "raw",
+            false,
+            AioBackend::IoUring,
+            true,
+            false,
+        );
+        assert_eq!(rw_file["node-name"], "target_blk");
+        assert_eq!(rw_file["driver"], "raw");
+        assert_eq!(rw_file["read-only"], false);
+        assert_eq!(rw_file["discard"], "unmap");
+        assert_eq!(rw_file["file"]["driver"], "file");
+        assert_eq!(rw_file["file"]["filename"], "/disks/apfs.img");
+        assert_eq!(rw_file["file"]["aio"], "io_uring");
+        assert_eq!(rw_file["file"]["cache"]["direct"], true);
+        assert_eq!(rw_file["file"]["cache"]["no-flush"], false);
+
+        let ro_blk = build_hotplug_blockdev_add(
+            Path::new("/dev/sdb"),
+            "raw",
+            true,
+            AioBackend::Native,
+            true,
+            true,
+        );
+        assert_eq!(ro_blk["read-only"], true);
+        assert!(ro_blk.get("discard").is_none());
+        assert_eq!(ro_blk["file"]["driver"], "host_device");
+        assert_eq!(ro_blk["file"]["aio"], "native");
+
+        let qcow2_tmpfs = build_hotplug_blockdev_add(
+            Path::new("/tmp/disk.qcow2"),
+            "qcow2",
+            false,
+            AioBackend::Threads,
+            false,
+            false,
+        );
+        assert_eq!(qcow2_tmpfs["driver"], "qcow2");
+        assert_eq!(qcow2_tmpfs["file"]["aio"], "threads");
+        assert_eq!(qcow2_tmpfs["file"]["cache"]["direct"], false);
+
+        let dev_with_sizes = build_hotplug_device_add(Some(&SectorSizes {
+            logical: 512,
+            physical: 4096,
+        }));
+        assert_eq!(dev_with_sizes["driver"], "usb-storage");
+        assert_eq!(dev_with_sizes["id"], "target_usb");
+        assert_eq!(dev_with_sizes["bus"], "xhci.0");
+        assert_eq!(dev_with_sizes["drive"], "target_blk");
+        assert_eq!(dev_with_sizes["removable"], true);
+        assert_eq!(dev_with_sizes["logical_block_size"], 512);
+        assert_eq!(dev_with_sizes["physical_block_size"], 4096);
+
+        let dev_no_sizes = build_hotplug_device_add(None);
+        assert!(dev_no_sizes.get("logical_block_size").is_none());
+        assert!(dev_no_sizes.get("physical_block_size").is_none());
     }
 }

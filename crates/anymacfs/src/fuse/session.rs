@@ -1,15 +1,18 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{IoSlice, Read};
+use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anymacfs_proto::control::MountedVolume;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
 use tokio::sync::watch;
@@ -17,8 +20,15 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::fuse::fs::{
-    as_bytes, read_pod, AnymacFs, FuseInHeader, FuseInitIn, FuseOutHeader, FuseReply,
-    FUSE_DEV_BUF_SIZE, FUSE_INIT,
+    as_bytes, read_pod, AnymacFs, FuseAccessIn, FuseBatchForgetIn, FuseCreateIn, FuseFallocateIn,
+    FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn, FuseGetxattrIn, FuseInHeader,
+    FuseInitIn, FuseInitOut, FuseLinkIn, FuseLseekIn, FuseMkdirIn, FuseMknodIn, FuseOpenIn,
+    FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In, FuseRenameIn, FuseReply,
+    FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, FUSE_ACCESS, FUSE_BATCH_FORGET, FUSE_CREATE,
+    FUSE_DEV_BUF_SIZE, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR,
+    FUSE_GETATTR, FUSE_GETXATTR, FUSE_INIT, FUSE_INIT_EXT, FUSE_LINK, FUSE_LISTXATTR, FUSE_LSEEK,
+    FUSE_MAX_WRITE, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
+    FUSE_RENAME2, FUSE_SETATTR, FUSE_SETXATTR, FUSE_WRITE,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot,
@@ -27,6 +37,253 @@ use crate::fuse::{
 use crate::net::pool::AgentPool;
 
 const FUSE_DEV_IOC_MAGIC: u32 = 229;
+
+// ============================================================================
+// Pure-Rust Linux 7.3.8 FUSE-over-io_uring & io_uring ABI (/usr/include/linux/{fuse,io_uring}.h)
+// ============================================================================
+
+/// `FUSE_OVER_IO_URING` capability bit (bit 41 -> bit 9 of `flags2`).
+pub const FUSE_OVER_IO_URING: u64 = 1u64 << 41;
+/// `FUSE_HAS_IO_URING_BUFPOOL` capability bit (bit 43 -> bit 11 of `flags2`).
+pub const FUSE_HAS_IO_URING_BUFPOOL: u64 = 1u64 << 43;
+
+pub const FUSE_URING_IN_OUT_HEADER_SZ: usize = 128;
+pub const FUSE_URING_OP_IN_OUT_SZ: usize = 128;
+#[allow(dead_code)]
+pub const FUSE_URING_ENT_ZERO_COPY: u64 = 1 << 0;
+#[allow(dead_code)]
+pub const FUSE_URING_ZERO_COPY: u64 = 1 << 0;
+pub const FUSE_MIN_READ_BUFFER: usize = 8192;
+
+pub const FUSE_IO_URING_CMD_INVALID: u32 = 0;
+pub const FUSE_IO_URING_CMD_REGISTER: u32 = 1;
+pub const FUSE_IO_URING_CMD_COMMIT_AND_FETCH: u32 = 2;
+pub const FUSE_IO_URING_CMD_ADD_QUEUE: u32 = 3;
+pub const FUSE_IO_URING_CMD_ADD_BUFPOOL: u32 = 4;
+
+// Linux io_uring syscall numbers (asm-generic / x86_64 / aarch64).
+pub const SYS_IO_URING_SETUP: libc::c_long = libc::SYS_io_uring_setup;
+pub const SYS_IO_URING_ENTER: libc::c_long = libc::SYS_io_uring_enter;
+pub const SYS_IO_URING_REGISTER: libc::c_long = libc::SYS_io_uring_register;
+
+// io_uring_setup() flags
+pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+pub const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
+pub const IORING_SETUP_SQE128: u32 = 1 << 10;
+pub const IORING_SETUP_CQE32: u32 = 1 << 11;
+
+// io_uring opcodes & flags
+pub const IORING_OP_NOP: u8 = 0;
+pub const IORING_OP_URING_CMD: u8 = 46;
+pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
+pub const IORING_URING_CMD_FIXED: u32 = 1 << 0;
+
+// io_uring mmap offsets
+pub const IORING_OFF_SQ_RING: libc::off_t = 0;
+pub const IORING_OFF_CQ_RING: libc::off_t = 0x800_0000;
+pub const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
+
+// io_uring_params.features
+pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+
+// io_uring_enter() flags
+pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+pub const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+
+// sq_ring->flags
+pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+
+// io_uring_register() opcodes
+pub const IORING_REGISTER_BUFFERS: libc::c_uint = 0;
+pub const IORING_REGISTER_FILES: libc::c_uint = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseUringEntInOut {
+    pub flags: u64,
+    pub commit_id: u64,
+    pub payload_sz: u32,
+    pub offset: u32,
+    pub reserved: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FuseUringReqHeader {
+    pub in_out: [u8; FUSE_URING_IN_OUT_HEADER_SZ],
+    pub op_in: [u8; FUSE_URING_OP_IN_OUT_SZ],
+    pub ring_ent_in_out: FuseUringEntInOut,
+}
+
+impl Default for FuseUringReqHeader {
+    fn default() -> Self {
+        Self {
+            in_out: [0u8; FUSE_URING_IN_OUT_HEADER_SZ],
+            op_in: [0u8; FUSE_URING_OP_IN_OUT_SZ],
+            ring_ent_in_out: FuseUringEntInOut::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseUringCmdReqBufpool {
+    pub uaddr: u64,
+    pub len: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union FuseUringCmdReqPayload {
+    pub bufpool: FuseUringCmdReqBufpool,
+    pub ent_zero_copy_buf_index: u16,
+    pub raw: [u8; 16],
+}
+
+impl Default for FuseUringCmdReqPayload {
+    fn default() -> Self {
+        Self { raw: [0u8; 16] }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FuseUringCmdReq {
+    pub flags: u64,
+    pub commit_id: u64,
+    pub qid: u16,
+    pub padding: [u8; 6],
+    pub payload: FuseUringCmdReqPayload,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoSqringOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub flags: u32,
+    pub dropped: u32,
+    pub array: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoCqringOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub overflow: u32,
+    pub cqes: u32,
+    pub flags: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoUringParams {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
+    pub features: u32,
+    pub wq_fd: u32,
+    pub resv: [u32; 3],
+    pub sq_off: IoSqringOffsets,
+    pub cq_off: IoCqringOffsets,
+}
+
+/// 128-byte `io_uring_sqe` (`IORING_SETUP_SQE128`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringSqe128 {
+    pub opcode: u8,
+    pub flags: u8,
+    pub ioprio: u16,
+    pub fd: i32,
+    pub cmd_op: u32,
+    pub __pad1: u32,
+    pub addr: u64,
+    pub len: u32,
+    pub uring_cmd_flags: u32,
+    pub user_data: u64,
+    pub buf_index: u16,
+    pub personality: u16,
+    pub file_index: u32,
+    pub cmd: [u8; 80],
+}
+
+impl Default for IoUringSqe128 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// 32-byte `io_uring_cqe` (`IORING_SETUP_CQE32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoUringCqe32 {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+    pub big_cqe: [u64; 2],
+}
+
+const _: () = {
+    assert!(size_of::<FuseUringEntInOut>() == 32);
+    assert!(offset_of!(FuseUringEntInOut, flags) == 0);
+    assert!(offset_of!(FuseUringEntInOut, commit_id) == 8);
+    assert!(offset_of!(FuseUringEntInOut, payload_sz) == 16);
+    assert!(offset_of!(FuseUringEntInOut, offset) == 20);
+    assert!(offset_of!(FuseUringEntInOut, reserved) == 24);
+
+    assert!(size_of::<FuseUringReqHeader>() == 288);
+    assert!(offset_of!(FuseUringReqHeader, in_out) == 0);
+    assert!(offset_of!(FuseUringReqHeader, op_in) == 128);
+    assert!(offset_of!(FuseUringReqHeader, ring_ent_in_out) == 256);
+
+    assert!(size_of::<FuseUringCmdReq>() == 40);
+    assert!(size_of::<FuseUringCmdReq>() <= 80);
+    assert!(offset_of!(FuseUringCmdReq, flags) == 0);
+    assert!(offset_of!(FuseUringCmdReq, commit_id) == 8);
+    assert!(offset_of!(FuseUringCmdReq, qid) == 16);
+    assert!(offset_of!(FuseUringCmdReq, padding) == 18);
+    assert!(offset_of!(FuseUringCmdReq, payload) == 24);
+
+    assert!(size_of::<IoSqringOffsets>() == 40);
+    assert!(size_of::<IoCqringOffsets>() == 40);
+    assert!(size_of::<IoUringParams>() == 120);
+    assert!(offset_of!(IoUringParams, sq_off) == 40);
+    assert!(offset_of!(IoUringParams, cq_off) == 80);
+
+    assert!(size_of::<IoUringSqe128>() == 128);
+    assert!(offset_of!(IoUringSqe128, opcode) == 0);
+    assert!(offset_of!(IoUringSqe128, flags) == 1);
+    assert!(offset_of!(IoUringSqe128, ioprio) == 2);
+    assert!(offset_of!(IoUringSqe128, fd) == 4);
+    assert!(offset_of!(IoUringSqe128, cmd_op) == 8);
+    assert!(offset_of!(IoUringSqe128, addr) == 16);
+    assert!(offset_of!(IoUringSqe128, len) == 24);
+    assert!(offset_of!(IoUringSqe128, uring_cmd_flags) == 28);
+    assert!(offset_of!(IoUringSqe128, user_data) == 32);
+    assert!(offset_of!(IoUringSqe128, buf_index) == 40);
+    assert!(offset_of!(IoUringSqe128, personality) == 42);
+    assert!(offset_of!(IoUringSqe128, file_index) == 44);
+    assert!(offset_of!(IoUringSqe128, cmd) == 48);
+
+    assert!(size_of::<IoUringCqe32>() == 32);
+    assert!(offset_of!(IoUringCqe32, user_data) == 0);
+    assert!(offset_of!(IoUringCqe32, res) == 8);
+    assert!(offset_of!(IoUringCqe32, flags) == 12);
+    assert!(offset_of!(IoUringCqe32, big_cqe) == 16);
+};
 
 /// Wrapper around a `/dev/fuse` file descriptor so it can be wrapped in `AsyncFd`.
 struct FuseDevFd {
@@ -301,11 +558,104 @@ pub async fn mount_and_serve(
     // Perform synchronous FUSE_INIT negotiation on the mounted /dev/fuse fd before returning.
     let fs_init = Arc::clone(&fs);
     let mp_init = cfg.mount_point.clone();
-    let (fuse_fd, capabilities) = tokio::task::spawn_blocking(move || {
-        perform_fuse_init(&fuse_fd, &fs_init, &mp_init).map(|caps| (fuse_fd, caps))
+    let (fuse_fd, mut capabilities, uring_plan) = tokio::task::spawn_blocking(move || {
+        perform_fuse_init(&fuse_fd, &fs_init, &mp_init)
+            .map(|(caps, plan)| (fuse_fd, caps, plan))
     })
     .await
     .map_err(|e| FuseError::InitFailed(format!("FUSE_INIT task panicked: {e}")))??;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    if uring_plan.enabled {
+        let fuse_raw = fuse_fd.as_raw_fd();
+        let bufpool = uring_plan.bufpool;
+        match tokio::task::spawn_blocking(move || setup_fuse_io_uring_queues(fuse_raw, bufpool))
+            .await
+        {
+            Ok(Ok(queues)) => {
+                set_nonblocking(fuse_fd.as_raw_fd())?;
+                let master_async = Arc::new(
+                    unsafe {
+                        AsyncFd::register_with_interest(
+                            FuseDevFd { fd: fuse_fd },
+                            Interest::READABLE,
+                        )
+                    }
+                    .map_err(|e| FuseError::Io(e.into()))?,
+                );
+
+                let queue_count = queues.len();
+                let queue_depth = queues.first().map(|q| q.queue_depth()).unwrap_or(0);
+                let active_bufpool = queues.first().map(|q| q.use_bufpool()).unwrap_or(false);
+                let mut workers = Vec::with_capacity(queue_count + 1);
+
+                // Keep one /dev/fuse reader task for FUSE_FORGET / FUSE_BATCH_FORGET / FUSE_INTERRUPT,
+                // which Linux FUSE over io_uring still routes through /dev/fuse.
+                let dev_async = Arc::clone(&master_async);
+                let fs_dev = Arc::clone(&fs);
+                let stop_dev = stop_rx.clone();
+                workers.push(tokio::spawn(async move {
+                    fuse_worker_loop(0, dev_async, fs_dev, stop_dev).await;
+                }));
+
+                for queue in queues {
+                    let (ring_fd, state) = queue.into_async_parts();
+                    let ring_async = unsafe {
+                        AsyncFd::register_with_interest(ring_fd, Interest::READABLE)
+                    }
+                    .map_err(|e| FuseError::Io(e.into()))?;
+                    let fs_q = Arc::clone(&fs);
+                    let stop_q = stop_rx.clone();
+                    workers.push(tokio::spawn(async move {
+                        fuse_uring_queue_loop(ring_async, state, fs_q, stop_q).await;
+                    }));
+                }
+
+                capabilities.io_uring_active = true;
+                info!(
+                    mount_point = %cfg.mount_point.display(),
+                    read_only = cfg.read_only,
+                    ignore_permissions = cfg.ignore_permissions,
+                    writeback_cache = capabilities.writeback_cache,
+                    proto = %format!("{}.{}", capabilities.proto_major, capabilities.proto_minor),
+                    io_uring_active = true,
+                    queues = queue_count,
+                    queue_depth,
+                    bufpool = active_bufpool,
+                    volumes = routed_volumes.len(),
+                    "FUSE3 filesystem mounted via FUSE over io_uring (sqe128) data plane"
+                );
+
+                return Ok(FuseSessionHandle {
+                    mount_point: cfg.mount_point,
+                    io_uring_active: true,
+                    capabilities,
+                    routed_volumes,
+                    counters,
+                    shutting_down,
+                    stop_tx,
+                    workers,
+                    _master_fd: Some(master_async),
+                    unmounted: false,
+                });
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    mount_point = %cfg.mount_point.display(),
+                    error = %err,
+                    "FUSE over io_uring registration failed; falling back to standard /dev/fuse workers"
+                );
+            }
+            Err(join_err) => {
+                warn!(
+                    mount_point = %cfg.mount_point.display(),
+                    error = %join_err,
+                    "FUSE over io_uring setup task panicked; falling back to standard /dev/fuse workers"
+                );
+            }
+        }
+    }
 
     // Set O_NONBLOCK for async Tokio epoll workers.
     set_nonblocking(fuse_fd.as_raw_fd())?;
@@ -315,7 +665,6 @@ pub async fn mount_and_serve(
             .map_err(|e| FuseError::Io(e.into()))?,
     );
 
-    let (stop_tx, stop_rx) = watch::channel(false);
     let worker_count = cfg.effective_workers();
     let mut workers = Vec::with_capacity(worker_count);
 
@@ -613,11 +962,72 @@ fn recv_fd_from_unix_socket(sock: RawFd) -> Result<OwnedFd, std::io::Error> {
     ))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FuseIoUringPlan {
+    enabled: bool,
+    bufpool: bool,
+}
+
+fn is_fuse_io_uring_disabled_by_env() -> bool {
+    match std::env::var("ANYMACFS_FUSE_IO_URING") {
+        Ok(val) => parse_fuse_io_uring_disabled(&val),
+        Err(_) => false,
+    }
+}
+
+fn parse_fuse_io_uring_disabled(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no" | "disabled"
+    )
+}
+
+fn negotiate_uring_init_flags<F>(
+    init_in: &FuseInitIn,
+    init_out: &mut FuseInitOut,
+    allow_uring: bool,
+    probe_fn: F,
+) -> FuseIoUringPlan
+where
+    F: FnOnce() -> Result<(), std::io::Error>,
+{
+    let ext_supported = (init_in.flags & FUSE_INIT_EXT) != 0;
+    let over_uring_bit = (FUSE_OVER_IO_URING >> 32) as u32;
+    let bufpool_bit = (FUSE_HAS_IO_URING_BUFPOOL >> 32) as u32;
+    let kernel_offers_uring = ext_supported && (init_in.flags2 & over_uring_bit) != 0;
+
+    if !allow_uring || !kernel_offers_uring {
+        return FuseIoUringPlan::default();
+    }
+
+    match probe_fn() {
+        Ok(()) => {
+            init_out.flags |= FUSE_INIT_EXT;
+            init_out.flags2 |= over_uring_bit;
+            let bufpool = (init_in.flags2 & bufpool_bit) != 0;
+            if bufpool {
+                init_out.flags2 |= bufpool_bit;
+            }
+            FuseIoUringPlan {
+                enabled: true,
+                bufpool,
+            }
+        }
+        Err(err) => {
+            info!(
+                error = %err,
+                "io_uring SQE128/CQE32 probe unavailable; using standard /dev/fuse workers"
+            );
+            FuseIoUringPlan::default()
+        }
+    }
+}
+
 fn perform_fuse_init(
     fuse_fd: &OwnedFd,
     fs: &AnymacFs,
     mount_point: &Path,
-) -> Result<FuseCapabilitiesInfo, FuseError> {
+) -> Result<(FuseCapabilitiesInfo, FuseIoUringPlan), FuseError> {
     let mut buf = vec![0u8; FUSE_DEV_BUF_SIZE];
     let n = loop {
         let rc = unsafe {
@@ -669,10 +1079,17 @@ fn perform_fuse_init(
     })?;
 
     match fs.negotiate_init(&init_in) {
-        Ok((init_out, caps)) => {
+        Ok((mut init_out, caps)) => {
+            let allow_uring = !is_fuse_io_uring_disabled_by_env();
+            let plan = negotiate_uring_init_flags(
+                &init_in,
+                &mut init_out,
+                allow_uring,
+                probe_io_uring_sqe128_support,
+            );
             write_fuse_reply_sync(fuse_fd.as_raw_fd(), hdr.unique, 0, as_bytes(&init_out))
                 .map_err(|e| FuseError::InitFailed(format!("writing FUSE_INIT reply failed: {e}")))?;
-            Ok(caps)
+            Ok((caps, plan))
         }
         Err(errno) => {
             let _ = write_fuse_reply_sync(fuse_fd.as_raw_fd(), hdr.unique, -errno, &[]);
@@ -935,9 +1352,1066 @@ fn unescape_mountinfo_field(raw: &str) -> String {
     out
 }
 
+// ============================================================================
+// Pure-Rust io_uring Ring & FUSE-over-io_uring Data Plane
+// ============================================================================
+
+struct MmapRegion {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    fn map_fd(fd: RawFd, len: usize, offset: libc::off_t) -> Result<Self, std::io::Error> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                fd,
+                offset,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { ptr, len })
+    }
+
+    fn anon_rw(len: usize) -> Result<Self, std::io::Error> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { ptr, len })
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.ptr != libc::MAP_FAILED && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+struct IoUringRingInner {
+    _sq_mmap: MmapRegion,
+    _cq_mmap: Option<MmapRegion>,
+    _sqes_mmap: MmapRegion,
+    sq_head: *const AtomicU32,
+    sq_tail: *mut AtomicU32,
+    sq_flags: *const AtomicU32,
+    sq_ring_mask: u32,
+    sq_ring_entries: u32,
+    sq_array: *mut u32,
+    sqes: *mut IoUringSqe128,
+    cq_head: *mut AtomicU32,
+    cq_tail: *const AtomicU32,
+    cq_ring_mask: u32,
+    cqes: *const IoUringCqe32,
+    sq_pending: u32,
+}
+
+unsafe impl Send for IoUringRingInner {}
+unsafe impl Sync for IoUringRingInner {}
+
+impl IoUringRingInner {
+    fn setup(entries: u32, flags: u32, cq_entries: u32) -> Result<(OwnedFd, Self), std::io::Error> {
+        let mut params = IoUringParams {
+            flags,
+            cq_entries,
+            ..Default::default()
+        };
+        let raw_fd = unsafe {
+            libc::syscall(
+                SYS_IO_URING_SETUP,
+                entries as libc::c_uint,
+                (&mut params as *mut IoUringParams).cast::<libc::c_void>(),
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ring_fd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
+
+        let sq_sz = (params.sq_off.array as usize)
+            .saturating_add((params.sq_entries as usize) * size_of::<u32>());
+        let cq_sz = (params.cq_off.cqes as usize)
+            .saturating_add((params.cq_entries as usize) * size_of::<IoUringCqe32>());
+
+        let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        let (sq_mmap, cq_mmap) = if single_mmap {
+            let map_sz = sq_sz.max(cq_sz);
+            (
+                MmapRegion::map_fd(ring_fd.as_raw_fd(), map_sz, IORING_OFF_SQ_RING)?,
+                None,
+            )
+        } else {
+            (
+                MmapRegion::map_fd(ring_fd.as_raw_fd(), sq_sz, IORING_OFF_SQ_RING)?,
+                Some(MmapRegion::map_fd(
+                    ring_fd.as_raw_fd(),
+                    cq_sz,
+                    IORING_OFF_CQ_RING,
+                )?),
+            )
+        };
+
+        let sqes_sz = (params.sq_entries as usize) * size_of::<IoUringSqe128>();
+        let sqes_mmap = MmapRegion::map_fd(ring_fd.as_raw_fd(), sqes_sz, IORING_OFF_SQES)?;
+
+        let sq_base = sq_mmap.ptr.cast::<u8>();
+        let cq_base = cq_mmap
+            .as_ref()
+            .map(|m| m.ptr.cast::<u8>())
+            .unwrap_or(sq_base);
+
+        let inner = unsafe {
+            Self {
+                sq_head: sq_base.add(params.sq_off.head as usize).cast(),
+                sq_tail: sq_base.add(params.sq_off.tail as usize).cast(),
+                sq_flags: sq_base.add(params.sq_off.flags as usize).cast(),
+                sq_ring_mask: *sq_base.add(params.sq_off.ring_mask as usize).cast::<u32>(),
+                sq_ring_entries: *sq_base
+                    .add(params.sq_off.ring_entries as usize)
+                    .cast::<u32>(),
+                sq_array: sq_base.add(params.sq_off.array as usize).cast(),
+                sqes: sqes_mmap.ptr.cast(),
+                cq_head: cq_base.add(params.cq_off.head as usize).cast(),
+                cq_tail: cq_base.add(params.cq_off.tail as usize).cast(),
+                cq_ring_mask: *cq_base.add(params.cq_off.ring_mask as usize).cast::<u32>(),
+                cqes: cq_base.add(params.cq_off.cqes as usize).cast(),
+                _sq_mmap: sq_mmap,
+                _cq_mmap: cq_mmap,
+                _sqes_mmap: sqes_mmap,
+                sq_pending: 0,
+            }
+        };
+
+        Ok((ring_fd, inner))
+    }
+
+    #[inline]
+    fn next_sqe(&mut self) -> Option<&mut IoUringSqe128> {
+        let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
+        let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        let next = tail.wrapping_add(self.sq_pending);
+        if next.wrapping_sub(head) >= self.sq_ring_entries {
+            return None;
+        }
+        let idx = (next & self.sq_ring_mask) as usize;
+        unsafe {
+            *self.sq_array.add(idx) = idx as u32;
+            let sqe = &mut *self.sqes.add(idx);
+            *sqe = IoUringSqe128::default();
+            self.sq_pending += 1;
+            Some(sqe)
+        }
+    }
+
+    #[inline]
+    fn flush_sq(&mut self) -> u32 {
+        let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
+        if self.sq_pending > 0 {
+            let new_tail = tail.wrapping_add(self.sq_pending);
+            unsafe { (*self.sq_tail).store(new_tail, Ordering::Release) };
+            self.sq_pending = 0;
+        }
+        let cur_tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
+        let cur_head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        cur_tail.wrapping_sub(cur_head)
+    }
+
+    fn submit(&mut self, ring_fd: RawFd, min_complete: u32) -> Result<usize, std::io::Error> {
+        let mut to_submit = self.flush_sq();
+        let mut flags = 0u32;
+        if min_complete > 0 {
+            flags |= IORING_ENTER_GETEVENTS;
+        }
+        if unsafe { (*self.sq_flags).load(Ordering::Acquire) } & IORING_SQ_NEED_WAKEUP != 0 {
+            flags |= IORING_ENTER_SQ_WAKEUP;
+        }
+        if to_submit == 0 && min_complete == 0 {
+            return Ok(0);
+        }
+
+        let mut total = 0usize;
+        loop {
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_IO_URING_ENTER,
+                    ring_fd,
+                    to_submit as libc::c_uint,
+                    min_complete as libc::c_uint,
+                    flags as libc::c_uint,
+                    std::ptr::null::<libc::c_void>(),
+                    0usize,
+                )
+            };
+            if rc >= 0 {
+                total += rc as usize;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                let cur_tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
+                let cur_head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+                to_submit = cur_tail.wrapping_sub(cur_head);
+                continue;
+            }
+            return Err(err);
+        }
+        Ok(total)
+    }
+
+    #[inline]
+    fn peek_cqe(&self) -> Option<IoUringCqe32> {
+        let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+        let tail = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
+        if head == tail {
+            return None;
+        }
+        let idx = (head & self.cq_ring_mask) as usize;
+        Some(unsafe { std::ptr::read(self.cqes.add(idx)) })
+    }
+
+    #[inline]
+    fn pop_cqe(&mut self) -> Option<IoUringCqe32> {
+        let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+        let tail = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
+        if head == tail {
+            return None;
+        }
+        let idx = (head & self.cq_ring_mask) as usize;
+        let cqe = unsafe { std::ptr::read(self.cqes.add(idx)) };
+        unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
+        Some(cqe)
+    }
+}
+
+fn io_uring_register(
+    ring_fd: RawFd,
+    opcode: libc::c_uint,
+    arg: *const libc::c_void,
+    nr_args: libc::c_uint,
+) -> Result<(), std::io::Error> {
+    let rc = unsafe { libc::syscall(SYS_IO_URING_REGISTER, ring_fd, opcode, arg, nr_args) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Lightweight pre-`FUSE_INIT` probe checking whether `io_uring_setup` (`SQE128 | CQE32`)
+/// and `io_uring_enter` are allowed by the current kernel and container seccomp policy.
+fn probe_io_uring_sqe128_support() -> Result<(), std::io::Error> {
+    let (ring_fd, mut ring) =
+        IoUringRingInner::setup(4, IORING_SETUP_SQE128 | IORING_SETUP_CQE32, 0)?;
+    let sqe = ring.next_sqe().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "probe SQ ring unexpectedly full")
+    })?;
+    sqe.opcode = IORING_OP_NOP;
+    sqe.user_data = 0xCAFE_BEEF_1234_5678;
+
+    ring.submit(ring_fd.as_raw_fd(), 1)?;
+    let cqe = ring.pop_cqe().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "probe CQE missing after wait")
+    })?;
+    if cqe.res < 0 {
+        return Err(std::io::Error::from_raw_os_error(-cqe.res));
+    }
+    Ok(())
+}
+
+fn page_size() -> usize {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 {
+        ps as usize
+    } else {
+        4096
+    }
+}
+
+#[inline]
+const fn round_up(val: usize, align: usize) -> usize {
+    (val + align - 1) & !(align - 1)
+}
+
+fn possible_cpu_count() -> usize {
+    if let Ok(text) = fs::read_to_string("/sys/devices/system/cpu/possible") {
+        if let Some(n) = parse_cpu_list_count(&text) {
+            return n.max(1);
+        }
+    }
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+    if n > 0 {
+        n as usize
+    } else {
+        1
+    }
+}
+
+fn parse_cpu_list_count(spec: &str) -> Option<usize> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut max_cpu: Option<usize> = None;
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = p.split_once('-') {
+            let start: usize = start_s.trim().parse().ok()?;
+            let end: usize = end_s.trim().parse().ok()?;
+            if end < start {
+                return None;
+            }
+            max_cpu = Some(max_cpu.map_or(end, |m| m.max(end)));
+        } else {
+            let id: usize = p.parse().ok()?;
+            max_cpu = Some(max_cpu.map_or(id, |m| m.max(id)));
+        }
+    }
+    max_cpu.map(|m| m + 1)
+}
+
+#[derive(Clone, Copy)]
+struct UringEntryMeta {
+    commit_id: u64,
+    last_cmd: u32,
+    bufpool_offset: u32,
+    header_ptr: *mut FuseUringReqHeader,
+    payload_ptr: *mut u8,
+}
+
+unsafe impl Send for UringEntryMeta {}
+unsafe impl Sync for UringEntryMeta {}
+
+struct EntryBuffers {
+    body_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+    rpc_scratch: Vec<u8>,
+}
+
+impl EntryBuffers {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            body_buf: Vec::with_capacity(4096),
+            resp_buf: Vec::with_capacity(cap.min(64 * 1024)),
+            rpc_scratch: Vec::with_capacity(cap.min(64 * 1024)),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UringIovec {
+    iov_base: usize,
+    iov_len: usize,
+}
+
+const _: () = {
+    assert!(size_of::<UringIovec>() == size_of::<libc::iovec>());
+};
+
+struct IoUringQueueState {
+    ring: IoUringRingInner,
+    _headers_mem: MmapRegion,
+    payload_mem: MmapRegion,
+    iovecs: Box<[[UringIovec; 2]]>,
+    entries: Vec<UringEntryMeta>,
+    entry_bufs: Vec<Option<EntryBuffers>>,
+    qid: u16,
+    queue_depth: usize,
+    chunk_sz: usize,
+    use_bufpool: bool,
+    bufpool_buf_index: Option<u16>,
+    fixed_file: bool,
+    fuse_raw_fd: RawFd,
+}
+
+struct IoUringQueue {
+    // Field order guarantees `ring_fd` closes before `state` unmaps rings/buffers.
+    ring_fd: OwnedFd,
+    state: IoUringQueueState,
+}
+
+impl IoUringQueue {
+    fn queue_depth(&self) -> usize {
+        self.state.queue_depth
+    }
+
+    fn use_bufpool(&self) -> bool {
+        self.state.use_bufpool
+    }
+
+    fn into_async_parts(self) -> (OwnedFd, IoUringQueueState) {
+        (self.ring_fd, self.state)
+    }
+}
+
+struct AsyncIoUringQueue {
+    // Field order guarantees `ring_async` closes `ring_fd` before `state` unmaps rings/buffers.
+    ring_async: AsyncFd<OwnedFd>,
+    state: IoUringQueueState,
+}
+
+impl IoUringQueueState {
+    fn prepare_uring_cmd_sqe(
+        &mut self,
+        cmd_op: u32,
+        user_data: u64,
+        qid: u16,
+        commit_id: u64,
+        addr: u64,
+        len: u32,
+        set_bufpool_fixed: bool,
+        bufpool: Option<FuseUringCmdReqBufpool>,
+    ) -> Result<(), std::io::Error> {
+        let fixed_file = self.fixed_file;
+        let fuse_raw_fd = self.fuse_raw_fd;
+        let buf_idx = self.bufpool_buf_index;
+
+        let sqe = self.ring.next_sqe().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "io_uring SQ ring unexpectedly full")
+        })?;
+        sqe.opcode = IORING_OP_URING_CMD;
+        if fixed_file {
+            sqe.flags = IOSQE_FIXED_FILE;
+            sqe.fd = 0;
+        } else {
+            sqe.flags = 0;
+            sqe.fd = fuse_raw_fd;
+        }
+        sqe.cmd_op = cmd_op;
+        sqe.addr = addr;
+        sqe.len = len;
+        sqe.user_data = user_data;
+        if set_bufpool_fixed {
+            if let Some(idx) = buf_idx {
+                sqe.uring_cmd_flags |= IORING_URING_CMD_FIXED;
+                sqe.buf_index = idx;
+            }
+        }
+
+        let mut cmd_req = FuseUringCmdReq {
+            flags: 0,
+            commit_id,
+            qid,
+            padding: [0u8; 6],
+            payload: FuseUringCmdReqPayload::default(),
+        };
+        if let Some(bp) = bufpool {
+            cmd_req.payload.bufpool = bp;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&cmd_req as *const FuseUringCmdReq).cast::<u8>(),
+                sqe.cmd.as_mut_ptr(),
+                size_of::<FuseUringCmdReq>(),
+            );
+        }
+        Ok(())
+    }
+
+    fn submit_setup_cmd(
+        &mut self,
+        ring_fd: RawFd,
+        cmd_op: u32,
+        set_bufpool_fixed: bool,
+        bufpool: Option<FuseUringCmdReqBufpool>,
+    ) -> Result<(), std::io::Error> {
+        let qid = self.qid;
+        self.prepare_uring_cmd_sqe(
+            cmd_op,
+            u64::MAX,
+            qid,
+            0,
+            0,
+            0,
+            set_bufpool_fixed,
+            bufpool,
+        )?;
+        self.ring.submit(ring_fd, 1)?;
+        loop {
+            if let Some(cqe) = self.ring.pop_cqe() {
+                if cqe.res < 0 {
+                    return Err(std::io::Error::from_raw_os_error(-cqe.res));
+                }
+                return Ok(());
+            }
+            self.ring.submit(ring_fd, 1)?;
+        }
+    }
+
+    fn queue_register_entry(&mut self, ent_idx: usize) -> Result<(), std::io::Error> {
+        let iov_ptr = self.iovecs[ent_idx].as_ptr() as u64;
+        let qid = self.qid;
+        let use_bp = self.use_bufpool;
+        self.entries[ent_idx].last_cmd = FUSE_IO_URING_CMD_REGISTER;
+        self.prepare_uring_cmd_sqe(
+            FUSE_IO_URING_CMD_REGISTER,
+            ent_idx as u64,
+            qid,
+            0,
+            iov_ptr,
+            2,
+            use_bp,
+            None,
+        )
+    }
+
+    fn queue_commit_and_fetch(
+        &mut self,
+        ent_idx: usize,
+        commit_id: u64,
+    ) -> Result<(), std::io::Error> {
+        let qid = self.qid;
+        let use_bp = self.use_bufpool;
+        self.entries[ent_idx].last_cmd = FUSE_IO_URING_CMD_COMMIT_AND_FETCH;
+        self.entries[ent_idx].commit_id = commit_id;
+        self.prepare_uring_cmd_sqe(
+            FUSE_IO_URING_CMD_COMMIT_AND_FETCH,
+            ent_idx as u64,
+            qid,
+            commit_id,
+            0,
+            0,
+            use_bp,
+            None,
+        )
+    }
+
+    fn payload_slice_mut(&mut self, ent_idx: usize) -> &mut [u8] {
+        let ent = self.entries[ent_idx];
+        if self.use_bufpool {
+            let base = self.payload_mem.ptr.cast::<u8>();
+            let off = ent.bufpool_offset as usize;
+            let avail = self.payload_mem.len.saturating_sub(off).min(self.chunk_sz);
+            unsafe { std::slice::from_raw_parts_mut(base.add(off), avail) }
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(ent.payload_ptr, self.chunk_sz) }
+        }
+    }
+
+    fn payload_slice(&self, ent_idx: usize, payload_sz: usize) -> Result<&[u8], i32> {
+        let ent = self.entries[ent_idx];
+        if payload_sz == 0 {
+            return Ok(&[]);
+        }
+        if self.use_bufpool {
+            let off = ent.bufpool_offset as usize;
+            let end = off.checked_add(payload_sz).ok_or(libc::EINVAL)?;
+            if end > self.payload_mem.len || payload_sz > self.chunk_sz {
+                return Err(libc::EINVAL);
+            }
+            let base = self.payload_mem.ptr.cast::<u8>();
+            Ok(unsafe { std::slice::from_raw_parts(base.add(off), payload_sz) })
+        } else {
+            if payload_sz > self.chunk_sz {
+                return Err(libc::EINVAL);
+            }
+            Ok(unsafe { std::slice::from_raw_parts(ent.payload_ptr, payload_sz) })
+        }
+    }
+}
+
+fn setup_fuse_io_uring_queues(
+    fuse_raw_fd: RawFd,
+    try_bufpool: bool,
+) -> Result<Vec<IoUringQueue>, std::io::Error> {
+    let nr_queues = possible_cpu_count().clamp(1, u16::MAX as usize);
+    let queue_depth = if nr_queues <= 8 { 8usize } else { 4usize };
+    let page_sz = page_size();
+    let chunk_sz = round_up((FUSE_MAX_WRITE as usize).max(FUSE_MIN_READ_BUFFER), page_sz);
+    let header_stride = round_up(size_of::<FuseUringReqHeader>(), page_sz);
+
+    let mut queues = Vec::with_capacity(nr_queues);
+
+    for qid in 0..nr_queues {
+        let ring_depth = (queue_depth + 2) as u32;
+        let setup_res = IoUringRingInner::setup(
+            ring_depth,
+            IORING_SETUP_SQE128 | IORING_SETUP_CQE32 | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE,
+            ring_depth * 2,
+        )
+        .or_else(|_| {
+            IoUringRingInner::setup(ring_depth, IORING_SETUP_SQE128 | IORING_SETUP_CQE32, 0)
+        });
+
+        let (ring_fd, ring) = match setup_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                clear_kernel_uring_on_partial_failure(&mut queues);
+                return Err(err);
+            }
+        };
+
+        let fixed_file = io_uring_register(
+            ring_fd.as_raw_fd(),
+            IORING_REGISTER_FILES,
+            (&fuse_raw_fd as *const RawFd).cast(),
+            1,
+        )
+        .is_ok();
+
+        let headers_mem = match MmapRegion::anon_rw(queue_depth * header_stride) {
+            Ok(m) => m,
+            Err(err) => {
+                clear_kernel_uring_on_partial_failure(&mut queues);
+                return Err(err);
+            }
+        };
+        let payload_mem = match MmapRegion::anon_rw(queue_depth * chunk_sz) {
+            Ok(m) => m,
+            Err(err) => {
+                clear_kernel_uring_on_partial_failure(&mut queues);
+                return Err(err);
+            }
+        };
+
+        let mut use_bufpool = try_bufpool && payload_mem.len <= u32::MAX as usize;
+        let mut bufpool_buf_index = None;
+        if use_bufpool {
+            let reg_iov = libc::iovec {
+                iov_base: payload_mem.ptr,
+                iov_len: payload_mem.len,
+            };
+            if io_uring_register(
+                ring_fd.as_raw_fd(),
+                IORING_REGISTER_BUFFERS,
+                (&reg_iov as *const libc::iovec).cast(),
+                1,
+            )
+            .is_ok()
+            {
+                bufpool_buf_index = Some(0);
+            }
+        }
+
+        let mut iovecs = Vec::with_capacity(queue_depth);
+        let mut entries = Vec::with_capacity(queue_depth);
+        let mut entry_bufs = Vec::with_capacity(queue_depth);
+
+        for idx in 0..queue_depth {
+            let hdr_ptr = unsafe { headers_mem.ptr.cast::<u8>().add(idx * header_stride) }
+                .cast::<FuseUringReqHeader>();
+            let pay_ptr = unsafe { payload_mem.ptr.cast::<u8>().add(idx * chunk_sz) };
+            entries.push(UringEntryMeta {
+                commit_id: 0,
+                last_cmd: FUSE_IO_URING_CMD_INVALID,
+                bufpool_offset: 0,
+                header_ptr: hdr_ptr,
+                payload_ptr: pay_ptr,
+            });
+            entry_bufs.push(Some(EntryBuffers::with_capacity(chunk_sz)));
+            iovecs.push([
+                UringIovec {
+                    iov_base: hdr_ptr as usize,
+                    iov_len: header_stride,
+                },
+                UringIovec {
+                    iov_base: 0,
+                    iov_len: 0,
+                },
+            ]);
+        }
+
+        let mut state = IoUringQueueState {
+            ring,
+            _headers_mem: headers_mem,
+            payload_mem,
+            iovecs: iovecs.into_boxed_slice(),
+            entries,
+            entry_bufs,
+            qid: qid as u16,
+            queue_depth,
+            chunk_sz,
+            use_bufpool,
+            bufpool_buf_index,
+            fixed_file,
+            fuse_raw_fd,
+        };
+
+        if use_bufpool {
+            let add_q = state.submit_setup_cmd(
+                ring_fd.as_raw_fd(),
+                FUSE_IO_URING_CMD_ADD_QUEUE,
+                false,
+                None,
+            );
+            let add_bp = add_q.and_then(|()| {
+                let bp = FuseUringCmdReqBufpool {
+                    uaddr: state.payload_mem.ptr as u64,
+                    len: state.payload_mem.len as u32,
+                    reserved: 0,
+                };
+                state.submit_setup_cmd(
+                    ring_fd.as_raw_fd(),
+                    FUSE_IO_URING_CMD_ADD_BUFPOOL,
+                    true,
+                    Some(bp),
+                )
+            });
+            if let Err(err) = add_bp {
+                debug!(
+                    qid,
+                    error = %err,
+                    "FUSE over io_uring bufpool setup unavailable; falling back to per-entry buffers"
+                );
+                use_bufpool = false;
+                state.use_bufpool = false;
+                state.bufpool_buf_index = None;
+            }
+        }
+
+        if !use_bufpool {
+            for idx in 0..queue_depth {
+                state.iovecs[idx][1] = UringIovec {
+                    iov_base: state.entries[idx].payload_ptr as usize,
+                    iov_len: chunk_sz,
+                };
+            }
+        }
+
+        for idx in 0..queue_depth {
+            if let Err(err) = state.queue_register_entry(idx) {
+                clear_kernel_uring_on_partial_failure(&mut queues);
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = state.ring.submit(ring_fd.as_raw_fd(), 0) {
+            clear_kernel_uring_on_partial_failure(&mut queues);
+            return Err(err);
+        }
+
+        // Peek CQ without consuming in case a valid FUSE request already arrived.
+        if let Some(cqe) = state.ring.peek_cqe() {
+            if cqe.res < 0 {
+                return Err(std::io::Error::from_raw_os_error(-cqe.res));
+            }
+        }
+
+        queues.push(IoUringQueue { ring_fd, state });
+    }
+
+    Ok(queues)
+}
+
+/// Ensures the kernel clears `fch->io_uring = 0` and unblocks `fch->blocked_waitq` if
+/// queue setup fails partway through `0..nr_queues`.
+fn clear_kernel_uring_on_partial_failure(queues: &mut [IoUringQueue]) {
+    if let Some(first) = queues.first_mut() {
+        let qid = first.state.qid;
+        let _ = first.state.prepare_uring_cmd_sqe(
+            FUSE_IO_URING_CMD_REGISTER,
+            u64::MAX,
+            qid,
+            0,
+            0,
+            0, // invalid iov len = 0 -> kernel fuse_uring_register returns -EINVAL and sets fch->io_uring = 0
+            false,
+            None,
+        );
+        let _ = first.state.ring.submit(first.ring_fd.as_raw_fd(), 1);
+    }
+}
+
+#[inline]
+fn fuse_op_in_len(opcode: u32) -> usize {
+    match opcode {
+        FUSE_FORGET => size_of::<FuseForgetIn>(),
+        FUSE_BATCH_FORGET => size_of::<FuseBatchForgetIn>(),
+        FUSE_GETATTR => size_of::<FuseGetattrIn>(),
+        FUSE_SETATTR => size_of::<FuseSetattrIn>(),
+        FUSE_MKNOD => size_of::<FuseMknodIn>(),
+        FUSE_MKDIR => size_of::<FuseMkdirIn>(),
+        FUSE_RENAME => size_of::<FuseRenameIn>(),
+        FUSE_RENAME2 => size_of::<FuseRename2In>(),
+        FUSE_LINK => size_of::<FuseLinkIn>(),
+        FUSE_OPEN | FUSE_OPENDIR => size_of::<FuseOpenIn>(),
+        FUSE_CREATE => size_of::<FuseCreateIn>(),
+        FUSE_READ | FUSE_READDIR | FUSE_READDIRPLUS => size_of::<FuseReadIn>(),
+        FUSE_WRITE => size_of::<FuseWriteIn>(),
+        FUSE_RELEASE | FUSE_RELEASEDIR => size_of::<FuseReleaseIn>(),
+        FUSE_FLUSH => size_of::<FuseFlushIn>(),
+        FUSE_FSYNC | FUSE_FSYNCDIR => size_of::<FuseFsyncIn>(),
+        FUSE_SETXATTR => size_of::<FuseSetxattrInCompat>(),
+        FUSE_GETXATTR | FUSE_LISTXATTR => size_of::<FuseGetxattrIn>(),
+        FUSE_ACCESS => size_of::<FuseAccessIn>(),
+        FUSE_FALLOCATE => size_of::<FuseFallocateIn>(),
+        FUSE_LSEEK => size_of::<FuseLseekIn>(),
+        _ => 0,
+    }
+}
+
+/// Assembles the contiguous `AnymacFs::dispatch` `body` slice from a `fuse_uring_req_header`'s
+/// `op_in` and the inbound `op_payload` buffer (stripping any FUSE request extensions).
+fn assemble_uring_request_body<'a>(
+    hdr: &FuseInHeader,
+    op_in: &'a [u8; FUSE_URING_OP_IN_OUT_SZ],
+    op_payload: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let op_len = fuse_op_in_len(hdr.opcode).min(FUSE_URING_OP_IN_OUT_SZ);
+    let ext_skip = (hdr.total_extlen as usize).min(op_payload.len());
+    let payload = &op_payload[ext_skip..];
+
+    if op_len == 0 {
+        payload
+    } else if payload.is_empty() {
+        &op_in[..op_len]
+    } else {
+        scratch.clear();
+        scratch.reserve(op_len + payload.len());
+        scratch.extend_from_slice(&op_in[..op_len]);
+        scratch.extend_from_slice(payload);
+        scratch.as_slice()
+    }
+}
+
+/// Writes `FuseOutHeader`, `ring_ent_in_out.payload_sz`, and optional response payload
+/// into the entry's shared header + payload buffers.
+fn write_uring_reply_into_entry(
+    rrh: &mut FuseUringReqHeader,
+    payload_dst: &mut [u8],
+    unique: u64,
+    reply: FuseReply,
+    resp_buf: &[u8],
+) {
+    let (error, payload_sz) = match reply {
+        FuseReply::NoReply => (0, 0),
+        FuseReply::Ok => {
+            if resp_buf.len() > payload_dst.len() {
+                (-libc::EINVAL, 0)
+            } else {
+                if !resp_buf.is_empty() {
+                    payload_dst[..resp_buf.len()].copy_from_slice(resp_buf);
+                }
+                (0, resp_buf.len())
+            }
+        }
+        FuseReply::Errno(errno) => (-errno, 0),
+    };
+
+    let out_hdr = FuseOutHeader {
+        len: (size_of::<FuseOutHeader>() + payload_sz) as u32,
+        error,
+        unique,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            as_bytes(&out_hdr).as_ptr(),
+            rrh.in_out.as_mut_ptr(),
+            size_of::<FuseOutHeader>(),
+        );
+    }
+    rrh.ring_ent_in_out.payload_sz = payload_sz as u32;
+}
+
+struct UringDispatchDone {
+    ent_idx: usize,
+    unique: u64,
+    commit_id: u64,
+    reply: FuseReply,
+    bufs: EntryBuffers,
+}
+
+async fn dispatch_uring_entry(
+    fs: Arc<AnymacFs>,
+    ent_idx: usize,
+    hdr: FuseInHeader,
+    commit_id: u64,
+    mut bufs: EntryBuffers,
+) -> UringDispatchDone {
+    let reply = fs
+        .dispatch(&hdr, &bufs.body_buf, &mut bufs.resp_buf, &mut bufs.rpc_scratch)
+        .await;
+    UringDispatchDone {
+        ent_idx,
+        unique: hdr.unique,
+        commit_id,
+        reply,
+        bufs,
+    }
+}
+
+async fn fuse_uring_queue_loop(
+    ring_async: AsyncFd<OwnedFd>,
+    state: IoUringQueueState,
+    fs: Arc<AnymacFs>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut q = AsyncIoUringQueue { ring_async, state };
+    let mut in_flight = FuturesUnordered::new();
+
+    loop {
+        while let Some(cqe) = q.state.ring.pop_cqe() {
+            let ent_idx = cqe.user_data as usize;
+            if cqe.res != 0 {
+                match -cqe.res {
+                    libc::EAGAIN | libc::EINTR => {
+                        if ent_idx < q.state.queue_depth {
+                            let last_cmd = q.state.entries[ent_idx].last_cmd;
+                            let commit_id = q.state.entries[ent_idx].commit_id;
+                            let res = match last_cmd {
+                                FUSE_IO_URING_CMD_REGISTER => q.state.queue_register_entry(ent_idx),
+                                FUSE_IO_URING_CMD_COMMIT_AND_FETCH => {
+                                    q.state.queue_commit_and_fetch(ent_idx, commit_id)
+                                }
+                                _ => Ok(()),
+                            };
+                            if let Err(err) = res {
+                                warn!(qid = q.state.qid, error = %err, "failed to resubmit io_uring FUSE SQE");
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    libc::ENOTCONN | libc::ECONNABORTED | libc::ENODEV | libc::EBADF => {
+                        debug!(qid = q.state.qid, res = cqe.res, "FUSE io_uring queue disconnected; exiting");
+                        return;
+                    }
+                    errno => {
+                        warn!(qid = q.state.qid, errno, "FUSE io_uring CQE error; exiting queue loop");
+                        return;
+                    }
+                }
+            }
+
+            if ent_idx >= q.state.queue_depth {
+                continue;
+            }
+
+            let rrh = unsafe { &*q.state.entries[ent_idx].header_ptr };
+            let Ok(hdr) = read_pod::<FuseInHeader>(&rrh.in_out) else {
+                warn!(qid = q.state.qid, ent_idx, "invalid FuseInHeader in io_uring entry");
+                return;
+            };
+            let ent_in_out = rrh.ring_ent_in_out;
+            let commit_id = ent_in_out.commit_id;
+            if commit_id == 0 {
+                warn!(qid = q.state.qid, ent_idx, "received commit_id=0 from kernel");
+                return;
+            }
+            if q.state.use_bufpool {
+                q.state.entries[ent_idx].bufpool_offset = ent_in_out.offset;
+            }
+
+            let Some(mut bufs) = q.state.entry_bufs[ent_idx].take() else {
+                warn!(qid = q.state.qid, ent_idx, "duplicate CQE for busy io_uring entry");
+                return;
+            };
+
+            let op_in = &rrh.op_in;
+            match q.state.payload_slice(ent_idx, ent_in_out.payload_sz as usize) {
+                Ok(payload) => {
+                    let mut tmp = Vec::new();
+                    let body = assemble_uring_request_body(&hdr, op_in, payload, &mut tmp);
+                    bufs.body_buf.clear();
+                    bufs.body_buf.extend_from_slice(body);
+                    in_flight.push(dispatch_uring_entry(
+                        Arc::clone(&fs),
+                        ent_idx,
+                        hdr,
+                        commit_id,
+                        bufs,
+                    ));
+                }
+                Err(errno) => {
+                    let rrh_mut = unsafe { &mut *q.state.entries[ent_idx].header_ptr };
+                    let payload_dst = q.state.payload_slice_mut(ent_idx);
+                    write_uring_reply_into_entry(
+                        rrh_mut,
+                        payload_dst,
+                        hdr.unique,
+                        FuseReply::Errno(errno),
+                        &[],
+                    );
+                    q.state.entry_bufs[ent_idx] = Some(bufs);
+                    if let Err(err) = q.state.queue_commit_and_fetch(ent_idx, commit_id) {
+                        warn!(qid = q.state.qid, error = %err, "failed to queue COMMIT_AND_FETCH");
+                        return;
+                    }
+                }
+            }
+        }
+
+        let ring_raw = q.ring_async.get_ref().as_raw_fd();
+        if let Err(err) = q.state.ring.submit(ring_raw, 0) {
+            match err.raw_os_error() {
+                Some(libc::ENOTCONN) | Some(libc::ECONNABORTED) | Some(libc::ENODEV) | Some(libc::EBADF) => {
+                    return;
+                }
+                _ => {
+                    warn!(qid = q.state.qid, error = %err, "io_uring_enter submit failed; exiting");
+                    return;
+                }
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            Some(done) = in_flight.next(), if !in_flight.is_empty() => {
+                let ent_idx = done.ent_idx;
+                let rrh_mut = unsafe { &mut *q.state.entries[ent_idx].header_ptr };
+                let payload_dst = q.state.payload_slice_mut(ent_idx);
+                write_uring_reply_into_entry(
+                    rrh_mut,
+                    payload_dst,
+                    done.unique,
+                    done.reply,
+                    &done.bufs.resp_buf,
+                );
+                q.state.entry_bufs[ent_idx] = Some(done.bufs);
+                if let Err(err) = q.state.queue_commit_and_fetch(ent_idx, done.commit_id) {
+                    warn!(qid = q.state.qid, error = %err, "failed to queue COMMIT_AND_FETCH");
+                    return;
+                }
+            }
+            res = q.ring_async.readable() => {
+                match res {
+                    Ok(mut guard) => {
+                        guard.clear_ready();
+                    }
+                    Err(e) => {
+                        debug!(qid = q.state.qid, error = %e, "io_uring AsyncFd readable failed; exiting");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::fs::FUSE_LOOKUP;
 
     #[test]
     fn parses_mountinfo_and_unescapes_spaces() {
@@ -958,5 +2432,209 @@ mod tests {
         // _IOR(229, 0, uint32_t) == 0x8004E500 on Linux x86_64.
         let ioc = libc::_IOR::<u32>(FUSE_DEV_IOC_MAGIC, 0) as u32;
         assert_eq!(ioc, 0x8004_E500);
+    }
+
+    #[test]
+    fn linux_7_3_8_fuse_uring_and_io_uring_abi_layout() {
+        assert_eq!(FUSE_OVER_IO_URING, 1u64 << 41);
+        assert_eq!(FUSE_HAS_IO_URING_BUFPOOL, 1u64 << 43);
+        assert_eq!(FUSE_IO_URING_CMD_INVALID, 0);
+        assert_eq!(FUSE_IO_URING_CMD_REGISTER, 1);
+        assert_eq!(FUSE_IO_URING_CMD_COMMIT_AND_FETCH, 2);
+        assert_eq!(FUSE_IO_URING_CMD_ADD_QUEUE, 3);
+        assert_eq!(FUSE_IO_URING_CMD_ADD_BUFPOOL, 4);
+        assert_eq!(IORING_SETUP_SQE128, 0x400);
+        assert_eq!(IORING_SETUP_CQE32, 0x800);
+        assert_eq!(IORING_OP_URING_CMD, 46);
+        assert_eq!(SYS_IO_URING_SETUP, 425);
+        assert_eq!(SYS_IO_URING_ENTER, 426);
+        assert_eq!(SYS_IO_URING_REGISTER, 427);
+
+        assert_eq!(size_of::<FuseUringEntInOut>(), 32);
+        assert_eq!(offset_of!(FuseUringEntInOut, flags), 0);
+        assert_eq!(offset_of!(FuseUringEntInOut, commit_id), 8);
+        assert_eq!(offset_of!(FuseUringEntInOut, payload_sz), 16);
+        assert_eq!(offset_of!(FuseUringEntInOut, offset), 20);
+        assert_eq!(offset_of!(FuseUringEntInOut, reserved), 24);
+
+        assert_eq!(size_of::<FuseUringReqHeader>(), 288);
+        assert_eq!(offset_of!(FuseUringReqHeader, in_out), 0);
+        assert_eq!(offset_of!(FuseUringReqHeader, op_in), 128);
+        assert_eq!(offset_of!(FuseUringReqHeader, ring_ent_in_out), 256);
+
+        assert_eq!(size_of::<FuseUringCmdReq>(), 40);
+        assert_eq!(offset_of!(FuseUringCmdReq, flags), 0);
+        assert_eq!(offset_of!(FuseUringCmdReq, commit_id), 8);
+        assert_eq!(offset_of!(FuseUringCmdReq, qid), 16);
+        assert_eq!(offset_of!(FuseUringCmdReq, padding), 18);
+        assert_eq!(offset_of!(FuseUringCmdReq, payload), 24);
+
+        assert_eq!(size_of::<IoUringParams>(), 120);
+        assert_eq!(offset_of!(IoUringParams, sq_off), 40);
+        assert_eq!(offset_of!(IoUringParams, cq_off), 80);
+        assert_eq!(size_of::<IoSqringOffsets>(), 40);
+        assert_eq!(size_of::<IoCqringOffsets>(), 40);
+
+        assert_eq!(size_of::<IoUringSqe128>(), 128);
+        assert_eq!(offset_of!(IoUringSqe128, opcode), 0);
+        assert_eq!(offset_of!(IoUringSqe128, flags), 1);
+        assert_eq!(offset_of!(IoUringSqe128, ioprio), 2);
+        assert_eq!(offset_of!(IoUringSqe128, fd), 4);
+        assert_eq!(offset_of!(IoUringSqe128, cmd_op), 8);
+        assert_eq!(offset_of!(IoUringSqe128, addr), 16);
+        assert_eq!(offset_of!(IoUringSqe128, len), 24);
+        assert_eq!(offset_of!(IoUringSqe128, uring_cmd_flags), 28);
+        assert_eq!(offset_of!(IoUringSqe128, user_data), 32);
+        assert_eq!(offset_of!(IoUringSqe128, buf_index), 40);
+        assert_eq!(offset_of!(IoUringSqe128, personality), 42);
+        assert_eq!(offset_of!(IoUringSqe128, file_index), 44);
+        assert_eq!(offset_of!(IoUringSqe128, cmd), 48);
+
+        assert_eq!(size_of::<IoUringCqe32>(), 32);
+        assert_eq!(offset_of!(IoUringCqe32, user_data), 0);
+        assert_eq!(offset_of!(IoUringCqe32, res), 8);
+        assert_eq!(offset_of!(IoUringCqe32, flags), 12);
+        assert_eq!(offset_of!(IoUringCqe32, big_cqe), 16);
+    }
+
+    #[test]
+    fn env_flag_parsing_respects_disable_values() {
+        assert!(parse_fuse_io_uring_disabled("0"));
+        assert!(parse_fuse_io_uring_disabled("false"));
+        assert!(parse_fuse_io_uring_disabled("FALSE"));
+        assert!(parse_fuse_io_uring_disabled(" off "));
+        assert!(parse_fuse_io_uring_disabled("no"));
+        assert!(!parse_fuse_io_uring_disabled("auto"));
+        assert!(!parse_fuse_io_uring_disabled("1"));
+        assert!(!parse_fuse_io_uring_disabled("true"));
+    }
+
+    #[test]
+    fn cpu_possible_list_parser_handles_ranges() {
+        assert_eq!(parse_cpu_list_count("0-15\n"), Some(16));
+        assert_eq!(parse_cpu_list_count("0,2-3,7"), Some(8));
+        assert_eq!(parse_cpu_list_count("0"), Some(1));
+        assert_eq!(parse_cpu_list_count(""), None);
+        assert!(possible_cpu_count() >= 1);
+    }
+
+    #[test]
+    fn negotiate_uring_init_flags_handles_probe_and_fallback() {
+        let mut init_in = FuseInitIn::default();
+        init_in.flags = FUSE_INIT_EXT;
+        init_in.flags2 = ((FUSE_OVER_IO_URING | FUSE_HAS_IO_URING_BUFPOOL) >> 32) as u32;
+
+        let mut out_ok = FuseInitOut::default();
+        let plan_ok = negotiate_uring_init_flags(&init_in, &mut out_ok, true, || Ok(()));
+        assert!(plan_ok.enabled);
+        assert!(plan_ok.bufpool);
+        assert_ne!(out_ok.flags & FUSE_INIT_EXT, 0);
+        assert_ne!(out_ok.flags2 & ((FUSE_OVER_IO_URING >> 32) as u32), 0);
+        assert_ne!(
+            out_ok.flags2 & ((FUSE_HAS_IO_URING_BUFPOOL >> 32) as u32),
+            0
+        );
+
+        let mut out_denied = FuseInitOut::default();
+        let plan_denied = negotiate_uring_init_flags(&init_in, &mut out_denied, true, || {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert!(!plan_denied.enabled);
+        assert_eq!(out_denied.flags2 & ((FUSE_OVER_IO_URING >> 32) as u32), 0);
+
+        let mut out_env_off = FuseInitOut::default();
+        let plan_env_off = negotiate_uring_init_flags(&init_in, &mut out_env_off, false, || Ok(()));
+        assert!(!plan_env_off.enabled);
+        assert_eq!(out_env_off.flags2, 0);
+    }
+
+    #[test]
+    fn uring_request_assembly_and_reply_encoding() {
+        let mut op_in = [0u8; FUSE_URING_OP_IN_OUT_SZ];
+        let mut scratch = Vec::new();
+
+        // 1. FUSE_LOOKUP has zero-sized op_in, filename in op_payload.
+        let hdr_lookup = FuseInHeader {
+            opcode: FUSE_LOOKUP,
+            unique: 42,
+            ..Default::default()
+        };
+        let body = assemble_uring_request_body(&hdr_lookup, &op_in, b"hello.txt\0", &mut scratch);
+        assert_eq!(body, b"hello.txt\0");
+
+        // 2. FUSE_WRITE has 40-byte FuseWriteIn in op_in + write bytes in op_payload.
+        let win = FuseWriteIn {
+            fh: 7,
+            offset: 4096,
+            size: 5,
+            ..Default::default()
+        };
+        op_in[..size_of::<FuseWriteIn>()].copy_from_slice(as_bytes(&win));
+        let hdr_write = FuseInHeader {
+            opcode: FUSE_WRITE,
+            unique: 99,
+            total_extlen: 8,
+            ..Default::default()
+        };
+        let payload_with_ext = [0xAAu8, 0, 0, 0, 0, 0, 0, 0, b'w', b'o', b'r', b'l', b'd'];
+        let body_w =
+            assemble_uring_request_body(&hdr_write, &op_in, &payload_with_ext, &mut scratch);
+        assert_eq!(body_w.len(), size_of::<FuseWriteIn>() + 5);
+        assert_eq!(&body_w[size_of::<FuseWriteIn>()..], b"world");
+
+        // 3. Reply encoding for Ok, Errno, NoReply.
+        let mut rrh = FuseUringReqHeader::default();
+        let mut dst = [0u8; 64];
+        write_uring_reply_into_entry(&mut rrh, &mut dst, 99, FuseReply::Ok, b"abc");
+        let out_ok = read_pod::<FuseOutHeader>(&rrh.in_out).unwrap();
+        assert_eq!(out_ok.error, 0);
+        assert_eq!(out_ok.unique, 99);
+        assert_eq!(out_ok.len, size_of::<FuseOutHeader>() as u32 + 3);
+        assert_eq!(rrh.ring_ent_in_out.payload_sz, 3);
+        assert_eq!(&dst[..3], b"abc");
+
+        write_uring_reply_into_entry(&mut rrh, &mut dst, 100, FuseReply::Errno(libc::ENOENT), &[]);
+        let out_err = read_pod::<FuseOutHeader>(&rrh.in_out).unwrap();
+        assert_eq!(out_err.error, -libc::ENOENT);
+        assert_eq!(out_err.unique, 100);
+        assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+        write_uring_reply_into_entry(&mut rrh, &mut dst, 101, FuseReply::NoReply, &[]);
+        let out_none = read_pod::<FuseOutHeader>(&rrh.in_out).unwrap();
+        assert_eq!(out_none.error, 0);
+        assert_eq!(out_none.unique, 101);
+        assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+    }
+
+    #[test]
+    fn io_uring_sqe128_probe_and_nop_roundtrip() {
+        match probe_io_uring_sqe128_support() {
+            Ok(()) => {}
+            Err(e) => {
+                // In restricted seccomp sandboxes (e.g. Docker default), EPERM/ENOSYS is expected
+                // and must trigger safe fallback rather than panic.
+                assert!(
+                    matches!(
+                        e.raw_os_error(),
+                        Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                    ),
+                    "unexpected io_uring probe error: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unmounted_dev_fuse_uring_setup_fails_cleanly_for_fallback() {
+        let Ok(dev_cstr) = CString::new("/dev/fuse") else {
+            return;
+        };
+        let raw_fd = unsafe { libc::open(dev_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if raw_fd < 0 {
+            return;
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let res = setup_fuse_io_uring_queues(owned.as_raw_fd(), true);
+        assert!(res.is_err(), "unmounted /dev/fuse must reject FUSE_IO_URING_CMD_REGISTER");
     }
 }

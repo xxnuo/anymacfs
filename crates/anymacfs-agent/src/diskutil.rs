@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anymacfs_proto::control::{
@@ -596,12 +596,54 @@ fn classify_partition_fs(content: &str) -> Option<&'static str> {
     }
 }
 
+/// Queries `diskutil info -plist` concurrently for a deduplicated list of devices (max 8 in-flight).
+async fn query_disk_info_batch(dev_ids: Vec<String>) -> HashMap<String, DiskutilInfoSummary> {
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = dev_ids
+        .into_iter()
+        .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+        .collect();
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for dev_id in unique {
+        let permit_sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            let info = query_disk_info(&dev_id).await;
+            (dev_id, info)
+        });
+    }
+
+    let mut out = HashMap::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((dev_id, Some(info))) = res {
+            out.insert(dev_id, info);
+        }
+    }
+    out
+}
+
 /// Enumerates all physical disks, HFS+/CoreStorage partitions, and APFS containers/volumes.
 pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
-    let list_dict = run_diskutil_plist(&["list", "-plist"]).await?;
+    list_disks_filtered(None).await
+}
+
+/// Enumerates disks and volumes, optionally restricting per-disk `diskutil info` queries
+/// to `target_disk_id` when called by `mount_volumes` to avoid probing unrelated virtual disks.
+async fn list_disks_filtered(target_disk_id: Option<&str>) -> Result<ListDisksResponse, DiskError> {
+    let (list_res, apfs_res) = tokio::join!(
+        run_diskutil_plist(&["list", "-plist"]),
+        run_diskutil_plist(&["apfs", "list", "-plist"]),
+    );
+
+    let list_dict = list_res?;
     let parsed_list = parse_diskutil_list_dict(&list_dict);
 
-    let apfs_dict = match run_diskutil_plist(&["apfs", "list", "-plist"]).await {
+    let apfs_dict = match apfs_res {
         Ok(d) => Some(d),
         Err(e) => {
             debug!("diskutil apfs list -plist returned error (possibly no APFS): {e}");
@@ -614,50 +656,91 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
         .map(|d| parse_apfs_list_dict(d, &parsed_list.apfs_vol_hints))
         .unwrap_or_default();
 
-    let cs_volumes = if parsed_list.has_corestorage {
-        match run_diskutil_plist(&["cs", "list", "-plist"]).await {
-            Ok(d) => parse_cs_list_dict(&d),
-            Err(e) => {
-                warn!("CoreStorage detected but diskutil cs list failed: {e}");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
     let container_devs: HashSet<&str> = containers
         .iter()
         .map(|c| c.container_dev.as_str())
         .collect();
 
+    let mut devs_to_query = Vec::new();
+    for raw in &parsed_list.raw_disks {
+        if raw.is_apfs_container_synth && container_devs.contains(raw.dev_id.as_str()) {
+            continue;
+        }
+        if let Some(target) = target_disk_id {
+            if !dev_belongs_to_disk(&raw.dev_id, target) {
+                continue;
+            }
+        }
+        devs_to_query.push(raw.dev_id.clone());
+        for part in &raw.partitions {
+            if classify_partition_fs(&part.content) == Some("hfs") {
+                devs_to_query.push(part.dev_id.clone());
+            }
+        }
+    }
+
+    let (info_map, cs_volumes) = if parsed_list.has_corestorage {
+        let cs_fut = async {
+            match run_diskutil_plist(&["cs", "list", "-plist"]).await {
+                Ok(d) => parse_cs_list_dict(&d),
+                Err(e) => {
+                    warn!("CoreStorage detected but diskutil cs list failed: {e}");
+                    Vec::new()
+                }
+            }
+        };
+        tokio::join!(query_disk_info_batch(devs_to_query), cs_fut)
+    } else {
+        (query_disk_info_batch(devs_to_query).await, Vec::new())
+    };
+
+    let disks = assemble_disks(
+        &parsed_list,
+        &container_devs,
+        &cs_volumes,
+        &info_map,
+        target_disk_id,
+    );
+
+    Ok(ListDisksResponse { disks, containers })
+}
+
+fn assemble_disks(
+    parsed_list: &ParsedDiskList,
+    container_devs: &HashSet<&str>,
+    cs_volumes: &[VolumeInfo],
+    info_map: &HashMap<String, DiskutilInfoSummary>,
+    target_disk_id: Option<&str>,
+) -> Vec<DiskInfo> {
     let mut disks = Vec::new();
     for raw in &parsed_list.raw_disks {
         // Skip synthesized APFS container virtual whole disks if already listed under `containers`.
         if raw.is_apfs_container_synth && container_devs.contains(raw.dev_id.as_str()) {
             continue;
         }
+        if let Some(target) = target_disk_id {
+            if !dev_belongs_to_disk(&raw.dev_id, target) {
+                continue;
+            }
+        }
 
-        let info = query_disk_info(&raw.dev_id).await;
+        let info = info_map.get(&raw.dev_id);
         let media_name = info
-            .as_ref()
             .and_then(|i| i.media_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| raw.dev_id.clone());
         let size_bytes = info
-            .as_ref()
             .and_then(|i| i.size_bytes)
             .filter(|&s| s > 0)
             .unwrap_or(raw.size_bytes);
-        let sector_size = info.as_ref().and_then(|i| i.sector_size).unwrap_or(512);
+        let sector_size = info.and_then(|i| i.sector_size).unwrap_or(512);
         let protocol = info
-            .as_ref()
             .and_then(|i| i.protocol.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Unknown".to_string());
-        let removable = info.as_ref().and_then(|i| i.removable).unwrap_or(false);
-        let internal = info.as_ref().and_then(|i| i.internal).unwrap_or(false);
-        let ejectable = info.as_ref().and_then(|i| i.ejectable).unwrap_or(false);
+        let removable = info.and_then(|i| i.removable).unwrap_or(false);
+        let internal = info.and_then(|i| i.internal).unwrap_or(false);
+        let ejectable = info.and_then(|i| i.ejectable).unwrap_or(false);
 
         let mut partitions = Vec::new();
         for part in &raw.partitions {
@@ -666,29 +749,25 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
             };
 
             if fs_type == "hfs" {
-                let pinfo = query_disk_info(&part.dev_id).await;
+                let pinfo = info_map.get(&part.dev_id);
                 let name = pinfo
-                    .as_ref()
                     .and_then(|i| i.volume_name.clone())
                     .or_else(|| part.volume_name.clone())
                     .unwrap_or_else(|| part.dev_id.clone());
                 let uuid = pinfo
-                    .as_ref()
                     .and_then(|i| i.volume_uuid.clone())
                     .or_else(|| part.volume_uuid.clone())
                     .unwrap_or_default();
                 let mount_point = pinfo
-                    .as_ref()
                     .and_then(|i| i.mount_point.clone())
                     .or_else(|| part.mount_point.clone());
                 let cap = pinfo
-                    .as_ref()
                     .and_then(|i| i.size_bytes)
                     .filter(|&s| s > 0)
                     .unwrap_or(part.size_bytes);
-                let free = pinfo.as_ref().and_then(|i| i.free_bytes).unwrap_or(0);
-                let encrypted = pinfo.as_ref().and_then(|i| i.encrypted).unwrap_or(false);
-                let locked = pinfo.as_ref().and_then(|i| i.locked).unwrap_or(false);
+                let free = pinfo.and_then(|i| i.free_bytes).unwrap_or(0);
+                let encrypted = pinfo.and_then(|i| i.encrypted).unwrap_or(false);
+                let locked = pinfo.and_then(|i| i.locked).unwrap_or(false);
 
                 partitions.push(VolumeInfo {
                     dev_id: part.dev_id.clone(),
@@ -721,7 +800,7 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
                         free_bytes: 0,
                     });
                 } else {
-                    for csv in &cs_volumes {
+                    for csv in cs_volumes {
                         partitions.push(csv.clone());
                     }
                 }
@@ -750,25 +829,22 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
             partitions.push(VolumeInfo {
                 dev_id: raw.dev_id.clone(),
                 name: info
-                    .as_ref()
                     .and_then(|i| i.volume_name.clone())
                     .or_else(|| raw.volume_name.clone())
                     .unwrap_or_else(|| raw.dev_id.clone()),
                 uuid: info
-                    .as_ref()
                     .and_then(|i| i.volume_uuid.clone())
                     .or_else(|| raw.volume_uuid.clone())
                     .unwrap_or_default(),
                 fs_type: "hfs".to_string(),
                 role: "None".to_string(),
-                encrypted: info.as_ref().and_then(|i| i.encrypted).unwrap_or(false),
-                locked: info.as_ref().and_then(|i| i.locked).unwrap_or(false),
+                encrypted: info.and_then(|i| i.encrypted).unwrap_or(false),
+                locked: info.and_then(|i| i.locked).unwrap_or(false),
                 mount_point: info
-                    .as_ref()
                     .and_then(|i| i.mount_point.clone())
                     .or_else(|| raw.mount_point.clone()),
                 capacity_bytes: size_bytes,
-                free_bytes: info.as_ref().and_then(|i| i.free_bytes).unwrap_or(0),
+                free_bytes: info.and_then(|i| i.free_bytes).unwrap_or(0),
             });
         }
 
@@ -785,7 +861,7 @@ pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
         });
     }
 
-    Ok(ListDisksResponse { disks, containers })
+    disks
 }
 
 fn unlock_cmd_args<'a>(dev_id: &'a str, nomount: bool) -> Vec<&'a str> {
@@ -981,7 +1057,7 @@ pub async fn mount_volumes(
         ));
     }
 
-    let list = list_disks().await?;
+    let list = list_disks_filtered(Some(&disk_id)).await?;
     let mut candidates: Vec<CandidateVolume> = Vec::new();
     let mut saw_corestorage = false;
 
@@ -1934,5 +2010,52 @@ mod tests {
         assert!(!should_retry_unlock_without_nomount(
             "Passphrase incorrect for disk3s1"
         ));
+    }
+
+    #[test]
+    fn assemble_disks_preserves_order_and_filtering() {
+        let list_dict = parse_plist_dict(SAMPLE_DISKUTIL_LIST_PLIST).unwrap();
+        let parsed_list = parse_diskutil_list_dict(&list_dict);
+        let apfs_dict = parse_plist_dict(SAMPLE_APFS_LIST_PLIST).unwrap();
+        let containers = parse_apfs_list_dict(&apfs_dict, &parsed_list.apfs_vol_hints);
+        let container_devs: HashSet<&str> = containers
+            .iter()
+            .map(|c| c.container_dev.as_str())
+            .collect();
+
+        let mut info_map = HashMap::new();
+        info_map.insert(
+            "disk2".to_string(),
+            DiskutilInfoSummary {
+                media_name: Some("QEMU HARDDISK".to_string()),
+                protocol: Some("NVMe".to_string()),
+                sector_size: Some(512),
+                removable: Some(false),
+                internal: Some(true),
+                ejectable: Some(false),
+                ..Default::default()
+            },
+        );
+        info_map.insert(
+            "disk2s3".to_string(),
+            DiskutilInfoSummary {
+                volume_name: Some("OldHFS".to_string()),
+                free_bytes: Some(123_456),
+                ..Default::default()
+            },
+        );
+
+        let all = assemble_disks(&parsed_list, &container_devs, &[], &info_map, None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].dev_id, "disk2");
+        assert_eq!(all[0].media_name, "QEMU HARDDISK");
+        assert_eq!(all[0].protocol, "NVMe");
+        assert_eq!(all[0].partitions.len(), 2);
+        assert_eq!(all[0].partitions[0].fs_type, "apfs_container_store");
+        assert_eq!(all[0].partitions[1].fs_type, "hfs");
+        assert_eq!(all[0].partitions[1].free_bytes, 123_456);
+
+        let filtered = assemble_disks(&parsed_list, &container_devs, &[], &info_map, Some("disk9"));
+        assert!(filtered.is_empty());
     }
 }

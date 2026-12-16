@@ -1990,19 +1990,52 @@ where
         debug: cfg.debug,
     })?;
 
-    let mut vm_opt = Some(QemuVm::launch(cfg, &recovery, &boot_img).await?);
+    let (mut vm_opt, first_timeout) = if cfg.fast_boot {
+        let (vm, used_snapshot) = match QemuVm::launch_fast_boot(cfg, &recovery, &boot_img).await {
+            Ok(res) => res,
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                if let Some(task) = signal_task {
+                    task.abort();
+                }
+                drop(ctrl_sock);
+                drop(lock_guard);
+                return Err(LifecycleError::Qemu(e));
+            }
+        };
+        if used_snapshot {
+            info!("FAST_BOOT=1 QMP 快照恢复完成，正在连接热插拔后 Agent");
+        } else {
+            info!("FAST_BOOT=1 首次冷启动快照已保存并热插拔目标盘，正在重连 Agent");
+        }
+        (Some(vm), Duration::from_secs(30))
+    } else {
+        let vm = match QemuVm::launch(cfg, &recovery, &boot_img).await {
+            Ok(vm) => vm,
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                if let Some(task) = signal_task {
+                    task.abort();
+                }
+                drop(ctrl_sock);
+                drop(lock_guard);
+                return Err(LifecycleError::Qemu(e));
+            }
+        };
+        (Some(vm), COLD_BOOT_RETRY_TIMEOUT)
+    };
     if let Some(ref vm) = vm_opt {
         coordinator.set_network_info(vm.net_mode().label(), vm.net_mode().mtu());
     }
     if let Some(ref obs) = opts.observer {
         obs.on_status_changed(coordinator.snapshot_status());
     }
-
-    let first_timeout = if cfg.fast_boot {
-        AGENT_READY_TIMEOUT
-    } else {
-        COLD_BOOT_RETRY_TIMEOUT
-    };
 
     let mut wait_res = {
         let vm = vm_opt.as_mut().expect("vm must exist");
@@ -2098,27 +2131,50 @@ where
         obs.on_status_changed(coordinator.snapshot_status());
     }
 
-    let disk_list = match pool.list_disks().await {
-        Ok(d) => d,
-        Err(e) => {
-            coordinator.set_error(e.to_string());
-            if let Some(ref obs) = opts.observer {
-                obs.on_status_changed(coordinator.snapshot_status());
-            }
-            let _ = session.graceful_shutdown().await;
-            return Err(LifecycleError::Rpc(e));
-        }
+    let hotplug_deadline = if cfg.fast_boot {
+        Some(tokio::time::Instant::now() + Duration::from_secs(15))
+    } else {
+        None
     };
 
-    let selection = match select_target_disk(&disk_list, expected_size) {
-        Ok(sel) => sel,
-        Err(e) => {
-            coordinator.set_error(e.to_string());
-            if let Some(ref obs) = opts.observer {
-                obs.on_status_changed(coordinator.snapshot_status());
+    let selection = loop {
+        let disk_list = match pool.list_disks().await {
+            Ok(d) => d,
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(LifecycleError::Rpc(e));
             }
-            let _ = session.graceful_shutdown().await;
-            return Err(e);
+        };
+
+        match select_target_disk(&disk_list, expected_size) {
+            Ok(sel) => break sel,
+            Err(LifecycleError::TargetDiskNotFound { .. })
+                if hotplug_deadline
+                    .map(|dl| {
+                        tokio::time::Instant::now() < dl && !coordinator.is_shutdown_requested()
+                    })
+                    .unwrap_or(false) =>
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = coordinator.wait_shutdown_requested() => {
+                        let _ = session.graceful_shutdown().await;
+                        return Err(LifecycleError::Interrupted);
+                    }
+                }
+            }
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(e);
+            }
         }
     };
 

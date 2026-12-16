@@ -382,10 +382,38 @@ pub enum CacheAction {
     },
 }
 
-#[derive(Debug, Args, Default, Clone)]
+#[derive(Debug, Args, Clone)]
 pub struct BenchArgs {
-    /// Target block device or image path
+    /// Target mounted directory path (defaults to MOUNT_POINT)
     pub target: Option<String>,
+
+    /// Sequential read/write test size in MiB
+    #[arg(long = "seq-mb", default_value_t = 256)]
+    pub seq_mb: usize,
+
+    /// Number of 4 KiB random read/write IOs
+    #[arg(long = "rand-ios", default_value_t = 2048)]
+    pub rand_ios: usize,
+
+    /// Number of metadata create/stat/unlink files
+    #[arg(long = "meta-files", default_value_t = 10_000)]
+    pub meta_files: usize,
+
+    /// Output benchmark report as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl Default for BenchArgs {
+    fn default() -> Self {
+        Self {
+            target: None,
+            seq_mb: 256,
+            rand_ios: 2048,
+            meta_files: 10_000,
+            json: false,
+        }
+    }
 }
 
 #[derive(Debug, Args, Default, Clone)]

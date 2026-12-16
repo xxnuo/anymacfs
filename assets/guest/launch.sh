@@ -123,8 +123,14 @@ export ANYMACFS_TOKEN="$AGENT_TOKEN"
 export ANYMACFS_DEBUG="$DEBUG"
 
 if [ "$STAGE_TO_RAM" = "1" ] || [ "$STAGE_TO_RAM" = "true" ]; then
-  echo "[anymacfs-launch] STAGE_TO_RAM enabled; unmounting $SHARE_DIR"
-  /sbin/umount "$SHARE_DIR" >/dev/null 2>&1 || /sbin/umount -f "$SHARE_DIR" >/dev/null 2>&1 || true
+  echo "[anymacfs-launch] STAGE_TO_RAM enabled; detaching 9p script fd before unmounting $SHARE_DIR"
+  exec /bin/sh -c '
+    SHARE_DIR="$1"
+    AGENT_DST="$2"
+    /sbin/umount "$SHARE_DIR" >/dev/null 2>&1 || /sbin/umount -f "$SHARE_DIR" >/dev/null 2>&1 || true
+    echo "[anymacfs-launch] exec $AGENT_DST after 9p unmount"
+    exec "$AGENT_DST"
+  ' _ "$SHARE_DIR" "$AGENT_DST"
 fi
 
 echo "[anymacfs-launch] exec $AGENT_DST on ${AGENT_IP}:${AGENT_PORT}"
