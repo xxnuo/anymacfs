@@ -73,29 +73,48 @@ export interface DiskEntry {
   recommended_mount_cmd?: string | null;
 }
 
-export interface GuestVolumeInfo {
-  vol_id?: number;
-  dev_id?: string;
-  name?: string;
+export interface GuestVolume {
+  dev_id: string;
+  name: string;
   uuid?: string;
   fs_type?: string;
   role?: string;
   encrypted?: boolean;
   locked?: boolean;
-  size_bytes?: number;
+  mount_point?: string | null;
+  capacity_bytes?: number;
+  free_bytes?: number;
 }
 
-export interface GuestDiskInfo {
+export interface GuestDisk {
   dev_id: string;
   media_name?: string;
   size_bytes?: number;
+  sector_size?: number;
   protocol?: string;
-  partitions?: GuestVolumeInfo[];
+  removable?: boolean;
+  internal?: boolean;
+  ejectable?: boolean;
+  partitions?: GuestVolume[];
+}
+
+export interface GuestApfsContainer {
+  container_dev: string;
+  uuid?: string;
+  physical_store?: string;
+  capacity_bytes?: number;
+  free_bytes?: number;
+  volumes?: GuestVolume[];
+}
+
+export interface GuestDiskList {
+  disks: GuestDisk[];
+  containers?: GuestApfsContainer[];
 }
 
 export interface DisksResponse {
   disks: DiskEntry[];
-  guest_disks?: GuestDiskInfo[] | null;
+  guest_disks?: GuestDiskList | null;
 }
 
 export interface MountRequest {

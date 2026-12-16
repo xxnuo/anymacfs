@@ -14,7 +14,7 @@ use anymacfs_proto::control::{
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const DISKUTIL_BIN: &str = "/usr/sbin/diskutil";
 const MOUNT_BIN: &str = "/sbin/mount";
@@ -896,7 +896,7 @@ pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResp
     let mut pass_buf = Zeroizing::new(req.passphrase.clone());
     let args = unlock_cmd_args(&dev_id, true);
     let mut result = run_unlock_cmd(&args, &mut pass_buf).await;
-    pass_buf.clear();
+    pass_buf.zeroize();
 
     if let Ok(ref out) = result {
         if !out.status.success() {
@@ -913,7 +913,7 @@ pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResp
                 let mut retry_pass = Zeroizing::new(req.passphrase.clone());
                 let fallback_args = unlock_cmd_args(&dev_id, false);
                 result = run_unlock_cmd(&fallback_args, &mut retry_pass).await;
-                retry_pass.clear();
+                retry_pass.zeroize();
             }
         }
     }
@@ -1002,7 +1002,7 @@ async fn run_unlock_cmd(
 
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(passphrase.as_slice()).await;
-        passphrase.clear();
+        passphrase.zeroize();
         let flush_res = stdin.flush().await;
         drop(stdin);
         if let Err(e) = write_res.and(flush_res) {
@@ -1013,7 +1013,7 @@ async fn run_unlock_cmd(
             ));
         }
     } else {
-        passphrase.clear();
+        passphrase.zeroize();
     }
 
     child.wait_with_output().await.map_err(|e| {

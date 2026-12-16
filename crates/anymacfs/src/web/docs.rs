@@ -6,6 +6,38 @@ use serde::Deserialize;
 
 use crate::web::WebAppState;
 
+fn resolve_base_url(state: &WebAppState, headers: Option<&HeaderMap>) -> String {
+    if let Some(hdrs) = headers {
+        if let Some(host_val) = hdrs.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let trimmed = host_val.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains(char::is_whitespace)
+                && !trimmed.contains('/')
+            {
+                if let Some(port_part) = trimmed.strip_prefix("0.0.0.0:") {
+                    return format!("http://127.0.0.1:{port_part}");
+                }
+                if trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" {
+                    return format!("http://127.0.0.1:{}", state.config.web_port);
+                }
+                if let Some(port_part) = trimmed.strip_prefix("[::]:") {
+                    return format!("http://127.0.0.1:{port_part}");
+                }
+                return format!("http://{trimmed}");
+            }
+        }
+    }
+
+    let bind = state.config.web_bind;
+    if bind.is_unspecified() {
+        format!("http://127.0.0.1:{}", state.config.web_port)
+    } else if bind.is_ipv6() {
+        format!("http://[{bind}]:{}", state.config.web_port)
+    } else {
+        format!("http://{bind}:{}", state.config.web_port)
+    }
+}
+
 pub fn build_llms_txt(base_url: &str, auth_required: bool) -> String {
     let auth_header = if auth_required {
         "-H \"Authorization: Bearer $WEB_TOKEN\" "
@@ -173,8 +205,10 @@ pub fn build_openapi_spec() -> serde_json::Value {
                         "type_guid": { "type": "string" },
                         "fs_type": { "type": "string" },
                         "start_lba": { "type": "integer" },
-                        "size_bytes": { "type": "integer" }
-                    }
+                        "size_bytes": { "type": "integer" },
+                        "encrypted": { "type": "boolean" }
+                    },
+                    "required": ["index", "name", "type_guid", "fs_type", "start_lba", "size_bytes", "encrypted"]
                 },
                 "HostDiskInfo": {
                     "type": "object",
@@ -190,6 +224,14 @@ pub fn build_openapi_spec() -> serde_json::Value {
                         "partitions": { "type": "array", "items": { "$ref": "#/components/schemas/HostPartitionInfo" } },
                         "recommended_mount_cmd": { "type": "string" }
                     }
+                },
+                "DiskListResponse": {
+                    "type": "object",
+                    "properties": {
+                        "disks": { "type": "array", "items": { "$ref": "#/components/schemas/HostDiskInfo" } },
+                        "guest_disks": { "type": ["object", "null"] }
+                    },
+                    "required": ["disks"]
                 },
                 "MountRequest": {
                     "type": "object",
@@ -259,7 +301,10 @@ pub fn build_openapi_spec() -> serde_json::Value {
                     "summary": "Scan host block devices and GPT headers without booting VM",
                     "security": [{ "BearerAuth": [] }],
                     "responses": {
-                        "200": { "description": "Discovered host and optional guest disks" },
+                        "200": {
+                            "description": "Discovered host and optional guest disks",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DiskListResponse" } } }
+                        },
                         "401": { "description": "Unauthorized" }
                     }
                 }
@@ -372,6 +417,11 @@ pub fn build_openapi_spec() -> serde_json::Value {
 }
 
 pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::Value {
+    let auth_header = if auth_required {
+        "-H \"Authorization: Bearer $WEB_TOKEN\" "
+    } else {
+        ""
+    };
     serde_json::json!({
         "service": "anymacfs",
         "version": env!("CARGO_PKG_VERSION"),
@@ -432,7 +482,10 @@ pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::
                             "pgid": { "type": "integer", "default": 0 },
                             "volume": { "type": "string", "description": "Optional specific volume name or UUID" },
                             "passphrase": { "type": "string", "description": "Optional FileVault passphrase (never persisted)" },
-                            "fast_boot": { "type": "boolean", "default": false }
+                            "key_file": { "type": "string", "description": "Optional FileVault passphrase file path inside container" },
+                            "fast_boot": { "type": "boolean", "default": false },
+                            "macos_version": { "type": "string", "enum": ["sequoia", "sonoma", "ventura"], "default": "sequoia" },
+                            "disk_bus": { "type": "string", "enum": ["auto", "nvme", "virtio-blk", "sata", "usb"], "default": "auto" }
                         },
                         "required": ["target"]
                     }
@@ -481,17 +534,20 @@ pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::
             }
         ],
         "curl_templates": {
-            "disks": format!("curl -s {base_url}/api/v1/disks"),
-            "mount": format!("curl -s -X POST -H 'Content-Type: application/json' -d '{{\"target\":\"/dev/sdb\",\"read_only\":false}}' {base_url}/api/v1/mount"),
-            "status": format!("curl -s {base_url}/api/v1/status"),
-            "usage": format!("curl -s {base_url}/api/v1/usage"),
-            "eject": format!("curl -s -X POST -H 'Content-Type: application/json' -d '{{\"force\":false,\"stop_vm\":true}}' {base_url}/api/v1/eject")
+            "health": format!("curl -s {base_url}/api/v1/health"),
+            "disks": format!("curl -s {auth_header}{base_url}/api/v1/disks"),
+            "mount": format!("curl -s -X POST {auth_header}-H 'Content-Type: application/json' -d '{{\"target\":\"/dev/sdb\",\"read_only\":false}}' {base_url}/api/v1/mount"),
+            "status": format!("curl -s {auth_header}{base_url}/api/v1/status"),
+            "unlock": format!("curl -s -X POST {auth_header}-H 'Content-Type: application/json' -d '{{\"device\":\"disk2s1\",\"passphrase\":\"<your-passphrase>\"}}' {base_url}/api/v1/unlock"),
+            "usage": format!("curl -s {auth_header}{base_url}/api/v1/usage"),
+            "logs": format!("curl -s {auth_header}{base_url}/api/v1/logs?tail=200"),
+            "eject": format!("curl -s -X POST {auth_header}-H 'Content-Type: application/json' -d '{{\"force\":false,\"stop_vm\":true}}' {base_url}/api/v1/eject")
         }
     })
 }
 
-pub async fn get_llms_txt(State(state): State<WebAppState>) -> Response {
-    let base = format!("http://{}:{}", state.config.web_bind, state.config.web_port);
+pub async fn get_llms_txt(State(state): State<WebAppState>, headers: HeaderMap) -> Response {
+    let base = resolve_base_url(&state, Some(&headers));
     let body = build_llms_txt(&base, state.auth.auth_required);
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
@@ -516,7 +572,7 @@ pub async fn get_docs(
     headers: HeaderMap,
     Query(query): Query<DocsQuery>,
 ) -> Response {
-    let base = format!("http://{}:{}", state.config.web_bind, state.config.web_port);
+    let base = resolve_base_url(&state, Some(&headers));
     let wants_json = query
         .format
         .as_deref()
@@ -539,7 +595,7 @@ pub async fn get_docs(
     resp
 }
 
-pub async fn get_llm_guide(State(state): State<WebAppState>) -> impl IntoResponse {
-    let base = format!("http://{}:{}", state.config.web_bind, state.config.web_port);
+pub async fn get_llm_guide(State(state): State<WebAppState>, headers: HeaderMap) -> impl IntoResponse {
+    let base = resolve_base_url(&state, Some(&headers));
     Json(build_llm_guide_json(&base, state.auth.auth_required))
 }

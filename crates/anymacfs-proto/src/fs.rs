@@ -1921,4 +1921,45 @@ mod tests {
         );
         assert_eq!(linux_to_darwin_xattr_flags(0x80, true), Err(22));
     }
+
+    #[test]
+    fn adversarial_invalid_utf8_and_oom_count_fs_payloads() {
+        // Invalid UTF-8 in PathTarget
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes()); // vol_id
+        bad_utf8.extend_from_slice(&4u16.to_le_bytes()); // len = 4
+        bad_utf8.extend_from_slice(&[0xF0, 0x28, 0x8C, 0xBC]); // invalid UTF-8
+        assert!(matches!(
+            PathTarget::decode(&bad_utf8),
+            Err(ProtoError::InvalidUtf8)
+        ));
+
+        // Bogus ReaddirPlusResp entry count = u32::MAX must NOT OOM
+        let mut bogus_rdp = Vec::new();
+        bogus_rdp.push(1); // eof = true
+        bogus_rdp.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            ReaddirPlusResp::decode(&bogus_rdp),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Bogus XattrDataResp data len = u32::MAX on short buffer must NOT OOM
+        let mut bogus_xattr = Vec::new();
+        bogus_xattr.extend_from_slice(&100u32.to_le_bytes());
+        bogus_xattr.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            XattrDataResp::decode(&bogus_xattr),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Invalid NodeTarget tag & FileKind
+        assert!(matches!(
+            GetattrReq::decode(&[99]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            FileKind::try_from(0),
+            Err(ProtoError::InvalidFileKind(0))
+        ));
+    }
 }

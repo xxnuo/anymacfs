@@ -547,7 +547,9 @@ run_io_suite_on_disk() {
   start_mount_and_measure "$ctr_w" "$img_in_ctr" "true" "$seccomp_unconfined" "$key_in_ctr"
   local mount_logs="$LAST_CONTAINER_LOGS"
   local io_uring_fuse=0
-  if echo "$mount_logs" | grep -qiE "io_uring_active=true|FUSE over io_uring"; then
+  if printf '%s\n' "$mount_logs" \
+    | grep -vE "falling back|registration failed|panicked|not active|unavailable|io_uring_active=false" \
+    | grep -qE "io_uring_active=true|mounted via FUSE over io_uring|FUSE over io_uring.*(active|enabled|initialized)"; then
     io_uring_fuse=1
   fi
 

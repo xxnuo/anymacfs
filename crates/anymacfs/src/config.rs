@@ -72,6 +72,14 @@ impl fmt::Display for SecretString {
     }
 }
 
+impl FromStr for SecretString {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(s))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiskBus {
@@ -274,7 +282,7 @@ pub struct MountArgs {
 
     /// FileVault passphrase (prefer PASSPHRASE env var or KEY_FILE to avoid process list exposure)
     #[arg(long)]
-    pub passphrase: Option<String>,
+    pub passphrase: Option<SecretString>,
 
     /// macOS Recovery release (sequoia | sonoma | ventura)
     #[arg(long, value_enum)]
@@ -524,8 +532,7 @@ impl RuntimeConfig {
         let passphrase = mount
             .passphrase
             .clone()
-            .or_else(|| env_nonempty_raw("PASSPHRASE"))
-            .map(SecretString::new);
+            .or_else(|| env_nonempty_raw("PASSPHRASE").map(SecretString::new));
 
         let volume = mount
             .volume
@@ -664,27 +671,6 @@ impl RuntimeConfig {
             daemon: mount.daemon,
             probe_only: mount.probe_only,
         })
-    }
-
-    /// Resolves passphrase bytes following SPEC.md §4.1 precedence:
-    /// (1) `KEY_FILE` (strips single trailing `\r\n` or `\n` for text passphrase files)
-    /// (2) `PASSPHRASE` env/CLI
-    #[allow(dead_code)]
-    pub fn load_passphrase_from_config(&self) -> Result<Option<SecretString>, ConfigError> {
-        if let Some(ref key_path) = self.key_file {
-            let mut raw = std::fs::read_to_string(key_path).map_err(|source| ConfigError::KeyFileIo {
-                path: key_path.clone(),
-                source,
-            })?;
-            if raw.ends_with('\n') {
-                raw.pop();
-                if raw.ends_with('\r') {
-                    raw.pop();
-                }
-            }
-            return Ok(Some(SecretString::new(raw)));
-        }
-        Ok(self.passphrase.clone())
     }
 
     pub fn opencore_dir(&self) -> PathBuf {
@@ -899,5 +885,21 @@ mod tests {
 
         let cli3 = Cli::try_parse_from(["anymacfs", "serve"]).unwrap();
         assert!(matches!(cli3.command, Some(Command::Web(_))));
+    }
+
+    #[test]
+    fn mount_args_redacts_passphrase_in_debug() {
+        let cli = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--passphrase",
+            "cli-secret-pass",
+            "/tmp/test.img",
+            "/mnt/test",
+        ])
+        .unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(!dbg.contains("cli-secret-pass"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

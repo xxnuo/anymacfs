@@ -1763,7 +1763,10 @@ impl MountSession {
                 {
                     Ok(Ok(r)) => Ok(r),
                     Ok(Err(e)) => {
-                        warn!(error = %e, "OP_UNMOUNT_ALL 失败，尝试 force=true 重试");
+                        warn!(error = %e, "OP_UNMOUNT_ALL 失败，重建 Ctrl 通道并尝试 force=true 重试");
+                        if let Err(re) = pool.reconnect_ctrl().await {
+                            warn!(error = %re, "重建 Ctrl 通道失败，继续尝试 force=true");
+                        }
                         let force_req = UnmountAllRequest {
                             force: true,
                             eject: true,
@@ -1774,7 +1777,10 @@ impl MountSession {
                             .and_then(|r| r.map_err(LifecycleError::Rpc))
                     }
                     Err(_) => {
-                        warn!("OP_UNMOUNT_ALL 超时，尝试 force=true 重试");
+                        warn!("OP_UNMOUNT_ALL 超时，重建 Ctrl 通道并尝试 force=true 重试");
+                        if let Err(re) = pool.reconnect_ctrl().await {
+                            warn!(error = %re, "重建 Ctrl 通道失败，继续尝试 force=true");
+                        }
                         let force_req = UnmountAllRequest {
                             force: true,
                             eject: true,
@@ -1817,13 +1823,16 @@ impl MountSession {
         // Release target flock strictly AFTER QEMU exits so no concurrent container can open the image early.
         drop(self.target_lock.take());
 
-        // 6. Completion message & notify any waiting `ctrl.sock` unmount client before removing socket.
-        if first_err.is_none() {
-            self.coordinator.set_phase(SessionPhase::Idle);
+        // Tear down ctrl.sock listener & signal watcher BEFORE marking shutdown completed / Idle,
+        // so callers resuming immediately after `idle` never hit CtrlSocketOccupied.
+        if let Some(mut srv) = self.ctrl_sock.take() {
+            srv.shutdown();
         }
-        if let Some(ref obs) = self.observer {
-            obs.on_status_changed(self.coordinator.snapshot_status());
+        if let Some(task) = self.signal_task.take() {
+            task.abort();
         }
+
+        // 6. Completion message & notify Web/ctrl.sock callers only once all locks and sockets are free.
         let ok = first_err.is_none();
         let message = if ok {
             println!("安全弹出完成，可安全拔出硬盘");
@@ -1843,6 +1852,13 @@ impl MountSession {
             *guard = Some(report.clone());
         }
 
+        if first_err.is_none() {
+            self.coordinator.set_phase(SessionPhase::Idle);
+        }
+        if let Some(ref obs) = self.observer {
+            obs.on_status_changed(self.coordinator.snapshot_status());
+        }
+
         self.coordinator
             .mark_shutdown_completed_async(CtrlUnmountResponse {
                 ok,
@@ -1850,15 +1866,6 @@ impl MountSession {
                 warnings: report.warnings.clone(),
             })
             .await;
-
-        // Give any ctrl.sock client a brief moment to flush its response before socket removal.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Some(ref mut srv) = self.ctrl_sock {
-            srv.shutdown();
-        }
-        if let Some(task) = self.signal_task.take() {
-            task.abort();
-        }
 
         if let Some(err) = first_err {
             return Err(err);
@@ -2202,9 +2209,8 @@ where
             obs.on_status_changed(coordinator.snapshot_status());
         }
 
-        let has_inline_or_tty =
-            cfg.key_file.is_some() || cfg.passphrase.is_some() || is_stdin_tty();
-        if has_inline_or_tty {
+        let has_inline_secret = cfg.key_file.is_some() || cfg.passphrase.is_some();
+        if has_inline_secret {
             if let Err(e) = unlock_locked_volumes(
                 &pool,
                 &selection,
@@ -2253,6 +2259,22 @@ where
                         return Err(LifecycleError::Interrupted);
                     }
                 }
+            }
+        } else if is_stdin_tty() {
+            if let Err(e) = unlock_locked_volumes(
+                &pool,
+                &selection,
+                cfg,
+                &coordinator.cancel_tty_flag(),
+            )
+            .await
+            {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(e);
             }
         } else {
             let err = LifecycleError::PassphraseRequired {

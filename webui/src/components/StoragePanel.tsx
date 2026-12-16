@@ -580,29 +580,86 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               </div>
             )}
 
-            {disksData?.guest_disks && disksData.guest_disks.length > 0 && (
-              <div className="guest-disks-box">
-                <div className="section-label">macOS Guest 实时识别到的磁盘</div>
-                {disksData.guest_disks.map((gd) => (
-                  <div key={gd.dev_id} className="guest-disk-row">
-                    <span className="mono">{gd.dev_id}</span>
-                    <span>{gd.media_name || gd.protocol || ''}</span>
-                    <span className="mono">{formatBytes(gd.size_bytes)}</span>
-                    <div className="badge-group">
-                      {gd.partitions?.map((gp, i) => (
-                        <span
-                          key={gp.dev_id || gp.uuid || i}
-                          className={`pill ${gp.locked ? 'pill-warn' : 'pill-muted'}`}
-                        >
-                          {gp.name || gp.dev_id} ({normalizeFsLabel(gp.fs_type)}
-                          {gp.encrypted ? (gp.locked ? ' · 已锁定' : ' · 已加密') : ''})
+            {disksData?.guest_disks &&
+              ((disksData.guest_disks.containers?.length ?? 0) > 0 ||
+                (disksData.guest_disks.disks?.length ?? 0) > 0) && (
+                <div className="guest-disks-box">
+                  <div className="section-label">macOS Guest 实时识别到的磁盘与 APFS 容器</div>
+
+                  {disksData.guest_disks.containers &&
+                    disksData.guest_disks.containers.length > 0 &&
+                    disksData.guest_disks.containers.map((container, cIdx) => (
+                      <div
+                        key={container.uuid || container.container_dev || cIdx}
+                        className="guest-disk-row"
+                      >
+                        <span className="mono">{container.container_dev}</span>
+                        {container.physical_store && (
+                          <span className="muted-mono">store: {container.physical_store}</span>
+                        )}
+                        <span className="mono">
+                          可用 {formatBytes(container.free_bytes)} / 共{' '}
+                          {formatBytes(container.capacity_bytes)}
                         </span>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+                        <div className="badge-group">
+                          {container.volumes?.map((vol, vIdx) => (
+                            <span
+                              key={vol.dev_id || vol.uuid || vIdx}
+                              className={`pill ${
+                                vol.locked
+                                  ? 'pill-warn'
+                                  : vol.encrypted
+                                    ? 'pill-info'
+                                    : 'pill-muted'
+                              }`}
+                              title={
+                                vol.capacity_bytes
+                                  ? `${vol.dev_id} · 可用 ${formatBytes(vol.free_bytes)} / 共 ${formatBytes(vol.capacity_bytes)}`
+                                  : vol.dev_id
+                              }
+                            >
+                              {vol.name || vol.dev_id} ({vol.dev_id} ·{' '}
+                              {normalizeFsLabel(vol.fs_type)}
+                              {vol.role && vol.role !== 'None' ? ` · ${vol.role}` : ''}
+                              {vol.encrypted ? (vol.locked ? ' · 已锁定' : ' · 已解锁') : ''}
+                              {vol.capacity_bytes ? ` · ${formatBytes(vol.capacity_bytes)}` : ''})
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+
+                  {disksData.guest_disks.disks &&
+                    disksData.guest_disks.disks.length > 0 &&
+                    disksData.guest_disks.disks.map((gd) => (
+                      <div key={gd.dev_id} className="guest-disk-row">
+                        <span className="mono">{gd.dev_id}</span>
+                        <span>{gd.media_name || gd.protocol || ''}</span>
+                        <span className="mono">{formatBytes(gd.size_bytes)}</span>
+                        {gd.partitions && gd.partitions.length > 0 && (
+                          <div className="badge-group">
+                            {gd.partitions.map((gp, i) => (
+                              <span
+                                key={gp.dev_id || gp.uuid || i}
+                                className={`pill ${gp.locked ? 'pill-warn' : 'pill-muted'}`}
+                                title={
+                                  gp.capacity_bytes
+                                    ? `${gp.dev_id} · 可用 ${formatBytes(gp.free_bytes)} / 共 ${formatBytes(gp.capacity_bytes)}`
+                                    : gp.dev_id
+                                }
+                              >
+                                {gp.name || gp.dev_id} ({gp.dev_id} ·{' '}
+                                {normalizeFsLabel(gp.fs_type)}
+                                {gp.encrypted ? (gp.locked ? ' · 已锁定' : ' · 已加密') : ''}
+                                {gp.capacity_bytes ? ` · ${formatBytes(gp.capacity_bytes)}` : ''})
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              )}
           </section>
 
           {/* Mount Configuration Form */}

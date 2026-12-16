@@ -912,6 +912,26 @@ fn exit_status_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
 }
 
+async fn reap_pty_child(mut child: std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, libc::SIGHUP);
+        }
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for _ in 0..10 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    })
+    .await;
+}
+
 async fn run_shell_pty_session(
     mut stream: TcpStream,
     hdr: FrameHeader,
@@ -953,19 +973,33 @@ async fn run_shell_pty_session(
             Ok(pair) => pair,
             Err(e) => {
                 error!("failed to spawn PTY shell: {}", e);
-                let errno = e.raw_os_error().unwrap_or(darwin_errno::EIO);
-                send_linux_error(&mut stream, Opcode::ShellPty, hdr.request_id, errno).await?;
+                let linux_err = os_errno_to_linux(e.raw_os_error().unwrap_or(libc::EIO));
+                send_linux_error(&mut stream, Opcode::ShellPty, hdr.request_id, linux_err).await?;
                 return Ok(());
             }
         };
 
     #[allow(deprecated)]
-    let pty = AsyncFd::new(master_fd)?;
+    let pty = match AsyncFd::new(master_fd) {
+        Ok(p) => p,
+        Err(e) => {
+            reap_pty_child(child).await;
+            return Err(e.into());
+        }
+    };
 
     // Signal PTY ready before entering full-duplex stream mode.
     let ready_hdr = FrameHeader::response(Opcode::ShellPty, hdr.request_id, 0, 0);
-    write_frame(&mut stream, &ready_hdr, &[]).await?;
-    stream.flush().await?;
+    if let Err(e) = write_frame(&mut stream, &ready_hdr, &[]).await {
+        drop(pty);
+        reap_pty_child(child).await;
+        return Err(e.into());
+    }
+    if let Err(e) = stream.flush().await {
+        drop(pty);
+        reap_pty_child(child).await;
+        return Err(e.into());
+    }
 
     let (mut tcp_rd, mut tcp_wr) = stream.into_split();
     let (tx_in, mut rx_in) = mpsc::channel::<Result<(FrameHeader, bytes::Bytes), anymacfs_proto::ProtoError>>(32);
@@ -1121,24 +1155,7 @@ async fn run_shell_pty_session(
     reader_task.abort();
 
     if client_disconnected {
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            unsafe {
-                libc::kill(pid, libc::SIGHUP);
-            }
-        }
-        // Wait briefly in blocking pool, escalating to SIGKILL if shell ignores SIGHUP.
-        let _ = tokio::task::spawn_blocking(move || {
-            for _ in 0..10 {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        })
-        .await;
+        reap_pty_child(child).await;
     } else {
         let code = match exit_code {
             Some(c) => c,

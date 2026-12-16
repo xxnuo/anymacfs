@@ -1272,4 +1272,89 @@ mod tests {
         assert!(new_mp.is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn flock_and_conflict_checks_handle_spaces_special_chars_and_symlinks() {
+        let dir = make_temp_dir("symlink_special");
+        let cache_dir = dir.join("cache dir & [special]");
+        let sub = dir.join("nested (space) & $dir");
+        fs::create_dir_all(&sub).unwrap();
+
+        let real_img = sub.join("my apfs 'image' [v1] #1.img");
+        fs::write(&real_img, vec![0u8; 4096]).unwrap();
+
+        let real_canon = fs::canonicalize(&real_img).unwrap();
+        let symlink_img = dir.join("link to disk @1.img");
+        std::os::unix::fs::symlink(&real_canon, &symlink_img).unwrap();
+
+        // Locking via symlink must block locking via real path (and vice versa)
+        let g1 = acquire_target_lock(
+            &cache_dir,
+            symlink_img.to_string_lossy().as_ref(),
+            false,
+            false,
+        )
+        .unwrap();
+        let err = acquire_target_lock(
+            &cache_dir,
+            real_img.to_string_lossy().as_ref(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DiskSafetyError::LockOccupied { .. }));
+        drop(g1);
+
+        let g2 = acquire_target_lock(
+            &cache_dir,
+            real_img.to_string_lossy().as_ref(),
+            false,
+            false,
+        )
+        .unwrap();
+        let err2 = acquire_target_lock(
+            &cache_dir,
+            symlink_img.to_string_lossy().as_ref(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err2, DiskSafetyError::LockOccupied { .. }));
+        drop(g2);
+
+        // Host loop backing_file conflict check via symlink & spaces
+        let sys_block = dir.join("sys_block");
+        fs::create_dir_all(sys_block.join("loop9/loop")).unwrap();
+        fs::write(sys_block.join("loop9/dev"), "7:9\n").unwrap();
+        fs::write(
+            sys_block.join("loop9/loop/backing_file"),
+            format!("{}\n", symlink_img.display()),
+        )
+        .unwrap();
+
+        let meta = fs::metadata(&real_canon).unwrap();
+        let watch = build_target_watch_set(
+            &real_img.to_string_lossy(),
+            &real_canon,
+            false,
+            None,
+            Some((meta.dev(), meta.ino())),
+            &sys_block,
+        );
+        assert!(watch.dev_names.contains("loop9"));
+
+        let mountinfo = "190 29 7:9 / /mnt/special\\040mp rw,relatime - apfs /dev/loop9 rw\n";
+        let conflict = check_host_mount_conflicts_with_inputs(
+            &real_img.to_string_lossy(),
+            &watch,
+            mountinfo,
+            "",
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, DiskSafetyError::HostMountConflict { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::{offset_of, size_of};
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -562,8 +563,12 @@ pub struct AnymacFs {
     shutting_down: Arc<AtomicBool>,
     next_virtual_dh: AtomicU64,
     virtual_dirs: Mutex<HashMap<u64, ()>>,
-    /// Tracks open `(vol_id, ino)` by `fh` for cache invalidation and cleanup.
-    open_handles: Mutex<HashMap<u64, (u32, u64)>>,
+    /// Tracks open file handles (`fh -> (vol_id, ino)`).
+    open_files: Mutex<HashMap<u64, (u32, u64)>>,
+    /// Tracks open guest directory handles (`dh -> (vol_id, ino)`).
+    open_dirs: Mutex<HashMap<u64, (u32, u64)>>,
+    /// Tracks TCP connections poisoned by mid-flight future cancellation or framing desync.
+    poisoned_conns: Mutex<HashSet<RawFd>>,
 }
 
 impl AnymacFs {
@@ -584,7 +589,9 @@ impl AnymacFs {
             shutting_down,
             next_virtual_dh: AtomicU64::new(0x8000_0000_0000_0001),
             virtual_dirs: Mutex::new(HashMap::new()),
-            open_handles: Mutex::new(HashMap::new()),
+            open_files: Mutex::new(HashMap::new()),
+            open_dirs: Mutex::new(HashMap::new()),
+            poisoned_conns: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1497,7 +1504,7 @@ impl AnymacFs {
         self.call_rpc(self.pool.meta_conn(), Opcode::Open, 0, &req, rpc_scratch)
             .await?;
         let resp = OpenResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
-        self.open_handles.lock().unwrap().insert(resp.fh, (vol_id, ino));
+        self.open_files.lock().unwrap().insert(resp.fh, (vol_id, ino));
 
         if (proto_flags & PROTO_O_TRUNC) != 0 {
             let mut cache = self.cache.write().unwrap();
@@ -1553,7 +1560,7 @@ impl AnymacFs {
                 .write()
                 .unwrap()
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
-        self.open_handles
+        self.open_files
             .lock()
             .unwrap()
             .insert(resp.fh, (vol_id, child_ino));
@@ -1662,7 +1669,7 @@ impl AnymacFs {
             return Ok(());
         }
         let fl_in = read_pod::<FuseFlushIn>(body)?;
-        let Some((vol_id, _)) = self.open_handles.lock().unwrap().get(&fl_in.fh).copied() else {
+        let Some((vol_id, _)) = self.open_files.lock().unwrap().get(&fl_in.fh).copied() else {
             return Ok(());
         };
         let req = FlushReq {
@@ -1686,7 +1693,7 @@ impl AnymacFs {
         rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rel_in = read_pod::<FuseReleaseIn>(body)?;
-        let Some((vol_id, _)) = self.open_handles.lock().unwrap().remove(&rel_in.fh) else {
+        let Some((vol_id, _)) = self.open_files.lock().unwrap().remove(&rel_in.fh) else {
             return Ok(());
         };
         let req = ReleaseReq {
@@ -1710,7 +1717,7 @@ impl AnymacFs {
             return Ok(());
         }
         let fs_in = read_pod::<FuseFsyncIn>(body)?;
-        let Some((vol_id, _)) = self.open_handles.lock().unwrap().get(&fs_in.fh).copied() else {
+        let Some((vol_id, _)) = self.open_files.lock().unwrap().get(&fs_in.fh).copied() else {
             return Ok(());
         };
         let req = FsyncReq {
@@ -1846,7 +1853,7 @@ impl AnymacFs {
                     .await?;
                 let resp =
                     anymacfs_proto::fs::OpendirResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
-                self.open_handles
+                self.open_dirs
                     .lock()
                     .unwrap()
                     .insert(resp.dh, (vol_id, ino));
@@ -1986,12 +1993,17 @@ impl AnymacFs {
                 if resp_buf.len() + needed > max_out {
                     break;
                 }
-                let (c_ino, c_gen) =
-                    self.inodes
-                        .write()
-                        .unwrap()
-                        .lookup_or_insert_with_guest(vol_id, &child_rel, entry.attr.ino, false);
-                (c_ino, c_gen, false)
+                // FUSE_READDIR never sends FUSE_FORGET, so never insert nlookup=0 entries
+                // into InodeTable. Reuse an already-tracked inode if present, otherwise emit
+                // a deterministic non-zero synthetic d_ino outside the dynamic inode space.
+                let d_ino = if let Some(existing) =
+                    self.inodes.read().unwrap().ino_for_path(vol_id, &child_rel)
+                {
+                    existing
+                } else {
+                    synthetic_readdir_ino(vol_id, entry.attr.ino, &child_rel)
+                };
+                (d_ino, 0, false)
             };
 
             if !self.append_dirent(
@@ -2209,7 +2221,7 @@ impl AnymacFs {
         if self.virtual_dirs.lock().unwrap().remove(&rel_in.fh).is_some() {
             return Ok(());
         }
-        let Some((vol_id, _)) = self.open_handles.lock().unwrap().remove(&rel_in.fh) else {
+        let Some((vol_id, _)) = self.open_dirs.lock().unwrap().remove(&rel_in.fh) else {
             return Ok(());
         };
         let req = ReleasedirReq {
@@ -2441,12 +2453,46 @@ impl AnymacFs {
         payload_slices: &[&[u8]],
         out_buf: &mut Vec<u8>,
     ) -> Result<(), i32> {
+        struct RpcInFlightGuard<'a> {
+            fs: &'a AnymacFs,
+            raw_fd: RawFd,
+            armed: bool,
+        }
+
+        impl Drop for RpcInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.fs.poisoned_conns.lock().unwrap().insert(self.raw_fd);
+                    unsafe {
+                        libc::shutdown(self.raw_fd, libc::SHUT_RDWR);
+                    }
+                }
+            }
+        }
+
+        if self.poisoned_conns.lock().unwrap().contains(&conn.raw_fd) {
+            return Err(libc::EIO);
+        }
+
         let total_len: usize = payload_slices.iter().map(|s| s.len()).sum();
         let payload_len = u32::try_from(total_len).map_err(|_| libc::E2BIG)?;
 
         let _rpc_guard = conn.rpc_lock.lock().await;
+        if self.poisoned_conns.lock().unwrap().contains(&conn.raw_fd) {
+            return Err(libc::EIO);
+        }
+
         let req_id = conn.next_request_id();
         let req_hdr = FrameHeader::request(opcode, req_id, payload_len, aux);
+
+        // Guard against mid-frame future cancellation while writing request or reading response:
+        // if dropped while armed, mark the socket poisoned and shut it down so subsequent RPCs
+        // never observe desynchronized framing bytes.
+        let mut inflight_guard = RpcInFlightGuard {
+            fs: self,
+            raw_fd: conn.raw_fd,
+            armed: true,
+        };
 
         {
             let mut writer = conn.writer.lock().await;
@@ -2464,8 +2510,11 @@ impl AnymacFs {
         };
 
         if resp_hdr.request_id != req_id || resp_hdr.opcode != opcode {
+            // Keep inflight_guard armed so this desynchronized connection is poisoned on return.
             return Err(libc::EIO);
         }
+
+        inflight_guard.armed = false;
 
         if resp_hdr.is_error() {
             let err = if resp_hdr.status_or_aux > 0 {
@@ -2477,6 +2526,20 @@ impl AnymacFs {
         }
 
         Ok(())
+    }
+}
+
+#[inline]
+fn synthetic_readdir_ino(vol_id: u32, guest_ino: u64, rel_path: &str) -> u64 {
+    if guest_ino != 0 {
+        (1u64 << 62) | (((vol_id as u64) & 0xFFFF) << 46) | (guest_ino & ((1u64 << 46) - 1))
+    } else {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (vol_id as u64);
+        for &b in rel_path.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (1u64 << 62) | (h & ((1u64 << 62) - 1)).max(1)
     }
 }
 
@@ -3418,5 +3481,104 @@ mod tests {
         ));
         let b_lookup = read_pod::<FuseEntryOut>(&resp).unwrap();
         assert_eq!(b_lookup.nodeid, a_ino);
+    }
+
+    #[tokio::test]
+    async fn separate_file_dir_handles_and_readdir_no_inode_leak() {
+        let (addr, token) = spawn_dummy_agent().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let fs = AnymacFs::new(
+            Arc::new(pool),
+            FuseMountConfig {
+                mount_point: PathBuf::from("/tmp/unused"),
+                read_only: false,
+                ignore_permissions: true,
+                puid: 1000,
+                pgid: 1000,
+                worker_count: 2,
+            },
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+        let mut hdr = FuseInHeader::default();
+
+        // Insert a colliding numeric handle id into both open_files and open_dirs.
+        fs.open_files.lock().unwrap().insert(777, (1, FUSE_ROOT_ID));
+        fs.open_dirs.lock().unwrap().insert(777, (1, FUSE_ROOT_ID));
+
+        // Releasing dir handle 777 must NOT remove file handle 777.
+        hdr.opcode = FUSE_RELEASEDIR;
+        hdr.nodeid = FUSE_ROOT_ID;
+        assert!(matches!(
+            fs.dispatch(
+                &hdr,
+                as_bytes(&FuseReleaseIn {
+                    fh: 777,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(fs.open_dirs.lock().unwrap().get(&777).is_none());
+        assert!(fs.open_files.lock().unwrap().get(&777).is_some());
+
+        // Releasing file handle 777 removes it cleanly.
+        hdr.opcode = FUSE_RELEASE;
+        assert!(matches!(
+            fs.dispatch(
+                &hdr,
+                as_bytes(&FuseReleaseIn {
+                    fh: 777,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(fs.open_files.lock().unwrap().get(&777).is_none());
+
+        // Plain FUSE_READDIR must NOT insert nlookup=0 entries into InodeTable.
+        let initial_inodes = fs.inodes.read().unwrap().len();
+        hdr.opcode = FUSE_OPENDIR;
+        hdr.nodeid = FUSE_ROOT_ID;
+        assert!(matches!(
+            fs.dispatch(&hdr, &[], &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let dh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        hdr.opcode = FUSE_READDIR;
+        let rd_req = FuseReadIn {
+            fh: dh,
+            offset: 0,
+            size: 4096,
+            ..Default::default()
+        };
+        assert!(matches!(
+            fs.dispatch(&hdr, as_bytes(&rd_req), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert!(!resp.is_empty());
+        assert_eq!(fs.inodes.read().unwrap().len(), initial_inodes);
     }
 }

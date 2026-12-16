@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use rand::Rng;
 use reqwest::header::{
-    HeaderMap, HeaderValue, CONNECTION, CONTENT_RANGE, CONTENT_TYPE, COOKIE, HOST, RANGE,
-    SET_COOKIE, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
+    HOST, RANGE, SET_COOKIE, USER_AGENT,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -276,6 +276,7 @@ pub fn parse_content_range_total(headers: &HeaderMap) -> Result<Option<ContentRa
 enum DownloadOutcome {
     Complete(u64),
     TokenExpired,
+    NeedsRefresh,
 }
 
 async fn download_asset_resumable(
@@ -284,6 +285,7 @@ async fn download_asset_resumable(
     asset_token: &str,
     dest_path: &Path,
     resume_existing: bool,
+    allow_refresh: bool,
 ) -> Result<DownloadOutcome> {
     let url = Url::parse(url_str)
         .map_err(|e| DmgError::RecoveryProtocol(format!("invalid CDN URL '{url_str}': {e}")))?;
@@ -303,6 +305,7 @@ async fn download_asset_resumable(
     let mut total_expected: Option<u64> = None;
     let mut last_logged_bucket: u64 = written / (64 * 1024 * 1024);
     let mut last_err: Option<String> = None;
+    let mut stalled_attempts: usize = 0;
 
     for attempt in 0..=MAX_DOWNLOAD_RETRIES {
         if attempt > 0 {
@@ -310,9 +313,12 @@ async fn download_asset_resumable(
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
 
+        let attempt_start_written = written;
+
         let mut req = client
             .get(url.clone())
             .header(CONNECTION, "close")
+            .header(ACCEPT_ENCODING, "identity")
             .header(USER_AGENT, RECOVERY_USER_AGENT)
             .header(COOKIE, format!("AssetToken={asset_token}"));
 
@@ -329,6 +335,19 @@ async fn download_asset_resumable(
                 let msg = format!("request error at {written} bytes: {e}");
                 warn!(attempt, written, error = %e, "CDN request failed; retrying");
                 last_err = Some(msg);
+                stalled_attempts += 1;
+                if stalled_attempts >= 3 {
+                    if allow_refresh && written > 0 {
+                        return Ok(DownloadOutcome::NeedsRefresh);
+                    }
+                    if written > 0 {
+                        warn!(attempt, written, "Range retries stalled; resetting to byte 0 for full download");
+                        written = 0;
+                        total_expected = None;
+                        last_logged_bucket = 0;
+                        stalled_attempts = 0;
+                    }
+                }
                 continue;
             }
         };
@@ -349,6 +368,7 @@ async fn download_asset_resumable(
             written = 0;
             total_expected = None;
             last_logged_bucket = 0;
+            stalled_attempts = 0;
             last_err = Some("HTTP 416 Range Not Satisfiable".into());
             continue;
         }
@@ -357,6 +377,10 @@ async fn download_asset_resumable(
             let msg = format!("HTTP {status} from CDN");
             warn!(attempt, %status, written, "transient CDN HTTP error; retrying");
             last_err = Some(msg);
+            stalled_attempts += 1;
+            if stalled_attempts >= 3 && allow_refresh {
+                return Ok(DownloadOutcome::NeedsRefresh);
+            }
             continue;
         }
 
@@ -373,6 +397,7 @@ async fn download_asset_resumable(
                     written = 0;
                     total_expected = None;
                     last_logged_bucket = 0;
+                    stalled_attempts = 0;
                     last_err = Some("Content-Range start mismatch".into());
                     continue;
                 }
@@ -476,6 +501,25 @@ async fn download_asset_resumable(
         if !retry_needed {
             return Ok(DownloadOutcome::Complete(written));
         }
+
+        if written > attempt_start_written {
+            stalled_attempts = 0;
+        } else {
+            stalled_attempts += 1;
+            if stalled_attempts >= 3 {
+                if allow_refresh {
+                    warn!(attempt, written, "Range download stalled for 3 attempts; refreshing CDN session/edge");
+                    return Ok(DownloadOutcome::NeedsRefresh);
+                }
+                if written > 0 {
+                    warn!(attempt, written, "Range download stalled for 3 attempts; restarting full download from byte 0");
+                    written = 0;
+                    total_expected = None;
+                    last_logged_bucket = 0;
+                    stalled_attempts = 0;
+                }
+            }
+        }
     }
 
     Err(DmgError::RecoveryProtocol(format!(
@@ -492,12 +536,14 @@ pub async fn download_asset(
     asset_token: &str,
     dest_path: &Path,
 ) -> Result<u64> {
-    match download_asset_resumable(client, url_str, asset_token, dest_path, false).await? {
+    match download_asset_resumable(client, url_str, asset_token, dest_path, false, false).await? {
         DownloadOutcome::Complete(bytes) => Ok(bytes),
-        DownloadOutcome::TokenExpired => Err(DmgError::RecoveryProtocol(format!(
-            "Apple CDN AssetToken expired while downloading {}",
-            dest_path.display()
-        ))),
+        DownloadOutcome::TokenExpired | DownloadOutcome::NeedsRefresh => {
+            Err(DmgError::RecoveryProtocol(format!(
+                "Apple CDN AssetToken expired while downloading {}",
+                dest_path.display()
+            )))
+        }
     }
 }
 
@@ -582,7 +628,7 @@ pub async fn ensure_recovery_dmg(
     let tmp_dmg = work.path().join("recovery.dmg");
     let tmp_meta = work.path().join("patch-meta.json");
 
-    let client = build_recovery_client()?;
+    let mut client = build_recovery_client()?;
     let mut info = query_version_with_fallback(&client, version).await?;
 
     info!(version = %version, "downloading Apple Recovery .chunklist");
@@ -593,17 +639,21 @@ pub async fn ensure_recovery_dmg(
             &info.chunklist_token,
             &tmp_cnk,
             refresh > 0,
+            refresh < MAX_TOKEN_REFRESHES,
         )
         .await?
         {
             DownloadOutcome::Complete(_) => break,
-            DownloadOutcome::TokenExpired if refresh < MAX_TOKEN_REFRESHES => {
-                info!(version = %version, refresh = refresh + 1, "refreshing Apple Recovery token for .chunklist");
+            DownloadOutcome::TokenExpired | DownloadOutcome::NeedsRefresh
+                if refresh < MAX_TOKEN_REFRESHES =>
+            {
+                info!(version = %version, refresh = refresh + 1, "refreshing Apple Recovery token/client for .chunklist");
+                client = build_recovery_client()?;
                 info = query_version_with_fallback(&client, version).await?;
             }
-            DownloadOutcome::TokenExpired => {
+            DownloadOutcome::TokenExpired | DownloadOutcome::NeedsRefresh => {
                 return Err(DmgError::RecoveryProtocol(
-                    "Apple CDN AssetToken expired repeatedly for .chunklist".into(),
+                    "Apple CDN AssetToken/session failed repeatedly for .chunklist".into(),
                 ));
             }
         }
@@ -617,17 +667,21 @@ pub async fn ensure_recovery_dmg(
             &info.dmg_token,
             &tmp_dmg,
             refresh > 0,
+            refresh < MAX_TOKEN_REFRESHES,
         )
         .await?
         {
             DownloadOutcome::Complete(_) => break,
-            DownloadOutcome::TokenExpired if refresh < MAX_TOKEN_REFRESHES => {
-                info!(version = %version, refresh = refresh + 1, "refreshing Apple Recovery token for BaseSystem.dmg");
+            DownloadOutcome::TokenExpired | DownloadOutcome::NeedsRefresh
+                if refresh < MAX_TOKEN_REFRESHES =>
+            {
+                info!(version = %version, refresh = refresh + 1, "refreshing Apple Recovery token/client for BaseSystem.dmg");
+                client = build_recovery_client()?;
                 info = query_version_with_fallback(&client, version).await?;
             }
-            DownloadOutcome::TokenExpired => {
+            DownloadOutcome::TokenExpired | DownloadOutcome::NeedsRefresh => {
                 return Err(DmgError::RecoveryProtocol(
-                    "Apple CDN AssetToken expired repeatedly for BaseSystem.dmg".into(),
+                    "Apple CDN AssetToken/session failed repeatedly for BaseSystem.dmg".into(),
                 ));
             }
         }
@@ -835,6 +889,75 @@ CT: ~expires=1700000000~hmac=cafebabe~chunklist\n";
         let total = download_asset(&client, &url, "tok123", &dest)
             .await
             .expect("resumable download succeeds");
+        assert_eq!(total, 512);
+
+        let got = tokio::fs::read(&dest).await.unwrap();
+        assert_eq!(got, payload);
+
+        srv.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_asset_recovers_from_stalled_range_via_full_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..512u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            // Attempt 1: 200 OK with partial 128 bytes then EOF
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&payload_srv[..128]).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            // Attempts 2..=4: Range stalls with 0 body bytes (broken chunked / immediate EOF)
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                assert!(req_str.contains("range: bytes=128-"));
+                let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 128-511/512\r\nContent-Length: 384\r\nConnection: close\r\n\r\n";
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            // Attempt 5: after 3 stalled Range retries, client resets to byte 0 (no Range header)
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                assert!(
+                    !req_str.contains("range:"),
+                    "expected full restart without Range header, got:\n{req_str}"
+                );
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&payload_srv).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-resume-stall")
+            .join(format!("{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dest = dir.join("asset.dmg");
+
+        let client = build_recovery_client().unwrap();
+        let url = format!("http://{addr}/BaseSystem.dmg");
+        let total = download_asset(&client, &url, "tok123", &dest)
+            .await
+            .expect("full restart fallback succeeds");
         assert_eq!(total, 512);
 
         let got = tokio::fs::read(&dest).await.unwrap();

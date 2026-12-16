@@ -12,8 +12,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
@@ -22,7 +22,7 @@ use anymacfs_proto::control::{ChannelRole, UnlockVolumeRequest, UnlockVolumeResp
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
@@ -153,6 +153,8 @@ struct LiveWebController {
     coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
     pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
     unlock_notify: Arc<Notify>,
+    op_lock: Arc<AsyncMutex<()>>,
+    session_gen: Arc<AtomicU64>,
 }
 
 impl LiveWebController {
@@ -164,6 +166,8 @@ impl LiveWebController {
             coordinator: Arc::new(RwLock::new(None)),
             pool: Arc::new(RwLock::new(None)),
             unlock_notify: Arc::new(Notify::new()),
+            op_lock: Arc::new(AsyncMutex::new(())),
+            session_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -172,12 +176,15 @@ impl LiveWebController {
     }
 
     fn build_observer(&self) -> Arc<dyn LifecycleObserver> {
+        let gen = self.session_gen.load(Ordering::SeqCst);
         Arc::new(WebLifecycleObserver {
             base_cfg: self.base_cfg.clone(),
             web_mode: self.web_mode,
             web_state: self.web_state.get().cloned(),
             coordinator: Arc::clone(&self.coordinator),
             pool: Arc::clone(&self.pool),
+            session_gen: Arc::clone(&self.session_gen),
+            expected_gen: gen,
         })
     }
 
@@ -245,11 +252,16 @@ impl LiveWebController {
     }
 
     async fn shutdown_active_on_exit(&self) {
-        let coord = self.coordinator.read().await.clone();
+        let coord = self
+            .coordinator
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(c) = coord {
             c.request_shutdown("Web 服务进程收到退出信号");
             let _ = c.wait_shutdown_completed(Duration::from_secs(45)).await;
         }
+        let _ = self.op_lock.lock().await;
     }
 }
 
@@ -259,25 +271,22 @@ struct WebLifecycleObserver {
     web_state: Option<WebAppState>,
     coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
     pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+    session_gen: Arc<AtomicU64>,
+    expected_gen: u64,
 }
 
 impl LifecycleObserver for WebLifecycleObserver {
     fn on_coordinator(&self, coordinator: Arc<ShutdownCoordinator>) {
-        let updated = if let Ok(mut guard) = self.coordinator.try_write() {
-            *guard = Some(Arc::clone(&coordinator));
-            true
-        } else {
-            false
-        };
-        if !updated {
-            let lock = Arc::clone(&self.coordinator);
-            tokio::spawn(async move {
-                *lock.write().await = Some(coordinator);
-            });
-        }
+        *self
+            .coordinator
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(coordinator);
     }
 
     fn on_status_changed(&self, status: CtrlStatusResponse) {
+        if self.session_gen.load(Ordering::SeqCst) != self.expected_gen {
+            return;
+        }
         let Some(ref state) = self.web_state else {
             return;
         };
@@ -296,8 +305,13 @@ impl LifecycleObserver for WebLifecycleObserver {
             let state = state.clone();
             let base_cfg = self.base_cfg.clone();
             let web_mode = self.web_mode;
+            let session_gen = Arc::clone(&self.session_gen);
+            let expected_gen = self.expected_gen;
             tokio::spawn(async move {
                 let mut snap = state.snapshot.write().await;
+                if session_gen.load(Ordering::SeqCst) != expected_gen {
+                    return;
+                }
                 if is_idle && web_mode {
                     snap.reset_to_idle(&base_cfg);
                 } else {
@@ -308,46 +322,18 @@ impl LifecycleObserver for WebLifecycleObserver {
     }
 
     fn on_agent_pool_ready(&self, pool: Arc<AgentPool>) {
-        let updated = if let Ok(mut guard) = self.pool.try_write() {
-            *guard = Some(Arc::clone(&pool));
-            true
-        } else {
-            false
-        };
-        if !updated {
-            let lock = Arc::clone(&self.pool);
-            tokio::spawn(async move {
-                *lock.write().await = Some(pool);
-            });
+        if self.session_gen.load(Ordering::SeqCst) != self.expected_gen {
+            return;
         }
+        *self.pool.write().unwrap_or_else(|e| e.into_inner()) = Some(pool);
     }
 
     fn on_agent_pool_closed(&self) {
-        let pool_cleared = if let Ok(mut guard) = self.pool.try_write() {
-            *guard = None;
-            true
-        } else {
-            false
-        };
-        if !pool_cleared {
-            let lock = Arc::clone(&self.pool);
-            tokio::spawn(async move {
-                *lock.write().await = None;
-            });
-        }
-
-        let coord_cleared = if let Ok(mut guard) = self.coordinator.try_write() {
-            *guard = None;
-            true
-        } else {
-            false
-        };
-        if !coord_cleared {
-            let lock = Arc::clone(&self.coordinator);
-            tokio::spawn(async move {
-                *lock.write().await = None;
-            });
-        }
+        *self.pool.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .coordinator
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -410,13 +396,21 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     let partitions = d
         .partitions
         .into_iter()
-        .map(|p| HostPartitionInfo {
-            index: p.index,
-            name: p.name.unwrap_or_default(),
-            type_guid: p.type_guid.unwrap_or_default(),
-            fs_type: p.fs_label,
-            start_lba: p.start_lba,
-            size_bytes: p.size_bytes,
+        .map(|p| {
+            let encrypted = p.encrypted.unwrap_or_else(|| {
+                p.apfs_info
+                    .as_ref()
+                    .is_some_and(|a| (a.nx_flags & 0x4) != 0)
+            });
+            HostPartitionInfo {
+                index: p.index,
+                name: p.name.unwrap_or_default(),
+                type_guid: p.type_guid.unwrap_or_default(),
+                fs_type: p.fs_label,
+                start_lba: p.start_lba,
+                size_bytes: p.size_bytes,
+                encrypted,
+            }
         })
         .collect();
 
@@ -452,7 +446,11 @@ impl MountController for LiveWebController {
                 .map(map_discovered_to_host_disk)
                 .collect();
 
-            let pool_opt = self.pool.read().await.clone();
+            let pool_opt = self
+                .pool
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let guest_disks = if let Some(pool) = pool_opt {
                 pool.list_disks().await.ok()
             } else {
@@ -465,16 +463,25 @@ impl MountController for LiveWebController {
 
     fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
         Box::pin(async move {
+            let _op_guard = self.op_lock.try_lock().map_err(|_| {
+                WebControllerError::Conflict(
+                    "当前已有运行中或正在清理的挂载会话，请先安全卸载".to_string(),
+                )
+            })?;
+
+            if self
+                .coordinator
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
             {
-                let guard = self.coordinator.read().await;
-                if guard.is_some() {
-                    return Err(WebControllerError::Conflict(
-                        "当前已有运行中的挂载会话，请先安全卸载".to_string(),
-                    ));
-                }
+                return Err(WebControllerError::Conflict(
+                    "当前已有运行中的挂载会话，请先安全卸载".to_string(),
+                ));
             }
 
             let mount_cfg = self.build_mount_cfg(params)?;
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
             let opts = MountFlowOptions {
                 observer: Some(self.build_observer()),
                 unlock_notify: Some(Arc::clone(&self.unlock_notify)),
@@ -484,20 +491,19 @@ impl MountController for LiveWebController {
 
             let res = run_mount_flow_with_options(&mount_cfg, opts, start_fuse_adapter).await;
 
-            // Ensure controller handles are cleared even if startup failed before graceful_shutdown.
-            *self.pool.write().await = None;
-            *self.coordinator.write().await = None;
+            // Advance session generation and clear all controller handles strictly before releasing op_lock.
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
+            *self.pool.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.coordinator.write().unwrap_or_else(|e| e.into_inner()) = None;
+
+            if let Some(state) = self.web_state.get() {
+                if self.web_mode && matches!(res, Ok(()) | Err(LifecycleError::Interrupted)) {
+                    state.snapshot.write().await.reset_to_idle(&self.base_cfg);
+                }
+            }
 
             match res {
-                Ok(()) => Ok(()),
-                Err(LifecycleError::Interrupted) => {
-                    if let Some(state) = self.web_state.get() {
-                        if self.web_mode {
-                            state.snapshot.write().await.reset_to_idle(&self.base_cfg);
-                        }
-                    }
-                    Ok(())
-                }
+                Ok(()) | Err(LifecycleError::Interrupted) => Ok(()),
                 Err(LifecycleError::DiskSafety(e)) => {
                     Err(WebControllerError::Conflict(e.to_string()))
                 }
@@ -517,7 +523,7 @@ impl MountController for LiveWebController {
             let pool = self
                 .pool
                 .read()
-                .await
+                .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .ok_or_else(|| {
                     WebControllerError::ServiceUnavailable(
@@ -562,8 +568,14 @@ impl MountController for LiveWebController {
         _params: UnmountParams,
     ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
         Box::pin(async move {
-            let coord = self.coordinator.read().await.clone();
+            let coord = self
+                .coordinator
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let Some(coord) = coord else {
+                // Ensure any trailing mount cleanup has completed before reporting idle.
+                let _ = self.op_lock.lock().await;
                 return Ok(UnmountResult {
                     ok: true,
                     message: "当前未挂载任何磁盘".to_string(),
@@ -579,6 +591,9 @@ impl MountController for LiveWebController {
                     WebControllerError::Internal("等待安全卸载完成超时".to_string())
                 })?;
 
+            // Serialize behind LiveWebController::mount's final cleanup & Idle transition.
+            let _ = self.op_lock.lock().await;
+
             Ok(UnmountResult {
                 ok: resp.ok,
                 message: resp.message,
@@ -592,7 +607,7 @@ impl MountController for LiveWebController {
             let pool = self
                 .pool
                 .read()
-                .await
+                .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .ok_or_else(|| {
                     WebControllerError::ServiceUnavailable(

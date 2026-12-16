@@ -1988,4 +1988,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn adversarial_path_traversal_and_nul_byte_rejected() {
+        // `..` escaping volume root MUST be rejected with EACCES
+        assert_eq!(normalize_rel_path(".."), Err(os_errno_to_linux(libc::EACCES)));
+        assert_eq!(
+            normalize_rel_path("../etc/passwd"),
+            Err(os_errno_to_linux(libc::EACCES))
+        );
+        assert_eq!(
+            normalize_rel_path("a/../../etc/passwd"),
+            Err(os_errno_to_linux(libc::EACCES))
+        );
+        // Contained `..` normalizes cleanly inside volume root
+        assert_eq!(normalize_rel_path("a/b/../c"), Ok("a/c".to_string()));
+        // NUL byte anywhere in path MUST be rejected with EINVAL
+        assert_eq!(
+            normalize_rel_path("a/b\0c"),
+            Err(os_errno_to_linux(libc::EINVAL))
+        );
+        assert_eq!(
+            normalize_rel_path("\0"),
+            Err(os_errno_to_linux(libc::EINVAL))
+        );
+    }
 }

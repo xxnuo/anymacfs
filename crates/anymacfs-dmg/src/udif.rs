@@ -21,6 +21,8 @@ pub const KOLY_MAGIC: &[u8; 4] = b"koly";
 pub const MISH_MAGIC: &[u8; 4] = b"mish";
 pub const MISH_HEADER_SIZE: usize = 204;
 pub const MISH_RUN_SIZE: usize = 40;
+pub const MAX_DMG_XML_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_DMG_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 
 pub const SCRIPT_ORIGINAL: &[u8] = b"#\n# launchd passes the \"boot mode\" to us, if one is set for this boot\n#\n# in certain boot modes, we tell diskarbitrationd not to automatically\n# mount any other volumes. This has to happen here, before launchd\n# starts all the daemons, so we can be sure it is set before diskarbitrationd\n# starts up.\n";
 
@@ -223,6 +225,11 @@ pub fn verify_koly_trailer(file: &mut File) -> Result<KolyTrailer> {
     if xml_length == 0 {
         return Err(DmgError::Udif("UDIF XML plist length is zero".into()));
     }
+    if xml_length > MAX_DMG_XML_BYTES {
+        return Err(DmgError::Udif(format!(
+            "UDIF XML plist length ({xml_length} bytes) exceeds limit ({MAX_DMG_XML_BYTES} bytes)"
+        )));
+    }
     let xml_end = xml_offset
         .checked_add(xml_length)
         .ok_or_else(|| DmgError::Udif("UDIF XML offset overflow".into()))?;
@@ -242,6 +249,7 @@ pub fn verify_koly_trailer(file: &mut File) -> Result<KolyTrailer> {
 
 fn read_and_decode_run(
     file: &mut File,
+    file_size: u64,
     run_type: u32,
     physical_offset: u64,
     compressed_length: u64,
@@ -249,9 +257,38 @@ fn read_and_decode_run(
     blkx_index: usize,
     run_index: usize,
 ) -> Result<Vec<u8>> {
+    if compressed_length > MAX_DMG_CHUNK_BYTES {
+        return Err(DmgError::Udif(format!(
+            "DMG chunk {blkx_index}/{run_index} compressed_length ({compressed_length} bytes) exceeds limit ({MAX_DMG_CHUNK_BYTES} bytes)"
+        )));
+    }
+    let end_offset = physical_offset
+        .checked_add(compressed_length)
+        .ok_or_else(|| {
+            DmgError::Udif(format!(
+                "DMG chunk {blkx_index}/{run_index} physical_offset + compressed_length overflow"
+            ))
+        })?;
+    if end_offset > file_size {
+        return Err(DmgError::Udif(format!(
+            "DMG chunk {blkx_index}/{run_index} ({physical_offset}..{end_offset}) extends past file size ({file_size})"
+        )));
+    }
+
+    let expected_u64 = sectors.checked_mul(512).ok_or_else(|| {
+        DmgError::Udif(format!(
+            "DMG chunk {blkx_index}/{run_index} sector byte count overflow"
+        ))
+    })?;
+    if expected_u64 > MAX_DMG_CHUNK_BYTES {
+        return Err(DmgError::Udif(format!(
+            "DMG chunk {blkx_index}/{run_index} uncompressed size ({expected_u64} bytes) exceeds limit ({MAX_DMG_CHUNK_BYTES} bytes)"
+        )));
+    }
+
     let comp_len_usize = usize::try_from(compressed_length)
         .map_err(|_| DmgError::Udif("compressed_length exceeds usize".into()))?;
-    let expected = usize::try_from(sectors.saturating_mul(512))
+    let expected = usize::try_from(expected_u64)
         .map_err(|_| DmgError::Udif("expected sector bytes exceeds usize".into()))?;
 
     file.seek(SeekFrom::Start(physical_offset))?;
@@ -261,7 +298,7 @@ fn read_and_decode_run(
     let decoded = if run_type == UDRW {
         stored
     } else if run_type == UDZO {
-        let mut decoder = ZlibDecoder::new(&stored[..]);
+        let mut decoder = ZlibDecoder::new(&stored[..]).take(expected_u64 + 1);
         let mut out = Vec::with_capacity(expected);
         decoder.read_to_end(&mut out)?;
         out
@@ -377,14 +414,29 @@ pub fn patch_recovery_dmg(
                 continue;
             }
 
-            let sector = first_sector + be64(mish, entry + 8);
+            let sector = first_sector
+                .checked_add(be64(mish, entry + 8))
+                .ok_or_else(|| {
+                    DmgError::Udif(format!(
+                        "DMG chunk {blkx_index}/{run_index} sector addition overflow"
+                    ))
+                })?;
             let sectors = be64(mish, entry + 16);
             let compressed_offset = be64(mish, entry + 24);
             let compressed_length = be64(mish, entry + 32);
-            let physical_offset = trailer.data_fork_offset + mish_data_offset + compressed_offset;
+            let physical_offset = trailer
+                .data_fork_offset
+                .checked_add(mish_data_offset)
+                .and_then(|v| v.checked_add(compressed_offset))
+                .ok_or_else(|| {
+                    DmgError::Udif(format!(
+                        "DMG chunk {blkx_index}/{run_index} physical_offset addition overflow"
+                    ))
+                })?;
 
             let decoded = read_and_decode_run(
                 &mut file,
+                trailer.file_size,
                 run_type,
                 physical_offset,
                 compressed_length,
@@ -540,6 +592,7 @@ pub fn patch_recovery_dmg(
     for (key, chunk) in &chunks_to_patch {
         let verified = read_and_decode_run(
             &mut file,
+            trailer.file_size,
             chunk.location.run_type,
             chunk.location.physical_offset,
             chunk.location.compressed_length,
@@ -607,6 +660,7 @@ pub fn verify_cached_patched_dmg(path: &Path, meta: &PatchMeta) -> Result<()> {
     for loc in &meta.patched_chunks {
         let decoded = read_and_decode_run(
             &mut file,
+            trailer.file_size,
             loc.run_type,
             loc.physical_offset,
             loc.compressed_length,
@@ -876,9 +930,11 @@ mod tests {
 
         // Verify exact 509-byte replacement script inside recompressed chunk
         let mut f = File::open(&dmg_path).unwrap();
+        let file_size = f.metadata().unwrap().len();
         let loc = &meta.patched_chunks[0];
         let decoded = read_and_decode_run(
             &mut f,
+            file_size,
             loc.run_type,
             loc.physical_offset,
             loc.compressed_length,
@@ -940,5 +996,177 @@ mod tests {
         let mut roundtrip = Vec::new();
         dec.read_to_end(&mut roundtrip).unwrap();
         assert_eq!(roundtrip, payload);
+    }
+
+    #[test]
+    fn adversarial_udif_truncated_koly_and_xml_overflow_return_err() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-adv")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Truncated file (< 512 bytes)
+        let small = dir.join("tiny.dmg");
+        std::fs::write(&small, b"koly123").unwrap();
+        assert!(patch_recovery_dmg(&small, "Mac-TEST", "sha").is_err());
+
+        // 2. 512-byte file with wrong magic
+        let bad_magic = dir.join("bad_magic.dmg");
+        std::fs::write(&bad_magic, vec![0u8; 512]).unwrap();
+        assert!(patch_recovery_dmg(&bad_magic, "Mac-TEST", "sha").is_err());
+
+        // 3. Valid koly magic with xml_offset + xml_length overflowing u64
+        let xml_ovf = dir.join("xml_ovf.dmg");
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(KOLY_MAGIC);
+        koly[216..224].copy_from_slice(&(u64::MAX - 10).to_be_bytes());
+        koly[224..232].copy_from_slice(&100u64.to_be_bytes());
+        std::fs::write(&xml_ovf, koly).unwrap();
+        assert!(patch_recovery_dmg(&xml_ovf, "Mac-TEST", "sha").is_err());
+
+        // 4. Valid koly trailer with truncated/corrupt plist XML
+        let bad_xml = dir.join("bad_xml.dmg");
+        let mut img = b"<plist><not-closed".to_vec();
+        let xml_len = img.len() as u64;
+        let mut koly2 = [0u8; 512];
+        koly2[0..4].copy_from_slice(KOLY_MAGIC);
+        koly2[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly2[224..232].copy_from_slice(&xml_len.to_be_bytes());
+        img.extend_from_slice(&koly2);
+        std::fs::write(&bad_xml, img).unwrap();
+        assert!(patch_recovery_dmg(&bad_xml, "Mac-TEST", "sha").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_repro_udif_mish_offset_addition_overflow_panics() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-bug-ovf")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dmg_path = dir.join("mish_ovf.dmg");
+
+        let mut mish = vec![0u8; MISH_HEADER_SIZE + MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(MISH_MAGIC);
+        mish[8..16].copy_from_slice(&u64::MAX.to_be_bytes()); // first_sector = u64::MAX
+        let r0 = MISH_HEADER_SIZE;
+        mish[r0..r0 + 4].copy_from_slice(&UDZO.to_be_bytes());
+        mish[r0 + 8..r0 + 16].copy_from_slice(&1u64.to_be_bytes()); // sector_offset = 1 -> overflows!
+
+        let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array>
+<dict><key>Data</key><data>{mish_b64}</data></dict>
+</array></dict></dict></plist>"#
+        );
+        let mut image = xml.as_bytes().to_vec();
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(KOLY_MAGIC);
+        koly[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly[224..232].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        image.extend_from_slice(&koly);
+        std::fs::write(&dmg_path, image).unwrap();
+
+        let res = patch_recovery_dmg(&dmg_path, "Mac-TEST", "sha");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn bug_repro_udif_mish_huge_compressed_length_oom() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-bug-oom")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dmg_path = dir.join("mish_oom.dmg");
+
+        let mut mish = vec![0u8; MISH_HEADER_SIZE + MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(MISH_MAGIC);
+        let r0 = MISH_HEADER_SIZE;
+        mish[r0..r0 + 4].copy_from_slice(&UDZO.to_be_bytes());
+        mish[r0 + 16..r0 + 24].copy_from_slice(&1u64.to_be_bytes());
+        // 1 EiB compressed_length inside a < 1 KiB file -> should return Err, not OOM abort!
+        mish[r0 + 32..r0 + 40].copy_from_slice(&(1u64 << 60).to_be_bytes());
+
+        let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array>
+<dict><key>Data</key><data>{mish_b64}</data></dict>
+</array></dict></dict></plist>"#
+        );
+        let mut image = xml.as_bytes().to_vec();
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(KOLY_MAGIC);
+        koly[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly[224..232].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        image.extend_from_slice(&koly);
+        std::fs::write(&dmg_path, image).unwrap();
+
+        let res = patch_recovery_dmg(&dmg_path, "Mac-TEST", "sha");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn adversarial_udif_physical_offset_overflow_and_huge_sectors_return_err() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-adv2")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. data_fork_offset + compressed_offset overflow
+        let phys_ovf = dir.join("phys_ovf.dmg");
+        let mut mish = vec![0u8; MISH_HEADER_SIZE + MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(MISH_MAGIC);
+        let r0 = MISH_HEADER_SIZE;
+        mish[r0..r0 + 4].copy_from_slice(&UDRW.to_be_bytes());
+        mish[r0 + 16..r0 + 24].copy_from_slice(&1u64.to_be_bytes());
+        mish[r0 + 24..r0 + 32].copy_from_slice(&(u64::MAX - 4).to_be_bytes());
+        let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array>
+<dict><key>Data</key><data>{mish_b64}</data></dict>
+</array></dict></dict></plist>"#
+        );
+        let mut image = xml.as_bytes().to_vec();
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(KOLY_MAGIC);
+        koly[24..32].copy_from_slice(&16u64.to_be_bytes()); // data_fork_offset = 16
+        koly[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly[224..232].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        image.extend_from_slice(&koly);
+        std::fs::write(&phys_ovf, image).unwrap();
+        assert!(patch_recovery_dmg(&phys_ovf, "Mac-TEST", "sha").is_err());
+
+        // 2. Huge sectors value (claims 1 TiB uncompressed) -> Err, no OOM
+        let huge_sec = dir.join("huge_sec.dmg");
+        let mut mish2 = vec![0u8; MISH_HEADER_SIZE + MISH_RUN_SIZE];
+        mish2[0..4].copy_from_slice(MISH_MAGIC);
+        let r0 = MISH_HEADER_SIZE;
+        mish2[r0..r0 + 4].copy_from_slice(&UDZO.to_be_bytes());
+        mish2[r0 + 16..r0 + 24].copy_from_slice(&(1u64 << 31).to_be_bytes());
+        mish2[r0 + 32..r0 + 40].copy_from_slice(&4u64.to_be_bytes());
+        let mish_b64_2 = base64::engine::general_purpose::STANDARD.encode(&mish2);
+        let xml2 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array>
+<dict><key>Data</key><data>{mish_b64_2}</data></dict>
+</array></dict></dict></plist>"#
+        );
+        let mut image2 = vec![0u8; 4];
+        image2.extend_from_slice(xml2.as_bytes());
+        let mut koly2 = [0u8; 512];
+        koly2[0..4].copy_from_slice(KOLY_MAGIC);
+        koly2[216..224].copy_from_slice(&4u64.to_be_bytes());
+        koly2[224..232].copy_from_slice(&(xml2.len() as u64).to_be_bytes());
+        image2.extend_from_slice(&koly2);
+        std::fs::write(&huge_sec, image2).unwrap();
+        assert!(patch_recovery_dmg(&huge_sec, "Mac-TEST", "sha").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

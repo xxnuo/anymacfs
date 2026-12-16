@@ -220,13 +220,18 @@ with open(rolling_file, "wb") as f:
     f.flush()
     os.fsync(f.fileno())
 
-# Update xattr + symlink on rolling file.
-try:
-    os.setxattr(rolling_file, "user.anymacfs_cycle", f"{label}:{cycle_idx}".encode("ascii"))
-    if os.getxattr(rolling_file, "user.anymacfs_cycle") != f"{label}:{cycle_idx}".encode("ascii"):
-        raise AssertionError("xattr readback mismatch")
-except OSError:
-    pass
+# Update xattr + verify + remove + re-set + symlink on rolling file (strictly asserted on APFS).
+attr_name = "user.anymacfs_cycle"
+attr_val = f"{label}:{cycle_idx}".encode("ascii")
+os.setxattr(rolling_file, attr_name, attr_val)
+if os.getxattr(rolling_file, attr_name) != attr_val:
+    raise AssertionError("xattr readback mismatch")
+if attr_name not in os.listxattr(rolling_file):
+    raise AssertionError("xattr missing from listxattr")
+os.removexattr(rolling_file, attr_name)
+if attr_name in os.listxattr(rolling_file):
+    raise AssertionError("xattr still present after removexattr")
+os.setxattr(rolling_file, attr_name, attr_val)
 
 sym_path = os.path.join(base, "latest.link")
 if os.path.lexists(sym_path):

@@ -28,7 +28,8 @@ anymacfs 宿主机便捷入口脚本
   list [--json] [paths...]                免启动 VM 扫描宿主机块设备或磁盘镜像中的 APFS/HFS+ 分区
   mount <target> [mount_point] [-- ...]   挂载 APFS/HFS+ 块设备或磁盘镜像到宿主机目录
   unmount [container_or_mount]            安全卸载并弹出运行中的 anymacfs 实例
-  web [mount_point] [-- ...]              启动 WebUI / API 管理服务 (默认 127.0.0.1:8080)
+  web [mount_point] [-d] [--port N] [-- ...]
+                                          启动 WebUI / API 管理服务 (默认 127.0.0.1:8080)
   shell [--container] [container]         附加到运行中容器或 macOS Recovery 客户机终端
   status [container]                      查看运行中的 anymacfs 容器与卷状态
   help                                    显示此帮助信息
@@ -240,7 +241,7 @@ cmd_list() {
                 local abs
                 abs="$(abs_path "$arg")"
                 if [ -b "$abs" ]; then
-                    docker_args+=(--device "$abs:$abs")
+                    docker_args+=(--device "$abs:$abs:r")
                     list_args+=("$abs")
                 elif [ -e "$abs" ]; then
                     local dir base container_dir
@@ -424,6 +425,12 @@ cmd_mount() {
                         extra_read_only="true"
                     elif [ "$item" = "--no-web" ]; then
                         extra_web_enable="false"
+                    elif [ "$item" = "--web-port" ] && [ "$#" -gt 0 ]; then
+                        extra_web_port="$1"
+                        extra_cli_flags+=("$1")
+                        shift
+                    elif [[ "$item" == --web-port=* ]]; then
+                        extra_web_port="${item#--web-port=}"
                     fi
                     ;;
             esac
@@ -549,11 +556,11 @@ cmd_mount() {
 
     docker_args+=(${extra_env_args[@]+"${extra_env_args[@]}"})
 
-    # 若为交互式终端且未预设密码/密钥文件，附加 -it 以支持 FileVault 交互输入（最多 3 次重试）
+    # 若为交互式终端且未预设密码/密钥文件，附加 -it 并直接前台运行（保留 TTY，支持 3 次重试与 Ctrl+C）
+    local run_foreground=0
     if [ -t 0 ] && [ -t 1 ] && [ "$has_key_file" -eq 0 ] && [ "$has_passphrase" -eq 0 ]; then
         docker_args+=(-it)
-    elif [ -t 0 ]; then
-        docker_args+=(-i)
+        run_foreground=1
     fi
 
     log_info "正在启动 anymacfs 挂载流程..."
@@ -565,6 +572,14 @@ cmd_mount() {
         log_info "  WebUI 地址: http://127.0.0.1:${effective_web_port}"
     fi
     log_info "按 Ctrl+C (SIGINT) 或向进程发送 SIGTERM 可触发安全弹出并退出。"
+
+    if [ "$run_foreground" -eq 1 ]; then
+        set +e
+        docker "${docker_args[@]}" "$ANYMACFS_IMAGE" mount ${extra_cli_flags[@]+"${extra_cli_flags[@]}"}
+        local rc=$?
+        set -e
+        return "$rc"
+    fi
 
     local docker_pid=""
     local shutting_down=0
@@ -617,7 +632,7 @@ cmd_web() {
     local mount_point="./mnt/apfs"
     if [ "$#" -gt 0 ] && [ "$1" != "--" ]; then
         case "$1" in
-            -*)
+            -*|*=*)
                 ;;
             *)
                 mount_point="$1"
@@ -626,17 +641,78 @@ cmd_web() {
         esac
     fi
 
-    if [ "${1:-}" = "--" ]; then
+    local web_port="${WEB_PORT:-8080}"
+    local web_bind="${WEB_BIND:-0.0.0.0}"
+    local detach=0
+    local -a extra_env_args=()
+    local -a web_cli_args=()
+
+    while [ "$#" -gt 0 ]; do
+        local item="$1"
         shift
-    fi
+        if [ "$item" = "--" ]; then
+            continue
+        fi
+        if [ "$item" = "-e" ] && [ "$#" -gt 0 ]; then
+            item="$1"
+            shift
+        fi
+        case "$item" in
+            -d|--detach)
+                detach=1
+                ;;
+            --port)
+                if [ "$#" -lt 1 ]; then
+                    log_err "--port 需要端口号参数"
+                    exit 1
+                fi
+                web_port="$1"
+                web_cli_args+=(--port "$1")
+                shift
+                ;;
+            --port=*)
+                web_port="${item#--port=}"
+                web_cli_args+=("$item")
+                ;;
+            --bind)
+                if [ "$#" -lt 1 ]; then
+                    log_err "--bind 需要 IP 地址参数"
+                    exit 1
+                fi
+                web_bind="$1"
+                web_cli_args+=(--bind "$1")
+                shift
+                ;;
+            --bind=*)
+                web_bind="${item#--bind=}"
+                web_cli_args+=("$item")
+                ;;
+            *=*)
+                local k="${item%%=*}"
+                local v="${item#*=}"
+                case "$k" in
+                    WEB_PORT)
+                        web_port="$v"
+                        ;;
+                    WEB_BIND)
+                        web_bind="$v"
+                        ;;
+                    *)
+                        extra_env_args+=(-e "$item")
+                        ;;
+                esac
+                ;;
+            *)
+                web_cli_args+=("$item")
+                ;;
+        esac
+    done
 
     local abs_mount abs_cache
     abs_mount="$(abs_path "$mount_point")"
     abs_cache="$(abs_path "$ANYMACFS_CACHE_DIR")"
     check_and_prepare_mount_propagation "$abs_mount"
 
-    local web_port="${WEB_PORT:-8080}"
-    local web_bind="${WEB_BIND:-0.0.0.0}"
     local container_name="anymacfs-web-$$"
 
     local -a docker_args=(
@@ -667,14 +743,36 @@ cmd_web() {
         fi
     done
 
-    if [ -t 0 ] && [ -t 1 ]; then
+    docker_args+=(${extra_env_args[@]+"${extra_env_args[@]}"})
+
+    local run_foreground=0
+    if [ "$detach" -eq 1 ]; then
+        docker_args+=(-d)
+    elif [ -t 0 ] && [ -t 1 ]; then
         docker_args+=(-it)
+        run_foreground=1
     fi
 
     log_info "正在启动 anymacfs WebUI 管理服务..."
     log_info "  访问地址: http://127.0.0.1:${web_port}"
     log_info "  宿主机挂载点: $abs_mount"
     log_info "  缓存目录: $abs_cache"
+
+    if [ "$detach" -eq 1 ]; then
+        local cid
+        cid="$(docker "${docker_args[@]}" "$ANYMACFS_IMAGE" web ${web_cli_args[@]+"${web_cli_args[@]}"})"
+        log_info "WebUI 已在后台启动: 容器名=$container_name (${cid:0:12})"
+        log_info "使用 'anymacfs.sh unmount $container_name' 可安全停止服务。"
+        return 0
+    fi
+
+    if [ "$run_foreground" -eq 1 ]; then
+        set +e
+        docker "${docker_args[@]}" "$ANYMACFS_IMAGE" web ${web_cli_args[@]+"${web_cli_args[@]}"}
+        local rc=$?
+        set -e
+        return "$rc"
+    fi
 
     local docker_pid=""
     local shutting_down=0
@@ -695,7 +793,7 @@ cmd_web() {
     trap handle_web_signal INT TERM
 
     set +e
-    docker "${docker_args[@]}" "$ANYMACFS_IMAGE" web "$@" &
+    docker "${docker_args[@]}" "$ANYMACFS_IMAGE" web ${web_cli_args[@]+"${web_cli_args[@]}"} &
     docker_pid=$!
     wait "$docker_pid"
     local rc=$?

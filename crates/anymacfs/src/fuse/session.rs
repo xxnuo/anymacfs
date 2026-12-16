@@ -348,9 +348,10 @@ impl FuseSessionHandle {
 
         let _ = self.stop_tx.send(true);
 
-        // Give workers a brief window to observe ENODEV/stop after unmount.
+        // Give workers a brief window to observe ENODEV/stop after unmount; abort any stragglers.
         let drain_deadline = Duration::from_secs(3);
         let workers = std::mem::take(&mut self.workers);
+        let abort_handles: Vec<_> = workers.iter().map(|h| h.abort_handle()).collect();
         let join_fut = async {
             for handle in workers {
                 let _ = handle.await;
@@ -359,8 +360,11 @@ impl FuseSessionHandle {
         if tokio::time::timeout(drain_deadline, join_fut).await.is_err() {
             warn!(
                 mount_point = %self.mount_point.display(),
-                "timed out waiting for FUSE worker tasks after unmount"
+                "timed out waiting for FUSE worker tasks after unmount; aborting remaining workers"
             );
+            for ah in abort_handles {
+                ah.abort();
+            }
         }
 
         self._master_fd = None;
@@ -558,12 +562,32 @@ pub async fn mount_and_serve(
     // Perform synchronous FUSE_INIT negotiation on the mounted /dev/fuse fd before returning.
     let fs_init = Arc::clone(&fs);
     let mp_init = cfg.mount_point.clone();
-    let (fuse_fd, mut capabilities, uring_plan) = tokio::task::spawn_blocking(move || {
-        perform_fuse_init(&fuse_fd, &fs_init, &mp_init)
-            .map(|(caps, plan)| (fuse_fd, caps, plan))
+    let init_join = tokio::task::spawn_blocking(move || {
+        match perform_fuse_init(&fuse_fd, &fs_init, &mp_init) {
+            Ok((caps, plan)) => Ok((fuse_fd, caps, plan)),
+            Err(err) => {
+                drop(fuse_fd);
+                if let Err(uerr) = unmount_path(&mp_init) {
+                    warn!(
+                        mount_point = %mp_init.display(),
+                        error = %uerr,
+                        "cleanup unmount after FUSE_INIT failure returned error"
+                    );
+                }
+                Err(err)
+            }
+        }
     })
-    .await
-    .map_err(|e| FuseError::InitFailed(format!("FUSE_INIT task panicked: {e}")))??;
+    .await;
+    let (fuse_fd, mut capabilities, uring_plan) = match init_join {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return Err(err),
+        Err(e) => {
+            let mp_cleanup = cfg.mount_point.clone();
+            let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup)).await;
+            return Err(FuseError::InitFailed(format!("FUSE_INIT task panicked: {e}")));
+        }
+    };
 
     let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -795,11 +819,11 @@ fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     })
 }
 
-fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
+fn spawn_fusermount3_once(mount_point: &Path, opts: &[String]) -> Result<OwnedFd, FuseError> {
     let mut sv = [-1i32; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
         return Err(FuseError::MountFailed {
-            path: cfg.mount_point.clone(),
+            path: mount_point.to_path_buf(),
             reason: format!(
                 "socketpair for fusermount3 failed: {}",
                 std::io::Error::last_os_error()
@@ -815,6 +839,44 @@ fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
         libc::fcntl(child_sock.as_raw_fd(), libc::F_SETFD, 0);
     }
 
+    let mut child = Command::new("fusermount3")
+        .arg("-o")
+        .arg(opts.join(","))
+        .arg("--")
+        .arg(mount_point)
+        .env("_FUSE_COMMFD", child_sock.as_raw_fd().to_string())
+        .spawn()
+        .map_err(|e| FuseError::MountFailed {
+            path: mount_point.to_path_buf(),
+            reason: format!("failed to spawn fusermount3: {e}"),
+        })?;
+
+    // Close the parent's copy of child_sock immediately after spawn so recvmsg gets EOF
+    // (instead of blocking forever) if fusermount3 exits without passing a /dev/fuse fd.
+    drop(child_sock);
+
+    let fd = recv_fd_from_unix_socket(parent_sock.as_raw_fd()).map_err(|e| {
+        let _ = child.wait();
+        FuseError::MountFailed {
+            path: mount_point.to_path_buf(),
+            reason: format!("failed to receive /dev/fuse fd from fusermount3: {e}"),
+        }
+    })?;
+
+    let status = child.wait().map_err(|e| FuseError::MountFailed {
+        path: mount_point.to_path_buf(),
+        reason: format!("waiting on fusermount3 failed: {e}"),
+    })?;
+    if !status.success() {
+        return Err(FuseError::MountFailed {
+            path: mount_point.to_path_buf(),
+            reason: format!("fusermount3 exited with status {status}"),
+        });
+    }
+    Ok(fd)
+}
+
+fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     let mut base_opts = vec![
         "fsname=anymacfs".to_string(),
         "subtype=anymacfs".to_string(),
@@ -829,41 +891,7 @@ fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     let mut with_allow_other = base_opts.clone();
     with_allow_other.push("allow_other".to_string());
 
-    let try_spawn = |opts: &[String]| -> Result<OwnedFd, FuseError> {
-        let mut child = Command::new("fusermount3")
-            .arg("-o")
-            .arg(opts.join(","))
-            .arg("--")
-            .arg(&cfg.mount_point)
-            .env("_FUSE_COMMFD", child_sock.as_raw_fd().to_string())
-            .spawn()
-            .map_err(|e| FuseError::MountFailed {
-                path: cfg.mount_point.clone(),
-                reason: format!("failed to spawn fusermount3: {e}"),
-            })?;
-
-        let fd = recv_fd_from_unix_socket(parent_sock.as_raw_fd()).map_err(|e| {
-            let _ = child.wait();
-            FuseError::MountFailed {
-                path: cfg.mount_point.clone(),
-                reason: format!("failed to receive /dev/fuse fd from fusermount3: {e}"),
-            }
-        })?;
-
-        let status = child.wait().map_err(|e| FuseError::MountFailed {
-            path: cfg.mount_point.clone(),
-            reason: format!("waiting on fusermount3 failed: {e}"),
-        })?;
-        if !status.success() {
-            return Err(FuseError::MountFailed {
-                path: cfg.mount_point.clone(),
-                reason: format!("fusermount3 exited with status {status}"),
-            });
-        }
-        Ok(fd)
-    };
-
-    match try_spawn(&with_allow_other) {
+    match spawn_fusermount3_once(&cfg.mount_point, &with_allow_other) {
         Ok(fd) => Ok(fd),
         Err(first_err) => {
             warn!(
@@ -871,47 +899,7 @@ fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
                 error = %first_err,
                 "fusermount3 with allow_other failed; retrying without allow_other"
             );
-            // Need a fresh socketpair for the retry.
-            drop(parent_sock);
-            drop(child_sock);
-            let mut sv2 = [-1i32; 2];
-            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv2.as_mut_ptr()) }
-                != 0
-            {
-                return Err(first_err);
-            }
-            let p2 = unsafe { OwnedFd::from_raw_fd(sv2[0]) };
-            let c2 = unsafe { OwnedFd::from_raw_fd(sv2[1]) };
-            unsafe {
-                libc::fcntl(p2.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-                libc::fcntl(c2.as_raw_fd(), libc::F_SETFD, 0);
-            }
-            let mut child = Command::new("fusermount3")
-                .arg("-o")
-                .arg(base_opts.join(","))
-                .arg("--")
-                .arg(&cfg.mount_point)
-                .env("_FUSE_COMMFD", c2.as_raw_fd().to_string())
-                .spawn()
-                .map_err(|e| FuseError::MountFailed {
-                    path: cfg.mount_point.clone(),
-                    reason: format!("failed to spawn fusermount3 fallback: {e}"),
-                })?;
-            let fd = recv_fd_from_unix_socket(p2.as_raw_fd()).map_err(|e| {
-                let _ = child.wait();
-                FuseError::MountFailed {
-                    path: cfg.mount_point.clone(),
-                    reason: format!("fusermount3 fallback fd receive failed: {e}"),
-                }
-            })?;
-            let status = child.wait().map_err(|e| FuseError::MountFailed {
-                path: cfg.mount_point.clone(),
-                reason: format!("waiting on fusermount3 fallback failed: {e}"),
-            })?;
-            if !status.success() {
-                return Err(first_err);
-            }
-            Ok(fd)
+            spawn_fusermount3_once(&cfg.mount_point, &base_opts).map_err(|_| first_err)
         }
     }
 }
@@ -2107,6 +2095,8 @@ fn setup_fuse_io_uring_queues(
         // Peek CQ without consuming in case a valid FUSE request already arrived.
         if let Some(cqe) = state.ring.peek_cqe() {
             if cqe.res < 0 {
+                queues.push(IoUringQueue { ring_fd, state });
+                clear_kernel_uring_on_partial_failure(&mut queues);
                 return Err(std::io::Error::from_raw_os_error(-cqe.res));
             }
         }
@@ -2373,6 +2363,25 @@ async fn fuse_uring_queue_loop(
             biased;
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
+                    // Drain in-flight RPC futures before exiting so we never cancel mid-frame
+                    // while holding a PooledConn rpc_lock/TCP stream.
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while let Some(done) = in_flight.next().await {
+                            let ent_idx = done.ent_idx;
+                            let rrh_mut = unsafe { &mut *q.state.entries[ent_idx].header_ptr };
+                            let payload_dst = q.state.payload_slice_mut(ent_idx);
+                            write_uring_reply_into_entry(
+                                rrh_mut,
+                                payload_dst,
+                                done.unique,
+                                done.reply,
+                                &done.bufs.resp_buf,
+                            );
+                            q.state.entry_bufs[ent_idx] = Some(done.bufs);
+                            let _ = q.state.queue_commit_and_fetch(ent_idx, done.commit_id);
+                        }
+                        let _ = q.state.ring.submit(ring_raw, 0);
+                    }).await;
                     return;
                 }
             }

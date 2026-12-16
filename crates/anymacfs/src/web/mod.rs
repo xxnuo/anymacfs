@@ -84,6 +84,8 @@ pub struct HostPartitionInfo {
     pub fs_type: String,
     pub start_lba: u64,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -588,18 +590,212 @@ impl WebAppState {
     }
 }
 
-fn sanitize_log_line(raw: &str) -> String {
-    let mut out = raw.to_string();
-    for key in ["passphrase", "PASSPHRASE", "WEB_TOKEN", "web_token", "token"] {
-        if let Some(pos) = out.find(key) {
-            let after = &out[pos + key.len()..];
-            if after.starts_with('=') || after.starts_with(':') {
-                out.truncate(pos + key.len() + 1);
-                out.push_str("<redacted>");
+fn is_secret_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "passphrase"
+            | "password"
+            | "web_token"
+            | "token"
+            | "agent_token"
+            | "secret"
+            | "key_file_content"
+            | "key_content"
+            | "key_data"
+            | "key_bytes"
+            | "keyfile_content"
+    )
+}
+
+fn find_closing_quote(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn sanitize_json_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some(key_end) = find_closing_quote(bytes, i + 1) {
+                let key = &input[i + 1..key_end];
+                if is_secret_key(key) {
+                    let mut j = key_end + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'"' {
+                            if let Some(val_end) = find_closing_quote(bytes, j + 1) {
+                                out.push_str(&input[i..=j]);
+                                out.push_str("<redacted>\"");
+                                i = val_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+
     out
+}
+
+fn sanitize_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && input[i..]
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+        {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let sep = bytes[i + 6];
+            if prev_ok && (sep == b' ' || sep == b'\t') {
+                let mut k = i + 6;
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if k < bytes.len() && !matches!(bytes[k], b'"' | b'\'' | b',' | b'}' | b']') {
+                    out.push_str("Bearer <redacted>");
+                    while k < bytes.len()
+                        && !bytes[k].is_ascii_whitespace()
+                        && !matches!(bytes[k], b'"' | b'\'' | b',' | b';' | b'}' | b']')
+                    {
+                        k += 1;
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn sanitize_kv_secrets(input: &str) -> String {
+    const KV_KEYS: &[&str] = &[
+        "key_file_content",
+        "KEY_FILE_CONTENT",
+        "key_content",
+        "KEY_CONTENT",
+        "KEY_FILE内容",
+        "key_file内容",
+        "passphrase",
+        "PASSPHRASE",
+        "password",
+        "PASSWORD",
+        "agent_token",
+        "AGENT_TOKEN",
+        "web_token",
+        "WEB_TOKEN",
+        "token",
+        "TOKEN",
+        "secret",
+        "SECRET",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let mut matched_key: Option<&str> = None;
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if prev_ok {
+            for &k in KV_KEYS {
+                if input[i..].starts_with(k) {
+                    let after_idx = i + k.len();
+                    if after_idx < bytes.len()
+                        && (bytes[after_idx] == b'=' || bytes[after_idx] == b':')
+                    {
+                        matched_key = Some(k);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(k) = matched_key {
+            let sep_idx = i + k.len();
+            let sep = bytes[sep_idx] as char;
+            out.push_str(k);
+            out.push(sep);
+            let mut j = sep_idx + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                out.push(bytes[j] as char);
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let q = bytes[j];
+                out.push(q as char);
+                out.push_str("<redacted>");
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == q {
+                        out.push(q as char);
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+            } else {
+                out.push_str("<redacted>");
+                while j < bytes.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b',' | b';' | b'&' | b')' | b'}' | b']')
+                {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+pub fn sanitize_log_line(raw: &str) -> String {
+    let step1 = sanitize_json_secrets(raw);
+    let step2 = sanitize_bearer_tokens(&step1);
+    sanitize_kv_secrets(&step2)
 }
 
 fn extract_bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
@@ -816,6 +1012,7 @@ mod tests {
                             fs_type: "apfs".into(),
                             start_lba: 409640,
                             size_bytes: 1_000_000_000,
+                            encrypted: false,
                         }],
                         recommended_mount_cmd: "anymacfs mount /dev/sdb /mnt/apfs".into(),
                     }],
@@ -1407,5 +1604,249 @@ mod tests {
 
         std::env::remove_var("ANYMACFS_WEB_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn adversarial_auth_all_protected_routes_traversal_race_and_redaction() {
+        // 1. Non-loopback bind without explicit WEB_TOKEN enforces auto-generated token on all protected routes
+        let cfg = test_cfg(IpAddr::from([0, 0, 0, 0]), None, false);
+        let (addr, state, _) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let token = state
+            .auth
+            .expected_token
+            .as_ref()
+            .expect("auto token generated")
+            .as_str()
+            .to_string();
+
+        // All protected GET & POST endpoints MUST return 401 without token or with wrong token
+        for ep in ["/api/v1/status", "/api/v1/disks", "/api/v1/usage", "/api/v1/logs"] {
+            let r1 = client.get(format!("{base}{ep}")).send().await.unwrap();
+            assert_eq!(r1.status(), StatusCode::UNAUTHORIZED, "GET {ep} without auth");
+            let r2 = client
+                .get(format!("{base}{ep}"))
+                .bearer_auth("wrong-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::UNAUTHORIZED, "GET {ep} with bad token");
+        }
+        for (ep, body) in [
+            ("/api/v1/mount", r#"{"target":"/dev/sdb"}"#),
+            ("/api/v1/unlock", r#"{"device":"disk2s1","passphrase":"x"}"#),
+            ("/api/v1/unmount", r#"{}"#),
+            ("/api/v1/eject", r#"{}"#),
+        ] {
+            let r1 = client
+                .post(format!("{base}{ep}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::UNAUTHORIZED, "POST {ep} without auth");
+            let r2 = client
+                .post(format!("{base}{ep}"))
+                .bearer_auth("wrong-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::UNAUTHORIZED, "POST {ep} with bad token");
+        }
+        // /ws/terminal without auth or wrong token must fail handshake (401)
+        assert!(tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=container"
+        ))
+        .await
+        .is_err());
+        assert!(tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/terminal?target=container&token=wrong"
+        ))
+        .await
+        .is_err());
+
+        // 2. Traversal probes (single-encoded, double-encoded, /%2e%2e/) via raw TCP
+        for raw_req_path in [
+            "/assets/%2e%2e/index.html",
+            "/assets/%2e%2e%2fetc/passwd",
+            "/assets/%252e%252e%252findex.html",
+            "/assets/%252e%252e%252fetc/passwd",
+            "/%2e%2e/Cargo.toml",
+            "/assets/.%2e/index.html",
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {raw_req_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            tcp.read_to_end(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf);
+            assert!(
+                resp.starts_with("HTTP/1.1 403") || resp.starts_with("HTTP/1.1 404"),
+                "expected 403 or 404 for {raw_req_path}, got: {}",
+                resp.lines().next().unwrap_or("")
+            );
+        }
+
+        // 3. Concurrent POST /api/v1/mount race: strictly 1 x 202 Accepted, 9 x 409 Conflict
+        let mut futs = Vec::new();
+        for i in 0..10 {
+            let c = client.clone();
+            let url = format!("{base}/api/v1/mount");
+            let tok = token.clone();
+            futs.push(tokio::spawn(async move {
+                c.post(url)
+                    .bearer_auth(tok)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": format!("/dev/sd{}", (b'b' + i) as char),
+                            "passphrase": "TOP_SECRET_FV_PASSWORD_123"
+                        }))
+                        .unwrap(),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        let mut accepted = 0usize;
+        let mut conflicts = 0usize;
+        for f in futs {
+            match f.await.unwrap() {
+                StatusCode::ACCEPTED => accepted += 1,
+                StatusCode::CONFLICT => conflicts += 1,
+                other => panic!("unexpected concurrent mount status: {other}"),
+            }
+        }
+        assert_eq!(accepted, 1, "exactly one concurrent mount must succeed");
+        assert_eq!(conflicts, 9, "remaining concurrent mounts must get 409 Conflict");
+
+        // 4. SecretString, MountParams, UnlockParams, WebAuthPolicy & logs zero plaintext leakage
+        let secret = SecretString::new("SUPER_SECRET_PASS_999");
+        assert!(!format!("{secret:?}").contains("SUPER_SECRET"));
+        assert!(!format!("{secret}").contains("SUPER_SECRET"));
+
+        let mut mp = MountParams::default();
+        mp.target = "/dev/sdb".into();
+        mp.passphrase = Some("SUPER_SECRET_PASS_999".into());
+        assert!(!format!("{mp:?}").contains("SUPER_SECRET"));
+
+        let up = UnlockParams {
+            device: "disk2s1".into(),
+            passphrase: "SUPER_SECRET_PASS_999".into(),
+        };
+        assert!(!format!("{up:?}").contains("SUPER_SECRET"));
+        assert!(!format!("{:?}", state.auth).contains(&token));
+
+        state
+            .push_log("attempt passphrase=SUPER_SECRET_PASS_999")
+            .await;
+        let logs = state.tail_logs(50).await;
+        assert!(logs.iter().all(|l| !l.contains("SUPER_SECRET") && !l.contains("TOP_SECRET")));
+    }
+
+    #[test]
+    fn sanitize_log_line_redacts_json_bearer_kv_and_keyfile_content() {
+        assert_eq!(
+            sanitize_log_line(
+                r#"{"target":"/dev/sdb","passphrase":"my \"quoted\" secret","read_only":false}"#
+            ),
+            r#"{"target":"/dev/sdb","passphrase":"<redacted>","read_only":false}"#
+        );
+        assert_eq!(
+            sanitize_log_line(r#"{"token": "tok-123", "key_file_content":"raw-key"}"#),
+            r#"{"token": "<redacted>", "key_file_content":"<redacted>"}"#
+        );
+        assert_eq!(
+            sanitize_log_line("GET /ws/terminal?target=container&token=abc123&cols=80"),
+            "GET /ws/terminal?target=container&token=<redacted>&cols=80"
+        );
+        assert_eq!(
+            sanitize_log_line("Authorization: Bearer super_secret_token_123"),
+            "Authorization: Bearer <redacted>"
+        );
+        assert_eq!(
+            sanitize_log_line("KEY_FILE_CONTENT=mykeybytes passphrase=hunter2"),
+            "KEY_FILE_CONTENT=<redacted> passphrase=<redacted>"
+        );
+    }
+
+    #[tokio::test]
+    async fn docs_resolve_base_url_and_authenticated_curl_templates() {
+        let cfg = test_cfg(IpAddr::from([0, 0, 0, 0]), Some("tok-xyz"), false);
+        let (addr, _, _) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // When Host is 0.0.0.0:8080 or unspecified web_bind, fallback to 127.0.0.1
+        let guide_bytes = client
+            .get(format!("http://{addr}/api/v1/llm-guide"))
+            .header(header::HOST, "0.0.0.0:8080")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let guide: serde_json::Value = serde_json::from_slice(&guide_bytes).unwrap();
+        assert_eq!(guide["base_url"], "http://127.0.0.1:8080");
+        assert!(guide["curl_templates"]["disks"]
+            .as_str()
+            .unwrap()
+            .contains("Authorization: Bearer $WEB_TOKEN"));
+        assert!(guide["curl_templates"]["mount"]
+            .as_str()
+            .unwrap()
+            .contains("Authorization: Bearer $WEB_TOKEN"));
+        assert!(guide["curl_templates"]["eject"]
+            .as_str()
+            .unwrap()
+            .contains("Authorization: Bearer $WEB_TOKEN"));
+
+        let mount_props = &guide["tools"][1]["function"]["parameters"]["properties"];
+        assert!(mount_props["key_file"].is_object());
+        assert!(mount_props["macos_version"].is_object());
+        assert!(mount_props["disk_bus"].is_object());
+
+        // Host header is respected when routable
+        let llms = client
+            .get(format!("http://{addr}/llms.txt"))
+            .header(header::HOST, "nas.local:8080")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(llms.contains("http://nas.local:8080"));
+        assert!(!llms.contains("http://0.0.0.0"));
+
+        // OpenAPI HostPartitionInfo.encrypted and /api/v1/disks schema ref
+        let openapi_bytes = client
+            .get(format!("http://{addr}/openapi.json"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let openapi: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
+        assert_eq!(
+            openapi["components"]["schemas"]["HostPartitionInfo"]["properties"]["encrypted"]
+                ["type"],
+            "boolean"
+        );
+        assert_eq!(
+            openapi["paths"]["/api/v1/disks"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/DiskListResponse"
+        );
     }
 }

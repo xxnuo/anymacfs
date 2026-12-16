@@ -12,6 +12,9 @@ pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const BUFFER_ALIGN: usize = 4096; // 4 KiB page alignment
 pub const SHARD_COUNT: usize = 64;
 pub const LRU_SLOTS_PER_SHARD: usize = 16; // 64 * 16 = 1024 total slots
+/// High-bit tag applied to directory handles (`dh`) so file handles (`fh`) and
+/// directory handles (`dh`) remain strictly disjoint at the protocol layer.
+pub const DIR_HANDLE_FLAG: u64 = 0x8000_0000_0000_0000;
 
 /// Converts a platform-native positive `errno` into the Linux x86_64 `errno` expected by the wire protocol.
 #[cfg(target_os = "macos")]
@@ -161,7 +164,8 @@ impl ActiveFdTable {
     }
 
     pub fn insert(&self, vol_id: u32, fd: RawFd, writable: bool, read_only: bool) -> u64 {
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let fh = seq & !DIR_HANDLE_FLAG;
         let file = Arc::new(OpenFile::new(fh, vol_id, fd, writable, read_only));
         let idx = shard_index_u64(fh);
         let mut guard = self.shards[idx].write().expect("active_fds lock poisoned");
@@ -419,7 +423,8 @@ impl OpenDirTable {
     }
 
     pub fn insert(&self, vol_id: u32, entries: Vec<DirEntryPlus>) -> u64 {
-        let dh = self.next_dh.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_dh.fetch_add(1, Ordering::Relaxed);
+        let dh = DIR_HANDLE_FLAG | (seq & !DIR_HANDLE_FLAG);
         let snap = Arc::new(DirSnapshot { vol_id, entries });
         let idx = shard_index_u64(dh);
         let mut guard = self.shards[idx].write().expect("open_dirs lock poisoned");
@@ -801,8 +806,37 @@ mod tests {
             table.get(2, dh).err(),
             Some(os_errno_to_linux(libc::EBADF))
         );
+        assert_ne!(dh & DIR_HANDLE_FLAG, 0);
         table.remove(1, dh).unwrap();
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn file_and_dir_handles_are_disjoint() {
+        let dir = crate_test_dir("fd_pool_disjoint");
+        let path = dir.join("f.bin");
+        std::fs::write(&path, b"x").unwrap();
+
+        let pool = FdPool::with_buffer_pool(1, 2);
+        let mut fhs = Vec::new();
+        let mut dhs = Vec::new();
+        for _ in 0..8 {
+            let raw_fd = File::open(&path).unwrap().into_raw_fd();
+            let fh = pool.active_fds.insert(1, raw_fd, false, true);
+            let dh = pool.open_dirs.insert(1, Vec::new());
+            assert_eq!(fh & DIR_HANDLE_FLAG, 0, "file handle must not set DIR_HANDLE_FLAG");
+            assert_ne!(dh & DIR_HANDLE_FLAG, 0, "dir handle must set DIR_HANDLE_FLAG");
+            assert_ne!(fh, dh);
+            fhs.push(fh);
+            dhs.push(dh);
+        }
+        for fh in fhs {
+            pool.active_fds.remove(1, fh).unwrap();
+        }
+        for dh in dhs {
+            pool.open_dirs.remove(1, dh).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn crate_test_dir(tag: &str) -> std::path::PathBuf {

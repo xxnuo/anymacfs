@@ -468,28 +468,39 @@ fn build_cpu_arg_with_migratable(
 }
 
 /// Normalizes CPU core counts to macOS-friendly topologies (from `dockur-macos/src/cpu.sh`).
+/// Any odd count in `2..=64` is rounded down to an even count so SMP factoring always matches `sockets * cores == total`.
 pub fn normalize_cpu_cores(requested: u32) -> u32 {
     match requested {
-        0 | 3 => 2,
-        5 => 4,
-        9 => 8,
+        0 => 2,
+        1 => 1,
+        n if n <= 64 => {
+            if n % 2 == 1 {
+                n - 1
+            } else {
+                n
+            }
+        }
         other => other,
     }
 }
 
 pub fn build_smp_arg(requested: u32) -> Result<String, QemuArgsError> {
     let cores = normalize_cpu_cores(requested);
-    let spec = match cores {
-        1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 => {
-            format!("{cores},sockets=1,dies=1,cores={cores},threads=1")
+    if cores == 0 || cores > 64 {
+        return Err(QemuArgsError::InvalidCpuCount(cores));
+    }
+    let (sockets, per_socket_cores) = match cores {
+        1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 => (1, cores),
+        n => {
+            let per_socket = 1u32 << n.trailing_zeros();
+            let sockets = n / per_socket;
+            (sockets, per_socket)
         }
-        6 | 7 => format!("{cores},sockets=3,dies=1,cores=2,threads=1"),
-        10 | 11 => format!("{cores},sockets=5,dies=1,cores=2,threads=1"),
-        12 | 13 => format!("{cores},sockets=3,dies=1,cores=4,threads=1"),
-        14 | 15 => format!("{cores},sockets=7,dies=1,cores=2,threads=1"),
-        other => return Err(QemuArgsError::InvalidCpuCount(other)),
     };
-    Ok(spec)
+    debug_assert_eq!(sockets * per_socket_cores, cores);
+    Ok(format!(
+        "{cores},sockets={sockets},dies=1,cores={per_socket_cores},threads=1"
+    ))
 }
 
 pub fn find_ovmf_pair(assets_dir: &Path) -> Result<OvmfPair, QemuArgsError> {
@@ -935,6 +946,59 @@ mod tests {
             build_smp_arg(6).unwrap(),
             "6,sockets=3,dies=1,cores=2,threads=1"
         );
+        assert_eq!(
+            build_smp_arg(7).unwrap(),
+            "6,sockets=3,dies=1,cores=2,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(11).unwrap(),
+            "10,sockets=5,dies=1,cores=2,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(13).unwrap(),
+            "12,sockets=3,dies=1,cores=4,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(15).unwrap(),
+            "14,sockets=7,dies=1,cores=2,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(17).unwrap(),
+            "16,sockets=1,dies=1,cores=16,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(20).unwrap(),
+            "20,sockets=5,dies=1,cores=4,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(63).unwrap(),
+            "62,sockets=31,dies=1,cores=2,threads=1"
+        );
+        assert_eq!(
+            build_smp_arg(64).unwrap(),
+            "64,sockets=1,dies=1,cores=64,threads=1"
+        );
+
+        for req in 0..=64 {
+            let norm = normalize_cpu_cores(req);
+            let spec = build_smp_arg(req).expect("all 0..=64 core counts must yield valid SMP");
+            let parts: Vec<&str> = spec.split(',').collect();
+            assert_eq!(parts.len(), 5, "unexpected SMP format for {req}: {spec}");
+            let total: u32 = parts[0].parse().unwrap();
+            let sockets: u32 = parts[1].strip_prefix("sockets=").unwrap().parse().unwrap();
+            let dies: u32 = parts[2].strip_prefix("dies=").unwrap().parse().unwrap();
+            let cores: u32 = parts[3].strip_prefix("cores=").unwrap().parse().unwrap();
+            let threads: u32 = parts[4].strip_prefix("threads=").unwrap().parse().unwrap();
+            assert_eq!(total, norm);
+            assert_eq!(dies, 1);
+            assert_eq!(threads, 1);
+            assert_eq!(sockets * dies * cores * threads, total);
+        }
+
+        assert!(matches!(
+            build_smp_arg(65),
+            Err(QemuArgsError::InvalidCpuCount(65))
+        ));
     }
 
     #[test]

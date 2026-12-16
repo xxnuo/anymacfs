@@ -5,7 +5,7 @@ pub mod snapshot;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -304,14 +304,16 @@ impl QemuVm {
         let run_dir = cfg.run_dir.join(&instance_id);
         let share_9p_dir = run_dir.join("9p");
         fs::create_dir_all(&share_9p_dir)?;
+        let mut guard = LaunchCleanupGuard::new(run_dir.clone());
 
         let run_ovmf_vars = run_dir.join("OVMF_VARS.fd");
 
-        let (tap, token, incoming_exec) = match restore_ctx {
+        let (token, incoming_exec) = match restore_ctx {
             Some((tap, snap_ovmf_vars, snap_token, incoming_uri)) => {
+                guard.set_tap(tap);
                 // Copy snapshot OVMF_VARS.fd into ephemeral run_dir so original snapshot stays untouched.
                 fs::copy(snap_ovmf_vars, &run_ovmf_vars)?;
-                (tap, snap_token, Some(incoming_uri))
+                (Zeroizing::new(snap_token), Some(incoming_uri))
             }
             None => {
                 let launch_src = cfg.launch_script_path();
@@ -330,23 +332,30 @@ impl QemuVm {
 
                 fs::copy(&ovmf.vars, &run_ovmf_vars)?;
                 let tap = TapHandle::setup(DEFAULT_TAP_IFACE, cfg.agent_mtu, cfg.agent_port);
+                let tap_mode = tap.mode.clone();
+                guard.set_tap(tap);
 
-                let mut token = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut token);
+                let mut token = Zeroizing::new([0u8; 32]);
+                rand::rngs::OsRng.fill_bytes(&mut *token);
 
                 stage_9p_dir(
                     &share_9p_dir,
                     &launch_src,
                     &agent_src,
                     &token,
-                    &tap.mode,
+                    &tap_mode,
                     cfg.agent_port,
                     cfg.debug,
                     fast_boot,
                 )?;
-                (tap, token, None)
+                (token, None)
             }
         };
+
+        let net_mode = guard
+            .tap_mode()
+            .expect("tap must be set in LaunchCleanupGuard")
+            .clone();
 
         let qmp_sock = run_dir.join("qmp.sock");
         let serial_log = run_dir.join("serial.log");
@@ -385,7 +394,7 @@ impl QemuVm {
             share_9p_dir,
             qmp_sock: qmp_sock.clone(),
             serial_log: serial_log.clone(),
-            net_mode: tap.mode.clone(),
+            net_mode: net_mode.clone(),
             target: target_spec,
             fast_boot,
             incoming_exec: incoming_exec.clone(),
@@ -416,8 +425,8 @@ impl QemuVm {
         info!(
             pid = child.id().unwrap_or(0),
             macos = %cfg.macos_version,
-            net = tap.mode.label(),
-            mtu = tap.mode.mtu(),
+            net = net_mode.label(),
+            mtu = net_mode.mtu(),
             incoming = incoming_exec.is_some(),
             run_dir = %run_dir.display(),
             "spawned headless QEMU/KVM instance"
@@ -433,12 +442,17 @@ impl QemuVm {
             None
         };
 
+        let tap = guard
+            .disarm()
+            .expect("tap must be set before constructing QemuVm");
+        let raw_token = *token;
+
         Ok(Self {
             run_dir,
             qmp_sock,
             serial_log,
             stderr_log,
-            token,
+            token: raw_token,
             probes,
             tap,
             agent_port: cfg.agent_port,
@@ -835,6 +849,45 @@ async fn hotplug_target_on_qmp(
     Ok(())
 }
 
+struct LaunchCleanupGuard {
+    run_dir: Option<PathBuf>,
+    tap: Option<TapHandle>,
+}
+
+impl LaunchCleanupGuard {
+    fn new(run_dir: PathBuf) -> Self {
+        Self {
+            run_dir: Some(run_dir),
+            tap: None,
+        }
+    }
+
+    fn set_tap(&mut self, tap: TapHandle) {
+        self.tap = Some(tap);
+    }
+
+    fn tap_mode(&self) -> Option<&NetMode> {
+        self.tap.as_ref().map(|t| &t.mode)
+    }
+
+    fn disarm(mut self) -> Option<TapHandle> {
+        self.run_dir = None;
+        self.tap.take()
+    }
+}
+
+impl Drop for LaunchCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut tap) = self.tap.take() {
+            tap.teardown();
+        }
+        if let Some(ref dir) = self.run_dir {
+            let _ = fs::remove_dir_all(dir.join("9p"));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_9p_dir(
     share_9p_dir: &Path,
@@ -872,10 +925,12 @@ fn stage_9p_dir(
     ));
 
     let env_dst = share_9p_dir.join("env.sh");
+    let _ = fs::remove_file(&env_dst);
     let mut env_file = OpenOptions::new()
-        .create(true)
         .write(true)
+        .create(true)
         .truncate(true)
+        .mode(0o600)
         .open(&env_dst)?;
     env_file.write_all(env_content.as_bytes())?;
     env_file.sync_all()?;
@@ -973,5 +1028,35 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_cleanup_guard_removes_run_dir_unless_disarmed() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-launch-guard")
+            .join(format!("{}", std::process::id()));
+        let run_err = base.join("err-run");
+        fs::create_dir_all(run_err.join("9p")).unwrap();
+        fs::write(run_err.join("9p/env.sh"), b"AGENT_TOKEN=secret").unwrap();
+
+        {
+            let mut guard = LaunchCleanupGuard::new(run_err.clone());
+            guard.set_tap(TapHandle::slirp_fallback(19999, 1500));
+            // Drop without disarm -> simulates early error return
+        }
+        assert!(!run_err.exists());
+
+        let run_ok = base.join("ok-run");
+        fs::create_dir_all(run_ok.join("9p")).unwrap();
+        fs::write(run_ok.join("9p/env.sh"), b"AGENT_TOKEN=secret").unwrap();
+        let tap = {
+            let mut guard = LaunchCleanupGuard::new(run_ok.clone());
+            guard.set_tap(TapHandle::slirp_fallback(19999, 1500));
+            guard.disarm()
+        };
+        assert!(tap.is_some());
+        assert!(run_ok.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -708,4 +708,50 @@ mod tests {
         let err = write_frame(&mut sink, &hdr, b"123").await.unwrap_err();
         assert!(matches!(err, ProtoError::LengthMismatch { header: 10, actual: 3 }));
     }
+
+    #[tokio::test]
+    async fn adversarial_truncated_oversized_and_bad_magic_frames_return_err_without_panic_or_oom() {
+        // 1. Truncated header (< 24 bytes) -> UnexpectedEof
+        let mut trunc_hdr = Cursor::new(vec![0x4D, 0x41, 1, OP_PING, 0, 0]);
+        assert!(matches!(
+            read_frame(&mut trunc_hdr).await,
+            Err(ProtoError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        // 2. Oversized payload_len (u32::MAX) -> PayloadTooLarge BEFORE allocation
+        let mut huge_hdr = FrameHeader::request(Opcode::Read, 1, 0, 0).to_bytes();
+        huge_hdr[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut huge_cursor = Cursor::new(huge_hdr.to_vec());
+        assert!(matches!(
+            read_frame(&mut huge_cursor).await,
+            Err(ProtoError::PayloadTooLarge(u32::MAX))
+        ));
+        let mut reuse = Vec::new();
+        let mut huge_cursor2 = Cursor::new(huge_hdr.to_vec());
+        assert!(matches!(
+            read_frame_into(&mut huge_cursor2, &mut reuse).await,
+            Err(ProtoError::PayloadTooLarge(u32::MAX))
+        ));
+        assert_eq!(reuse.capacity(), 0);
+
+        // 3. Valid header claiming 1024 bytes but truncated payload -> UnexpectedEof
+        let trunc_payload_hdr = FrameHeader::request(Opcode::Write, 9, 1024, 0).to_bytes();
+        let mut buf = trunc_payload_hdr.to_vec();
+        buf.extend_from_slice(b"short");
+        let mut trunc_cursor = Cursor::new(buf);
+        assert!(matches!(
+            read_frame(&mut trunc_cursor).await,
+            Err(ProtoError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        // 4. Bad magic in stream -> InvalidMagic
+        let mut bad_magic = FrameHeader::request(Opcode::Ping, 1, 0, 0).to_bytes();
+        bad_magic[0] = 0xDE;
+        bad_magic[1] = 0xAD;
+        let mut bad_cursor = Cursor::new(bad_magic.to_vec());
+        assert!(matches!(
+            read_frame(&mut bad_cursor).await,
+            Err(ProtoError::InvalidMagic(0xADDE))
+        ));
+    }
 }

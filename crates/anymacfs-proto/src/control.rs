@@ -471,4 +471,49 @@ mod tests {
             resize
         );
     }
+
+    #[test]
+    fn adversarial_channel_role_and_unlock_volume_malformed_inputs() {
+        for invalid in [5u8, 6, 127, 255] {
+            assert!(matches!(
+                ChannelRole::try_from(invalid),
+                Err(ProtoError::InvalidChannelRole(v)) if v == invalid
+            ));
+        }
+
+        // AuthRequest truncated or oversized
+        assert!(matches!(
+            AuthRequest::decode(&[0u8; 0]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            AuthRequest::decode(&[0u8; 32]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            AuthRequest::decode(&[0u8; 34]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // UnlockVolumeRequest binary malformed packets:
+        // 1. < 2 bytes
+        assert!(matches!(
+            UnlockVolumeRequest::decode_binary(&[]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            UnlockVolumeRequest::decode_binary(&[0x01]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        // 2. dev_len exceeds remaining bytes (u16::MAX)
+        assert!(matches!(
+            UnlockVolumeRequest::decode_binary(&[0xFF, 0xFF, b'd', b'i']),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        // 3. Invalid UTF-8 in dev_id
+        assert!(matches!(
+            UnlockVolumeRequest::decode_binary(&[0x03, 0x00, 0xFF, 0xFE, 0x80, b'p', b'w']),
+            Err(ProtoError::InvalidUtf8)
+        ));
+    }
 }

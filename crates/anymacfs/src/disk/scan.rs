@@ -353,12 +353,18 @@ impl Qcow2Reader {
             return self.read_backing_or_zero(guest_off, out);
         }
 
+        let l1_byte_off = l1_index
+            .checked_mul(8)
+            .ok_or_else(|| ReadBlockError::InvalidQcow2("L1 索引溢出".to_string()))?;
         let l1_entry_off = self
             .header
             .l1_table_offset
-            .checked_add(l1_index * 8)
+            .checked_add(l1_byte_off)
             .ok_or_else(|| ReadBlockError::InvalidQcow2("L1 偏移溢出".to_string()))?;
-        if l1_entry_off + 8 > self.file_len {
+        if l1_entry_off
+            .checked_add(8)
+            .is_none_or(|end| end > self.file_len)
+        {
             return self.read_backing_or_zero(guest_off, out);
         }
 
@@ -371,10 +377,16 @@ impl Qcow2Reader {
         }
 
         let l2_entry_size = if self.header.extended_l2 { 16u64 } else { 8u64 };
+        let l2_byte_off = l2_index
+            .checked_mul(l2_entry_size)
+            .ok_or_else(|| ReadBlockError::InvalidQcow2("L2 索引溢出".to_string()))?;
         let l2_entry_off = l2_table_offset
-            .checked_add(l2_index * l2_entry_size)
+            .checked_add(l2_byte_off)
             .ok_or_else(|| ReadBlockError::InvalidQcow2("L2 偏移溢出".to_string()))?;
-        if l2_entry_off + 8 > self.file_len {
+        if l2_entry_off
+            .checked_add(8)
+            .is_none_or(|end| end > self.file_len)
+        {
             return self.read_backing_or_zero(guest_off, out);
         }
 
@@ -398,7 +410,10 @@ impl Qcow2Reader {
         let phys_off = host_cluster_offset
             .checked_add(offset_in_cluster)
             .ok_or_else(|| ReadBlockError::InvalidQcow2("物理簇偏移溢出".to_string()))?;
-        if phys_off + (out.len() as u64) > self.file_len {
+        if phys_off
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > self.file_len)
+        {
             // QCOW2 sparse files may omit trailing zero tail of a cluster on host.
             if phys_off >= self.file_len {
                 out.fill(0);
@@ -504,8 +519,55 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
         }
         seen_raw.insert(raw_str);
 
-        let inspected = inspect_disk_path(path)?;
-        disks.push(inspected);
+        match inspect_disk_path(path) {
+            Ok(inspected) => disks.push(inspected),
+            Err(err) => {
+                // Only fail when an explicitly requested path does not exist at all;
+                // an existing but malformed/corrupted image degrades to a warning entry
+                // so a single bad file never breaks `list_disks` or `/api/v1/disks`.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    warn!(path = %path.display(), error = %err, "探测磁盘镜像失败，降级返回告警条目");
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    let ext_lower = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let kind = if meta.file_type().is_block_device() {
+                        DiskKind::BlockDevice
+                    } else if ext_lower == "qcow2" {
+                        DiskKind::Qcow2Image
+                    } else if ext_lower == "dmg" {
+                        DiskKind::DmgImage
+                    } else if matches!(ext_lower.as_str(), "img" | "raw" | "bin" | "dd") {
+                        DiskKind::RawImage
+                    } else {
+                        DiskKind::ImageFile
+                    };
+                    disks.push(DiscoveredDisk {
+                        path: path.to_string_lossy().to_string(),
+                        name,
+                        kind,
+                        size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                        sector_size: 512,
+                        model: None,
+                        vendor: None,
+                        removable: false,
+                        read_only: meta.permissions().readonly(),
+                        partition_table: PartitionTableKind::Unknown,
+                        has_apple_fs: false,
+                        partitions: Vec::new(),
+                        mount_command: None,
+                        note: Some(format!("镜像解析失败（已跳过探测）: {err}")),
+                    });
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
 
     Ok(disks)
@@ -662,9 +724,13 @@ fn check_udif_koly_trailer(file: &File, file_len: u64) -> bool {
     file.read_exact_at(&mut koly, file_len - 512).is_ok() && &koly == b"koly"
 }
 
-fn is_real_block_device_name(name: &str) -> bool {
+fn should_include_sysfs_block_device(sys_block_root: &Path, name: &str) -> bool {
+    if name.starts_with("loop") {
+        // SPEC §2.5: include loopN only when `/sys/block/loopN/loop/backing_file` exists and is non-empty.
+        return read_trimmed_file(&sys_block_root.join(name).join("loop/backing_file")).is_some();
+    }
     let excluded_prefixes = [
-        "loop", "ram", "zram", "dm-", "sr", "md", "nbd", "fd", "brd", "pktcdvd",
+        "ram", "zram", "dm-", "sr", "md", "nbd", "fd", "brd", "pktcdvd",
     ];
     if excluded_prefixes.iter().any(|p| name.starts_with(p)) {
         return false;
@@ -682,7 +748,7 @@ fn scan_sysfs_disks(sys_block_root: &Path, dev_root: &Path) -> Result<Vec<Discov
         .with_context(|| format!("读取 {} 失败", sys_block_root.display()))?
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| is_real_block_device_name(name))
+        .filter(|name| should_include_sysfs_block_device(sys_block_root, name))
         .collect();
     entries.sort();
 
@@ -717,7 +783,14 @@ fn read_sysfs_disk_entry(
         .is_some_and(|s| s == "1");
     let read_only = read_trimmed_file(&sys_dir.join("ro"))
         .is_some_and(|s| s == "1");
-    let model = read_trimmed_file(&sys_dir.join("device/model"));
+    let model = read_trimmed_file(&sys_dir.join("device/model")).or_else(|| {
+        if dev_name.starts_with("loop") {
+            read_trimmed_file(&sys_dir.join("loop/backing_file"))
+                .map(|bf| format!("loop ({bf})"))
+        } else {
+            None
+        }
+    });
     let vendor = read_trimmed_file(&sys_dir.join("device/vendor"));
     let sector_size = read_trimmed_file(&sys_dir.join("queue/logical_block_size"))
         .and_then(|s| s.parse::<u32>().ok())
@@ -1011,8 +1084,16 @@ fn try_parse_gpt(
     let mut entry_buf = vec![0u8; entry_sz];
 
     for i in 0..count {
-        let off = table_offset + (i as u64) * (entry_sz as u64);
-        if off + (entry_sz as u64) > reader.size_bytes() {
+        let Some(entry_rel_off) = (i as u64).checked_mul(entry_sz as u64) else {
+            break;
+        };
+        let Some(off) = table_offset.checked_add(entry_rel_off) else {
+            break;
+        };
+        if off
+            .checked_add(entry_sz as u64)
+            .is_none_or(|end| end > reader.size_bytes())
+        {
             break;
         }
         reader.read_exact_at(off, &mut entry_buf)?;
@@ -1028,9 +1109,16 @@ fn try_parse_gpt(
             continue;
         }
 
+        let Some(sector_count) = (end_lba - start_lba).checked_add(1) else {
+            continue;
+        };
+        let Some(start_offset_bytes) = start_lba.checked_mul(sector_size as u64) else {
+            continue;
+        };
+        let Some(size_bytes) = sector_count.checked_mul(sector_size as u64) else {
+            continue;
+        };
         let part_name = decode_utf16le_name(&entry_buf[56..128]);
-        let start_offset_bytes = start_lba.saturating_mul(sector_size as u64);
-        let size_bytes = (end_lba - start_lba + 1).saturating_mul(sector_size as u64);
         let fs_kind = classify_gpt_type_guid(&type_guid);
 
         out.push(DiscoveredPartition {
@@ -1126,7 +1214,10 @@ fn probe_partition_filesystem(
     let base = part.start_offset_bytes;
 
     // 1. Probe APFS container superblock (`NXSB` at offset 32).
-    if base + 144 <= reader.size_bytes() {
+    if base
+        .checked_add(144)
+        .is_some_and(|end| end <= reader.size_bytes())
+    {
         let mut nx_buf = [0u8; 144];
         match reader.read_exact_at(base, &mut nx_buf) {
             Ok(()) => {
@@ -1161,41 +1252,46 @@ fn probe_partition_filesystem(
     }
 
     // 2. Probe HFS+ / HFSX volume header (`H+` / `HX` at offset 1024).
-    if base + 1024 + 52 <= reader.size_bytes() {
-        let mut hfs_buf = [0u8; 52];
-        match reader.read_exact_at(base + 1024, &mut hfs_buf) {
-            Ok(()) => {
-                let sig = &hfs_buf[0..2];
-                if sig == b"H+" || sig == b"HX" {
-                    let sig_str = if sig == b"H+" { "H+" } else { "HX" }.to_string();
-                    let version = be_u16(&hfs_buf, 2);
-                    let block_size = be_u32(&hfs_buf, 40);
-                    let total_blocks = be_u32(&hfs_buf, 44);
-                    part.fs_kind = AppleFsKind::HfsPlus;
-                    part.fs_label = if sig == b"HX" {
-                        "HFSX".to_string()
-                    } else {
-                        "HFS+".to_string()
-                    };
-                    part.magic_detected = Some(sig_str.clone());
-                    part.hfs_info = Some(HfsProbe {
-                        signature: sig_str,
-                        version,
-                        block_size,
-                        total_blocks,
-                    });
+    if let Some(hfs_off) = base.checked_add(1024) {
+        if hfs_off
+            .checked_add(52)
+            .is_some_and(|end| end <= reader.size_bytes())
+        {
+            let mut hfs_buf = [0u8; 52];
+            match reader.read_exact_at(hfs_off, &mut hfs_buf) {
+                Ok(()) => {
+                    let sig = &hfs_buf[0..2];
+                    if sig == b"H+" || sig == b"HX" {
+                        let sig_str = if sig == b"H+" { "H+" } else { "HX" }.to_string();
+                        let version = be_u16(&hfs_buf, 2);
+                        let block_size = be_u32(&hfs_buf, 40);
+                        let total_blocks = be_u32(&hfs_buf, 44);
+                        part.fs_kind = AppleFsKind::HfsPlus;
+                        part.fs_label = if sig == b"HX" {
+                            "HFSX".to_string()
+                        } else {
+                            "HFS+".to_string()
+                        };
+                        part.magic_detected = Some(sig_str.clone());
+                        part.hfs_info = Some(HfsProbe {
+                            signature: sig_str,
+                            version,
+                            block_size,
+                            total_blocks,
+                        });
+                        return;
+                    }
+                }
+                Err(ReadBlockError::Qcow2CompressedCluster) => {
+                    append_note(
+                        disk_note,
+                        "检测到 QCOW2 压缩簇，部分扇区需在 VM 内探测".to_string(),
+                    );
                     return;
                 }
-            }
-            Err(ReadBlockError::Qcow2CompressedCluster) => {
-                append_note(
-                    disk_note,
-                    "检测到 QCOW2 压缩簇，部分扇区需在 VM 内探测".to_string(),
-                );
-                return;
-            }
-            Err(err) => {
-                warn!(offset = base + 1024, error = %err, "读取分区 +1024 字节探测 HFS+ 失败");
+                Err(err) => {
+                    warn!(offset = hfs_off, error = %err, "读取分区 +1024 字节探测 HFS+ 失败");
+                }
             }
         }
     }
@@ -1884,9 +1980,30 @@ mod tests {
         write_nxsb(&mut nvme_img[64 * 512..], 4096, 4096, [0x33; 16]);
         fs::write(dev_dir.join("nvme0n1"), &nvme_img).unwrap();
 
+        // Active bound loop device (`loop1` with non-empty `loop/backing_file`) MUST be included
+        let loop1 = sys_block.join("loop1");
+        fs::create_dir_all(loop1.join("loop")).unwrap();
+        fs::create_dir_all(loop1.join("loop1p1")).unwrap();
+        fs::write(loop1.join("size"), "4096\n").unwrap();
+        fs::write(loop1.join("ro"), "1\n").unwrap();
+        fs::write(loop1.join("loop/backing_file"), "/disks/test_loop.img\n").unwrap();
+        fs::write(loop1.join("loop1p1/partition"), "1\n").unwrap();
+        fs::write(loop1.join("loop1p1/start"), "64\n").unwrap();
+        fs::write(loop1.join("loop1p1/size"), "2048\n").unwrap();
+        fs::write(dev_dir.join("loop1"), &nvme_img).unwrap();
+
         let disks = scan_sysfs_disks(&sys_block, &dev_dir).unwrap();
-        assert_eq!(disks.len(), 1);
-        let d = &disks[0];
+        assert_eq!(disks.len(), 2);
+        let loop_disk = disks.iter().find(|d| d.name == "loop1").unwrap();
+        assert_eq!(loop_disk.size_bytes, 4096 * 512);
+        assert!(loop_disk.read_only);
+        assert!(loop_disk.has_apple_fs);
+        assert_eq!(
+            loop_disk.partitions[0].node.as_deref(),
+            Some(dev_dir.join("loop1p1").to_string_lossy().as_ref())
+        );
+
+        let d = disks.iter().find(|d| d.name == "nvme0n1").unwrap();
         assert_eq!(d.name, "nvme0n1");
         assert_eq!(d.size_bytes, 204800 * 512);
         assert_eq!(d.model.as_deref(), Some("Samsung SSD 980"));
@@ -1899,6 +2016,148 @@ mod tests {
             Some(dev_dir.join("nvme0n1p1").to_string_lossy().as_ref())
         );
         assert_eq!(d.partitions[0].magic_detected.as_deref(), Some("NXSB"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_gpt_malformed_guid_oob_entries_and_cyclic_qcow2() {
+        let dir = make_temp_dir("adv_scan");
+
+        // 1. Short/malformed GUID slice falls back to ZERO_GUID without panic
+        assert_eq!(parse_mixed_endian_guid(&[0xAA, 0xBB]), ZERO_GUID);
+
+        // 2. GPT header with huge num_entries (u32::MAX) and bogus entry_size=99999 -> rejected cleanly
+        let oob_path = dir.join("gpt_oob.img");
+        let mut oob_img = build_gpt_image(512, 16, &[]);
+        let hdr = &mut oob_img[512..1024];
+        hdr[80..84].copy_from_slice(&u32::MAX.to_le_bytes()); // num_entries
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        fs::write(&oob_path, &oob_img).unwrap();
+        let disk = inspect_disk_path(&oob_path).unwrap();
+        assert_eq!(disk.partition_table, PartitionTableKind::Gpt);
+        assert!(disk.partitions.is_empty());
+
+        // 3. GPT entry with end_lba < start_lba -> skipped cleanly without panic
+        let bad_lba_path = dir.join("gpt_bad_lba.img");
+        let bad_lba_img = build_gpt_image(
+            512,
+            16,
+            &[(100, 10, APFS_CONTAINER_TYPE_GUID, "BadRange")],
+        );
+        fs::write(&bad_lba_path, &bad_lba_img).unwrap();
+        let disk2 = inspect_disk_path(&bad_lba_path).unwrap();
+        assert!(disk2.partitions.is_empty());
+
+        // 4. Cyclic QCOW2 L1->L1 / L2->L1 self-referential table + self-referential backing file
+        let qcow_loop = dir.join("cyclic.qcow2");
+        let cluster_size = 65536usize;
+        let mut qcow = vec![0u8; cluster_size * 2];
+        qcow[0..4].copy_from_slice(&QCOW2_MAGIC);
+        qcow[4..8].copy_from_slice(&3u32.to_be_bytes());
+        qcow[20..24].copy_from_slice(&16u32.to_be_bytes());
+        qcow[24..32].copy_from_slice(&(1024 * 1024u64).to_be_bytes());
+        qcow[36..40].copy_from_slice(&1u32.to_be_bytes());
+        qcow[40..48].copy_from_slice(&(cluster_size as u64).to_be_bytes());
+        // L1[0] points back to L1 table itself, L2[0] points back to L1 table
+        qcow[cluster_size..cluster_size + 8]
+            .copy_from_slice(&(cluster_size as u64).to_be_bytes());
+        fs::write(&qcow_loop, &qcow).unwrap();
+        let qdisk = inspect_disk_path(&qcow_loop).unwrap();
+        assert_eq!(qdisk.kind, DiskKind::Qcow2Image);
+
+        // 5. Self-referential backing_file loop in QCOW2 -> returns Err without infinite recursion
+        let qcow_bf_loop = dir.join("bf_loop.qcow2");
+        let mut qbf = vec![0u8; 4096];
+        qbf[0..4].copy_from_slice(&QCOW2_MAGIC);
+        qbf[4..8].copy_from_slice(&3u32.to_be_bytes());
+        let bf_name = b"bf_loop.qcow2";
+        qbf[8..16].copy_from_slice(&512u64.to_be_bytes());
+        qbf[16..20].copy_from_slice(&(bf_name.len() as u32).to_be_bytes());
+        qbf[20..24].copy_from_slice(&16u32.to_be_bytes());
+        qbf[24..32].copy_from_slice(&(1024 * 1024u64).to_be_bytes());
+        qbf[512..512 + bf_name.len()].copy_from_slice(bf_name);
+        fs::write(&qcow_bf_loop, &qbf).unwrap();
+        assert!(inspect_disk_path(&qcow_bf_loop).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_repro_gpt_u64_overflow_panics() {
+        let dir = make_temp_dir("bug_gpt_ovf");
+        let img_path = dir.join("gpt_ovf.img");
+        let mut img = build_gpt_image(
+            512,
+            16,
+            &[(0, u64::MAX, APFS_CONTAINER_TYPE_GUID, "OverflowEnd")],
+        );
+        // part_entry_lba = u64::MAX / 512 also triggers overflow in `off + entry_sz`
+        fs::write(&img_path, &img).unwrap();
+        let res = inspect_disk_path(&img_path);
+        assert!(res.is_ok());
+
+        // Also test part_entry_lba = u64::MAX / 512
+        let hdr = &mut img[512..1024];
+        hdr[72..80].copy_from_slice(&(u64::MAX / 512).to_le_bytes());
+        fs::write(&img_path, &img).unwrap();
+        let res2 = inspect_disk_path(&img_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res2.is_ok());
+    }
+
+    #[test]
+    fn bug_repro_qcow2_l1_table_offset_overflow_panics() {
+        let dir = make_temp_dir("bug_qcow_ovf");
+        let qcow_path = dir.join("l1_ovf.qcow2");
+        let mut qcow = vec![0u8; 4096];
+        qcow[0..4].copy_from_slice(&QCOW2_MAGIC);
+        qcow[4..8].copy_from_slice(&3u32.to_be_bytes());
+        qcow[20..24].copy_from_slice(&16u32.to_be_bytes());
+        qcow[24..32].copy_from_slice(&(1024 * 1024u64).to_be_bytes());
+        qcow[36..40].copy_from_slice(&1u32.to_be_bytes());
+        qcow[40..48].copy_from_slice(&(u64::MAX - 4).to_be_bytes());
+        fs::write(&qcow_path, &qcow).unwrap();
+
+        let res = inspect_disk_path(&qcow_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn list_disks_degrades_corrupted_qcow2_without_aborting_batch() {
+        let dir = make_temp_dir("bad_batch");
+
+        let bad_qcow = dir.join("corrupted.qcow2");
+        let mut bad_bytes = vec![0u8; 256];
+        bad_bytes[0..4].copy_from_slice(&QCOW2_MAGIC);
+        bad_bytes[4..8].copy_from_slice(&99u32.to_be_bytes()); // invalid version
+        fs::write(&bad_qcow, &bad_bytes).unwrap();
+
+        let good_img = dir.join("good.img");
+        let mut raw = build_gpt_image(
+            512,
+            128,
+            &[(64, 120, APFS_CONTAINER_TYPE_GUID, "HealthyAPFS")],
+        );
+        write_nxsb(&mut raw[64 * 512..], 4096, 100, [0x44; 16]);
+        fs::write(&good_img, &raw).unwrap();
+
+        let disks = list_disks(&[bad_qcow.clone(), good_img.clone()]).unwrap();
+        let bad_entry = disks
+            .iter()
+            .find(|d| d.path == bad_qcow.to_string_lossy())
+            .expect("corrupted image should still produce degraded entry");
+        assert_eq!(bad_entry.kind, DiskKind::Qcow2Image);
+        assert_eq!(bad_entry.partition_table, PartitionTableKind::Unknown);
+        assert!(!bad_entry.has_apple_fs);
+        assert!(bad_entry.note.as_deref().is_some_and(|n| n.contains("解析失败")));
+
+        let good_entry = disks
+            .iter()
+            .find(|d| d.path == good_img.to_string_lossy())
+            .expect("healthy image must still be discovered");
+        assert!(good_entry.has_apple_fs);
 
         let _ = fs::remove_dir_all(&dir);
     }
