@@ -1,0 +1,261 @@
+# syntax=docker/dockerfile:1
+
+# -----------------------------------------------------------------------------
+# Stage 1: qemu-builder
+# Builds a fully static qemu-system-x86_64 on Alpine 3.21 with KVM, vhost-net,
+# virtio-9p, linux-aio, io_uring, slirp, dmg (zlib/bzip2), and zstd.
+# -----------------------------------------------------------------------------
+FROM alpine:3.21 AS qemu-builder
+
+ARG QEMU_VERSION=10.2.4
+ARG LIBSLIRP_VERSION=4.8.0
+
+RUN apk add --no-cache \
+    build-base \
+    meson \
+    ninja \
+    python3 \
+    py3-packaging \
+    py3-setuptools \
+    pkgconf \
+    curl \
+    xz \
+    bash \
+    flex \
+    bison \
+    linux-headers \
+    glib-dev \
+    glib-static \
+    pixman-dev \
+    pixman-static \
+    zlib-dev \
+    zlib-static \
+    bzip2-dev \
+    bzip2-static \
+    zstd-dev \
+    zstd-static \
+    util-linux-dev \
+    util-linux-static \
+    gettext-dev \
+    gettext-static \
+    libcap-ng-dev \
+    libcap-ng-static \
+    attr-dev \
+    attr-static \
+    libaio-dev \
+    liburing-dev \
+    libffi-dev \
+    pcre2-dev
+
+WORKDIR /build
+
+RUN curl -fsSL "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v${LIBSLIRP_VERSION}/libslirp-v${LIBSLIRP_VERSION}.tar.gz" -o libslirp.tar.gz \
+    && tar -xf libslirp.tar.gz \
+    && rm -f libslirp.tar.gz \
+    && cd "libslirp-v${LIBSLIRP_VERSION}" \
+    && meson setup build --prefix=/usr/local --libdir=lib --default-library=static \
+    && ninja -C build install \
+    && cd /build \
+    && rm -rf "libslirp-v${LIBSLIRP_VERSION}"
+
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig
+
+RUN curl -fsSL "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz" -o qemu.tar.xz \
+    && tar -xf qemu.tar.xz \
+    && rm -f qemu.tar.xz \
+    && mv "qemu-${QEMU_VERSION}" src
+
+WORKDIR /build/src/build
+RUN ../configure \
+    --prefix=/usr/local \
+    --static \
+    --target-list=x86_64-softmmu \
+    --audio-drv-list= \
+    --disable-fdt \
+    --enable-kvm \
+    --enable-vhost-net \
+    --enable-vhost-kernel \
+    --enable-virtfs \
+    --enable-linux-aio \
+    --enable-linux-io-uring \
+    --enable-slirp \
+    --enable-bzip2 \
+    --enable-dmg \
+    --enable-zstd \
+    --enable-attr \
+    --enable-cap-ng \
+    --disable-gtk \
+    --disable-sdl \
+    --disable-spice \
+    --disable-vnc \
+    --disable-alsa \
+    --disable-pa \
+    --disable-oss \
+    --disable-opengl \
+    --disable-virglrenderer \
+    --disable-xen \
+    --disable-rbd \
+    --disable-glusterfs \
+    --disable-brlapi \
+    --disable-docs \
+    --disable-guest-agent \
+    --disable-capstone \
+    --disable-gnutls \
+    --disable-curses \
+    --disable-gtk-clipboard \
+    --disable-spice-protocol \
+    --disable-smartcard \
+    --disable-libusb \
+    --disable-usb-redir \
+    --disable-tpm \
+    --disable-vde \
+    --disable-nettle \
+    --disable-gcrypt \
+    --disable-lzo \
+    --disable-snappy \
+    --disable-libssh \
+    --disable-libnfs \
+    --disable-vdi \
+    --disable-vvfat \
+    --disable-qcow1 \
+    --disable-qed \
+    --disable-parallels \
+    --disable-bochs \
+    --disable-cloop \
+    --disable-libiscsi \
+    --disable-mpath \
+    --disable-passt \
+    --disable-auth-pam \
+    --disable-werror
+
+RUN ninja -j"$(nproc)" qemu-system-x86_64 \
+    && mkdir -p /out/bin /out/share/qemu \
+    && cp qemu-system-x86_64 /out/bin/qemu-system-x86_64 \
+    && strip /out/bin/qemu-system-x86_64 \
+    && if readelf -d /out/bin/qemu-system-x86_64 2>/dev/null | grep -q 'NEEDED'; then \
+        echo "ERROR: qemu-system-x86_64 has dynamic NEEDED dependencies:" >&2; \
+        readelf -d /out/bin/qemu-system-x86_64 >&2; \
+        exit 1; \
+    fi \
+    && /out/bin/qemu-system-x86_64 --version \
+    && for f in bios-256k.bin efi-virtio.rom kvmvapic.bin linuxboot_dma.bin qboot.rom; do \
+        cp "../pc-bios/$f" /out/share/qemu/; \
+    done
+
+# -----------------------------------------------------------------------------
+# Stage 2: assets
+# Fetches open-source OpenCore + kexts + macserial.linux + matching 2M OVMF pair.
+# Zero Apple proprietary assets are included.
+# -----------------------------------------------------------------------------
+FROM alpine:3.21 AS assets
+
+ARG OSX_KVM_COMMIT=326053dd61f49375d5dfb28ee715d38b04b5cd8e
+
+RUN apk add --no-cache curl unzip ca-certificates
+
+COPY assets/opencore/ /assets/opencore/
+COPY assets/guest/ /assets/guest/
+
+RUN chmod +x /assets/opencore/fetch-opencore.sh /assets/guest/launch.sh \
+    && ANYMACFS_TMP_DIR=/tmp /assets/opencore/fetch-opencore.sh /out/opencore \
+    && mkdir -p /out/ovmf \
+    && curl -fsSL --retry 3 "https://raw.githubusercontent.com/kholia/OSX-KVM/${OSX_KVM_COMMIT}/OVMF_CODE.fd" -o /out/ovmf/OVMF_CODE.fd \
+    && curl -fsSL --retry 3 "https://raw.githubusercontent.com/kholia/OSX-KVM/${OSX_KVM_COMMIT}/OVMF_VARS.fd" -o /out/ovmf/OVMF_VARS.fd \
+    && test -s /out/ovmf/OVMF_CODE.fd \
+    && test -s /out/ovmf/OVMF_VARS.fd \
+    && test "$(wc -c < /out/ovmf/OVMF_CODE.fd)" -le 2097152 \
+    && test "$(wc -c < /out/ovmf/OVMF_VARS.fd)" -eq 131072
+
+# -----------------------------------------------------------------------------
+# Stage 3: webui-builder
+# Builds the React + TypeScript + xterm.js WebUI bundle with pnpm (never bun).
+# -----------------------------------------------------------------------------
+FROM node:22-alpine AS webui-builder
+
+RUN corepack enable && corepack prepare pnpm@10 --activate
+
+WORKDIR /webui
+COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY webui/ ./
+RUN pnpm run build \
+    && test -s /webui/dist/index.html
+
+# -----------------------------------------------------------------------------
+# Stage 4: rust-builder
+# Cross-compiles macOS anymacfs-agent, packs AMFSBNDL runtime bundle, and builds
+# static musl single-binary `anymacfs` with embedded WebUI + runtime.
+# -----------------------------------------------------------------------------
+FROM rust:slim AS rust-builder
+
+ARG ZIG_VERSION=0.17.1
+ARG CARGO_ZIGBUILD_VERSION=0.25.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    musl-tools \
+    curl \
+    xz-utils \
+    ca-certificates \
+    pkg-config \
+    zstd \
+    python3 \
+    binutils \
+    file \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz \
+    && mkdir -p /usr/local/zig \
+    && tar -xf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1 \
+    && ln -sf /usr/local/zig/zig /usr/local/bin/zig \
+    && rm -f /tmp/zig.tar.xz
+
+RUN curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o /tmp/czb.tar.xz \
+    && tar -xf /tmp/czb.tar.xz -C /usr/local/cargo/bin/ --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild \
+    && chmod +x /usr/local/cargo/bin/cargo-zigbuild \
+    && rm -f /tmp/czb.tar.xz
+
+RUN rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock* ./
+COPY crates/ ./crates/
+COPY assets/ ./assets/
+COPY scripts/pack-runtime-bundle.py ./scripts/
+COPY --from=webui-builder /webui/dist /webui/dist
+COPY --from=qemu-builder /out/bin/qemu-system-x86_64 /stage/bin/qemu-system-x86_64
+COPY --from=qemu-builder /out/share/qemu/ /stage/share/qemu/
+COPY --from=assets /out/ovmf/ /stage/ovmf/
+COPY --from=assets /out/opencore/ /stage/opencore/
+COPY --from=assets /assets/guest/launch.sh /stage/guest/launch.sh
+
+RUN MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin \
+    && cp /build/target/x86_64-apple-darwin/release/anymacfs-agent /stage/guest/anymacfs-agent \
+    && chmod 0755 \
+        /stage/bin/qemu-system-x86_64 \
+        /stage/guest/anymacfs-agent \
+        /stage/guest/launch.sh \
+        /stage/opencore/macserial.linux \
+    && python3 /build/scripts/pack-runtime-bundle.py /stage /build/runtime-bundle.amfs.zst \
+    && test -s /build/runtime-bundle.amfs.zst
+
+RUN ANYMACFS_WEB_DIST=/webui/dist \
+    ANYMACFS_RUNTIME_BUNDLE=/build/runtime-bundle.amfs.zst \
+    cargo build --release -p anymacfs --target x86_64-unknown-linux-musl --features embedded-runtime \
+    && mkdir -p /out \
+    && cp /build/target/x86_64-unknown-linux-musl/release/anymacfs /out/anymacfs \
+    && strip /out/anymacfs \
+    && chmod 0755 /out/anymacfs \
+    && test -s /out/anymacfs \
+    && if readelf -d /out/anymacfs 2>/dev/null | grep -q 'NEEDED'; then \
+        echo "ERROR: anymacfs has dynamic NEEDED dependencies:" >&2; \
+        readelf -d /out/anymacfs >&2; \
+        exit 1; \
+    fi \
+    && file /out/anymacfs
+
+# -----------------------------------------------------------------------------
+# Stage 5: export
+# -----------------------------------------------------------------------------
+FROM scratch AS export
+COPY --from=rust-builder /out/anymacfs /anymacfs

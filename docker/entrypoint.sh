@@ -10,7 +10,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 case "$1" in
-    list|mount|unmount|status|shell|web|serve|cache|bench|probe|help|--help|-h|--version|-V)
+    list|mount|unmount|status|shell|web|serve|app|cache|bench|probe|help|--help|-h|--version|-V)
         exec /usr/local/bin/anymacfs "$@"
         ;;
     ""|-*)

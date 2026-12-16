@@ -3,4 +3,5 @@ thirdparty/
 target/
 webui/node_modules/
 webui/dist/
+dist/
 
