@@ -330,7 +330,7 @@ impl FuseSessionHandle {
         self.shutting_down.load(Ordering::Acquire)
     }
 
-    /// Cleanly unmounts the FUSE filesystem (`umount2` -> retries -> `fusermount3 -uz` fallback)
+    /// Cleanly unmounts the FUSE filesystem (`umount2` -> retries -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`)
     /// and awaits termination of all `/dev/fuse` worker tasks. Idempotent.
     pub async fn unmount(&mut self) -> Result<(), FuseError> {
         if self.unmounted {
@@ -437,20 +437,11 @@ pub fn heal_stale_mount(mount_point: &Path) -> Result<(), FuseError> {
     Ok(())
 }
 
-/// Unmounts `mount_point` cleanly using `umount2(2)` with short retries, falling back to
-/// `fusermount3 -uz` / `umount -l` if still busy.
+/// Unmounts `mount_point` cleanly using `umount2(2)` with short retries on `EBUSY`,
+/// falling back to `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`.
 pub fn unmount_path(mount_point: &Path) -> Result<(), FuseError> {
-    if !is_mountpoint_in_mountinfo(mount_point, false) {
-        // Check lstat for ENOTCONN even if not listed cleanly.
-        if let Some(c_path) = path_to_cstring(mount_point) {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
-            if rc == 0 {
-                return Ok(());
-            }
-        } else {
-            return Ok(());
-        }
+    if !is_mounted_or_stale(mount_point) {
+        return Ok(());
     }
 
     let c_path = path_to_cstring(mount_point).ok_or_else(|| FuseError::InvalidConfig(
@@ -467,12 +458,15 @@ pub fn unmount_path(mount_point: &Path) -> Result<(), FuseError> {
         match err.raw_os_error() {
             Some(libc::EINVAL) | Some(libc::ENOENT) => {
                 // Already unmounted.
-                return Ok(());
+                if !is_mounted_or_stale(mount_point) {
+                    return Ok(());
+                }
+                break;
             }
             Some(libc::EBUSY) if attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Some(libc::EPERM) => break,
+            Some(libc::EPERM) | Some(libc::EACCES) => break,
             _ => {
                 if attempt == 4 {
                     warn!(
@@ -488,41 +482,92 @@ pub fn unmount_path(mount_point: &Path) -> Result<(), FuseError> {
     lazy_unmount_fallback(mount_point)
 }
 
-fn lazy_unmount_fallback(mount_point: &Path) -> Result<(), FuseError> {
-    if let Ok(out) = Command::new("fusermount3")
-        .arg("-uz")
-        .arg(mount_point)
-        .output()
-    {
-        if out.status.success() {
-            debug!(mount_point = %mount_point.display(), "fusermount3 -uz succeeded");
-            return Ok(());
+fn is_mounted_or_stale(mount_point: &Path) -> bool {
+    if is_mountpoint_in_mountinfo(mount_point, false) {
+        return true;
+    }
+    if let Some(c_path) = path_to_cstring(mount_point) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN) {
+            return true;
         }
-        debug!(
-            mount_point = %mount_point.display(),
-            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-            "fusermount3 -uz returned non-zero, trying umount -l"
-        );
+    }
+    false
+}
+
+fn run_unmount_fallback_sequence_with<F, M>(
+    mount_point: &Path,
+    mut run_cmd: F,
+    mut is_still_mounted: M,
+) -> Result<(), FuseError>
+where
+    F: FnMut(&str, &str, &Path) -> std::io::Result<std::process::Output>,
+    M: FnMut(&Path) -> bool,
+{
+    let candidates = [
+        ("fusermount3", "-uz"),
+        ("fusermount", "-uz"),
+        ("umount", "-l"),
+    ];
+    let mut errors = Vec::new();
+
+    for (bin, arg) in candidates {
+        match run_cmd(bin, arg, mount_point) {
+            Ok(out) => {
+                if out.status.success() || !is_still_mounted(mount_point) {
+                    debug!(
+                        mount_point = %mount_point.display(),
+                        cmd = bin,
+                        arg,
+                        "lazy unmount succeeded"
+                    );
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                debug!(
+                    mount_point = %mount_point.display(),
+                    cmd = bin,
+                    arg,
+                    status = %out.status,
+                    stderr = %stderr,
+                    "unmount command returned non-zero; trying next fallback"
+                );
+                errors.push(format!("{bin} {arg}: {} ({stderr})", out.status));
+            }
+            Err(e) => {
+                debug!(
+                    mount_point = %mount_point.display(),
+                    cmd = bin,
+                    arg,
+                    error = %e,
+                    "failed to spawn unmount command; trying next fallback"
+                );
+                errors.push(format!("{bin} {arg}: {e}"));
+            }
+        }
     }
 
-    match Command::new("umount").arg("-l").arg(mount_point).output() {
-        Ok(out) if out.status.success() => {
-            debug!(mount_point = %mount_point.display(), "umount -l succeeded");
-            Ok(())
-        }
-        Ok(out) => Err(FuseError::UnmountFailed {
-            path: mount_point.to_path_buf(),
-            reason: format!(
-                "umount -l failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        }),
-        Err(e) => Err(FuseError::UnmountFailed {
-            path: mount_point.to_path_buf(),
-            reason: format!("neither fusermount3 nor umount could be executed: {e}"),
-        }),
+    if !is_still_mounted(mount_point) {
+        return Ok(());
     }
+
+    Err(FuseError::UnmountFailed {
+        path: mount_point.to_path_buf(),
+        reason: if errors.is_empty() {
+            "all lazy unmount attempts failed".to_string()
+        } else {
+            errors.join("; ")
+        },
+    })
+}
+
+fn lazy_unmount_fallback(mount_point: &Path) -> Result<(), FuseError> {
+    run_unmount_fallback_sequence_with(
+        mount_point,
+        |bin, arg, mp| Command::new(bin).arg(arg).arg(mp).output(),
+        is_mounted_or_stale,
+    )
 }
 
 /// Mounts the pure-Rust `/dev/fuse` filesystem at `cfg.mount_point`, performs `FUSE_INIT`
@@ -752,7 +797,27 @@ pub async fn mount_and_serve(
     })
 }
 
+fn build_direct_mount_opts(
+    fd: RawFd,
+    euid: u32,
+    egid: u32,
+    ignore_permissions: bool,
+) -> String {
+    let mut opts = format!(
+        "fd={fd},rootmode=40000,user_id={euid},group_id={egid},allow_other,max_read=1048576"
+    );
+    if !ignore_permissions {
+        opts.push_str(",default_permissions");
+    }
+    opts
+}
+
 fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
+    fs::create_dir_all(&cfg.mount_point).map_err(|source| FuseError::MountPointIo {
+        path: cfg.mount_point.clone(),
+        source,
+    })?;
+
     let dev_cstr = CString::new("/dev/fuse").unwrap();
     let raw_fd = unsafe { libc::open(dev_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if raw_fd < 0 {
@@ -780,13 +845,9 @@ fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
         flags |= libc::MS_RDONLY as libc::c_ulong;
     }
 
-    let mut opts = format!(
-        "fd={},rootmode=40000,user_id=0,group_id=0,allow_other,max_read=1048576",
-        owned.as_raw_fd()
-    );
-    if !cfg.ignore_permissions {
-        opts.push_str(",default_permissions");
-    }
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let opts = build_direct_mount_opts(owned.as_raw_fd(), euid, egid, cfg.ignore_permissions);
     let opts_cstr = CString::new(opts).unwrap();
 
     let rc = unsafe {
@@ -808,9 +869,9 @@ fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
         debug!(
             mount_point = %cfg.mount_point.display(),
             error = %err,
-            "direct mount(2) returned EPERM/EACCES; falling back to fusermount3"
+            "direct mount(2) returned EPERM/EACCES; falling back to fusermount"
         );
-        return mount_via_fusermount3(cfg);
+        return mount_via_fusermount(cfg);
     }
 
     Err(FuseError::MountFailed {
@@ -819,13 +880,45 @@ fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     })
 }
 
-fn spawn_fusermount3_once(mount_point: &Path, opts: &[String]) -> Result<OwnedFd, FuseError> {
+fn spawn_fusermount_cmd_with<T, F>(
+    mount_point: &Path,
+    opts_csv: &str,
+    comm_fd: RawFd,
+    mut spawn_bin: F,
+) -> Result<(&'static str, T), FuseError>
+where
+    F: FnMut(&str, &Path, &str, RawFd) -> std::io::Result<T>,
+{
+    match spawn_bin("fusermount3", mount_point, opts_csv, comm_fd) {
+        Ok(child) => Ok(("fusermount3", child)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                mount_point = %mount_point.display(),
+                "fusermount3 not found; falling back to fusermount"
+            );
+            spawn_bin("fusermount", mount_point, opts_csv, comm_fd)
+                .map(|child| ("fusermount", child))
+                .map_err(|e2| FuseError::MountFailed {
+                    path: mount_point.to_path_buf(),
+                    reason: format!(
+                        "failed to spawn fusermount (after fusermount3 NotFound): {e2}"
+                    ),
+                })
+        }
+        Err(e) => Err(FuseError::MountFailed {
+            path: mount_point.to_path_buf(),
+            reason: format!("failed to spawn fusermount3: {e}"),
+        }),
+    }
+}
+
+fn spawn_fusermount_once(mount_point: &Path, opts: &[String]) -> Result<OwnedFd, FuseError> {
     let mut sv = [-1i32; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
         return Err(FuseError::MountFailed {
             path: mount_point.to_path_buf(),
             reason: format!(
-                "socketpair for fusermount3 failed: {}",
+                "socketpair for fusermount failed: {}",
                 std::io::Error::last_os_error()
             ),
         });
@@ -839,44 +932,54 @@ fn spawn_fusermount3_once(mount_point: &Path, opts: &[String]) -> Result<OwnedFd
         libc::fcntl(child_sock.as_raw_fd(), libc::F_SETFD, 0);
     }
 
-    let mut child = Command::new("fusermount3")
-        .arg("-o")
-        .arg(opts.join(","))
-        .arg("--")
-        .arg(mount_point)
-        .env("_FUSE_COMMFD", child_sock.as_raw_fd().to_string())
-        .spawn()
-        .map_err(|e| FuseError::MountFailed {
-            path: mount_point.to_path_buf(),
-            reason: format!("failed to spawn fusermount3: {e}"),
-        })?;
+    let opts_csv = opts.join(",");
+    let (bin_name, mut child) = spawn_fusermount_cmd_with(
+        mount_point,
+        &opts_csv,
+        child_sock.as_raw_fd(),
+        |bin, mp, o, fd| {
+            Command::new(bin)
+                .arg("-o")
+                .arg(o)
+                .arg("--")
+                .arg(mp)
+                .env("_FUSE_COMMFD", fd.to_string())
+                .spawn()
+        },
+    )?;
 
     // Close the parent's copy of child_sock immediately after spawn so recvmsg gets EOF
-    // (instead of blocking forever) if fusermount3 exits without passing a /dev/fuse fd.
+    // (instead of blocking forever) if fusermount exits without passing a /dev/fuse fd.
     drop(child_sock);
 
     let fd = recv_fd_from_unix_socket(parent_sock.as_raw_fd()).map_err(|e| {
         let _ = child.wait();
         FuseError::MountFailed {
             path: mount_point.to_path_buf(),
-            reason: format!("failed to receive /dev/fuse fd from fusermount3: {e}"),
+            reason: format!("failed to receive /dev/fuse fd from {bin_name}: {e}"),
         }
     })?;
 
     let status = child.wait().map_err(|e| FuseError::MountFailed {
         path: mount_point.to_path_buf(),
-        reason: format!("waiting on fusermount3 failed: {e}"),
+        reason: format!("waiting on {bin_name} failed: {e}"),
     })?;
     if !status.success() {
         return Err(FuseError::MountFailed {
             path: mount_point.to_path_buf(),
-            reason: format!("fusermount3 exited with status {status}"),
+            reason: format!("{bin_name} exited with status {status}"),
         });
     }
     Ok(fd)
 }
 
-fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
+fn mount_via_fusermount_with<T, F>(
+    cfg: &FuseMountConfig,
+    mut mount_fn: F,
+) -> Result<T, FuseError>
+where
+    F: FnMut(&Path, &[String]) -> Result<T, FuseError>,
+{
     let mut base_opts = vec![
         "fsname=anymacfs".to_string(),
         "subtype=anymacfs".to_string(),
@@ -891,17 +994,21 @@ fn mount_via_fusermount3(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     let mut with_allow_other = base_opts.clone();
     with_allow_other.push("allow_other".to_string());
 
-    match spawn_fusermount3_once(&cfg.mount_point, &with_allow_other) {
+    match mount_fn(&cfg.mount_point, &with_allow_other) {
         Ok(fd) => Ok(fd),
         Err(first_err) => {
             warn!(
                 mount_point = %cfg.mount_point.display(),
                 error = %first_err,
-                "fusermount3 with allow_other failed; retrying without allow_other"
+                "fusermount with allow_other failed; retrying without allow_other"
             );
-            spawn_fusermount3_once(&cfg.mount_point, &base_opts).map_err(|_| first_err)
+            mount_fn(&cfg.mount_point, &base_opts)
         }
     }
+}
+
+fn mount_via_fusermount(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
+    mount_via_fusermount_with(cfg, spawn_fusermount_once)
 }
 
 fn recv_fd_from_unix_socket(sock: RawFd) -> Result<OwnedFd, std::io::Error> {
@@ -946,7 +1053,7 @@ fn recv_fd_from_unix_socket(sock: RawFd) -> Result<OwnedFd, std::io::Error> {
 
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no SCM_RIGHTS fd received from fusermount3",
+        "no SCM_RIGHTS fd received from fusermount",
     ))
 }
 
@@ -2645,5 +2752,135 @@ mod tests {
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let res = setup_fuse_io_uring_queues(owned.as_raw_fd(), true);
         assert!(res.is_err(), "unmounted /dev/fuse must reject FUSE_IO_URING_CMD_REGISTER");
+    }
+
+    #[test]
+    fn direct_mount_opts_use_real_euid_and_egid() {
+        let opts = build_direct_mount_opts(7, 1000, 1001, false);
+        assert!(opts.contains("fd=7,"));
+        assert!(opts.contains("user_id=1000,group_id=1001"));
+        assert!(opts.contains("default_permissions"));
+
+        let opts_ign = build_direct_mount_opts(9, 0, 0, true);
+        assert!(opts_ign.contains("user_id=0,group_id=0"));
+        assert!(!opts_ign.contains("default_permissions"));
+    }
+
+    #[test]
+    fn spawn_fusermount_falls_back_from_fusermount3_not_found_to_fusermount() {
+        let mp = Path::new("/tmp/nonexistent-mp");
+        let mut called = Vec::new();
+        let (bin, val) = spawn_fusermount_cmd_with(mp, "fsname=anymacfs", 12, |b, _, _, fd| {
+            called.push((b.to_string(), fd));
+            if b == "fusermount3" {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "fusermount3 not found",
+                ))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(bin, "fusermount");
+        assert_eq!(val, 42);
+        assert_eq!(
+            called,
+            vec![
+                ("fusermount3".to_string(), 12),
+                ("fusermount".to_string(), 12),
+            ]
+        );
+
+        // Non-NotFound error from fusermount3 must not silently invoke fusermount.
+        let mut called_perm = Vec::new();
+        let err = spawn_fusermount_cmd_with(mp, "fsname=anymacfs", 13, |b, _, _, _| {
+            called_perm.push(b.to_string());
+            Err::<usize, _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(called_perm, vec!["fusermount3".to_string()]);
+        assert!(err.to_string().contains("fusermount3"));
+    }
+
+    #[test]
+    fn mount_via_fusermount_retry_returns_real_retry_error() {
+        let cfg = FuseMountConfig {
+            mount_point: PathBuf::from(".tmp/test-fm-retry"),
+            read_only: false,
+            ignore_permissions: false,
+            puid: 1000,
+            pgid: 1000,
+            worker_count: 2,
+        };
+
+        let mut seen_opts: Vec<Vec<String>> = Vec::new();
+        let err = mount_via_fusermount_with(&cfg, |mp, opts| {
+            seen_opts.push(opts.to_vec());
+            if opts.iter().any(|o| o == "allow_other") {
+                Err::<usize, _>(FuseError::MountFailed {
+                    path: mp.to_path_buf(),
+                    reason: "FIRST_ALLOW_OTHER_ERR".to_string(),
+                })
+            } else {
+                Err::<usize, _>(FuseError::MountFailed {
+                    path: mp.to_path_buf(),
+                    reason: "REAL_RETRY_ERR".to_string(),
+                })
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(seen_opts.len(), 2);
+        assert!(seen_opts[0].iter().any(|o| o == "allow_other"));
+        assert!(!seen_opts[1].iter().any(|o| o == "allow_other"));
+        let msg = err.to_string();
+        assert!(msg.contains("REAL_RETRY_ERR"), "got: {msg}");
+        assert!(!msg.contains("FIRST_ALLOW_OTHER_ERR"), "masked error: {msg}");
+    }
+
+    #[test]
+    fn unmount_fallback_sequence_runs_fusermount3_fusermount_umount() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mp = Path::new(".tmp/test-unmount-seq");
+        let mut calls = Vec::new();
+        let res = run_unmount_fallback_sequence_with(
+            mp,
+            |bin, arg, _| {
+                calls.push(format!("{bin} {arg}"));
+                if bin == "umount" {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                } else if bin == "fusermount3" {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no fusermount3",
+                    ))
+                } else {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: b"busy".to_vec(),
+                    })
+                }
+            },
+            |_| true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, vec!["fusermount3 -uz", "fusermount -uz", "umount -l"]);
+
+        // Clean unmounted directory returns Ok(()) immediately from unmount_path.
+        let dir = PathBuf::from(format!(".tmp/test-fuse-unmount-clean-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(unmount_path(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -263,7 +263,7 @@ pub trait FuseHandleLike: Send + Sync {
 }
 
 /// Fallback `FuseHandleLike` implementation that unmounts a Linux FUSE mount point
-/// using `umount2` + `fusermount3 -uz`.
+/// using `umount2` -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`.
 #[allow(dead_code)]
 pub struct LinuxFuseUnmountHandle {
     mount_point: PathBuf,
@@ -925,24 +925,97 @@ pub async fn mount_target_volumes(
 }
 
 // ============================================================================
-// 4. Linux FUSE Unmount Helper (`umount2` + retry + `fusermount3 -uz`)
+// 4. Linux FUSE Unmount Helper (`umount2` -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`)
 // ============================================================================
 
 fn is_mountpoint_active(mount_point: &Path) -> bool {
-    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    let target = mount_point.to_string_lossy();
-    mountinfo.lines().any(|line| {
-        line.split_whitespace()
-            .nth(4)
-            .is_some_and(|mp| mp == target.as_ref())
-    })
+    if crate::fuse::session::is_mountpoint_in_mountinfo(mount_point, false) {
+        return true;
+    }
+    if let Ok(c_path) = CString::new(mount_point.as_os_str().as_bytes()) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Unmounts a Linux FUSE mount point using `umount2(0)`, retrying on `EBUSY`
-/// up to 3 seconds before falling back to `fusermount3 -uz` / `umount -l`.
+async fn run_unmount_fallback_with<F, Fut, M>(
+    mount_point: &Path,
+    last_err: &std::io::Error,
+    mut run_cmd: F,
+    mut is_active: M,
+) -> Result<(), LifecycleError>
+where
+    F: FnMut(&'static str, &'static str, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<std::process::Output>>,
+    M: FnMut(&Path) -> bool,
+{
+    let candidates = [
+        ("fusermount3", "-uz"),
+        ("fusermount", "-uz"),
+        ("umount", "-l"),
+    ];
+    let mut errors = Vec::new();
+
+    for (bin, arg) in candidates {
+        match run_cmd(bin, arg, mount_point.to_path_buf()).await {
+            Ok(out) => {
+                if out.status.success() || !is_active(mount_point) {
+                    debug!(
+                        mount_point = %mount_point.display(),
+                        cmd = bin,
+                        arg,
+                        "FUSE 卸载兜底命令成功"
+                    );
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                warn!(
+                    mount_point = %mount_point.display(),
+                    cmd = bin,
+                    arg,
+                    status = %out.status,
+                    stderr = %stderr,
+                    "FUSE 卸载兜底命令返回非零状态"
+                );
+                errors.push(format!("{bin} {arg}: {} ({stderr})", out.status));
+            }
+            Err(e) => {
+                debug!(
+                    mount_point = %mount_point.display(),
+                    cmd = bin,
+                    arg,
+                    error = %e,
+                    "无法执行 FUSE 卸载兜底命令"
+                );
+                errors.push(format!("{bin} {arg}: {e}"));
+            }
+        }
+    }
+
+    if !is_active(mount_point) {
+        return Ok(());
+    }
+
+    Err(LifecycleError::FuseUnmount(format!(
+        "无法卸载 {}: umount2={:?}; fallback=[{}]",
+        mount_point.display(),
+        last_err,
+        errors.join("; ")
+    )))
+}
+
+/// Unmounts a Linux FUSE mount point using `umount2(0)` with `EBUSY` retry
+/// up to 3 seconds before falling back to `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`.
 pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), LifecycleError> {
+    if !is_mountpoint_active(mount_point) {
+        debug!(mount_point = %mount_point.display(), "FUSE 挂载点已处于未挂载状态");
+        return Ok(());
+    }
+
     let mp = mount_point.to_path_buf();
     let c_path = CString::new(mp.as_os_str().as_bytes()).map_err(|_| {
         LifecycleError::FuseUnmount(format!("挂载路径包含空字节: {}", mp.display()))
@@ -962,6 +1035,9 @@ pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), Lifecycle
             debug!(mount_point = %mp.display(), "FUSE 挂载点已处于未挂载状态");
             return Ok(());
         }
+        if matches!(raw, libc::EPERM | libc::EACCES) {
+            break err;
+        }
 
         if raw != libc::EBUSY || start.elapsed() >= FUSE_UMOUNT_RETRY_TIMEOUT {
             break err;
@@ -972,47 +1048,25 @@ pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), Lifecycle
     warn!(
         mount_point = %mp.display(),
         error = ?last_err,
-        "umount2 重试超时，回退使用 fusermount3 -uz"
+        "umount2 失败或重试超时，依次回退 fusermount3 -uz -> fusermount -uz -> umount -l"
     );
 
-    if let Ok(out) = Command::new("fusermount3")
-        .args(["-uz"])
-        .arg(&mp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-    {
-        if out.status.success() || !is_mountpoint_active(&mp) {
-            return Ok(());
-        }
-        warn!(
-            mount_point = %mp.display(),
-            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-            "fusermount3 -uz 返回非零状态"
-        );
-    }
-
-    if let Ok(out) = Command::new("umount")
-        .args(["-l"])
-        .arg(&mp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-    {
-        if out.status.success() || !is_mountpoint_active(&mp) {
-            return Ok(());
-        }
-    }
-
-    Err(LifecycleError::FuseUnmount(format!(
-        "无法卸载 {}: {:?}",
-        mp.display(),
-        last_err
-    )))
+    run_unmount_fallback_with(
+        &mp,
+        &last_err,
+        |bin, arg, path| async move {
+            Command::new(bin)
+                .args([arg])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+        },
+        is_mountpoint_active,
+    )
+    .await
 }
 
 // ============================================================================
@@ -3222,5 +3276,43 @@ mod tests {
         assert!(matches!(err, LifecycleError::UnlockAuthFailed { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unmount_fuse_mountpoint_and_unified_fallback_sequence() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = PathBuf::from(format!(".tmp/lc-unmount-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(unmount_fuse_mountpoint(&dir).await.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut calls = Vec::new();
+        let last_err = std::io::Error::from_raw_os_error(libc::EPERM);
+        let res = run_unmount_fallback_with(
+            Path::new("/tmp/dummy-mp"),
+            &last_err,
+            |bin, arg, _| {
+                calls.push(format!("{bin} {arg}"));
+                async move {
+                    if bin == "fusermount" {
+                        Ok(std::process::Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "missing",
+                        ))
+                    }
+                }
+            },
+            |_| true,
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(calls, vec!["fusermount3 -uz", "fusermount -uz"]);
     }
 }

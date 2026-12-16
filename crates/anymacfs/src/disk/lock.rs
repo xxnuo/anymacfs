@@ -641,7 +641,8 @@ fn check_host_mount_conflicts_with_inputs(
 }
 
 /// Checks `mount_point` for stale/dead FUSE endpoints (`ENOTCONN` or orphaned `fuse`
-/// entries) and cleans them up with `umount2(..., MNT_DETACH)` + `fusermount3 -uz`.
+/// entries) and cleans them up with `umount2(..., MNT_DETACH)` -> `fusermount3 -uz` ->
+/// `fusermount -uz` -> `umount -l`.
 ///
 /// Refuses to overwrite if `mount_point` is currently occupied by an active, healthy
 /// filesystem mount.
@@ -807,55 +808,98 @@ fn classify_mount_point_state(
     }
 }
 
-fn perform_stale_fuse_cleanup(mount_point: &Path, c_path: &CString) -> Result<(), DiskSafetyError> {
+fn perform_stale_cleanup_sequence_with<U, F, S>(
+    mount_point: &Path,
+    mut umount2_detach: U,
+    mut run_cmd: F,
+    mut is_still_stale: S,
+) -> Result<(), DiskSafetyError>
+where
+    U: FnMut() -> std::io::Result<()>,
+    F: FnMut(&str, &str, &Path) -> std::io::Result<std::process::Output>,
+    S: FnMut() -> bool,
+{
     // 1. Direct kernel lazy detach via umount2(MNT_DETACH)
-    let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
-    if rc == 0 {
-        debug!(mount_point = %mount_point.display(), "umount2(MNT_DETACH) 成功清理残留挂载点");
-    } else {
-        let err = std::io::Error::last_os_error();
-        debug!(
-            mount_point = %mount_point.display(),
-            error = %err,
-            "umount2(MNT_DETACH) 未直接成功，尝试 fusermount3 -uz"
-        );
+    match umount2_detach() {
+        Ok(()) => {
+            debug!(mount_point = %mount_point.display(), "umount2(MNT_DETACH) 成功清理残留挂载点");
+        }
+        Err(err) => {
+            debug!(
+                mount_point = %mount_point.display(),
+                error = %err,
+                "umount2(MNT_DETACH) 未直接成功，回退 fusermount3 -uz -> fusermount -uz -> umount -l"
+            );
+        }
     }
 
-    // 2. Also invoke fusermount3 -uz if still mounted/ENOTCONN (or unprivileged environment)
-    if still_stale_or_mounted_fuse(mount_point, c_path) {
-        let fm_res = Command::new("fusermount3")
-            .arg("-uz")
-            .arg(mount_point)
-            .output();
-        match fm_res {
-            Ok(out) if out.status.success() => {
-                debug!(mount_point = %mount_point.display(), "fusermount3 -uz 清理成功");
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                debug!(
-                    mount_point = %mount_point.display(),
-                    stderr = %stderr.trim(),
-                    "fusermount3 -uz 返回非零状态，尝试 umount -l 兜底"
-                );
-                let _ = Command::new("umount").arg("-l").arg(mount_point).output();
-            }
-            Err(_) => {
-                let _ = Command::new("umount").arg("-l").arg(mount_point).output();
+    // 2. Unified fallback sequence if still mounted/ENOTCONN (or unprivileged environment)
+    if is_still_stale() {
+        let candidates = [
+            ("fusermount3", "-uz"),
+            ("fusermount", "-uz"),
+            ("umount", "-l"),
+        ];
+        for (bin, arg) in candidates {
+            match run_cmd(bin, arg, mount_point) {
+                Ok(out) if out.status.success() => {
+                    debug!(mount_point = %mount_point.display(), cmd = bin, arg, "残留挂载点清理命令成功");
+                    if !is_still_stale() {
+                        break;
+                    }
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    debug!(
+                        mount_point = %mount_point.display(),
+                        cmd = bin,
+                        arg,
+                        stderr = %stderr.trim(),
+                        "清理命令返回非零状态，继续下一兜底方式"
+                    );
+                    if !is_still_stale() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    debug!(
+                        mount_point = %mount_point.display(),
+                        cmd = bin,
+                        arg,
+                        error = %e,
+                        "无法执行清理命令，继续下一兜底方式"
+                    );
+                }
             }
         }
     }
 
-    if still_stale_or_mounted_fuse(mount_point, c_path) {
+    if is_still_stale() {
         return Err(DiskSafetyError::StaleFuseCleanup {
             mount_point: mount_point.to_path_buf(),
-            reason: "已尝试 umount2(MNT_DETACH) 与 fusermount3 -uz，挂载点仍处于异常或占用状态"
+            reason: "已尝试 umount2(MNT_DETACH)、fusermount3 -uz、fusermount -uz 与 umount -l，挂载点仍处于异常或占用状态"
                 .to_string(),
         });
     }
 
     info!(mount_point = %mount_point.display(), "残留 FUSE 挂载点已清理恢复");
     Ok(())
+}
+
+fn perform_stale_fuse_cleanup(mount_point: &Path, c_path: &CString) -> Result<(), DiskSafetyError> {
+    perform_stale_cleanup_sequence_with(
+        mount_point,
+        || {
+            let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        },
+        |bin, arg, mp| Command::new(bin).arg(arg).arg(mp).output(),
+        || still_stale_or_mounted_fuse(mount_point, c_path),
+    )
 }
 
 fn still_stale_or_mounted_fuse(mount_point: &Path, c_path: &CString) -> bool {
@@ -1356,5 +1400,61 @@ mod tests {
         assert!(matches!(conflict, DiskSafetyError::HostMountConflict { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cleanup_sequence_runs_umount2_fusermount3_fusermount_umount() {
+        use std::cell::RefCell;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mp = Path::new(".tmp/test-stale-seq");
+        let steps = RefCell::new(Vec::<String>::new());
+        let mut stale_checks = 0usize;
+
+        let res = perform_stale_cleanup_sequence_with(
+            mp,
+            || {
+                steps.borrow_mut().push("umount2(MNT_DETACH)".to_string());
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            },
+            |bin, arg, _| {
+                steps.borrow_mut().push(format!("{bin} {arg}"));
+                if bin == "umount" {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                } else if bin == "fusermount3" {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing",
+                    ))
+                } else {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: b"not permitted".to_vec(),
+                    })
+                }
+            },
+            || {
+                stale_checks += 1;
+                // Clear only after umount -l runs (steps has 4 entries).
+                steps.borrow().len() < 4
+            },
+        );
+
+        assert!(res.is_ok());
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                "umount2(MNT_DETACH)",
+                "fusermount3 -uz",
+                "fusermount -uz",
+                "umount -l",
+            ]
+        );
+        assert!(stale_checks >= 2);
     }
 }
