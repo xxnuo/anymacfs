@@ -1,0 +1,59 @@
+[workspace]
+members = [
+    "crates/anymacfs-proto",
+    "crates/anymacfs-dmg",
+    "crates/anymacfs-agent",
+    "crates/anymacfs",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["anymacfs contributors"]
+
+[workspace.dependencies]
+anymacfs-proto = { path = "crates/anymacfs-proto" }
+anymacfs-dmg = { path = "crates/anymacfs-dmg" }
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "process",
+    "signal",
+] }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+zeroize = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+
+# DMG / Recovery / Boot image crates
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+flate2 = "1"
+plist = "1"
+sha2 = "0.10"
+rsa = "0.9"
+num-bigint-dig = "0.8"
+hex = "0.4"
+base64 = "0.22"
+crc32fast = "1"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
+panic = "abort"

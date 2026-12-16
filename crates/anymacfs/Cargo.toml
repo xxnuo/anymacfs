@@ -1,0 +1,28 @@
+[package]
+name = "anymacfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless Linux orchestrator CLI, QEMU/KVM launcher, TAP/TCP pool, FUSE3 client, and WebUI for APFS/HFS+ volumes"
+
+[dependencies]
+anymacfs-proto.workspace = true
+anymacfs-dmg.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+libc.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

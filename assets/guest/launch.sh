@@ -1,0 +1,131 @@
+#!/bin/bash
+set -u
+
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+SHARE_DIR="/Volumes/anymacfs"
+ENV_FILE="$SHARE_DIR/env.sh"
+AGENT_SRC="$SHARE_DIR/anymacfs-agent"
+AGENT_DST="/tmp/anymacfs-agent"
+LOCK_DIR="/tmp/anymacfs-launch.lock"
+LOG_FILE="/var/log/anymacfs-launch.log"
+
+# Prevent duplicate concurrent launch if already running.
+if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+  exit 0
+fi
+
+# Clean up lock if we exit early before exec replaces this shell process.
+cleanup_lock() {
+  /bin/rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup_lock EXIT
+
+fail() {
+  echo "[anymacfs-launch] ERROR: $1"
+  exit 1
+}
+
+# Keep all scratch work off the 9p mount so STAGE_TO_RAM unmount always succeeds.
+cd /tmp || fail "failed to chdir /tmp"
+
+exec >> "$LOG_FILE" 2>&1
+echo "[anymacfs-launch] starting in macOS Recovery ($(uname -a))"
+
+# Wait briefly for env.sh and agent binary to be visible over virtio-9p.
+waited=0
+while [ ! -f "$ENV_FILE" ] || [ ! -f "$AGENT_SRC" ]; do
+  waited=$((waited + 1))
+  if [ "$waited" -ge 50 ]; then
+    echo "[anymacfs-launch] WARN: timed out waiting for $ENV_FILE or $AGENT_SRC"
+    break
+  fi
+  sleep 0.2
+done
+
+# Default runtime configuration (overridden by /Volumes/anymacfs/env.sh).
+AGENT_IP="10.99.0.2"
+AGENT_NETMASK="255.255.255.252"
+AGENT_PORT="19999"
+AGENT_TOKEN=""
+MTU="9000"
+DEBUG="0"
+STAGE_TO_RAM="0"
+
+if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+fi
+
+if [ "$DEBUG" = "1" ] || [ "$DEBUG" = "true" ]; then
+  if [ -w /dev/console ]; then
+    exec > >(/usr/bin/tee -a "$LOG_FILE" >/dev/console 2>&1) 2>&1
+  fi
+fi
+
+# Wait up to 30s (150 * 0.2s) for virtio-net interface (en0/en1/en*).
+IFACE=""
+for _ in $(seq 1 150); do
+  for cand in en0 en1 $(/sbin/ifconfig -l 2>/dev/null || true); do
+    case "$cand" in
+      en[0-9]*)
+        if /sbin/ifconfig "$cand" >/dev/null 2>&1; then
+          IFACE="$cand"
+          break 2
+        fi
+        ;;
+    esac
+  done
+  sleep 0.2
+done
+
+if [ -z "$IFACE" ]; then
+  echo "[anymacfs-launch] diagnostics: ifconfig -l => $(/sbin/ifconfig -l 2>&1 || true)"
+  /usr/sbin/ioreg -l 2>/dev/null | /usr/bin/grep -iE 'virtio|ethernet|net' | /usr/bin/head -n 40 || true
+  fail "no network interface (en*) found within 30s"
+fi
+
+echo "[anymacfs-launch] configuring $IFACE at $AGENT_IP/$AGENT_NETMASK"
+/sbin/ifconfig "$IFACE" "$AGENT_IP" netmask "$AGENT_NETMASK" up || \
+  fail "failed to configure $IFACE IP"
+
+ACTIVE_MTU="1500"
+for try_mtu in "$MTU" 4096 1500; do
+  if /sbin/ifconfig "$IFACE" mtu "$try_mtu" >/dev/null 2>&1; then
+    ACTIVE_MTU="$try_mtu"
+    break
+  fi
+done
+echo "[anymacfs-launch] $IFACE MTU set to $ACTIVE_MTU (requested $MTU)"
+
+# Apply high-throughput TCP/socket sysctl tunings (maxsockbuf must precede sendspace/recvspace).
+/usr/sbin/sysctl -w kern.ipc.maxsockbuf=16777216 >/dev/null 2>&1 || true
+/usr/sbin/sysctl -w net.inet.tcp.sendspace=4194304 >/dev/null 2>&1 || true
+/usr/sbin/sysctl -w net.inet.tcp.recvspace=4194304 >/dev/null 2>&1 || true
+/usr/sbin/sysctl -w net.inet.tcp.rfc1323=1 >/dev/null 2>&1 || true
+/usr/sbin/sysctl -w net.inet.tcp.delayed_ack=0 >/dev/null 2>&1 || true
+
+# Raise file descriptor soft limit when supported by Recovery kernel.
+ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
+
+# Stage agent binary into guest RAM (/tmp) before optional 9p unmount.
+[ -f "$AGENT_SRC" ] || fail "$AGENT_SRC not found"
+
+/bin/cp -f "$AGENT_SRC" "$AGENT_DST" || \
+  fail "failed to copy $AGENT_SRC to $AGENT_DST"
+/bin/chmod 0755 "$AGENT_DST" || true
+
+# Export runtime variables for anymacfs-agent (never log AGENT_TOKEN).
+export AGENT_IP AGENT_NETMASK AGENT_PORT AGENT_TOKEN MTU ACTIVE_MTU DEBUG STAGE_TO_RAM
+export ANYMACFS_LISTEN_ADDR="${AGENT_IP}:${AGENT_PORT}"
+export ANYMACFS_TOKEN="$AGENT_TOKEN"
+export ANYMACFS_DEBUG="$DEBUG"
+
+if [ "$STAGE_TO_RAM" = "1" ] || [ "$STAGE_TO_RAM" = "true" ]; then
+  echo "[anymacfs-launch] STAGE_TO_RAM enabled; unmounting $SHARE_DIR"
+  /sbin/umount "$SHARE_DIR" >/dev/null 2>&1 || /sbin/umount -f "$SHARE_DIR" >/dev/null 2>&1 || true
+fi
+
+echo "[anymacfs-launch] exec $AGENT_DST on ${AGENT_IP}:${AGENT_PORT}"
+exec "$AGENT_DST"

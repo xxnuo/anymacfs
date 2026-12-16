@@ -1,0 +1,18 @@
+[package]
+name = "anymacfs-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared 24-byte binary RPC frame protocol, control payloads, and FUSE/Darwin data-plane codecs for anymacfs"
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }

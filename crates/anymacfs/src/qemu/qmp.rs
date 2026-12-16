@@ -1,0 +1,270 @@
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::UnixStream;
+use tracing::{debug, trace};
+
+#[derive(Debug, Error)]
+pub enum QmpError {
+    #[error("QMP I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("QMP JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("QMP command error ({class}): {desc}")]
+    Command { class: String, desc: String },
+
+    #[error("QMP protocol error: {0}")]
+    Protocol(String),
+
+    #[error("QMP timed out: {0}")]
+    Timeout(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct QmpStatus {
+    pub running: bool,
+    pub status: String,
+    #[serde(default)]
+    pub singlestep: bool,
+}
+
+pub struct QmpClient {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl std::fmt::Debug for QmpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QmpClient").finish_non_exhaustive()
+    }
+}
+
+#[allow(dead_code)]
+impl QmpClient {
+    /// Connects to a QEMU QMP Unix socket and completes `qmp_capabilities` negotiation.
+    pub async fn connect(sock_path: &Path, timeout: Duration) -> Result<Self, QmpError> {
+        let start = Instant::now();
+        let stream = loop {
+            match UnixStream::connect(sock_path).await {
+                Ok(s) => break s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    if start.elapsed() >= timeout {
+                        return Err(QmpError::Timeout(format!(
+                            "connecting to QMP socket {} timed out: {e}",
+                            sock_path.display()
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(QmpError::Io(e)),
+            }
+        };
+
+        let (rd, wr) = stream.into_split();
+        let mut client = Self {
+            reader: BufReader::new(rd),
+            writer: wr,
+        };
+
+        let greeting = tokio::time::timeout(timeout, client.read_json_line())
+            .await
+            .map_err(|_| QmpError::Timeout("waiting for QMP greeting".into()))??;
+
+        if greeting.get("QMP").is_none() {
+            return Err(QmpError::Protocol(format!(
+                "expected QMP greeting, got: {greeting}"
+            )));
+        }
+        trace!(greeting = %greeting, "received QMP greeting");
+
+        client.execute("qmp_capabilities", None).await?;
+        debug!(path = %sock_path.display(), "QMP session negotiated");
+        Ok(client)
+    }
+
+    async fn read_json_line(&mut self) -> Result<Value, QmpError> {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(QmpError::Protocol("QMP socket closed (EOF)".into()));
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    pub async fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+    ) -> Result<Value, QmpError> {
+        let cmd_obj = match arguments {
+            Some(args) => json!({ "execute": command, "arguments": args }),
+            None => json!({ "execute": command }),
+        };
+        let mut line = serde_json::to_string(&cmd_obj)?;
+        line.push('\n');
+
+        trace!(cmd = %command, "sending QMP command");
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await?;
+
+        loop {
+            let msg = self.read_json_line().await?;
+            if let Some(event) = msg.get("event") {
+                trace!(event = %event, "ignoring async QMP event");
+                continue;
+            }
+            if let Some(err) = msg.get("error") {
+                let class = err
+                    .get("class")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GenericError")
+                    .to_string();
+                let desc = err
+                    .get("desc")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown QMP error")
+                    .to_string();
+                return Err(QmpError::Command { class, desc });
+            }
+            if let Some(ret) = msg.get("return") {
+                return Ok(ret.clone());
+            }
+            return Err(QmpError::Protocol(format!(
+                "unexpected QMP message: {msg}"
+            )));
+        }
+    }
+
+    pub async fn query_status(&mut self) -> Result<QmpStatus, QmpError> {
+        let val = self.execute("query-status", None).await?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub async fn system_powerdown(&mut self) -> Result<(), QmpError> {
+        self.execute("system_powerdown", None).await?;
+        Ok(())
+    }
+
+    pub async fn quit(&mut self) -> Result<(), QmpError> {
+        match self.execute("quit", None).await {
+            Ok(_) => Ok(()),
+            Err(QmpError::Protocol(msg)) if msg.contains("EOF") => Ok(()),
+            Err(QmpError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn stop(&mut self) -> Result<(), QmpError> {
+        self.execute("stop", None).await?;
+        Ok(())
+    }
+
+    pub async fn cont(&mut self) -> Result<(), QmpError> {
+        self.execute("cont", None).await?;
+        Ok(())
+    }
+
+    pub async fn migrate(&mut self, uri: &str) -> Result<(), QmpError> {
+        self.execute("migrate", Some(json!({ "uri": uri }))).await?;
+        Ok(())
+    }
+
+    pub async fn query_migrate(&mut self) -> Result<Value, QmpError> {
+        self.execute("query-migrate", None).await
+    }
+
+    pub async fn blockdev_add(&mut self, options: Value) -> Result<(), QmpError> {
+        self.execute("blockdev-add", Some(options)).await?;
+        Ok(())
+    }
+
+    pub async fn device_add(&mut self, options: Value) -> Result<(), QmpError> {
+        self.execute("device_add", Some(options)).await?;
+        Ok(())
+    }
+
+    pub async fn device_del(&mut self, id: &str) -> Result<(), QmpError> {
+        self.execute("device_del", Some(json!({ "id": id }))).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn qmp_client_negotiates_and_skips_events() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qmp")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("qmp.sock");
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":2,\"micro\":0}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("query-status"));
+            // Send an async event first, then the actual return
+            wr.write_all(b"{\"event\":\"RESUME\",\"timestamp\":{\"seconds\":1,\"microseconds\":0}}\n")
+                .await
+                .unwrap();
+            wr.write_all(b"{\"return\":{\"running\":true,\"singlestep\":false,\"status\":\"running\"}}\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("quit"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+        });
+
+        let mut client = QmpClient::connect(&sock, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let st = client.query_status().await.unwrap();
+        assert!(st.running);
+        assert_eq!(st.status, "running");
+        client.quit().await.unwrap();
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

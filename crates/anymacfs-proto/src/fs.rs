@@ -1,0 +1,1924 @@
+use crate::frame::ProtoError;
+
+// ============================================================================
+// Normalized protocol constants (OS-independent wire values)
+// ============================================================================
+
+// Setattr validity bitmask
+pub const SETATTR_MODE: u32 = 1 << 0;
+pub const SETATTR_UID: u32 = 1 << 1;
+pub const SETATTR_GID: u32 = 1 << 2;
+pub const SETATTR_SIZE: u32 = 1 << 3;
+pub const SETATTR_ATIME: u32 = 1 << 4;
+pub const SETATTR_MTIME: u32 = 1 << 5;
+pub const SETATTR_ATIME_NOW: u32 = 1 << 6;
+pub const SETATTR_MTIME_NOW: u32 = 1 << 7;
+pub const SETATTR_FLAGS: u32 = 1 << 8;
+pub const SETATTR_CRTIME: u32 = 1 << 9;
+
+// Normalized rename flags
+pub const PROTO_RENAME_NOREPLACE: u32 = 1 << 0;
+pub const PROTO_RENAME_EXCHANGE: u32 = 1 << 1;
+
+// Normalized xattr flags
+pub const PROTO_XATTR_CREATE: u32 = 1 << 0;
+pub const PROTO_XATTR_REPLACE: u32 = 1 << 1;
+
+// Normalized fallocate modes
+pub const PROTO_FALLOC_DEFAULT: u32 = 0;
+pub const PROTO_FALLOC_KEEP_SIZE: u32 = 1;
+
+// Normalized open flags
+pub const PROTO_O_RDONLY: u32 = 0;
+pub const PROTO_O_WRONLY: u32 = 1;
+pub const PROTO_O_RDWR: u32 = 2;
+pub const PROTO_O_ACCMODE: u32 = 3;
+pub const PROTO_O_CREAT: u32 = 1 << 2;
+pub const PROTO_O_EXCL: u32 = 1 << 3;
+pub const PROTO_O_TRUNC: u32 = 1 << 4;
+pub const PROTO_O_APPEND: u32 = 1 << 5;
+pub const PROTO_O_NONBLOCK: u32 = 1 << 6;
+pub const PROTO_O_SYNC: u32 = 1 << 7;
+pub const PROTO_O_NOFOLLOW: u32 = 1 << 8;
+pub const PROTO_O_DIRECTORY: u32 = 1 << 9;
+pub const PROTO_O_DIRECT: u32 = 1 << 10;
+
+// ============================================================================
+// Binary cursor helpers
+// ============================================================================
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    #[inline]
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], ProtoError> {
+        if self.remaining() < n {
+            return Err(ProtoError::MalformedPayload("unexpected EOF in fs payload"));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    #[inline]
+    fn get_u8(&mut self) -> Result<u8, ProtoError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    #[inline]
+    fn get_u16(&mut self) -> Result<u16, ProtoError> {
+        let s = self.read_exact(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    fn get_u32(&mut self) -> Result<u32, ProtoError> {
+        let s = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    fn get_u64(&mut self) -> Result<u64, ProtoError> {
+        let s = self.read_exact(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline]
+    fn get_i64(&mut self) -> Result<i64, ProtoError> {
+        let s = self.read_exact(8)?;
+        Ok(i64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline]
+    fn get_str16(&mut self) -> Result<String, ProtoError> {
+        let len = self.get_u16()? as usize;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(|s| s.to_owned())
+            .map_err(|_| ProtoError::InvalidUtf8)
+    }
+
+    #[inline]
+    fn get_bytes32(&mut self) -> Result<Vec<u8>, ProtoError> {
+        let len = self.get_u32()? as usize;
+        let bytes = self.read_exact(len)?;
+        Ok(bytes.to_vec())
+    }
+}
+
+#[inline]
+fn put_str16(out: &mut Vec<u8>, s: &str) -> Result<(), ProtoError> {
+    let bytes = s.as_bytes();
+    let len = u16::try_from(bytes.len())
+        .map_err(|_| ProtoError::MalformedPayload("string length exceeds u16::MAX"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[inline]
+fn put_bytes32(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ProtoError> {
+    let len = u32::try_from(b.len())
+        .map_err(|_| ProtoError::MalformedPayload("byte slice exceeds u32::MAX"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+// ============================================================================
+// Core Addressing & Attribute Types
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathTarget {
+    pub vol_id: u32,
+    pub rel_path: String,
+}
+
+impl PathTarget {
+    pub fn new(vol_id: u32, rel_path: impl Into<String>) -> Self {
+        Self {
+            vol_id,
+            rel_path: rel_path.into(),
+        }
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(out, &self.rel_path)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(6 + self.rel_path.len());
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(c: &mut Cursor<'_>) -> Result<Self, ProtoError> {
+        let vol_id = c.get_u32()?;
+        let rel_path = c.get_str16()?;
+        Ok(Self { vol_id, rel_path })
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Self::decode_from(&mut c)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleTarget {
+    pub vol_id: u32,
+    pub fh: u64,
+}
+
+impl HandleTarget {
+    pub const ENCODED_LEN: usize = 12;
+
+    pub const fn new(vol_id: u32, fh: u64) -> Self {
+        Self { vol_id, fh }
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        out.extend_from_slice(&self.fh.to_le_bytes());
+    }
+
+    fn decode_from(c: &mut Cursor<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeTarget {
+    Path(PathTarget),
+    Handle(HandleTarget),
+}
+
+impl NodeTarget {
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        match self {
+            Self::Path(p) => {
+                out.push(0);
+                p.encode_into(out)?;
+            }
+            Self::Handle(h) => {
+                out.push(1);
+                h.encode_into(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_from(c: &mut Cursor<'_>) -> Result<Self, ProtoError> {
+        match c.get_u8()? {
+            0 => Ok(Self::Path(PathTarget::decode_from(c)?)),
+            1 => Ok(Self::Handle(HandleTarget::decode_from(c)?)),
+            _ => Err(ProtoError::MalformedPayload("invalid NodeTarget tag")),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Regular = 1,
+    Directory = 2,
+    Symlink = 3,
+    BlockDevice = 4,
+    CharDevice = 5,
+    Fifo = 6,
+    Socket = 7,
+}
+
+impl FileKind {
+    pub const fn from_mode(mode: u32) -> Option<Self> {
+        match mode & 0o170000 {
+            0o100000 => Some(Self::Regular),
+            0o040000 => Some(Self::Directory),
+            0o120000 => Some(Self::Symlink),
+            0o060000 => Some(Self::BlockDevice),
+            0o020000 => Some(Self::CharDevice),
+            0o010000 => Some(Self::Fifo),
+            0o140000 => Some(Self::Socket),
+            _ => None,
+        }
+    }
+
+    pub const fn to_mode_type(self) -> u32 {
+        match self {
+            Self::Regular => 0o100000,
+            Self::Directory => 0o040000,
+            Self::Symlink => 0o120000,
+            Self::BlockDevice => 0o060000,
+            Self::CharDevice => 0o020000,
+            Self::Fifo => 0o010000,
+            Self::Socket => 0o140000,
+        }
+    }
+
+    /// Returns Linux `d_type` constant (`DT_REG`, `DT_DIR`, etc.).
+    pub const fn to_dirent_type(self) -> u32 {
+        match self {
+            Self::Fifo => 1,
+            Self::CharDevice => 2,
+            Self::Directory => 4,
+            Self::BlockDevice => 6,
+            Self::Regular => 8,
+            Self::Symlink => 10,
+            Self::Socket => 12,
+        }
+    }
+}
+
+impl TryFrom<u8> for FileKind {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Regular),
+            2 => Ok(Self::Directory),
+            3 => Ok(Self::Symlink),
+            4 => Ok(Self::BlockDevice),
+            5 => Ok(Self::CharDevice),
+            6 => Ok(Self::Fifo),
+            7 => Ok(Self::Socket),
+            other => Err(ProtoError::InvalidFileKind(other)),
+        }
+    }
+}
+
+/// Compact fixed-size (100-byte) POSIX/APFS file attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatAttr {
+    pub ino: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub atime_sec: i64,
+    pub atime_nsec: u32,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    pub crtime_sec: i64,
+    pub crtime_nsec: u32,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub blksize: u32,
+    pub flags: u32,
+}
+
+impl StatAttr {
+    pub const ENCODED_LEN: usize = 100;
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.reserve(Self::ENCODED_LEN);
+        out.extend_from_slice(&self.ino.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&self.blocks.to_le_bytes());
+        out.extend_from_slice(&self.atime_sec.to_le_bytes());
+        out.extend_from_slice(&self.atime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.ctime_sec.to_le_bytes());
+        out.extend_from_slice(&self.ctime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.crtime_sec.to_le_bytes());
+        out.extend_from_slice(&self.crtime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.nlink.to_le_bytes());
+        out.extend_from_slice(&self.uid.to_le_bytes());
+        out.extend_from_slice(&self.gid.to_le_bytes());
+        out.extend_from_slice(&self.rdev.to_le_bytes());
+        out.extend_from_slice(&self.blksize.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
+        self.encode_into(&mut out);
+        out.try_into().expect("StatAttr length is fixed 100 bytes")
+    }
+
+    fn decode_from(c: &mut Cursor<'_>) -> Result<Self, ProtoError> {
+        if c.remaining() < Self::ENCODED_LEN {
+            return Err(ProtoError::MalformedPayload("StatAttr shorter than 100 bytes"));
+        }
+        Ok(Self {
+            ino: c.get_u64()?,
+            size: c.get_u64()?,
+            blocks: c.get_u64()?,
+            atime_sec: c.get_i64()?,
+            atime_nsec: c.get_u32()?,
+            mtime_sec: c.get_i64()?,
+            mtime_nsec: c.get_u32()?,
+            ctime_sec: c.get_i64()?,
+            ctime_nsec: c.get_u32()?,
+            crtime_sec: c.get_i64()?,
+            crtime_nsec: c.get_u32()?,
+            mode: c.get_u32()?,
+            nlink: c.get_u32()?,
+            uid: c.get_u32()?,
+            gid: c.get_u32()?,
+            rdev: c.get_u32()?,
+            blksize: c.get_u32()?,
+            flags: c.get_u32()?,
+        })
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Self::decode_from(&mut c)
+    }
+}
+
+/// Compact fixed-size (56-byte) filesystem statistics (`OP_STATFS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatFsInfo {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u32,
+    pub frsize: u32,
+    pub namelen: u32,
+    pub flags: u32,
+}
+
+impl StatFsInfo {
+    pub const ENCODED_LEN: usize = 56;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..8].copy_from_slice(&self.blocks.to_le_bytes());
+        out[8..16].copy_from_slice(&self.bfree.to_le_bytes());
+        out[16..24].copy_from_slice(&self.bavail.to_le_bytes());
+        out[24..32].copy_from_slice(&self.files.to_le_bytes());
+        out[32..40].copy_from_slice(&self.ffree.to_le_bytes());
+        out[40..44].copy_from_slice(&self.bsize.to_le_bytes());
+        out[44..48].copy_from_slice(&self.frsize.to_le_bytes());
+        out[48..52].copy_from_slice(&self.namelen.to_le_bytes());
+        out[52..56].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        if c.remaining() < Self::ENCODED_LEN {
+            return Err(ProtoError::MalformedPayload("StatFsInfo shorter than 56 bytes"));
+        }
+        Ok(Self {
+            blocks: c.get_u64()?,
+            bfree: c.get_u64()?,
+            bavail: c.get_u64()?,
+            files: c.get_u64()?,
+            ffree: c.get_u64()?,
+            bsize: c.get_u32()?,
+            frsize: c.get_u32()?,
+            namelen: c.get_u32()?,
+            flags: c.get_u32()?,
+        })
+    }
+}
+
+// ============================================================================
+// Node & Metadata Opcodes (0x20..=0x2B)
+// ============================================================================
+
+pub type LookupReq = PathTarget;
+pub type LookupResp = StatAttr;
+pub type GetattrResp = StatAttr;
+pub type SetattrResp = StatAttr;
+pub type SymlinkResp = StatAttr;
+pub type MknodResp = StatAttr;
+pub type MkdirResp = StatAttr;
+pub type LinkResp = StatAttr;
+pub type StatfsResp = StatFsInfo;
+pub type UnlinkReq = PathTarget;
+pub type RmdirReq = PathTarget;
+pub type ReadlinkReq = PathTarget;
+pub type OpendirReq = PathTarget;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetattrReq {
+    pub target: NodeTarget,
+}
+
+impl GetattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(16);
+        self.target.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            target: NodeTarget::decode_from(&mut c)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetattrReq {
+    pub target: NodeTarget,
+    pub valid: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime_sec: i64,
+    pub atime_nsec: u32,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub crtime_sec: i64,
+    pub crtime_nsec: u32,
+    pub flags: u32,
+}
+
+impl SetattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(80);
+        self.target.encode_into(&mut out)?;
+        out.extend_from_slice(&self.valid.to_le_bytes());
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.uid.to_le_bytes());
+        out.extend_from_slice(&self.gid.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&self.atime_sec.to_le_bytes());
+        out.extend_from_slice(&self.atime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.crtime_sec.to_le_bytes());
+        out.extend_from_slice(&self.crtime_nsec.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        let target = NodeTarget::decode_from(&mut c)?;
+        Ok(Self {
+            target,
+            valid: c.get_u32()?,
+            mode: c.get_u32()?,
+            uid: c.get_u32()?,
+            gid: c.get_u32()?,
+            size: c.get_u64()?,
+            atime_sec: c.get_i64()?,
+            atime_nsec: c.get_u32()?,
+            mtime_sec: c.get_i64()?,
+            mtime_nsec: c.get_u32()?,
+            crtime_sec: c.get_i64()?,
+            crtime_nsec: c.get_u32()?,
+            flags: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadlinkResp {
+    pub target: String,
+}
+
+impl ReadlinkResp {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(2 + self.target.len());
+        put_str16(&mut out, &self.target)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            target: c.get_str16()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymlinkReq {
+    pub vol_id: u32,
+    pub link_path: String,
+    pub target: String,
+}
+
+impl SymlinkReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(8 + self.link_path.len() + self.target.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.link_path)?;
+        put_str16(&mut out, &self.target)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            link_path: c.get_str16()?,
+            target: c.get_str16()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MknodReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub mode: u32,
+    pub rdev: u32,
+    pub umask: u32,
+}
+
+impl MknodReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(18 + self.rel_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.rdev.to_le_bytes());
+        out.extend_from_slice(&self.umask.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            mode: c.get_u32()?,
+            rdev: c.get_u32()?,
+            umask: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkdirReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub mode: u32,
+    pub umask: u32,
+}
+
+impl MkdirReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(14 + self.rel_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.umask.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            mode: c.get_u32()?,
+            umask: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameReq {
+    pub vol_id: u32,
+    pub old_path: String,
+    pub new_path: String,
+    /// Normalized protocol flags (`PROTO_RENAME_NOREPLACE`, `PROTO_RENAME_EXCHANGE`).
+    pub flags: u32,
+}
+
+impl RenameReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(12 + self.old_path.len() + self.new_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.old_path)?;
+        put_str16(&mut out, &self.new_path)?;
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            old_path: c.get_str16()?,
+            new_path: c.get_str16()?,
+            flags: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkReq {
+    pub vol_id: u32,
+    pub existing_path: String,
+    pub new_path: String,
+}
+
+impl LinkReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(8 + self.existing_path.len() + self.new_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.existing_path)?;
+        put_str16(&mut out, &self.new_path)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            existing_path: c.get_str16()?,
+            new_path: c.get_str16()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatfsReq {
+    pub vol_id: u32,
+}
+
+impl StatfsReq {
+    pub const ENCODED_LEN: usize = 4;
+
+    pub fn encode(&self) -> [u8; 4] {
+        self.vol_id.to_le_bytes()
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+        })
+    }
+}
+
+// ============================================================================
+// File I/O Opcodes (0x30..=0x36)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    /// Normalized protocol open flags (`PROTO_O_*`).
+    pub flags: u32,
+    pub mode: u32,
+}
+
+impl OpenReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(14 + self.rel_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            flags: c.get_u32()?,
+            mode: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenResp {
+    pub fh: u64,
+    pub open_flags: u32,
+    pub attr: StatAttr,
+}
+
+impl OpenResp {
+    pub const ENCODED_LEN: usize = 12 + StatAttr::ENCODED_LEN;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
+        out.extend_from_slice(&self.fh.to_le_bytes());
+        out.extend_from_slice(&self.open_flags.to_le_bytes());
+        self.attr.encode_into(&mut out);
+        out.try_into().expect("OpenResp length is fixed 112 bytes")
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            fh: c.get_u64()?,
+            open_flags: c.get_u32()?,
+            attr: StatAttr::decode_from(&mut c)?,
+        })
+    }
+}
+
+/// Fixed 20-byte `OP_READ` request. Response payload is the raw read byte stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadReq {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub offset: u64,
+    pub size: u32,
+}
+
+impl ReadReq {
+    pub const ENCODED_LEN: usize = 24;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..20].copy_from_slice(&self.offset.to_le_bytes());
+        out[20..24].copy_from_slice(&self.size.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            offset: c.get_u64()?,
+            size: c.get_u32()?,
+        })
+    }
+}
+
+/// Fixed 24-byte prefix inside `OP_WRITE` payload, immediately followed by raw write bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteHeader {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub offset: u64,
+    pub write_flags: u32,
+}
+
+impl WriteHeader {
+    pub const ENCODED_LEN: usize = 24;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..20].copy_from_slice(&self.offset.to_le_bytes());
+        out[20..24].copy_from_slice(&self.write_flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::MalformedPayload(
+                "OP_WRITE header shorter than 24 bytes",
+            ));
+        }
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            offset: c.get_u64()?,
+            write_flags: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteResp {
+    pub written: u32,
+}
+
+impl WriteResp {
+    pub const ENCODED_LEN: usize = 4;
+
+    pub fn encode(&self) -> [u8; 4] {
+        self.written.to_le_bytes()
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            written: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushReq {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub lock_owner: u64,
+}
+
+impl FlushReq {
+    pub const ENCODED_LEN: usize = 20;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..20].copy_from_slice(&self.lock_owner.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            lock_owner: c.get_u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseReq {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub flags: u32,
+}
+
+impl ReleaseReq {
+    pub const ENCODED_LEN: usize = 16;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            flags: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsyncReq {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub datasync: bool,
+}
+
+impl FsyncReq {
+    pub const ENCODED_LEN: usize = 13;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12] = u8::from(self.datasync);
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            datasync: c.get_u8()? != 0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallocateReq {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub mode: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl FallocateReq {
+    pub const ENCODED_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..16].copy_from_slice(&self.mode.to_le_bytes());
+        out[16..24].copy_from_slice(&self.offset.to_le_bytes());
+        out[24..32].copy_from_slice(&self.len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            mode: c.get_u32()?,
+            offset: c.get_u64()?,
+            len: c.get_u64()?,
+        })
+    }
+}
+
+// ============================================================================
+// Directory Opcodes (0x40..=0x42)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpendirResp {
+    pub dh: u64,
+}
+
+impl OpendirResp {
+    pub const ENCODED_LEN: usize = 8;
+
+    pub fn encode(&self) -> [u8; 8] {
+        self.dh.to_le_bytes()
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self { dh: c.get_u64()? })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaddirPlusReq {
+    pub vol_id: u32,
+    pub dh: u64,
+    pub offset: u64,
+    pub max_bytes: u32,
+}
+
+impl ReaddirPlusReq {
+    pub const ENCODED_LEN: usize = 24;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.dh.to_le_bytes());
+        out[12..20].copy_from_slice(&self.offset.to_le_bytes());
+        out[20..24].copy_from_slice(&self.max_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            dh: c.get_u64()?,
+            offset: c.get_u64()?,
+            max_bytes: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryPlus {
+    pub ino: u64,
+    pub off: u64,
+    pub kind: FileKind,
+    pub name: String,
+    pub attr: StatAttr,
+}
+
+impl DirEntryPlus {
+    pub const FIXED_OVERHEAD: usize = 8 + 8 + 1 + 2 + StatAttr::ENCODED_LEN; // 119 bytes
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        Self::FIXED_OVERHEAD + self.name.len()
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.ino.to_le_bytes());
+        out.extend_from_slice(&self.off.to_le_bytes());
+        out.push(self.kind as u8);
+        put_str16(out, &self.name)?;
+        self.attr.encode_into(out);
+        Ok(())
+    }
+
+    fn decode_from(c: &mut Cursor<'_>) -> Result<Self, ProtoError> {
+        let ino = c.get_u64()?;
+        let off = c.get_u64()?;
+        let kind = FileKind::try_from(c.get_u8()?)?;
+        let name = c.get_str16()?;
+        let attr = StatAttr::decode_from(c)?;
+        Ok(Self {
+            ino,
+            off,
+            kind,
+            name,
+            attr,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReaddirPlusResp {
+    pub entries: Vec<DirEntryPlus>,
+    pub eof: bool,
+}
+
+impl ReaddirPlusResp {
+    pub const HEADER_OVERHEAD: usize = 5; // eof(1) + count(4)
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let estimated = Self::HEADER_OVERHEAD
+            + self.entries.iter().map(|e| e.encoded_len()).sum::<usize>();
+        let mut out = Vec::with_capacity(estimated);
+        out.push(u8::from(self.eof));
+        let count = u32::try_from(self.entries.len())
+            .map_err(|_| ProtoError::MalformedPayload("readdirplus entry count exceeds u32::MAX"))?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for entry in &self.entries {
+            entry.encode_into(&mut out)?;
+        }
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        let eof = c.get_u8()? != 0;
+        let count = c.get_u32()? as usize;
+        // Guard against bogus pre-allocation from malformed input
+        if count > c.remaining() / DirEntryPlus::FIXED_OVERHEAD {
+            return Err(ProtoError::MalformedPayload(
+                "readdirplus count exceeds remaining payload",
+            ));
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(DirEntryPlus::decode_from(&mut c)?);
+        }
+        Ok(Self { entries, eof })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleasedirReq {
+    pub vol_id: u32,
+    pub dh: u64,
+}
+
+impl ReleasedirReq {
+    pub const ENCODED_LEN: usize = 12;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.dh.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            dh: c.get_u64()?,
+        })
+    }
+}
+
+// ============================================================================
+// Extended Attribute (xattr) Opcodes (0x48..=0x4B)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetxattrReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub name: String,
+    pub max_size: u32,
+}
+
+impl GetxattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(12 + self.rel_path.len() + self.name.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        put_str16(&mut out, &self.name)?;
+        out.extend_from_slice(&self.max_size.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            name: c.get_str16()?,
+            max_size: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListxattrReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub max_size: u32,
+}
+
+impl ListxattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(10 + self.rel_path.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        out.extend_from_slice(&self.max_size.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            max_size: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XattrDataResp {
+    pub total_size: u32,
+    pub data: Vec<u8>,
+}
+
+impl XattrDataResp {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(8 + self.data.len());
+        out.extend_from_slice(&self.total_size.to_le_bytes());
+        put_bytes32(&mut out, &self.data)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        let total_size = c.get_u32()?;
+        let data = c.get_bytes32()?;
+        Ok(Self { total_size, data })
+    }
+}
+
+pub type GetxattrResp = XattrDataResp;
+pub type ListxattrResp = XattrDataResp;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetxattrReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub name: String,
+    pub value: Vec<u8>,
+    /// Normalized protocol flags (`PROTO_XATTR_CREATE`, `PROTO_XATTR_REPLACE`).
+    pub flags: u32,
+}
+
+impl SetxattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(16 + self.rel_path.len() + self.name.len() + self.value.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        put_str16(&mut out, &self.name)?;
+        put_bytes32(&mut out, &self.value)?;
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            name: c.get_str16()?,
+            value: c.get_bytes32()?,
+            flags: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovexattrReq {
+    pub vol_id: u32,
+    pub rel_path: String,
+    pub name: String,
+}
+
+impl RemovexattrReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(8 + self.rel_path.len() + self.name.len());
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        put_str16(&mut out, &self.rel_path)?;
+        put_str16(&mut out, &self.name)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            rel_path: c.get_str16()?,
+            name: c.get_str16()?,
+        })
+    }
+}
+
+// ============================================================================
+// Cross-OS Darwin <-> Linux Translators (errno & flags)
+// ============================================================================
+
+/// Translates a macOS (Darwin/XNU) positive `errno` to the equivalent Linux x86_64 `errno`.
+#[inline]
+pub const fn darwin_to_linux_errno(darwin_err: i32) -> i32 {
+    match darwin_err {
+        0 => 0,
+        // 1..=10 match on Darwin & Linux
+        1..=10 => darwin_err,
+        // Darwin EDEADLK (11) -> Linux EDEADLK (35)
+        11 => 35,
+        // 12..=34 match on Darwin & Linux
+        12..=34 => darwin_err,
+        // Darwin EAGAIN / EWOULDBLOCK (35) -> Linux EAGAIN (11)
+        35 => 11,
+        // Socket / network errnos
+        36 => 115, // EINPROGRESS
+        37 => 114, // EALREADY
+        38 => 88,  // ENOTSOCK
+        39 => 89,  // EDESTADDRREQ
+        40 => 90,  // EMSGSIZE
+        41 => 91,  // EPROTOTYPE
+        42 => 92,  // ENOPROTOOPT
+        43 => 93,  // EPROTONOSUPPORT
+        44 => 94,  // ESOCKTNOSUPPORT
+        // Darwin ENOTSUP / POSIX EOPNOTSUPP (45) -> Linux EOPNOTSUPP (95)
+        45 => 95,
+        46 => 96,  // EPFNOSUPPORT
+        47 => 97,  // EAFNOSUPPORT
+        48 => 98,  // EADDRINUSE
+        49 => 99,  // EADDRNOTAVAIL
+        50 => 100, // ENETDOWN
+        51 => 101, // ENETUNREACH
+        52 => 102, // ENETRESET
+        53 => 103, // ECONNABORTED
+        54 => 104, // ECONNRESET
+        55 => 105, // ENOBUFS
+        56 => 106, // EISCONN
+        57 => 107, // ENOTCONN
+        58 => 108, // ESHUTDOWN
+        59 => 109, // ETOOMANYREFS
+        60 => 110, // ETIMEDOUT
+        61 => 111, // ECONNREFUSED
+        62 => 40,  // ELOOP
+        63 => 36,  // ENAMETOOLONG
+        64 => 112, // EHOSTDOWN
+        65 => 113, // EHOSTUNREACH
+        66 => 39,  // ENOTEMPTY
+        67 => 11,  // EPROCLIM -> EAGAIN
+        68 => 87,  // EUSERS
+        69 => 122, // EDQUOT
+        70 => 116, // ESTALE
+        71 => 66,  // EREMOTE
+        72..=76 => 95, // EBADRPC/ERPCMISMATCH/EPROGUNAVAIL/EPROGMISMATCH/EPROCUNAVAIL -> EOPNOTSUPP
+        77 => 37,  // ENOLCK
+        78 => 38,  // ENOSYS
+        79 => 22,  // EFTYPE -> EINVAL
+        80 => 1,   // EAUTH -> EPERM
+        81 => 1,   // ENEEDAUTH -> EPERM
+        82 => 5,   // EPWROFF -> EIO
+        83 => 5,   // EDEVERR -> EIO
+        84 => 75,  // EOVERFLOW
+        85..=88 => 5, // EBADEXEC/EBADARCH/ESHLIBVERS/EBADMACHO -> EIO
+        89 => 125, // ECANCELED
+        90 => 43,  // EIDRM
+        91 => 42,  // ENOMSG
+        92 => 84,  // EILSEQ
+        93 => 61,  // ENOATTR -> Linux ENODATA (61)
+        94 => 74,  // EBADMSG
+        95 => 72,  // EMULTIHOP
+        96 => 61,  // ENODATA
+        97 => 67,  // ENOLINK
+        98 => 63,  // ENOSR
+        99 => 60,  // ENOSTR
+        100 => 71, // EPROTO
+        101 => 62, // ETIME
+        102 => 95, // Darwin BSD EOPNOTSUPP (102) -> Linux EOPNOTSUPP (95)
+        103 => 95, // ENOPOLICY -> EOPNOTSUPP
+        104 => 131, // ENOTRECOVERABLE
+        105 => 130, // EOWNERDEAD
+        106 => 11, // EQFULL -> EAGAIN
+        _ => 5,    // Fallback EIO
+    }
+}
+
+// Linux x86_64 open(2) bit constants
+const LINUX_O_ACCMODE: i32 = 0o3;
+const LINUX_O_WRONLY: i32 = 0o1;
+const LINUX_O_RDWR: i32 = 0o2;
+const LINUX_O_CREAT: i32 = 0o100;
+const LINUX_O_EXCL: i32 = 0o200;
+const LINUX_O_TRUNC: i32 = 0o1000;
+const LINUX_O_APPEND: i32 = 0o2000;
+const LINUX_O_NONBLOCK: i32 = 0o4000;
+const LINUX_O_DSYNC: i32 = 0o10000;
+const LINUX_O_DIRECT: i32 = 0o40000;
+const LINUX_O_DIRECTORY: i32 = 0o200000;
+const LINUX_O_NOFOLLOW: i32 = 0o400000;
+const LINUX_O_SYNC: i32 = 0o4010000;
+
+// Darwin open(2) bit constants (verified from Darwin sys/fcntl.h)
+const DARWIN_O_RDONLY: i32 = 0x0000;
+const DARWIN_O_WRONLY: i32 = 0x0001;
+const DARWIN_O_RDWR: i32 = 0x0002;
+const DARWIN_O_NONBLOCK: i32 = 0x0004;
+const DARWIN_O_APPEND: i32 = 0x0008;
+const DARWIN_O_SYNC: i32 = 0x0080;
+const DARWIN_O_NOFOLLOW: i32 = 0x0100;
+const DARWIN_O_CREAT: i32 = 0x0200;
+const DARWIN_O_TRUNC: i32 = 0x0400;
+const DARWIN_O_EXCL: i32 = 0x0800;
+const DARWIN_O_DIRECTORY: i32 = 0x0010_0000;
+
+/// Converts Linux x86_64 `open(2)` flags into normalized protocol flags (`PROTO_O_*`).
+#[inline]
+pub const fn linux_to_proto_open_flags(linux_flags: i32) -> u32 {
+    let mut out = match linux_flags & LINUX_O_ACCMODE {
+        LINUX_O_WRONLY => PROTO_O_WRONLY,
+        LINUX_O_RDWR => PROTO_O_RDWR,
+        _ => PROTO_O_RDONLY,
+    };
+    if (linux_flags & LINUX_O_CREAT) != 0 {
+        out |= PROTO_O_CREAT;
+    }
+    if (linux_flags & LINUX_O_EXCL) != 0 {
+        out |= PROTO_O_EXCL;
+    }
+    if (linux_flags & LINUX_O_TRUNC) != 0 {
+        out |= PROTO_O_TRUNC;
+    }
+    if (linux_flags & LINUX_O_APPEND) != 0 {
+        out |= PROTO_O_APPEND;
+    }
+    if (linux_flags & LINUX_O_NONBLOCK) != 0 {
+        out |= PROTO_O_NONBLOCK;
+    }
+    if (linux_flags & (LINUX_O_SYNC | LINUX_O_DSYNC)) != 0 {
+        out |= PROTO_O_SYNC;
+    }
+    if (linux_flags & LINUX_O_NOFOLLOW) != 0 {
+        out |= PROTO_O_NOFOLLOW;
+    }
+    if (linux_flags & LINUX_O_DIRECTORY) != 0 {
+        out |= PROTO_O_DIRECTORY;
+    }
+    if (linux_flags & LINUX_O_DIRECT) != 0 {
+        out |= PROTO_O_DIRECT;
+    }
+    out
+}
+
+/// Converts normalized `PROTO_O_*` open flags to Darwin `libc::open` flags.
+///
+/// When `writeback_safe` is `true` (required for FUSE `WritebackCache` + explicit-offset `pwrite`):
+/// - `O_WRONLY` is upgraded to `O_RDWR` so kernel page-cache RMW reads succeed.
+/// - `O_APPEND` is stripped so XNU `libc::pwrite` writes at the explicit offset rather than forcing EOF.
+#[inline]
+pub const fn proto_to_darwin_open_flags(proto_flags: u32, writeback_safe: bool) -> i32 {
+    let acc = proto_flags & PROTO_O_ACCMODE;
+    let mut out = match acc {
+        PROTO_O_WRONLY => {
+            if writeback_safe {
+                DARWIN_O_RDWR
+            } else {
+                DARWIN_O_WRONLY
+            }
+        }
+        PROTO_O_RDWR => DARWIN_O_RDWR,
+        _ => DARWIN_O_RDONLY,
+    };
+
+    if (proto_flags & PROTO_O_CREAT) != 0 {
+        out |= DARWIN_O_CREAT;
+    }
+    if (proto_flags & PROTO_O_EXCL) != 0 {
+        out |= DARWIN_O_EXCL;
+    }
+    if (proto_flags & PROTO_O_TRUNC) != 0 {
+        out |= DARWIN_O_TRUNC;
+    }
+    if !writeback_safe && (proto_flags & PROTO_O_APPEND) != 0 {
+        out |= DARWIN_O_APPEND;
+    }
+    if (proto_flags & PROTO_O_NONBLOCK) != 0 {
+        out |= DARWIN_O_NONBLOCK;
+    }
+    if (proto_flags & PROTO_O_SYNC) != 0 {
+        out |= DARWIN_O_SYNC;
+    }
+    if (proto_flags & PROTO_O_NOFOLLOW) != 0 {
+        out |= DARWIN_O_NOFOLLOW;
+    }
+    if (proto_flags & PROTO_O_DIRECTORY) != 0 {
+        out |= DARWIN_O_DIRECTORY;
+    }
+    out
+}
+
+/// Convenience helper converting Linux `open(2)` flags directly to Darwin `open(2)` flags.
+#[inline]
+pub const fn linux_to_darwin_open_flags(linux_flags: i32, writeback_safe: bool) -> i32 {
+    proto_to_darwin_open_flags(linux_to_proto_open_flags(linux_flags), writeback_safe)
+}
+
+// Linux renameat2 flags
+const LINUX_RENAME_NOREPLACE: u32 = 1 << 0;
+const LINUX_RENAME_EXCHANGE: u32 = 1 << 1;
+
+// Darwin renamex_np flags
+const DARWIN_RENAME_SWAP: u32 = 0x0000_0002;
+const DARWIN_RENAME_EXCL: u32 = 0x0000_0004;
+
+/// Converts Linux `renameat2` flags to normalized protocol flags (`PROTO_RENAME_*`).
+/// Rejects unsupported flags with `Err(22)` (`EINVAL`).
+#[inline]
+pub const fn linux_to_proto_rename_flags(linux_flags: u32) -> Result<u32, i32> {
+    let known = LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE;
+    if (linux_flags & !known) != 0 {
+        return Err(22); // EINVAL
+    }
+    let mut out = 0;
+    if (linux_flags & LINUX_RENAME_NOREPLACE) != 0 {
+        out |= PROTO_RENAME_NOREPLACE;
+    }
+    if (linux_flags & LINUX_RENAME_EXCHANGE) != 0 {
+        out |= PROTO_RENAME_EXCHANGE;
+    }
+    Ok(out)
+}
+
+/// Converts normalized `PROTO_RENAME_*` flags to Darwin `renamex_np` flags.
+/// Rejects unsupported flags with `Err(22)` (`EINVAL`).
+#[inline]
+pub const fn proto_to_darwin_rename_flags(proto_flags: u32) -> Result<u32, i32> {
+    let known = PROTO_RENAME_NOREPLACE | PROTO_RENAME_EXCHANGE;
+    if (proto_flags & !known) != 0 {
+        return Err(22); // EINVAL
+    }
+    let mut out = 0;
+    if (proto_flags & PROTO_RENAME_NOREPLACE) != 0 {
+        out |= DARWIN_RENAME_EXCL;
+    }
+    if (proto_flags & PROTO_RENAME_EXCHANGE) != 0 {
+        out |= DARWIN_RENAME_SWAP;
+    }
+    Ok(out)
+}
+
+#[inline]
+pub const fn linux_to_darwin_rename_flags(linux_flags: u32) -> Result<u32, i32> {
+    match linux_to_proto_rename_flags(linux_flags) {
+        Ok(p) => proto_to_darwin_rename_flags(p),
+        Err(e) => Err(e),
+    }
+}
+
+// Linux setxattr flags
+const LINUX_XATTR_CREATE: i32 = 0x1;
+const LINUX_XATTR_REPLACE: i32 = 0x2;
+
+// Darwin setxattr/getxattr/listxattr/removexattr options
+const DARWIN_XATTR_NOFOLLOW: i32 = 0x0001;
+const DARWIN_XATTR_CREATE: i32 = 0x0002;
+const DARWIN_XATTR_REPLACE: i32 = 0x0004;
+
+/// Converts Linux `setxattr` flags to normalized `PROTO_XATTR_*` flags.
+#[inline]
+pub const fn linux_to_proto_xattr_flags(linux_flags: i32) -> Result<u32, i32> {
+    let known = LINUX_XATTR_CREATE | LINUX_XATTR_REPLACE;
+    if (linux_flags & !known) != 0 {
+        return Err(22); // EINVAL
+    }
+    let mut out = 0;
+    if (linux_flags & LINUX_XATTR_CREATE) != 0 {
+        out |= PROTO_XATTR_CREATE;
+    }
+    if (linux_flags & LINUX_XATTR_REPLACE) != 0 {
+        out |= PROTO_XATTR_REPLACE;
+    }
+    Ok(out)
+}
+
+/// Converts normalized `PROTO_XATTR_*` flags to Darwin `setxattr` options.
+#[inline]
+pub const fn proto_to_darwin_xattr_flags(proto_flags: u32, nofollow: bool) -> Result<i32, i32> {
+    let known = PROTO_XATTR_CREATE | PROTO_XATTR_REPLACE;
+    if (proto_flags & !known) != 0 {
+        return Err(22); // EINVAL
+    }
+    let mut out = if nofollow { DARWIN_XATTR_NOFOLLOW } else { 0 };
+    if (proto_flags & PROTO_XATTR_CREATE) != 0 {
+        out |= DARWIN_XATTR_CREATE;
+    }
+    if (proto_flags & PROTO_XATTR_REPLACE) != 0 {
+        out |= DARWIN_XATTR_REPLACE;
+    }
+    Ok(out)
+}
+
+#[inline]
+pub const fn linux_to_darwin_xattr_flags(linux_flags: i32, nofollow: bool) -> Result<i32, i32> {
+    match linux_to_proto_xattr_flags(linux_flags) {
+        Ok(p) => proto_to_darwin_xattr_flags(p, nofollow),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_attr() -> StatAttr {
+        StatAttr {
+            ino: 0x1234_5678_9ABC_DEF0,
+            size: 1_048_576,
+            blocks: 2048,
+            atime_sec: 1_700_000_001,
+            atime_nsec: 123_456_789,
+            mtime_sec: 1_700_000_002,
+            mtime_nsec: 234_567_890,
+            ctime_sec: 1_700_000_003,
+            ctime_nsec: 345_678_901,
+            crtime_sec: 1_700_000_000,
+            crtime_nsec: 456_789_012,
+            mode: 0o100644,
+            nlink: 2,
+            uid: 501,
+            gid: 20,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0x0002,
+        }
+    }
+
+    #[test]
+    fn stat_attr_and_statfs_roundtrip() {
+        let attr = sample_attr();
+        let bytes = attr.encode();
+        assert_eq!(bytes.len(), StatAttr::ENCODED_LEN);
+        assert_eq!(StatAttr::decode(&bytes).unwrap(), attr);
+
+        let sf = StatFsInfo {
+            blocks: 100_000,
+            bfree: 50_000,
+            bavail: 49_000,
+            files: 10_000,
+            ffree: 9_000,
+            bsize: 4096,
+            frsize: 4096,
+            namelen: 255,
+            flags: 0,
+        };
+        let sf_bytes = sf.encode();
+        assert_eq!(StatFsInfo::decode(&sf_bytes).unwrap(), sf);
+    }
+
+    #[test]
+    fn fs_payloads_roundtrip() {
+        let pt = PathTarget::new(1, "dir/file.txt");
+        assert_eq!(PathTarget::decode(&pt.encode().unwrap()).unwrap(), pt);
+
+        let ga_path = GetattrReq {
+            target: NodeTarget::Path(pt.clone()),
+        };
+        assert_eq!(GetattrReq::decode(&ga_path.encode().unwrap()).unwrap(), ga_path);
+
+        let ga_fh = GetattrReq {
+            target: NodeTarget::Handle(HandleTarget::new(2, 999)),
+        };
+        assert_eq!(GetattrReq::decode(&ga_fh.encode().unwrap()).unwrap(), ga_fh);
+
+        let sa = SetattrReq {
+            target: NodeTarget::Handle(HandleTarget::new(1, 77)),
+            valid: SETATTR_MODE | SETATTR_SIZE | SETATTR_MTIME,
+            mode: 0o755,
+            uid: 1000,
+            gid: 1000,
+            size: 8192,
+            atime_sec: 10,
+            atime_nsec: 20,
+            mtime_sec: 30,
+            mtime_nsec: 40,
+            crtime_sec: 5,
+            crtime_nsec: 6,
+            flags: 0,
+        };
+        assert_eq!(SetattrReq::decode(&sa.encode().unwrap()).unwrap(), sa);
+
+        let sym = SymlinkReq {
+            vol_id: 1,
+            link_path: "a/link".into(),
+            target: "../target".into(),
+        };
+        assert_eq!(SymlinkReq::decode(&sym.encode().unwrap()).unwrap(), sym);
+
+        let ren = RenameReq {
+            vol_id: 1,
+            old_path: "a".into(),
+            new_path: "b".into(),
+            flags: PROTO_RENAME_NOREPLACE,
+        };
+        assert_eq!(RenameReq::decode(&ren.encode().unwrap()).unwrap(), ren);
+
+        let open_req = OpenReq {
+            vol_id: 3,
+            rel_path: "test.bin".into(),
+            flags: PROTO_O_RDWR | PROTO_O_CREAT,
+            mode: 0o644,
+        };
+        assert_eq!(OpenReq::decode(&open_req.encode().unwrap()).unwrap(), open_req);
+
+        let open_resp = OpenResp {
+            fh: 12345,
+            open_flags: PROTO_O_RDWR,
+            attr: sample_attr(),
+        };
+        assert_eq!(OpenResp::decode(&open_resp.encode()).unwrap(), open_resp);
+
+        let rd = ReadReq {
+            vol_id: 1,
+            fh: 88,
+            offset: 65536,
+            size: 1_048_576,
+        };
+        assert_eq!(ReadReq::decode(&rd.encode()).unwrap(), rd);
+
+        let wr = WriteHeader {
+            vol_id: 1,
+            fh: 88,
+            offset: 4096,
+            write_flags: 1,
+        };
+        assert_eq!(WriteHeader::decode(&wr.encode()).unwrap(), wr);
+
+        let falloc = FallocateReq {
+            vol_id: 1,
+            fh: 88,
+            mode: PROTO_FALLOC_KEEP_SIZE,
+            offset: 0,
+            len: 4096,
+        };
+        assert_eq!(FallocateReq::decode(&falloc.encode()).unwrap(), falloc);
+
+        let rdp = ReaddirPlusResp {
+            eof: true,
+            entries: vec![
+                DirEntryPlus {
+                    ino: 2,
+                    off: 1,
+                    kind: FileKind::Directory,
+                    name: "sub".into(),
+                    attr: sample_attr(),
+                },
+                DirEntryPlus {
+                    ino: 3,
+                    off: 2,
+                    kind: FileKind::Regular,
+                    name: "hello.txt".into(),
+                    attr: sample_attr(),
+                },
+            ],
+        };
+        assert_eq!(ReaddirPlusResp::decode(&rdp.encode().unwrap()).unwrap(), rdp);
+
+        let sx = SetxattrReq {
+            vol_id: 1,
+            rel_path: "hello.txt".into(),
+            name: "user.tag".into(),
+            value: b"apfs-value".to_vec(),
+            flags: PROTO_XATTR_CREATE,
+        };
+        assert_eq!(SetxattrReq::decode(&sx.encode().unwrap()).unwrap(), sx);
+
+        let gx = GetxattrReq {
+            vol_id: 1,
+            rel_path: "hello.txt".into(),
+            name: "user.tag".into(),
+            max_size: 256,
+        };
+        assert_eq!(GetxattrReq::decode(&gx.encode().unwrap()).unwrap(), gx);
+
+        let lx = ListxattrReq {
+            vol_id: 1,
+            rel_path: "hello.txt".into(),
+            max_size: 1024,
+        };
+        assert_eq!(ListxattrReq::decode(&lx.encode().unwrap()).unwrap(), lx);
+
+        let xd = XattrDataResp {
+            total_size: 10,
+            data: b"user.tag\0\0".to_vec(),
+        };
+        assert_eq!(XattrDataResp::decode(&xd.encode().unwrap()).unwrap(), xd);
+
+        let rx = RemovexattrReq {
+            vol_id: 1,
+            rel_path: "hello.txt".into(),
+            name: "user.tag".into(),
+        };
+        assert_eq!(RemovexattrReq::decode(&rx.encode().unwrap()).unwrap(), rx);
+
+        let mknod = MknodReq {
+            vol_id: 2,
+            rel_path: "pipe0".into(),
+            mode: 0o010644,
+            rdev: 0,
+            umask: 0o022,
+        };
+        assert_eq!(MknodReq::decode(&mknod.encode().unwrap()).unwrap(), mknod);
+
+        let mkdir = MkdirReq {
+            vol_id: 2,
+            rel_path: "subdir".into(),
+            mode: 0o755,
+            umask: 0o022,
+        };
+        assert_eq!(MkdirReq::decode(&mkdir.encode().unwrap()).unwrap(), mkdir);
+
+        let link = LinkReq {
+            vol_id: 2,
+            existing_path: "a".into(),
+            new_path: "b".into(),
+        };
+        assert_eq!(LinkReq::decode(&link.encode().unwrap()).unwrap(), link);
+
+        let flush = FlushReq {
+            vol_id: 1,
+            fh: 10,
+            lock_owner: 99,
+        };
+        assert_eq!(FlushReq::decode(&flush.encode()).unwrap(), flush);
+
+        let rel = ReleaseReq {
+            vol_id: 1,
+            fh: 10,
+            flags: 0,
+        };
+        assert_eq!(ReleaseReq::decode(&rel.encode()).unwrap(), rel);
+
+        let fsync = FsyncReq {
+            vol_id: 1,
+            fh: 10,
+            datasync: true,
+        };
+        assert_eq!(FsyncReq::decode(&fsync.encode()).unwrap(), fsync);
+
+        let odr = OpendirResp { dh: 555 };
+        assert_eq!(OpendirResp::decode(&odr.encode()).unwrap(), odr);
+
+        let rdpr = ReaddirPlusReq {
+            vol_id: 1,
+            dh: 555,
+            offset: 12,
+            max_bytes: 65536,
+        };
+        assert_eq!(ReaddirPlusReq::decode(&rdpr.encode()).unwrap(), rdpr);
+
+        let rdr = ReleasedirReq { vol_id: 1, dh: 555 };
+        assert_eq!(ReleasedirReq::decode(&rdr.encode()).unwrap(), rdr);
+    }
+
+    #[test]
+    fn darwin_to_linux_errno_mappings() {
+        assert_eq!(darwin_to_linux_errno(0), 0);
+        assert_eq!(darwin_to_linux_errno(2), 2);   // ENOENT
+        assert_eq!(darwin_to_linux_errno(13), 13); // EACCES
+        assert_eq!(darwin_to_linux_errno(17), 17); // EEXIST
+        assert_eq!(darwin_to_linux_errno(28), 28); // ENOSPC
+        assert_eq!(darwin_to_linux_errno(30), 30); // EROFS
+        assert_eq!(darwin_to_linux_errno(11), 35); // EDEADLK
+        assert_eq!(darwin_to_linux_errno(35), 11); // EAGAIN
+        assert_eq!(darwin_to_linux_errno(45), 95); // ENOTSUP / EOPNOTSUPP
+        assert_eq!(darwin_to_linux_errno(102), 95); // BSD EOPNOTSUPP
+        assert_eq!(darwin_to_linux_errno(62), 40); // ELOOP
+        assert_eq!(darwin_to_linux_errno(63), 36); // ENAMETOOLONG
+        assert_eq!(darwin_to_linux_errno(66), 39); // ENOTEMPTY
+        assert_eq!(darwin_to_linux_errno(69), 122); // EDQUOT
+        assert_eq!(darwin_to_linux_errno(70), 116); // ESTALE
+        assert_eq!(darwin_to_linux_errno(77), 37); // ENOLCK
+        assert_eq!(darwin_to_linux_errno(78), 38); // ENOSYS
+        assert_eq!(darwin_to_linux_errno(84), 75); // EOVERFLOW
+        assert_eq!(darwin_to_linux_errno(89), 125); // ECANCELED
+        assert_eq!(darwin_to_linux_errno(92), 84); // EILSEQ
+        assert_eq!(darwin_to_linux_errno(93), 61); // ENOATTR -> ENODATA
+        assert_eq!(darwin_to_linux_errno(96), 61); // ENODATA
+    }
+
+    #[test]
+    fn open_rename_xattr_flag_translations() {
+        // O_WRONLY | O_CREAT | O_APPEND on Linux -> writeback-safe Darwin: O_RDWR | O_CREAT (no O_APPEND)
+        let linux_flags = LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_APPEND | LINUX_O_TRUNC;
+        let darwin_wb = linux_to_darwin_open_flags(linux_flags, true);
+        assert_eq!(darwin_wb & 0x3, DARWIN_O_RDWR);
+        assert_ne!(darwin_wb & DARWIN_O_CREAT, 0);
+        assert_ne!(darwin_wb & DARWIN_O_TRUNC, 0);
+        assert_eq!(darwin_wb & DARWIN_O_APPEND, 0);
+
+        // Non-writeback mode preserves O_WRONLY and O_APPEND
+        let darwin_raw = linux_to_darwin_open_flags(linux_flags, false);
+        assert_eq!(darwin_raw & 0x3, DARWIN_O_WRONLY);
+        assert_ne!(darwin_raw & DARWIN_O_APPEND, 0);
+
+        // Rename flags
+        assert_eq!(
+            linux_to_darwin_rename_flags(LINUX_RENAME_NOREPLACE),
+            Ok(DARWIN_RENAME_EXCL)
+        );
+        assert_eq!(
+            linux_to_darwin_rename_flags(LINUX_RENAME_EXCHANGE),
+            Ok(DARWIN_RENAME_SWAP)
+        );
+        assert_eq!(linux_to_darwin_rename_flags(1 << 10), Err(22));
+
+        // Xattr flags
+        assert_eq!(
+            linux_to_darwin_xattr_flags(LINUX_XATTR_CREATE, true),
+            Ok(DARWIN_XATTR_CREATE | DARWIN_XATTR_NOFOLLOW)
+        );
+        assert_eq!(
+            linux_to_darwin_xattr_flags(LINUX_XATTR_REPLACE, false),
+            Ok(DARWIN_XATTR_REPLACE)
+        );
+        assert_eq!(linux_to_darwin_xattr_flags(0x80, true), Err(22));
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "anymacfs-dmg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust Apple Recovery downloader, ChunkList CNKL verifier, UDIF DMG patcher, and OpenCore boot.img builder"
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+hex.workspace = true
+num-bigint-dig.workspace = true
+plist.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zopfli = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
