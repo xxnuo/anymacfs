@@ -85,10 +85,7 @@ pub async fn post_mount(
         snap.target = Some(target.clone());
         if let Some(ref mp) = params.mount_point {
             snap.mount_point = mp.clone();
-            snap.host_usage_hint = format!(
-                "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
-                mp.display()
-            );
+            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
         }
         if let Some(ro) = params.read_only {
             snap.read_only = ro;
@@ -285,24 +282,92 @@ pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
     let mp = snap.mount_point.display().to_string();
     let mode_zh = if snap.read_only { "只读 (RO)" } else { "读写 (RW)" };
     let mode_en = if snap.read_only { "Read-Only (RO)" } else { "Read-Write (RW)" };
+    let is_native = snap.runtime_mode == "native";
+
+    let (host_propagation, summary_zh, summary_en, eject_note_zh, eject_note_en, commands) =
+        if is_native {
+            (
+                "direct",
+                format!(
+                    "当前挂载路径为 {mp}（模式：{mode_zh}，PUID={}，PGID={}）。当前运行于本地原生 Linux 模式，通过 FUSE3 直接挂载到宿主机文件系统，无需 Docker 或挂载传播即可直接读写。",
+                    snap.puid, snap.pgid
+                ),
+                format!(
+                    "Current mount point is {mp} (mode: {mode_en}, PUID={}, PGID={}). Running in native Linux mode: files are mounted directly via local FUSE3 on the host without Docker.",
+                    snap.puid, snap.pgid
+                ),
+                "拔出物理硬盘或退出程序前，务必先点击“安全弹出”或调用 POST /api/v1/eject（或 `anymacfs unmount`），等待提示“安全弹出完成，可安全拔出硬盘”。".to_string(),
+                "Always run safe eject (`POST /api/v1/eject` or `anymacfs unmount`) before unplugging physical drives or stopping anymacfs.".to_string(),
+                vec![
+                    UsageCommandItem {
+                        label_zh: "查看挂载目录内容",
+                        label_en: "List mounted files",
+                        command: format!("ls -la {mp}"),
+                    },
+                    UsageCommandItem {
+                        label_zh: "使用 rsync 安全增量拷贝数据",
+                        label_en: "Copy files with rsync",
+                        command: format!("rsync -ah --progress {mp}/ ./apfs-backup/"),
+                    },
+                    UsageCommandItem {
+                        label_zh: "安全卸载并弹出磁盘",
+                        label_en: "Safe unmount and eject",
+                        command: format!("anymacfs unmount {mp}"),
+                    },
+                ],
+            )
+        } else {
+            (
+                "rshared",
+                format!(
+                    "当前挂载路径为 {mp}（模式：{mode_zh}，PUID={}，PGID={}）。在 Docker 容器中运行时，必须通过 `:rshared` 挂载传播才能使宿主机直接看到并读写 FUSE 文件系统内容。",
+                    snap.puid, snap.pgid
+                ),
+                format!(
+                    "Current mount point is {mp} (mode: {mode_en}, PUID={}, PGID={}). When running inside Docker, bind mount with `:rshared` propagation so the host VFS sees the FUSE filesystem.",
+                    snap.puid, snap.pgid
+                ),
+                "拔出物理硬盘或停止容器前，务必先点击“安全弹出”或调用 POST /api/v1/eject（或 `anymacfs unmount`），等待提示“安全弹出完成，可安全拔出硬盘”。".to_string(),
+                "Always run safe eject (`POST /api/v1/eject` or `anymacfs unmount`) before unplugging physical drives or stopping the container.".to_string(),
+                vec![
+                    UsageCommandItem {
+                        label_zh: "查看挂载目录内容",
+                        label_en: "List mounted files",
+                        command: format!("ls -la {mp}"),
+                    },
+                    UsageCommandItem {
+                        label_zh: "使用 rsync 安全增量拷贝数据",
+                        label_en: "Copy files with rsync",
+                        command: format!("rsync -ah --progress {mp}/ ./apfs-backup/"),
+                    },
+                    UsageCommandItem {
+                        label_zh: "Docker 启动并启用 :rshared 宿主机挂载传播",
+                        label_en: "Docker run with :rshared mount propagation",
+                        command: format!(
+                            "docker run --rm -it --device /dev/kvm --device /dev/fuse --device /dev/net/tun --cap-add SYS_ADMIN --cap-add NET_ADMIN -v {mp}:{mp}:rshared -v /cache:/cache -e PUID={} -e PGID={} anymacfs",
+                            snap.puid, snap.pgid
+                        ),
+                    },
+                    UsageCommandItem {
+                        label_zh: "安全卸载并弹出磁盘",
+                        label_en: "Safe unmount and eject",
+                        command: format!("anymacfs unmount {mp}"),
+                    },
+                ],
+            )
+        };
 
     let resp = UsageGuideResponse {
-        mount_point: mp.clone(),
+        mount_point: mp,
         read_only: snap.read_only,
         ignore_permissions: snap.ignore_permissions,
         puid: snap.puid,
         pgid: snap.pgid,
-        host_propagation: "rshared",
+        host_propagation,
         title_zh: "宿主机目录读写使用指南",
         title_en: "Host Directory Read/Write Usage Guide",
-        summary_zh: format!(
-            "当前挂载路径为 {mp}（模式：{mode_zh}，PUID={}，PGID={}）。在 Docker 容器中运行时，必须通过 `:rshared` 挂载传播才能使宿主机直接看到并读写 FUSE 文件系统内容。",
-            snap.puid, snap.pgid
-        ),
-        summary_en: format!(
-            "Current mount point is {mp} (mode: {mode_en}, PUID={}, PGID={}). When running inside Docker, bind mount with `:rshared` propagation so the host VFS sees the FUSE filesystem.",
-            snap.puid, snap.pgid
-        ),
+        summary_zh,
+        summary_en,
         notes_zh: vec![
             format!("当前访问模式：{mode_zh}。若开启 READ_ONLY=true，任何写操作在 QEMU、macOS Guest 和 Linux FUSE 三层均会被拒绝 (EROFS)。"),
             if snap.ignore_permissions {
@@ -310,7 +375,7 @@ pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
             } else {
                 "IGNORE_PERMISSIONS=false：保留 macOS 原始 UID/GID 与 POSIX 权限位（Linux FUSE 启用 default_permissions）。".to_string()
             },
-            "拔出物理硬盘或停止容器前，务必先点击“安全弹出”或调用 POST /api/v1/eject（或 `anymacfs unmount`），等待提示“安全弹出完成，可安全拔出硬盘”。".to_string(),
+            eject_note_zh,
         ],
         notes_en: vec![
             format!("Active access mode: {mode_en}. With READ_ONLY=true, writes are blocked across QEMU, macOS guest, and Linux FUSE (EROFS)."),
@@ -319,33 +384,9 @@ pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
             } else {
                 "IGNORE_PERMISSIONS=false: native macOS UID/GID and POSIX permissions are enforced via FUSE default_permissions.".to_string()
             },
-            "Always run safe eject (`POST /api/v1/eject` or `anymacfs unmount`) before unplugging physical drives or stopping the container.".to_string(),
+            eject_note_en,
         ],
-        commands: vec![
-            UsageCommandItem {
-                label_zh: "查看挂载目录内容",
-                label_en: "List mounted files",
-                command: format!("ls -la {mp}"),
-            },
-            UsageCommandItem {
-                label_zh: "使用 rsync 安全增量拷贝数据",
-                label_en: "Copy files with rsync",
-                command: format!("rsync -ah --progress {mp}/ ./apfs-backup/"),
-            },
-            UsageCommandItem {
-                label_zh: "Docker 启动并启用 :rshared 宿主机挂载传播",
-                label_en: "Docker run with :rshared mount propagation",
-                command: format!(
-                    "docker run --rm -it --device /dev/kvm --device /dev/fuse --device /dev/net/tun --cap-add SYS_ADMIN --cap-add NET_ADMIN -v {mp}:{mp}:rshared -v /cache:/cache -e PUID={} -e PGID={} anymacfs",
-                    snap.puid, snap.pgid
-                ),
-            },
-            UsageCommandItem {
-                label_zh: "安全卸载并弹出磁盘",
-                label_en: "Safe unmount and eject",
-                command: format!("anymacfs unmount {mp}"),
-            },
-        ],
+        commands,
     };
 
     Json(resp)

@@ -307,6 +307,25 @@ impl MountController for NoopMountController {
     }
 }
 
+pub fn detect_runtime_mode() -> String {
+    if crate::config::is_container_env() {
+        "container".to_string()
+    } else {
+        "native".to_string()
+    }
+}
+
+pub fn format_host_usage_hint(runtime_mode: &str, mount_point: &std::path::Path) -> String {
+    if runtime_mode == "native" {
+        format!("宿主机可直接原生读写 {}", mount_point.display())
+    } else {
+        format!(
+            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
+            mount_point.display()
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSessionSnapshot {
     pub state: SessionPhase,
@@ -329,6 +348,8 @@ pub struct WebSessionSnapshot {
     pub error: Option<String>,
     pub auth_required: bool,
     pub web_mode: bool,
+    pub runtime_mode: String,
+    pub kvm_available: bool,
 }
 
 impl WebSessionSnapshot {
@@ -338,16 +359,16 @@ impl WebSessionSnapshot {
         auth_required: bool,
         web_mode: bool,
     ) -> Self {
+        let runtime_mode = detect_runtime_mode();
+        let kvm_available = crate::config::probe_kvm_rw();
+        let host_usage_hint = format_host_usage_hint(&runtime_mode, &cfg.mount_point);
         Self {
             state: initial_phase,
             phase: initial_phase,
             pid: std::process::id(),
             target: cfg.target.clone(),
             mount_point: cfg.mount_point.clone(),
-            host_usage_hint: format!(
-                "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
-                cfg.mount_point.display()
-            ),
+            host_usage_hint,
             read_only: cfg.read_only,
             ignore_permissions: cfg.ignore_permissions,
             puid: cfg.puid,
@@ -366,6 +387,8 @@ impl WebSessionSnapshot {
             error: None,
             auth_required,
             web_mode,
+            runtime_mode,
+            kvm_available,
         }
     }
 
@@ -380,10 +403,7 @@ impl WebSessionSnapshot {
         self.pid = st.pid;
         self.target = st.target;
         self.mount_point = st.mount_point.clone();
-        self.host_usage_hint = format!(
-            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
-            st.mount_point.display()
-        );
+        self.host_usage_hint = format_host_usage_hint(&self.runtime_mode, &st.mount_point);
         self.read_only = st.read_only;
         self.ignore_permissions = st.ignore_permissions;
         self.puid = st.puid;
@@ -396,16 +416,14 @@ impl WebSessionSnapshot {
         self.volumes = st.volumes;
         self.stats = st.stats;
         self.error = st.error;
+        self.kvm_available = crate::config::probe_kvm_rw();
     }
 
     pub fn reset_to_idle(&mut self, cfg: &RuntimeConfig) {
         self.set_phase(SessionPhase::Idle);
         self.target = None;
         self.mount_point = cfg.mount_point.clone();
-        self.host_usage_hint = format!(
-            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
-            cfg.mount_point.display()
-        );
+        self.host_usage_hint = format_host_usage_hint(&self.runtime_mode, &cfg.mount_point);
         self.read_only = cfg.read_only;
         self.ignore_permissions = cfg.ignore_permissions;
         self.puid = cfg.puid;
@@ -418,6 +436,7 @@ impl WebSessionSnapshot {
         self.volumes.clear();
         self.stats = IoStatsSnapshot::default();
         self.error = None;
+        self.kvm_available = crate::config::probe_kvm_rw();
     }
 }
 
@@ -1250,6 +1269,13 @@ mod tests {
         let status: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status["state"], "idle");
         assert_eq!(status["auth_required"], true);
+        let expected_runtime_mode = if crate::config::is_container_env() {
+            "container"
+        } else {
+            "native"
+        };
+        assert_eq!(status["runtime_mode"], expected_runtime_mode);
+        assert_eq!(status["kvm_available"], crate::config::probe_kvm_rw());
 
         // Disks endpoint
         let disks_bytes = client
@@ -1310,7 +1336,12 @@ mod tests {
             .await
             .unwrap();
         let usage: serde_json::Value = serde_json::from_slice(&usage_bytes).unwrap();
-        assert_eq!(usage["host_propagation"], "rshared");
+        let expected_propagation = if expected_runtime_mode == "native" {
+            "direct"
+        } else {
+            "rshared"
+        };
+        assert_eq!(usage["host_propagation"], expected_propagation);
         assert!(!usage["commands"].as_array().unwrap().is_empty());
 
         // Unlock endpoint
@@ -1558,6 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn assets_static_serving_and_traversal_block() {
+        let _env_guard = assets::WEB_DIR_ENV_TEST_LOCK.lock().await;
         let dir = PathBuf::from(".tmp/test-web-assets");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("assets")).unwrap();
@@ -1848,5 +1880,118 @@ mod tests {
                 ["application/json"]["schema"]["$ref"],
             "#/components/schemas/DiskListResponse"
         );
+        let status_props = &openapi["components"]["schemas"]["StatusResponse"]["properties"];
+        assert_eq!(status_props["runtime_mode"]["type"], "string");
+        assert_eq!(status_props["kvm_available"]["type"], "boolean");
+    }
+
+    #[tokio::test]
+    async fn status_and_usage_branch_correctly_for_native_and_container_modes() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, false);
+        let (addr, state, _) = spawn_test_server(cfg.clone()).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/v1/status exposes runtime_mode and kvm_available
+        let st_bytes = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let st: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
+        assert!(matches!(st["runtime_mode"].as_str(), Some("native" | "container")));
+        assert!(st["kvm_available"].is_boolean());
+
+        // 2. Native mode usage -> host_propagation == "direct", no docker/:rshared commands
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.runtime_mode = "native".to_string();
+            snap.mount_point = PathBuf::from("/home/user/anymacfs-mnt");
+            snap.host_usage_hint =
+                format_host_usage_hint(&snap.runtime_mode, &snap.mount_point);
+            assert!(snap.host_usage_hint.contains("原生读写"));
+            assert!(!snap.host_usage_hint.contains("rshared"));
+        }
+
+        let native_usage_bytes = client
+            .get(format!("{base}/api/v1/usage"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let native_usage: serde_json::Value = serde_json::from_slice(&native_usage_bytes).unwrap();
+        assert_eq!(native_usage["host_propagation"], "direct");
+        let native_cmds: Vec<String> = native_usage["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_string())
+            .collect();
+        assert!(native_cmds.iter().any(|c| c.starts_with("ls -la ")));
+        assert!(native_cmds.iter().any(|c| c.starts_with("rsync ")));
+        assert!(native_cmds.iter().any(|c| c.starts_with("anymacfs unmount ")));
+        assert!(
+            native_cmds
+                .iter()
+                .all(|c| !c.contains("docker") && !c.contains(":rshared")),
+            "native commands must not include docker or :rshared: {native_cmds:?}"
+        );
+        assert!(!native_usage["summary_en"].as_str().unwrap().contains("rshared"));
+
+        // post_mount updates host_usage_hint according to native runtime_mode
+        let mount_resp = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "/tmp/test.img",
+                    "mount_point": "/home/user/custom-mnt"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mount_resp.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let snap = state.snapshot.read().await;
+            assert!(snap.host_usage_hint.contains("原生读写 /home/user/custom-mnt"));
+            assert!(!snap.host_usage_hint.contains("rshared"));
+        }
+
+        // 3. Container mode usage -> host_propagation == "rshared", includes docker run & :rshared
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.runtime_mode = "container".to_string();
+            snap.reset_to_idle(&cfg);
+            assert!(snap.host_usage_hint.contains(":rshared"));
+        }
+
+        let container_usage_bytes = client
+            .get(format!("{base}/api/v1/usage"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let container_usage: serde_json::Value =
+            serde_json::from_slice(&container_usage_bytes).unwrap();
+        assert_eq!(container_usage["host_propagation"], "rshared");
+        let container_cmds: Vec<String> = container_usage["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_string())
+            .collect();
+        assert!(container_cmds
+            .iter()
+            .any(|c| c.contains("docker run") && c.contains(":rshared")));
     }
 }

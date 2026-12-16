@@ -56,8 +56,8 @@ pub fn build_llms_txt(base_url: &str, auth_required: bool) -> String {
    Always call `POST /api/v1/unmount` (or `POST /api/v1/eject` / `anymacfs unmount`) and wait for `state == "idle"` and message `"安全弹出完成，可安全拔出硬盘"`.
 2. **Never persist FileVault passphrases to disk or logs.**
    Pass `passphrase` only inside the HTTPS/localhost `POST /api/v1/mount` or `POST /api/v1/unlock` JSON body (or `KEY_FILE` / `PASSPHRASE` env). It is forwarded directly to Guest `OP_UNLOCK_VOLUME` and zeroized immediately in memory.
-3. **Host propagation requires `:rshared`.**
-   When running inside Docker, bind the mount point with `-v /mnt/apfs:/mnt/apfs:rshared` so files inside `mount_point` are visible on the Linux host.
+3. **Host propagation (`direct` in native mode, `:rshared` in Docker).**
+   When running natively on Linux (`runtime_mode == "native"`), `mount_point` is directly accessible via local FUSE3. When running inside Docker (`runtime_mode == "container"`), bind the mount point with `-v /mnt/apfs:/mnt/apfs:rshared` so files inside `mount_point` are visible on the Linux host.
 
 ## Prerequisites
 
@@ -194,7 +194,16 @@ pub fn build_openapi_spec() -> serde_json::Value {
                         "stats": { "$ref": "#/components/schemas/IoStats" },
                         "error": { "type": ["string", "null"] },
                         "auth_required": { "type": "boolean" },
-                        "web_mode": { "type": "boolean" }
+                        "web_mode": { "type": "boolean" },
+                        "runtime_mode": {
+                            "type": "string",
+                            "enum": ["native", "container"],
+                            "description": "Execution environment mode: 'native' on Linux host or 'container' inside Docker/Podman."
+                        },
+                        "kvm_available": {
+                            "type": "boolean",
+                            "description": "Whether /dev/kvm is currently readable and writable by the process."
+                        }
                     }
                 },
                 "HostPartitionInfo": {
@@ -453,7 +462,7 @@ pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::
             "1. Call GET /api/v1/disks to find target block devices or .img/.qcow2 files containing APFS/HFS+ partitions.",
             "2. Check `mounted_on_host == false`. Call POST /api/v1/mount with `{target, mount_point, read_only, ignore_permissions, passphrase?}`.",
             "3. Poll GET /api/v1/status every 1-2 seconds until `state == \"mounted\"` (or `\"locked\"` -> call POST /api/v1/unlock).",
-            "4. Inspect GET /api/v1/usage for host filesystem path, PUID/PGID ownership, and `:rshared` Docker propagation notes.",
+            "4. Inspect GET /api/v1/usage for host filesystem path, PUID/PGID ownership, and propagation notes (\"direct\" in native mode, \":rshared\" in Docker).",
             "5. When finished, ALWAYS call POST /api/v1/eject before unplugging physical drives or terminating the container."
         ],
         "tools": [
@@ -496,7 +505,7 @@ pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::
                 "type": "function",
                 "function": {
                     "name": "get_status",
-                    "description": "Check current session phase (idle/booting/locked/mounted/unmounting/error), mounted volumes, and I/O stats.",
+                    "description": "Check current session phase (idle/booting/locked/mounted/unmounting/error), runtime_mode, kvm_available, mounted volumes, and I/O stats.",
                     "parameters": { "type": "object", "properties": {}, "required": [] }
                 },
                 "http": { "method": "GET", "path": "/api/v1/status" }
