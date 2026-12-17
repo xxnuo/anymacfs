@@ -146,6 +146,12 @@ append_common_device_flags() {
         --cap-add NET_ADMIN
         --security-opt "$(detect_seccomp_opt)"
     )
+    if [ -e /dev/vhost-net ]; then
+        _arr+=(--device /dev/vhost-net:/dev/vhost-net)
+    fi
+    if [ -e /dev/vhost-vsock ]; then
+        _arr+=(--device /dev/vhost-vsock:/dev/vhost-vsock)
+    fi
 }
 
 cmd_check() {

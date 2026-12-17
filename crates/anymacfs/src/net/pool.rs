@@ -1289,7 +1289,7 @@ impl PooledConn {
 
 /// Single choke point for agent TCP connects (network-namespace aware connect plugs in here).
 async fn connect_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    TcpStream::connect(addr).await
+    crate::net::connect_tcp(addr).await
 }
 
 /// Connects to an [`AgentEndpoint`] (`Tcp` with socket tuning, or `Vsock` without TCP options).

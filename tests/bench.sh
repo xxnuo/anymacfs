@@ -461,6 +461,9 @@ start_mount_and_measure() {
   if [[ -e /dev/vhost-net ]]; then
     docker_args+=(--device /dev/vhost-net)
   fi
+  if [[ -e /dev/vhost-vsock ]]; then
+    docker_args+=(--device /dev/vhost-vsock)
+  fi
   if [[ "$seccomp_unconfined" == "1" ]]; then
     docker_args+=(--security-opt seccomp=unconfined)
   fi

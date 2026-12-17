@@ -11,6 +11,9 @@ services:
       - /dev/kvm:/dev/kvm
       - /dev/fuse:/dev/fuse
       - /dev/net/tun:/dev/net/tun
+      # 高性能传输加速设备（宿主机存在对应设备节点时推荐取消注释；virtio-vsock 另需取消注释下方 seccomp:unconfined）：
+      # - /dev/vhost-vsock:/dev/vhost-vsock
+      # - /dev/vhost-net:/dev/vhost-net
       # 物理块设备直通示例（按需取消注释或配合 TARGET 使用）：
       # - /dev/sdb:/dev/sdb
       # - /dev/nvme1n1:/dev/nvme1n1

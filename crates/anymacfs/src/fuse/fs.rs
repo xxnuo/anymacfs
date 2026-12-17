@@ -1896,8 +1896,14 @@ impl AnymacFs {
             }
             .encode();
             // Zero-extra-copy: read response frame payload directly into `resp_buf`.
-            self.call_rpc(self.pool.read_conn(), Opcode::Read, 0, &req, resp_buf)
-                .await?;
+            self.call_rpc(
+                self.pool.read_conn_for_size(rd_in.size as usize),
+                Opcode::Read,
+                0,
+                &req,
+                resp_buf,
+            )
+            .await?;
         } else {
             self.read_split(vol_id, &rd_in, chunks, resp_buf).await?;
         }
@@ -1937,7 +1943,10 @@ impl AnymacFs {
                 .encode()
             })
             .collect();
-        let conns: Vec<&Arc<PooledConn>> = plan.iter().map(|_| self.pool.read_conn()).collect();
+        let conns: Vec<&Arc<PooledConn>> = plan
+            .iter()
+            .map(|&(_, len)| self.pool.read_conn_for_size(len))
+            .collect();
 
         let mut bufs: Vec<Vec<u8>> = (1..plan.len()).map(|_| Vec::new()).collect();
         let (first, rest) = {
@@ -1990,7 +1999,10 @@ impl AnymacFs {
                 .encode()
             })
             .collect();
-        let conns: Vec<&Arc<PooledConn>> = pieces.iter().map(|_| self.pool.write_conn()).collect();
+        let conns: Vec<&Arc<PooledConn>> = pieces
+            .iter()
+            .map(|&(_, d)| self.pool.write_conn_for_size(d.len()))
+            .collect();
         let mut outs: Vec<Vec<u8>> = pieces.iter().map(|_| Vec::new()).collect();
         let results = futures_util::future::join_all(outs.iter_mut().enumerate().map(|(i, o)| {
             let (conn, hdr, piece) = (conns[i], &hdrs[i], pieces[i].1);
@@ -2063,7 +2075,7 @@ impl AnymacFs {
         let outcome: Result<u32, i32> = if chunks <= 1 {
             match self
                 .call_rpc_vectored(
-                    self.pool.write_conn(),
+                    self.pool.write_conn_for_size(data.len()),
                     Opcode::Write,
                     0,
                     &[&wr_hdr, data],

@@ -480,10 +480,8 @@ fn bind_vsock_listener(port: u32) -> anyhow::Result<OwnedFd> {
 }
 
 /// Dispatches an already-bound `AF_VSOCK` listener fd into the agent server.
-/// INTEGRATOR: replace body with `crate::server::run_vsock_server(listener_fd, state).await`
-/// once `opt/rpc-engine` is merged.
-async fn dispatch_vsock_server(_listener_fd: OwnedFd, _state: Arc<AgentState>) -> anyhow::Result<()> {
-    bail!("server::run_vsock_server not yet wired (pending merge of opt/rpc-engine)")
+async fn dispatch_vsock_server(listener_fd: OwnedFd, state: Arc<AgentState>) -> anyhow::Result<()> {
+    crate::server::run_vsock_server(listener_fd, state).await
 }
 
 fn main() -> anyhow::Result<()> {

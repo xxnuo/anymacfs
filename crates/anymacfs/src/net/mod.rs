@@ -6,7 +6,7 @@ pub mod vsock;
 #[allow(unused_imports)]
 pub use netns::connect_tcp;
 #[allow(unused_imports)]
-pub use pool::{AgentPool, PooledConn, RpcError};
+pub use pool::{AgentEndpoint, AgentPool, PooledConn, RpcError};
 #[allow(unused_imports)]
 pub use tap::{
     has_cap_net_admin, has_cap_sys_admin, probe_tun_device, probe_vhost_net, NetMode, TapHandle,

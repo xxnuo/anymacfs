@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::RuntimeConfig;
-use crate::net::{AgentPool, RpcError};
+use crate::net::{AgentEndpoint, AgentPool, RpcError};
 use crate::qemu::QemuVm;
 
 pub const MAX_UNLOCK_ATTEMPTS: usize = 3;
@@ -1083,7 +1083,7 @@ pub struct ShutdownCoordinator {
     complete_notify: Notify,
     status: RwLock<CtrlStatusResponse>,
     stats_provider: RwLock<Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>>>,
-    agent_endpoint: RwLock<Option<(std::net::SocketAddr, [u8; 32])>>,
+    agent_endpoint: RwLock<Option<(AgentEndpoint, [u8; 32])>>,
     unmount_result: Mutex<Option<CtrlUnmountResponse>>,
 }
 
@@ -1216,12 +1216,12 @@ impl ShutdownCoordinator {
         *guard = Some(provider);
     }
 
-    pub fn set_agent_endpoint(&self, addr: std::net::SocketAddr, token: [u8; 32]) {
+    pub fn set_agent_endpoint(&self, endpoint: impl Into<AgentEndpoint>, token: [u8; 32]) {
         let mut guard = self.agent_endpoint.write().expect("agent endpoint lock poisoned");
         if let Some((_, ref mut old_tok)) = *guard {
             old_tok.zeroize();
         }
-        *guard = Some((addr, token));
+        *guard = Some((endpoint.into(), token));
     }
 
     pub fn clear_agent_endpoint(&self) {
@@ -1232,7 +1232,7 @@ impl ShutdownCoordinator {
         *guard = None;
     }
 
-    pub fn get_agent_endpoint(&self) -> Option<(std::net::SocketAddr, [u8; 32])> {
+    pub fn get_agent_endpoint(&self) -> Option<(AgentEndpoint, [u8; 32])> {
         *self.agent_endpoint.read().expect("agent endpoint lock poisoned")
     }
 
@@ -1587,11 +1587,11 @@ pub async fn query_status_via_sock(sock_path: &Path) -> Result<CtrlStatusRespons
         .map_err(|e| LifecycleError::CtrlSocket(format!("解析 status 响应失败: {e}")))
 }
 
-/// Queries the active Guest Agent TCP endpoint and token from a running `anymacfs` instance
-/// over local `0600` `ctrl.sock` for `anymacfs shell`.
+/// Queries the active Guest Agent endpoint (`Tcp` or `Vsock`) and token from a running `anymacfs`
+/// instance over local `0600` `ctrl.sock` for `anymacfs shell`.
 pub async fn query_guest_agent_info_via_sock(
     sock_path: &Path,
-) -> Result<(std::net::SocketAddr, [u8; 32]), LifecycleError> {
+) -> Result<(AgentEndpoint, [u8; 32]), LifecycleError> {
     let stream = UnixStream::connect(sock_path).await.map_err(|e| {
         LifecycleError::CtrlSocket(format!(
             "无法连接控制套接字 {}: {e}（请确认 anymacfs 正在运行）",
@@ -1631,9 +1631,8 @@ pub async fn query_guest_agent_info_via_sock(
         .addr
         .as_deref()
         .ok_or_else(|| LifecycleError::CtrlSocket("响应缺少 addr 字段".to_string()))?;
-    let addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|e| LifecycleError::CtrlSocket(format!("无效的 Agent 地址 '{addr_str}': {e}")))?;
+    let endpoint = AgentEndpoint::parse_str(addr_str)
+        .ok_or_else(|| LifecycleError::CtrlSocket(format!("无效的 Agent 地址 '{addr_str}'")))?;
 
     let tok_hex = resp
         .token_hex
@@ -1651,7 +1650,7 @@ pub async fn query_guest_agent_info_via_sock(
     }
     let mut token = [0u8; 32];
     token.copy_from_slice(&decoded);
-    Ok((addr, token))
+    Ok((endpoint, token))
 }
 
 // ============================================================================
@@ -2184,7 +2183,7 @@ where
 
     if let Some(ref vm_ref) = session.vm {
         coordinator.set_network_info(vm_ref.net_mode().label(), ping.mtu);
-        coordinator.set_agent_endpoint(vm_ref.agent_addr(), vm_ref.agent_token());
+        coordinator.set_agent_endpoint(vm_ref.agent_endpoint(), vm_ref.agent_token());
     }
     session.pool = Some(Arc::clone(&pool));
     if let Some(ref obs) = opts.observer {

@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{is_container_env, RuntimeConfig};
-use crate::net::{AgentPool, NetMode, RpcError, TapHandle};
+use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
@@ -500,6 +500,15 @@ impl QemuVm {
         self.tap.mode.vsock_endpoint()
     }
 
+    /// Returns the active [`AgentEndpoint`] (`Vsock` when virtio-vsock is active, else `Tcp`).
+    pub fn agent_endpoint(&self) -> AgentEndpoint {
+        if let Some((cid, port)) = self.vsock_endpoint() {
+            AgentEndpoint::Vsock { cid, port }
+        } else {
+            AgentEndpoint::Tcp(self.agent_addr())
+        }
+    }
+
     pub fn net_mode(&self) -> &NetMode {
         &self.tap.mode
     }
@@ -553,7 +562,7 @@ impl QemuVm {
         ready_timeout: Duration,
     ) -> Result<(AgentPool, PingResponse), QemuError> {
         let ready_timeout = scale_boot_timeout(ready_timeout);
-        let addr = self.agent_addr();
+        let endpoint = self.agent_endpoint();
         let token = self.token;
         let child_ref = &mut self.child;
         let stderr_log = self.stderr_log.clone();
@@ -561,7 +570,7 @@ impl QemuVm {
         let ignore_msrs = self.probes.ignore_msrs;
 
         let res = AgentPool::wait_and_connect(
-            addr,
+            endpoint,
             token,
             ready_timeout,
             Duration::from_millis(250),

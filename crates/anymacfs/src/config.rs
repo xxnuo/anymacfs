@@ -101,10 +101,10 @@ impl DiskBus {
         }
     }
 
-    /// Resolves `Auto` to the default high-throughput bus (`nvme` unless overridden after M1 benchmarks).
+    /// Resolves `Auto` to the default high-throughput bus (`virtio-blk`).
     pub const fn resolve_effective(self) -> Self {
         match self {
-            Self::Auto => Self::Nvme,
+            Self::Auto => Self::VirtioBlk,
             other => other,
         }
     }
