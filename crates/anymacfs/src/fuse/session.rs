@@ -1408,25 +1408,20 @@ fn maybe_enable_kernel_uring() {
     }
 }
 
-fn resolve_bdi_ra_kb(env_val: Option<&str>, fast_disk_bus: bool) -> Option<String> {
+fn resolve_bdi_ra_kb(env_val: Option<&str>, _fast_disk_bus: bool) -> Option<String> {
     if let Some(v) = env_val {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    if fast_disk_bus {
-        Some("4096".to_string())
-    } else {
-        None
-    }
+    None
 }
 
-/// Tunes bdi `read_ahead_kb` when writable (typically root mode):
-/// - `ANYMACFS_BDI_RA_KB` always overrides explicitly.
-/// - When `fast_disk_bus == true` (`virtio-blk` / `nvme`), raises `read_ahead_kb` to `4096` (4 MiB).
-/// - When `fast_disk_bus == false` (single-queue USB BOT), keeps the kernel default so we never
-///   flood macOS's QD=1 USB BOT target disk.
+/// Optional bdi `read_ahead_kb` override (`ANYMACFS_BDI_RA_KB`, needs root).
+/// By default we keep the kernel's default `read_ahead_kb` (128 KiB) even on fast buses so
+/// buffered 4K random reads never suffer 16x-32x read amplification; sequential streams are
+/// coalesced into 1 MiB RPCs by the 8-slot `HandleReadPrefetch` cache across all modes.
 fn tune_bdi(mount_point: &Path, fast_disk_bus: bool) {
     let env_val = std::env::var("ANYMACFS_BDI_RA_KB").ok();
     let Some(ra_kb) = resolve_bdi_ra_kb(env_val.as_deref(), fast_disk_bus) else {
@@ -3125,11 +3120,11 @@ mod tests {
         assert!(!should_auto_enable_kernel_uring(1000, Some("force")));
         assert!(!should_auto_enable_kernel_uring(1000, Some("experimental-uring")));
 
-        // Bus-aware bdi read_ahead_kb: USB BOT preserves kernel default, fast bus sets 4096 KiB,
-        // explicit ANYMACFS_BDI_RA_KB overrides both.
+        // bdi read_ahead_kb: default preserves kernel 128 KiB (avoids 4K rand_read amplification;
+        // sequential streams are coalesced by 8-slot HandleReadPrefetch); explicit ANYMACFS_BDI_RA_KB overrides.
         assert_eq!(resolve_bdi_ra_kb(None, false), None);
         assert_eq!(resolve_bdi_ra_kb(Some("  "), false), None);
-        assert_eq!(resolve_bdi_ra_kb(None, true), Some("4096".to_string()));
+        assert_eq!(resolve_bdi_ra_kb(None, true), None);
         assert_eq!(resolve_bdi_ra_kb(Some("2048"), false), Some("2048".to_string()));
         assert_eq!(resolve_bdi_ra_kb(Some("1024"), true), Some("1024".to_string()));
     }

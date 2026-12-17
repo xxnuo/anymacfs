@@ -126,8 +126,9 @@ pub const FUSE_MAX_WRITE: u32 = 1024 * 1024; // 1 MiB
 /// `max_readahead` we ask for on single-queue USB BOT disks (2 MiB keeps sequential readahead
 /// pipelined without flooding macOS's QD=1 USB BOT target disk with out-of-order readahead storms).
 pub const FUSE_MAX_READAHEAD: u32 = 2 * 1024 * 1024; // 2 MiB
-/// `max_readahead` we ask for on multi-queue `virtio-blk` / `nvme` target disks (4 MiB).
-pub const FUSE_MAX_READAHEAD_FAST: u32 = 4 * 1024 * 1024; // 4 MiB
+/// `max_readahead` we ask for on multi-queue `virtio-blk` / `nvme` target disks (2 MiB avoids
+/// 4K buffered random-read amplification while staying pipelined with 8-slot 1 MiB prefetch).
+pub const FUSE_MAX_READAHEAD_FAST: u32 = 2 * 1024 * 1024; // 2 MiB
 /// Threshold above which `FUSE_READ` / `FUSE_WRITE` requests share the FIFO bulk semaphores so
 /// sequential streams (including 128 KiB non-root kernel readahead chunks and 1 MiB root/writeback
 /// chunks) stay ordered and pipelined without thrashing QD=1 disks, while 4K random I/O and
@@ -135,8 +136,12 @@ pub const FUSE_MAX_READAHEAD_FAST: u32 = 4 * 1024 * 1024; // 4 MiB
 const BULK_IO_THRESHOLD: usize = 64 * 1024;
 const DEFAULT_BULK_READ_QD: usize = 1;
 const DEFAULT_BULK_WRITE_QD: usize = 1;
-const FAST_BUS_BULK_READ_QD: usize = 8;
-const FAST_BUS_BULK_WRITE_QD: usize = 4;
+/// Clean double-buffered bulk read overlap for Plain and FileVault (avoids 8-way AES-XTS lock
+/// contention on FileVault volumes).
+const FAST_BUS_BULK_READ_QD: usize = 2;
+/// Keep 1 MiB bulk writes offset-ordered (`QD=1`) to avoid single-vnode APFS write-lock/CoW
+/// fragmentation; 4K random writes (`< 64 KiB`) bypass `bulk_write_gate` and stay unthrottled.
+const FAST_BUS_BULK_WRITE_QD: usize = 1;
 const INODE_EPOCH_BUCKETS: usize = 256;
 pub const FUSE_MAX_PAGES_VAL: u16 = 256; // 256 * 4 KiB = 1 MiB
 /// Largest request size (in pages) we are willing to negotiate when the host raised
@@ -2047,17 +2052,19 @@ impl AnymacFs {
                     } => {
                         struct PrefetchAbortGuard<'a> {
                             file: &'a OpenFile,
+                            fetch_off: u64,
                             armed: bool,
                         }
                         impl Drop for PrefetchAbortGuard<'_> {
                             fn drop(&mut self) {
                                 if self.armed {
-                                    self.file.prefetch.abort_prefetch();
+                                    self.file.prefetch.abort_prefetch(self.fetch_off);
                                 }
                             }
                         }
                         let mut abort_guard = PrefetchAbortGuard {
                             file: &file,
+                            fetch_off,
                             armed: true,
                         };
                         let epoch_before = self.inode_mutation_epoch(ino);
@@ -4639,7 +4646,7 @@ mod tests {
         assert_eq!(usb_out.max_readahead, FUSE_MAX_READAHEAD);
         assert_eq!(usb_caps.max_readahead, 2 * 1024 * 1024);
 
-        // Multi-queue fast bus (`virtio-blk`/`nvme`): QD=8 read / QD=4 write, 4 MiB readahead.
+        // Multi-queue fast bus (`virtio-blk`/`nvme`): QD=2 read / QD=1 write, 2 MiB readahead.
         let fast_cfg = FuseMountConfig::default().with_fast_disk_bus(true);
         let fast_fs = AnymacFs::new(
             pool,
@@ -4649,10 +4656,10 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        assert_eq!(fast_fs.bulk_gate_limits(), (8, 4));
+        assert_eq!(fast_fs.bulk_gate_limits(), (2, 1));
         let (fast_out, fast_caps) = fast_fs.negotiate_init_with_limit(&init_in, 256).unwrap();
         assert_eq!(fast_out.max_readahead, FUSE_MAX_READAHEAD_FAST);
-        assert_eq!(fast_caps.max_readahead, 4 * 1024 * 1024);
+        assert_eq!(fast_caps.max_readahead, 2 * 1024 * 1024);
     }
 
     #[tokio::test]
@@ -4710,9 +4717,9 @@ mod tests {
         ));
         let fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
 
-        // Read 17 consecutive 128 KiB chunks (2 MiB + 32 KiB) sequentially.
-        // Without prefetch: 17 Opcode::Read RPCs. With 1 MiB prefetch: 1 (0..128K) + 1 (128K..1152K)
-        // + 1 (1152K..2080K) = 3 Opcode::Read RPCs!
+        // Read 17 consecutive 128 KiB chunks (2 MiB + 32 KiB) + trailing EOF probe sequentially.
+        // Without prefetch: 18 Opcode::Read RPCs. With 1 MiB stripe-aligned prefetch:
+        // 1 (0..128K) + 1 (128K..1M) + 1 (1M..2M) + 1 (2M..2M+32K) + 1 (EOF probe) = 5 RPCs!
         agent.reset_counts();
         let mut collected = Vec::new();
         let mut off = 0u64;
@@ -4737,10 +4744,10 @@ mod tests {
         assert_eq!(collected, orig);
         assert_eq!(
             agent.count(Opcode::Read),
-            3,
-            "17 sequential 128 KiB reads + EOF probe must coalesce into 3 guest Read RPCs"
+            5,
+            "17 sequential 128 KiB reads + EOF probe must coalesce into 5 guest Read RPCs"
         );
-        assert!(counters.snapshot().cache_hits >= 14);
+        assert!(counters.snapshot().cache_hits >= 13);
 
         // Re-arm prefetch at [128K..1152K], then overwrite at 256K -> must invalidate immediately.
         let rd0 = FuseReadIn { fh, offset: 0, size: 128 * 1024, ..Default::default() };
