@@ -588,6 +588,103 @@ impl Drop for PooledBuf {
     }
 }
 
+// ============================================================================
+// Warm blocking worker pool + reusable request buffers (pipelined data plane)
+// ============================================================================
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed pool of warm OS threads executing blocking data-plane syscalls (`pread`, `pwrite`,
+/// `getattr`, `readdir` ...). Unlike `spawn_blocking` the threads never spin up or retire on the
+/// hot path and one shared FIFO queue feeds every connection.
+pub struct WorkerPool {
+    queue: Mutex<std::collections::VecDeque<Job>>,
+    cv: std::sync::Condvar,
+}
+
+impl WorkerPool {
+    /// Process-wide pool, started on first use.
+    pub fn global() -> &'static WorkerPool {
+        static POOL: std::sync::OnceLock<&'static WorkerPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool: &'static WorkerPool = Box::leak(Box::new(WorkerPool {
+                queue: Mutex::new(std::collections::VecDeque::new()),
+                cv: std::sync::Condvar::new(),
+            }));
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let n = std::env::var("ANYMACFS_AGENT_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| (1..=512).contains(n))
+                .unwrap_or((cpus * 8).clamp(48, 128));
+            for i in 0..n {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("amfs-io-{i}"))
+                    .stack_size(512 * 1024)
+                    .spawn(move || pool.run());
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            pool
+        })
+    }
+
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().expect("worker queue poisoned");
+                loop {
+                    if let Some(j) = q.pop_front() {
+                        break j;
+                    }
+                    q = self.cv.wait(q).expect("worker queue poisoned");
+                }
+            };
+            job();
+        }
+    }
+
+    pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        self.queue
+            .lock()
+            .expect("worker queue poisoned")
+            .push_back(Box::new(job));
+        self.cv.notify_one();
+    }
+}
+
+const REQ_BUF_CACHE_MAX: usize = 64;
+const REQ_BUF_KEEP_CAP: usize = 2 * 1024 * 1024;
+
+fn req_buf_stack() -> &'static Mutex<Vec<Vec<u8>>> {
+    static STACK: std::sync::OnceLock<Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    STACK.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Takes an empty reusable request/response scratch `Vec<u8>` (capacity retained, never re-zeroed).
+pub fn take_req_buf() -> Vec<u8> {
+    req_buf_stack()
+        .lock()
+        .expect("req buf pool poisoned")
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Returns a scratch buffer obtained from [`take_req_buf`].
+pub fn put_req_buf(mut v: Vec<u8>) {
+    if v.capacity() == 0 || v.capacity() > REQ_BUF_KEEP_CAP {
+        return;
+    }
+    v.clear();
+    let mut stack = req_buf_stack().lock().expect("req buf pool poisoned");
+    if stack.len() < REQ_BUF_CACHE_MAX {
+        stack.push(v);
+    }
+}
+
 /// Combined guest data-plane FD & buffer pool manager.
 pub struct FdPool {
     pub active_fds: ActiveFdTable,
@@ -598,7 +695,7 @@ pub struct FdPool {
 
 impl FdPool {
     pub fn new() -> Self {
-        Self::with_buffer_pool(8, 32)
+        Self::with_buffer_pool(16, 128)
     }
 
     pub fn with_buffer_pool(initial_bufs: usize, max_bufs: usize) -> Self {

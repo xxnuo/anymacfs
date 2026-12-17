@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::net::SocketAddr;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anymacfs_proto::control::{
@@ -19,18 +20,22 @@ use anymacfs_proto::fs::{
     ReaddirPlusReq, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq,
     StatfsReq, SymlinkReq, WriteHeader,
 };
-use anymacfs_proto::{read_frame, read_frame_into, write_frame, FrameHeader, Opcode};
+use anymacfs_proto::{
+    read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame, FrameHeader,
+    Opcode, HEADER_LEN, MAX_PAYLOAD_LEN,
+};
 use tokio::io::unix::AsyncFd;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::diskutil::{self, darwin_errno, DiskError, MountRegistry};
-use crate::fd_pool::os_errno_to_linux;
-use crate::fs_ops::FsState;
+use crate::fd_pool::{os_errno_to_linux, put_req_buf, take_req_buf, WorkerPool};
+use crate::fs_ops::{FsState, ReadData};
 
 const SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024; // 4 MiB
 const MAX_ACTIVE_PTYS: usize = 8;
@@ -128,8 +133,58 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Destination for response frames: a raw socket (serial channels) or the pipelined writer queue.
+trait FrameOut {
+    async fn send_frame(&mut self, hdr: &FrameHeader, payload: &[u8]) -> anyhow::Result<()>;
+    async fn flush_out(&mut self) -> anyhow::Result<()>;
+}
+
+impl FrameOut for TcpStream {
+    async fn send_frame(&mut self, hdr: &FrameHeader, payload: &[u8]) -> anyhow::Result<()> {
+        write_frame(self, hdr, payload).await?;
+        Ok(())
+    }
+
+    async fn flush_out(&mut self) -> anyhow::Result<()> {
+        self.flush().await?;
+        Ok(())
+    }
+}
+
+/// Single-shot response slot on a pipelined channel (holds the request's in-flight permit).
+struct ChanOut<'a> {
+    tx: &'a mpsc::Sender<Response>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl FrameOut for ChanOut<'_> {
+    async fn send_frame(&mut self, hdr: &FrameHeader, payload: &[u8]) -> anyhow::Result<()> {
+        let permit = self
+            .permit
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("only one response per request is allowed"))?;
+        let body = if payload.is_empty() {
+            RespBody::Empty
+        } else {
+            RespBody::Bytes(payload.to_vec())
+        };
+        self.tx
+            .send(Response {
+                hdr: *hdr,
+                body,
+                _permit: permit,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("response writer closed"))
+    }
+
+    async fn flush_out(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 async fn send_error(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     opcode: Opcode,
     request_id: u64,
     darwin_err: i32,
@@ -139,18 +194,18 @@ async fn send_error(
 }
 
 async fn send_linux_error(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     opcode: Opcode,
     request_id: u64,
     linux_err: i32,
 ) -> anyhow::Result<()> {
     let hdr = FrameHeader::error(opcode, request_id, linux_err);
-    write_frame(stream, &hdr, &[]).await?;
+    stream.send_frame(&hdr, &[]).await?;
     Ok(())
 }
 
 async fn send_data_ok(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     opcode: Opcode,
     request_id: u64,
     payload: &[u8],
@@ -158,12 +213,12 @@ async fn send_data_ok(
     let len = u32::try_from(payload.len())
         .map_err(|_| anyhow::anyhow!("data response payload exceeds u32::MAX"))?;
     let hdr = FrameHeader::response(opcode, request_id, len, 0);
-    write_frame(stream, &hdr, payload).await?;
+    stream.send_frame(&hdr, payload).await?;
     Ok(())
 }
 
 async fn send_json_ok<T: serde::Serialize>(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     opcode: Opcode,
     request_id: u64,
     body: &T,
@@ -172,7 +227,7 @@ async fn send_json_ok<T: serde::Serialize>(
     let len = u32::try_from(payload.len())
         .map_err(|_| anyhow::anyhow!("response payload exceeds u32::MAX"))?;
     let hdr = FrameHeader::response(opcode, request_id, len, 0);
-    write_frame(stream, &hdr, &payload).await?;
+    stream.send_frame(&hdr, &payload).await?;
     Ok(())
 }
 
@@ -229,7 +284,12 @@ async fn handle_connection(
     };
     send_json_ok(&mut stream, Opcode::Auth, auth_hdr.request_id, &auth_resp).await?;
 
-    // 2. Main authenticated RPC loop.
+    // 2a. Data channels run the pipelined (out-of-order, multi-in-flight) engine.
+    if matches!(role, ChannelRole::Meta | ChannelRole::Read | ChannelRole::Write) {
+        return handle_data_connection(stream, role, peer, state).await;
+    }
+
+    // 2b. Serial authenticated RPC loop (Ctrl / Shell).
     loop {
         let hdr = match read_frame_into(&mut stream, &mut buf).await {
             Ok(h) => h,
@@ -260,7 +320,7 @@ async fn handle_connection(
 }
 
 async fn handle_control_frame(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     _role: ChannelRole,
     hdr: FrameHeader,
     payload: &mut Vec<u8>,
@@ -357,7 +417,7 @@ async fn handle_control_frame(
             match res {
                 Ok(()) => {
                     let resp_hdr = FrameHeader::response(Opcode::SyncAll, hdr.request_id, 0, 0);
-                    write_frame(stream, &resp_hdr, &[]).await?;
+                    stream.send_frame(&resp_hdr, &[]).await?;
                 }
                 Err(linux_err) => {
                     send_linux_error(stream, Opcode::SyncAll, hdr.request_id, linux_err).await?;
@@ -384,8 +444,8 @@ async fn handle_control_frame(
         Opcode::Shutdown => {
             info!("OP_SHUTDOWN received; replying OK and scheduling /sbin/halt -q");
             let resp_hdr = FrameHeader::response(Opcode::Shutdown, hdr.request_id, 0, 0);
-            write_frame(stream, &resp_hdr, &[]).await?;
-            stream.flush().await?;
+            stream.send_frame(&resp_hdr, &[]).await?;
+            stream.flush_out().await?;
 
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -416,7 +476,7 @@ async fn handle_control_frame(
 }
 
 async fn send_error_disk(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     hdr: FrameHeader,
     err: DiskError,
 ) -> anyhow::Result<()> {
@@ -424,7 +484,169 @@ async fn send_error_disk(
     send_error(stream, hdr.opcode, hdr.request_id, err.darwin_errno).await
 }
 
-/// Dispatches all `0x20..=0x4B` data-plane opcodes onto `FsState` via `spawn_blocking`.
+/// Response body of one data-plane operation (kept un-copied until the writer task sends it).
+pub(crate) enum RespBody {
+    Empty,
+    Bytes(Vec<u8>),
+    Read(ReadData),
+}
+
+impl RespBody {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Bytes(v) => v.as_slice(),
+            Self::Read(r) => r.as_slice(),
+        }
+    }
+}
+
+/// Executes one `0x20..=0x4B` data-plane opcode synchronously (blocking syscalls) and returns the
+/// encoded response body or a Linux errno. Runs on a worker thread, never on the async reactor.
+pub(crate) fn exec_data_op(
+    st: &AgentState,
+    op: Opcode,
+    payload: &[u8],
+) -> Result<RespBody, i32> {
+    let einval = os_errno_to_linux(libc::EINVAL);
+    let eio = os_errno_to_linux(libc::EIO);
+    macro_rules! dec {
+        ($ty:ty) => {
+            <$ty>::decode(payload).map_err(|_| einval)?
+        };
+    }
+    macro_rules! bytes {
+        ($e:expr) => {
+            $e.map(|a| RespBody::Bytes(a.encode().to_vec()))
+        };
+    }
+    macro_rules! unit {
+        ($e:expr) => {
+            $e.map(|()| RespBody::Empty)
+        };
+    }
+    macro_rules! enc {
+        ($e:expr) => {
+            $e.and_then(|r| r.encode().map(RespBody::Bytes).map_err(|_| eio))
+        };
+    }
+
+    match op {
+        Opcode::Read => {
+            let req = dec!(ReadReq);
+            st.fs.read(&req).map(RespBody::Read)
+        }
+        Opcode::Write => {
+            let wh = WriteHeader::decode(payload).map_err(|_| einval)?;
+            st.fs
+                .write(&wh, &payload[WriteHeader::ENCODED_LEN..])
+                .map(|r| RespBody::Bytes(r.encode().to_vec()))
+        }
+        Opcode::Lookup => {
+            let req = dec!(LookupReq);
+            bytes!(st.fs.lookup(&st.mounts, &req))
+        }
+        Opcode::Getattr => {
+            let req = dec!(GetattrReq);
+            bytes!(st.fs.getattr(&st.mounts, &req))
+        }
+        Opcode::Setattr => {
+            let req = dec!(SetattrReq);
+            bytes!(st.fs.setattr(&st.mounts, &req))
+        }
+        Opcode::Readlink => {
+            let req = dec!(PathTarget);
+            enc!(st.fs.readlink(&st.mounts, &req))
+        }
+        Opcode::Symlink => {
+            let req = dec!(SymlinkReq);
+            bytes!(st.fs.symlink(&st.mounts, &req))
+        }
+        Opcode::Mknod => {
+            let req = dec!(MknodReq);
+            bytes!(st.fs.mknod(&st.mounts, &req))
+        }
+        Opcode::Mkdir => {
+            let req = dec!(MkdirReq);
+            bytes!(st.fs.mkdir(&st.mounts, &req))
+        }
+        Opcode::Unlink => {
+            let req = dec!(PathTarget);
+            unit!(st.fs.unlink(&st.mounts, &req))
+        }
+        Opcode::Rmdir => {
+            let req = dec!(PathTarget);
+            unit!(st.fs.rmdir(&st.mounts, &req))
+        }
+        Opcode::Rename => {
+            let req = dec!(RenameReq);
+            unit!(st.fs.rename(&st.mounts, &req))
+        }
+        Opcode::Link => {
+            let req = dec!(LinkReq);
+            bytes!(st.fs.link(&st.mounts, &req))
+        }
+        Opcode::Statfs => {
+            let req = dec!(StatfsReq);
+            bytes!(st.fs.statfs(&st.mounts, &req))
+        }
+        Opcode::Open => {
+            let req = dec!(OpenReq);
+            bytes!(st.fs.open(&st.mounts, &req))
+        }
+        Opcode::Flush => {
+            let req = dec!(FlushReq);
+            unit!(st.fs.flush(&req))
+        }
+        Opcode::Release => {
+            let req = dec!(ReleaseReq);
+            unit!(st.fs.release(&req))
+        }
+        Opcode::Fsync => {
+            let req = dec!(FsyncReq);
+            unit!(st.fs.fsync(&req))
+        }
+        Opcode::Fallocate => {
+            let req = dec!(FallocateReq);
+            unit!(st.fs.fallocate(&req))
+        }
+        Opcode::Opendir => {
+            let req = dec!(PathTarget);
+            st.fs
+                .opendir(&st.mounts, &req)
+                .map(|dh| RespBody::Bytes(OpendirResp { dh }.encode().to_vec()))
+        }
+        Opcode::Readdirplus => {
+            let req = dec!(ReaddirPlusReq);
+            enc!(st.fs.readdirplus(&req))
+        }
+        Opcode::Releasedir => {
+            let req = dec!(ReleasedirReq);
+            unit!(st.fs.releasedir(&req))
+        }
+        Opcode::Getxattr => {
+            let req = dec!(GetxattrReq);
+            enc!(st.fs.getxattr(&st.mounts, &req))
+        }
+        Opcode::Listxattr => {
+            let req = dec!(ListxattrReq);
+            enc!(st.fs.listxattr(&st.mounts, &req))
+        }
+        Opcode::Setxattr => {
+            let req = dec!(SetxattrReq);
+            unit!(st.fs.setxattr(&st.mounts, &req))
+        }
+        Opcode::Removexattr => {
+            let req = dec!(RemovexattrReq);
+            unit!(st.fs.removexattr(&st.mounts, &req))
+        }
+        _ => Err(os_errno_to_linux(libc::ENOSYS)),
+    }
+}
+
+/// Serial data-plane dispatch used by non-pipelined channels (`Ctrl`): one blocking worker task per
+/// request, response written inline.
 async fn dispatch_data_plane(
     stream: &mut TcpStream,
     _role: ChannelRole,
@@ -432,306 +654,326 @@ async fn dispatch_data_plane(
     payload: &mut Vec<u8>,
     state: &Arc<AgentState>,
 ) -> anyhow::Result<()> {
-    let einval = os_errno_to_linux(libc::EINVAL);
-
-    // Hot-path OP_READ uses pooled 1 MiB buffer directly for zero-copy response framing.
-    if hdr.opcode == Opcode::Read {
-        let req = match ReadReq::decode(payload) {
-            Ok(r) => r,
-            Err(_) => return send_linux_error(stream, hdr.opcode, hdr.request_id, einval).await,
-        };
-        let st = Arc::clone(state);
-        let res = tokio::task::spawn_blocking(move || st.fs.read(&req))
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.read task panicked: {e}"))?;
-        return match res {
-            Ok(data) => send_data_ok(stream, hdr.opcode, hdr.request_id, data.as_slice()).await,
-            Err(err) => send_linux_error(stream, hdr.opcode, hdr.request_id, err).await,
-        };
-    }
-
-    // Hot-path OP_WRITE moves reusable connection buffer into `spawn_blocking` and returns it
-    // without allocating or copying the write payload.
-    if hdr.opcode == Opcode::Write {
-        let wh = match WriteHeader::decode(payload) {
-            Ok(w) => w,
-            Err(_) => return send_linux_error(stream, hdr.opcode, hdr.request_id, einval).await,
-        };
-        let owned = std::mem::take(payload);
-        let st = Arc::clone(state);
-        let (returned, res) = tokio::task::spawn_blocking(move || {
-            let r = st.fs.write(&wh, &owned[WriteHeader::ENCODED_LEN..]);
-            (owned, r)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("fs.write task panicked: {e}"))?;
-        *payload = returned;
-        return match res {
-            Ok(resp) => send_data_ok(stream, hdr.opcode, hdr.request_id, &resp.encode()).await,
-            Err(err) => send_linux_error(stream, hdr.opcode, hdr.request_id, err).await,
-        };
-    }
-
     let st = Arc::clone(state);
     let op = hdr.opcode;
-    let res: Result<Vec<u8>, i32> = match op {
-        Opcode::Lookup => {
-            let Ok(req) = LookupReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.lookup(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.lookup panicked: {e}"))?
-        }
-        Opcode::Getattr => {
-            let Ok(req) = GetattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.getattr(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.getattr panicked: {e}"))?
-        }
-        Opcode::Setattr => {
-            let Ok(req) = SetattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.setattr(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.setattr panicked: {e}"))?
-        }
-        Opcode::Readlink => {
-            let Ok(req) = PathTarget::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.readlink(&st.mounts, &req).and_then(|r| {
-                    r.encode()
-                        .map_err(|_| os_errno_to_linux(libc::EIO))
-                })
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.readlink panicked: {e}"))?
-        }
-        Opcode::Symlink => {
-            let Ok(req) = SymlinkReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.symlink(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.symlink panicked: {e}"))?
-        }
-        Opcode::Mknod => {
-            let Ok(req) = MknodReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.mknod(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.mknod panicked: {e}"))?
-        }
-        Opcode::Mkdir => {
-            let Ok(req) = MkdirReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.mkdir(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.mkdir panicked: {e}"))?
-        }
-        Opcode::Unlink => {
-            let Ok(req) = PathTarget::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.unlink(&st.mounts, &req).map(|()| Vec::new())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.unlink panicked: {e}"))?
-        }
-        Opcode::Rmdir => {
-            let Ok(req) = PathTarget::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.rmdir(&st.mounts, &req).map(|()| Vec::new())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.rmdir panicked: {e}"))?
-        }
-        Opcode::Rename => {
-            let Ok(req) = RenameReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.rename(&st.mounts, &req).map(|()| Vec::new())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.rename panicked: {e}"))?
-        }
-        Opcode::Link => {
-            let Ok(req) = LinkReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.link(&st.mounts, &req).map(|a| a.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.link panicked: {e}"))?
-        }
-        Opcode::Statfs => {
-            let Ok(req) = StatfsReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.statfs(&st.mounts, &req).map(|s| s.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.statfs panicked: {e}"))?
-        }
-        Opcode::Open => {
-            let Ok(req) = OpenReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.open(&st.mounts, &req).map(|r| r.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.open panicked: {e}"))?
-        }
-        Opcode::Flush => {
-            let Ok(req) = FlushReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || st.fs.flush(&req).map(|()| Vec::new()))
-                .await
-                .map_err(|e| anyhow::anyhow!("fs.flush panicked: {e}"))?
-        }
-        Opcode::Release => {
-            let Ok(req) = ReleaseReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || st.fs.release(&req).map(|()| Vec::new()))
-                .await
-                .map_err(|e| anyhow::anyhow!("fs.release panicked: {e}"))?
-        }
-        Opcode::Fsync => {
-            let Ok(req) = FsyncReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || st.fs.fsync(&req).map(|()| Vec::new()))
-                .await
-                .map_err(|e| anyhow::anyhow!("fs.fsync panicked: {e}"))?
-        }
-        Opcode::Fallocate => {
-            let Ok(req) = FallocateReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || st.fs.fallocate(&req).map(|()| Vec::new()))
-                .await
-                .map_err(|e| anyhow::anyhow!("fs.fallocate panicked: {e}"))?
-        }
-        Opcode::Opendir => {
-            let Ok(req) = PathTarget::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs
-                    .opendir(&st.mounts, &req)
-                    .map(|dh| OpendirResp { dh }.encode().to_vec())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.opendir panicked: {e}"))?
-        }
-        Opcode::Readdirplus => {
-            let Ok(req) = ReaddirPlusReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.readdirplus(&req).and_then(|r| {
-                    r.encode()
-                        .map_err(|_| os_errno_to_linux(libc::EIO))
-                })
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.readdirplus panicked: {e}"))?
-        }
-        Opcode::Releasedir => {
-            let Ok(req) = ReleasedirReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || st.fs.releasedir(&req).map(|()| Vec::new()))
-                .await
-                .map_err(|e| anyhow::anyhow!("fs.releasedir panicked: {e}"))?
-        }
-        Opcode::Getxattr => {
-            let Ok(req) = GetxattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.getxattr(&st.mounts, &req).and_then(|r| {
-                    r.encode()
-                        .map_err(|_| os_errno_to_linux(libc::EIO))
-                })
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.getxattr panicked: {e}"))?
-        }
-        Opcode::Listxattr => {
-            let Ok(req) = ListxattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.listxattr(&st.mounts, &req).and_then(|r| {
-                    r.encode()
-                        .map_err(|_| os_errno_to_linux(libc::EIO))
-                })
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.listxattr panicked: {e}"))?
-        }
-        Opcode::Setxattr => {
-            let Ok(req) = SetxattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.setxattr(&st.mounts, &req).map(|()| Vec::new())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.setxattr panicked: {e}"))?
-        }
-        Opcode::Removexattr => {
-            let Ok(req) = RemovexattrReq::decode(payload) else {
-                return send_linux_error(stream, op, hdr.request_id, einval).await;
-            };
-            tokio::task::spawn_blocking(move || {
-                st.fs.removexattr(&st.mounts, &req).map(|()| Vec::new())
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fs.removexattr panicked: {e}"))?
-        }
-        _ => Err(os_errno_to_linux(libc::ENOSYS)),
-    };
-
+    let owned = std::mem::take(payload);
+    let (owned, res) = tokio::task::spawn_blocking(move || {
+        let r = exec_data_op(&st, op, &owned);
+        (owned, r)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("data-plane task panicked: {e}"))?;
+    *payload = owned;
     match res {
-        Ok(resp_bytes) => send_data_ok(stream, op, hdr.request_id, &resp_bytes).await,
+        Ok(body) => send_data_ok(stream, op, hdr.request_id, body.as_slice()).await,
         Err(linux_err) => send_linux_error(stream, op, hdr.request_id, linux_err).await,
     }
+}
+
+// ============================================================================
+// Pipelined data-plane connection (Meta / Read / Write channels)
+// ============================================================================
+
+/// Maximum requests in flight per connection (bounds buffered request/response memory).
+const MAX_INFLIGHT: usize = 128;
+/// Responses coalesced into one `writev`.
+const WRITE_BATCH: usize = 32;
+
+struct Response {
+    hdr: FrameHeader,
+    body: RespBody,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Response {
+    fn ok(op: Opcode, id: u64, body: RespBody, permit: OwnedSemaphorePermit) -> Self {
+        let len = u32::try_from(body.as_slice().len()).unwrap_or(u32::MAX);
+        if len > MAX_PAYLOAD_LEN {
+            return Self::err(op, id, os_errno_to_linux(libc::EIO), permit);
+        }
+        Self {
+            hdr: FrameHeader::response(op, id, len, 0),
+            body,
+            _permit: permit,
+        }
+    }
+
+    fn err(op: Opcode, id: u64, linux_errno: i32, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            hdr: FrameHeader::error(op, id, linux_errno),
+            body: RespBody::Empty,
+            _permit: permit,
+        }
+    }
+}
+
+/// Single writer path of one connection: batches queued responses into one vectored write.
+async fn response_writer(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Response>) {
+    let mut batch: Vec<Response> = Vec::with_capacity(WRITE_BATCH);
+    loop {
+        let n = rx.recv_many(&mut batch, WRITE_BATCH).await;
+        if n == 0 {
+            break;
+        }
+        let hdrs: Vec<[u8; HEADER_LEN]> = batch.iter().map(|r| r.hdr.to_bytes()).collect();
+        let res = {
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
+            for (r, h) in batch.iter().zip(hdrs.iter()) {
+                slices.push(&h[..]);
+                let b = r.body.as_slice();
+                if !b.is_empty() {
+                    slices.push(b);
+                }
+            }
+            write_all_vectored(&mut wr, &mut slices).await
+        };
+        batch.clear();
+        if let Err(e) = res {
+            debug!("response writer failed: {e}");
+            break;
+        }
+    }
+    rx.close();
+    // Dropping `wr` shuts down the write side so the peer (and our reader loop) notice.
+}
+
+/// Per-(volume, file handle) ordering domain. `Write` ops run concurrently with each other but
+/// never overtake an earlier `Flush`/`Fsync`/`Fallocate`/`Release`; those barrier ops wait for all
+/// earlier ops on the same handle.
+struct Lane {
+    state: StdMutex<LaneState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct LaneState {
+    inflight: BTreeSet<u64>,
+    barriers: BTreeSet<u64>,
+}
+
+impl Lane {
+    fn is_ready(&self, ticket: u64, barrier: bool) -> bool {
+        let st = self.state.lock().unwrap();
+        if barrier {
+            st.inflight.iter().next().copied() == Some(ticket)
+        } else {
+            st.barriers.iter().next().map_or(true, |&b| b > ticket)
+        }
+    }
+
+    async fn wait_ready(&self, ticket: u64, barrier: bool) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_ready(ticket, barrier) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lanes {
+    map: StdMutex<HashMap<(u32, u64), Arc<Lane>>>,
+    next: AtomicU64,
+}
+
+struct LaneTicket {
+    key: (u32, u64),
+    lane: Arc<Lane>,
+    ticket: u64,
+    barrier: bool,
+    ready: bool,
+}
+
+impl Lanes {
+    fn enter(&self, key: (u32, u64), barrier: bool) -> LaneTicket {
+        let mut map = self.map.lock().unwrap();
+        let lane = map
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(Lane {
+                    state: StdMutex::new(LaneState::default()),
+                    notify: Notify::new(),
+                })
+            })
+            .clone();
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        let ready = {
+            let mut st = lane.state.lock().unwrap();
+            let ready = if barrier {
+                st.inflight.is_empty()
+            } else {
+                st.barriers.is_empty()
+            };
+            st.inflight.insert(ticket);
+            if barrier {
+                st.barriers.insert(ticket);
+            }
+            ready
+        };
+        LaneTicket {
+            key,
+            lane,
+            ticket,
+            barrier,
+            ready,
+        }
+    }
+
+    fn leave(&self, t: &LaneTicket) {
+        let mut map = self.map.lock().unwrap();
+        let empty = {
+            let mut st = t.lane.state.lock().unwrap();
+            st.inflight.remove(&t.ticket);
+            if t.barrier {
+                st.barriers.remove(&t.ticket);
+            }
+            st.inflight.is_empty()
+        };
+        if empty {
+            if let Some(cur) = map.get(&t.key) {
+                if Arc::ptr_eq(cur, &t.lane) {
+                    map.remove(&t.key);
+                }
+            }
+        }
+        drop(map);
+        t.lane.notify.notify_waiters();
+    }
+}
+
+/// Ordering lane of a request, if its opcode participates in per-handle ordering.
+fn lane_of(op: Opcode, payload: &[u8]) -> Option<((u32, u64), bool)> {
+    match op {
+        Opcode::Write => WriteHeader::decode(payload).ok().map(|w| ((w.vol_id, w.fh), false)),
+        Opcode::Flush => FlushReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        Opcode::Fsync => FsyncReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        Opcode::Fallocate => FallocateReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        Opcode::Release => ReleaseReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        _ => None,
+    }
+}
+
+/// Runs the authenticated request loop of a `Meta` / `Read` / `Write` channel: keeps reading
+/// frames while blocking syscalls run on the warm worker pool; responses complete out of order.
+async fn handle_data_connection(
+    stream: TcpStream,
+    role: ChannelRole,
+    peer: SocketAddr,
+    state: Arc<AgentState>,
+) -> anyhow::Result<()> {
+    let (mut rd, wr) = stream.into_split();
+    let (tx, rx) = mpsc::channel::<Response>(MAX_INFLIGHT + 8);
+    tokio::spawn(response_writer(wr, rx));
+    let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
+    let lanes = Arc::new(Lanes::default());
+    let pool = WorkerPool::global();
+
+    loop {
+        let permit = Arc::clone(&permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("inflight semaphore closed"))?;
+
+        let mut hb = [0u8; HEADER_LEN];
+        match rd.read_exact(&mut hb).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                debug!("peer {} ({:?}) disconnected cleanly", peer, role);
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let hdr = FrameHeader::decode(&hb)?;
+        let mut payload = take_req_buf();
+        read_payload_into(&mut rd, &mut payload, hdr.payload_len as usize).await?;
+        let op = hdr.opcode;
+        let id = hdr.request_id;
+
+        if tx.is_closed() {
+            put_req_buf(payload);
+            break;
+        }
+
+        if op.is_data() {
+            let lane_ticket = lane_of(op, &payload).map(|(k, b)| lanes.enter(k, b));
+            let st = Arc::clone(&state);
+            let txc = tx.clone();
+            let lanes_c = Arc::clone(&lanes);
+            let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
+            let lane_wait = lane_ticket
+                .as_ref()
+                .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier));
+            let job = move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    exec_data_op(&st, op, &payload)
+                }))
+                .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
+                put_req_buf(payload);
+                if let Some(t) = &lane_ticket {
+                    lanes_c.leave(t);
+                }
+                let resp = match res {
+                    Ok(body) => Response::ok(op, id, body, permit),
+                    Err(e) => Response::err(op, id, e, permit),
+                };
+                let _ = txc.blocking_send(resp);
+            };
+            if ready {
+                pool.submit(job);
+            } else if let Some((lane, ticket, barrier)) = lane_wait {
+                tokio::spawn(async move {
+                    lane.wait_ready(ticket, barrier).await;
+                    pool.submit(job);
+                });
+            }
+        } else if op == Opcode::Ping {
+            put_req_buf(payload);
+            let txc = tx.clone();
+            let iface = state.iface.clone();
+            tokio::spawn(async move {
+                let resp = collect_ping_response(&iface).await;
+                let r = match encode_json(&resp) {
+                    Ok(body) => Response::ok(op, id, RespBody::Bytes(body), permit),
+                    Err(_) => Response::err(op, id, os_errno_to_linux(libc::EIO), permit),
+                };
+                let _ = txc.send(r).await;
+            });
+        } else if op.is_control() {
+            // Rare control opcodes on a data channel: quiesce in-flight data ops first, then run
+            // the serial handler inline (same semantics as the `Ctrl` channel).
+            let _quiesce = Arc::clone(&permits)
+                .acquire_many_owned((MAX_INFLIGHT - 1) as u32)
+                .await
+                .map_err(|_| anyhow::anyhow!("inflight semaphore closed"))?;
+            let mut out = ChanOut {
+                tx: &tx,
+                permit: Some(permit),
+            };
+            let should_close =
+                handle_control_frame(&mut out, role, hdr, &mut payload, &state).await?;
+            put_req_buf(payload);
+            if should_close {
+                break;
+            }
+        } else {
+            put_req_buf(payload);
+            let errno = darwin_to_linux_errno(darwin_errno::ENOSYS);
+            if tx.send(Response::err(op, id, errno, permit)).await.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rejects `OP_SHELL_PTY` / `OP_SHELL_RESIZE` / `OP_SHELL_EXIT` when sent outside an active
 /// `ChannelRole::Shell` PTY session.
 async fn dispatch_shell_pty(
-    stream: &mut TcpStream,
+    stream: &mut impl FrameOut,
     hdr: FrameHeader,
     _payload: &[u8],
 ) -> anyhow::Result<()> {
@@ -1780,5 +2022,279 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         }
 
         srv.abort();
+    }
+
+    // ------------------------------------------------------------------
+    // Pipelined data-plane engine tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn lanes_order_barriers_after_earlier_ops() {
+        let lanes = Lanes::default();
+        let key = (1u32, 42u64);
+        let w0 = lanes.enter(key, false);
+        let w1 = lanes.enter(key, false);
+        assert!(w0.ready && w1.ready, "writes run concurrently");
+        let b = lanes.enter(key, true);
+        assert!(!b.ready, "fsync must wait for earlier writes");
+        let w2 = lanes.enter(key, false);
+        assert!(!w2.ready, "write must not overtake an earlier barrier");
+        // Other handles are independent.
+        assert!(lanes.enter((1, 43), true).ready);
+
+        assert!(!b.lane.is_ready(b.ticket, true));
+        lanes.leave(&w0);
+        assert!(!b.lane.is_ready(b.ticket, true));
+        lanes.leave(&w1);
+        assert!(b.lane.is_ready(b.ticket, true));
+        assert!(!w2.lane.is_ready(w2.ticket, false));
+        lanes.leave(&b);
+        assert!(w2.lane.is_ready(w2.ticket, false));
+        lanes.leave(&w2);
+        // Lanes are garbage-collected once idle (no per-handle leak on long-lived channels).
+        assert_eq!(lanes.map.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worker_pool_runs_all_jobs_concurrently() {
+        let pool = WorkerPool::global();
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let done = Arc::new(AtomicU64::new(0));
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let d = Arc::clone(&done);
+            // All 8 jobs must be running at once for the barrier to release.
+            pool.submit(move || {
+                b.wait();
+                d.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        barrier.wait();
+        for _ in 0..200 {
+            if done.load(Ordering::SeqCst) == 8 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("worker jobs did not complete");
+    }
+
+    async fn pipelined_test_agent(
+        tag: &str,
+        role: ChannelRole,
+    ) -> (TcpStream, u32, std::path::PathBuf, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("server_pipe_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let token = Zeroizing::new([0x99u8; 32]);
+        let state = Arc::new(AgentState::new(token, "en0".to_string()));
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk9".into(),
+            container_dev: None,
+            dev_id: "disk9s1".into(),
+            name: "PipeVol".into(),
+            uuid: "uuid-p".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(run_server(listener, Arc::clone(&state)));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let auth = AuthRequest::new([0x99u8; 32], role).encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let (auth_resp, _) = read_frame(&mut client).await.unwrap();
+        assert!(!auth_resp.is_error());
+        (client, vol_id, root, srv)
+    }
+
+    #[tokio::test]
+    async fn pipelined_channel_serves_deep_queue_with_correct_data_and_errors() {
+        use anymacfs_proto::fs::{OpenResp, WriteResp, PROTO_O_CREAT, PROTO_O_RDWR};
+        use std::collections::HashMap;
+
+        let (mut client, vol_id, root, srv) =
+            pipelined_test_agent("deep", ChannelRole::Write).await;
+
+        let open_req = OpenReq {
+            vol_id,
+            rel_path: "big.bin".into(),
+            flags: PROTO_O_RDWR | PROTO_O_CREAT,
+            mode: 0o644,
+        }
+        .encode()
+        .unwrap();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Open, 2, open_req.len() as u32, 0),
+            &open_req,
+        )
+        .await
+        .unwrap();
+        let (h, body) = read_frame(&mut client).await.unwrap();
+        assert!(!h.is_error());
+        let fh = OpenResp::decode(&body).unwrap().fh;
+
+        let (mut rd, mut wr) = client.into_split();
+        let collector = tokio::spawn(async move {
+            let mut got: HashMap<u64, (FrameHeader, Vec<u8>)> = HashMap::new();
+            let mut order = Vec::new();
+            while got.len() < 96 + 1 + 1 + 96 {
+                let (h, b) = read_frame(&mut rd).await.unwrap();
+                order.push(h.request_id);
+                got.insert(h.request_id, (h, b.to_vec()));
+            }
+            (got, order)
+        });
+
+        // 96 writes + one fsync barrier + a write to a bogus handle + 96 reads, all pipelined
+        // without waiting for any response.
+        let block = |i: u64| vec![(i as u8).wrapping_mul(7).wrapping_add(1); 4096];
+        for i in 0..96u64 {
+            let wh = WriteHeader { vol_id, fh, offset: i * 4096, write_flags: 0 }.encode();
+            let mut payload = wh.to_vec();
+            payload.extend_from_slice(&block(i));
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Write, 1000 + i, payload.len() as u32, 0),
+                &payload,
+            )
+            .await
+            .unwrap();
+        }
+        let fs_req = FsyncReq { vol_id, fh, datasync: false }.encode();
+        write_frame(
+            &mut wr,
+            &FrameHeader::request(Opcode::Fsync, 2000, fs_req.len() as u32, 0),
+            &fs_req,
+        )
+        .await
+        .unwrap();
+        let bad = WriteHeader { vol_id, fh: fh + 9999, offset: 0, write_flags: 0 }.encode();
+        write_frame(
+            &mut wr,
+            &FrameHeader::request(Opcode::Write, 3000, bad.len() as u32, 0),
+            &bad,
+        )
+        .await
+        .unwrap();
+        for i in 0..96u64 {
+            let rq = ReadReq { vol_id, fh, offset: i * 4096, size: 4096 }.encode();
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Read, 4000 + i, rq.len() as u32, 0),
+                &rq,
+            )
+            .await
+            .unwrap();
+        }
+
+        let (got, order) = tokio::time::timeout(Duration::from_secs(20), collector)
+            .await
+            .expect("pipelined responses timed out")
+            .unwrap();
+        assert_eq!(order.len(), 194);
+        for i in 0..96u64 {
+            let (h, b) = &got[&(1000 + i)];
+            assert!(!h.is_error(), "write {i} failed: {}", h.status_or_aux);
+            assert_eq!(WriteResp::decode(b).unwrap().written, 4096);
+        }
+        let (h, _) = &got[&2000];
+        assert!(!h.is_error());
+        let (h, b) = &got[&3000];
+        assert!(h.is_error());
+        assert!(b.is_empty());
+        assert_eq!(h.opcode, Opcode::Write);
+        assert_ne!(h.status_or_aux, 0);
+        for i in 0..96u64 {
+            let (h, b) = &got[&(4000 + i)];
+            assert!(!h.is_error());
+            assert_eq!(h.opcode, Opcode::Read);
+            // Reads were issued after writes on the same channel but may overtake them in
+            // execution; only already-written blocks are guaranteed. Whatever is returned must be
+            // either the full block or zero/short (sparse) data, never garbage.
+            assert!(b.is_empty() || *b == block(i) || b.iter().all(|&x| x == 0));
+        }
+        // After everything completed the file must contain every block in order.
+        let on_disk = std::fs::read(root.join("big.bin")).unwrap();
+        assert_eq!(on_disk.len(), 96 * 4096);
+        for i in 0..96u64 {
+            assert_eq!(&on_disk[(i as usize) * 4096..(i as usize + 1) * 4096], &block(i)[..]);
+        }
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pipelined_channel_rejects_oversized_header_and_survives_other_connections() {
+        let (mut client, _vol, root, srv) = pipelined_test_agent("huge", ChannelRole::Read).await;
+        let mut raw = FrameHeader::request(Opcode::Read, 9, 0, 0).to_bytes();
+        raw[16..20].copy_from_slice(&(MAX_PAYLOAD_LEN + 1).to_le_bytes());
+        use tokio::io::AsyncWriteExt as _;
+        client.write_all(&raw).await.unwrap();
+        // The agent must drop this connection (EOF) rather than allocate or hang.
+        let r = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client))
+            .await
+            .expect("agent did not close the connection");
+        assert!(r.is_err());
+        // The listener keeps serving.
+        let (mut c2, _, _, _) = {
+            let addr = client.peer_addr().unwrap();
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new([0x99u8; 32], ChannelRole::Meta).encode();
+            write_frame(
+                &mut c,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let (ar, _) = read_frame(&mut c).await.unwrap();
+            assert!(!ar.is_error());
+            (c, 0u32, (), ())
+        };
+        write_frame(&mut c2, &FrameHeader::request(Opcode::Lookup, 5, 0, 0), &[])
+            .await
+            .unwrap();
+        let (h, _) = read_frame(&mut c2).await.unwrap();
+        assert_eq!(h.status_or_aux, os_errno_to_linux(libc::EINVAL));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pipelined_channel_runs_control_ops_after_quiescing() {
+        let (mut client, _vol, root, srv) = pipelined_test_agent("ctl", ChannelRole::Meta).await;
+        write_frame(&mut client, &FrameHeader::request(Opcode::Ping, 5, 0, 0), &[])
+            .await
+            .unwrap();
+        let (h, body) = read_frame(&mut client).await.unwrap();
+        assert!(!h.is_error());
+        let pr: PingResponse = decode_json(&body).unwrap();
+        assert_eq!(pr.agent_version, env!("CARGO_PKG_VERSION"));
+        write_frame(&mut client, &FrameHeader::request(Opcode::SyncAll, 6, 0, 0), &[])
+            .await
+            .unwrap();
+        let (h, _) = read_frame(&mut client).await.unwrap();
+        assert!(!h.is_error());
+        assert_eq!(h.opcode, Opcode::SyncAll);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

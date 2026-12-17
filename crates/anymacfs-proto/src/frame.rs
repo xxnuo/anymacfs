@@ -387,23 +387,59 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     if len == 0 {
         return Ok((header, Bytes::new()));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    read_payload_into(reader, &mut buf, len).await?;
     Ok((header, Bytes::from(buf)))
 }
 
+/// Reads exactly `len` bytes into `buf` (cleared first) without zero-filling the destination:
+/// bytes are received directly into spare capacity. Never reads past `len` bytes.
+pub async fn read_payload_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    len: usize,
+) -> std::io::Result<()> {
+    buf.clear();
+    if len == 0 {
+        return Ok(());
+    }
+    buf.reserve(len);
+    while buf.len() < len {
+        let remaining = len - buf.len();
+        let mut limited = (&mut *buf).limit(remaining);
+        let n = reader.read_buf(&mut limited).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading frame payload",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads and discards exactly `len` payload bytes using a small stack scratch buffer.
+pub async fn discard_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut len: usize,
+) -> std::io::Result<()> {
+    let mut scratch = [0u8; 8192];
+    while len > 0 {
+        let take = len.min(scratch.len());
+        reader.read_exact(&mut scratch[..take]).await?;
+        len -= take;
+    }
+    Ok(())
+}
+
 /// Reads a complete frame into a caller-provided reusable buffer (zero extra heap allocations
-/// when `buf` already has sufficient capacity).
+/// when `buf` already has sufficient capacity, and no zero-fill of the payload region).
 pub async fn read_frame_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> Result<FrameHeader, ProtoError> {
     let header = read_frame_header(reader).await?;
-    let len = header.payload_len as usize;
-    buf.resize(len, 0);
-    if len > 0 {
-        reader.read_exact(buf.as_mut_slice()).await?;
-    }
+    read_payload_into(reader, buf, header.payload_len as usize).await?;
     Ok(header)
 }
 
@@ -465,34 +501,31 @@ pub async fn write_frame_vectored<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn write_all_vectored<W: AsyncWrite + Unpin>(
+/// Writes every byte of `slices` using vectored I/O (`writev`), advancing across partial writes.
+/// Handles an arbitrary number of slices by issuing windows of up to 64 `IoSlice`s.
+pub async fn write_all_vectored<W: AsyncWrite + Unpin>(
     writer: &mut W,
     slices: &mut [&[u8]],
 ) -> std::io::Result<()> {
+    const WINDOW: usize = 64;
     let mut idx = 0;
     while idx < slices.len() {
         if slices[idx].is_empty() {
             idx += 1;
             continue;
         }
-        let n = if slices.len() - idx <= 8 {
-            let mut io_bufs: [IoSlice<'_>; 8] = [IoSlice::new(&[]); 8];
-            let mut count = 0;
-            for s in &slices[idx..] {
-                if !s.is_empty() {
-                    io_bufs[count] = IoSlice::new(s);
-                    count += 1;
-                }
+        let mut io_bufs: [IoSlice<'_>; WINDOW] = [IoSlice::new(&[]); WINDOW];
+        let mut count = 0;
+        for s in &slices[idx..] {
+            if count == WINDOW {
+                break;
             }
-            writer.write_vectored(&io_bufs[..count]).await?
-        } else {
-            let io_bufs: Vec<IoSlice<'_>> = slices[idx..]
-                .iter()
-                .filter(|s| !s.is_empty())
-                .map(|s| IoSlice::new(s))
-                .collect();
-            writer.write_vectored(&io_bufs).await?
-        };
+            if !s.is_empty() {
+                io_bufs[count] = IoSlice::new(s);
+                count += 1;
+            }
+        }
+        let n = writer.write_vectored(&io_bufs[..count]).await?;
 
         if n == 0 {
             return Err(std::io::Error::new(
