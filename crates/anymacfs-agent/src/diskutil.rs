@@ -80,6 +80,7 @@ pub struct ActiveMount {
     pub role: String,
     pub mount_path: PathBuf,
     pub read_only: bool,
+    pub disk_ejectable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2530,6 +2531,8 @@ pub async fn mount_volumes(
             None => (4096, cand.vol.capacity_bytes, cand.vol.free_bytes),
         };
 
+        let disk_ejectable = is_disk_ejectable(&list.disks, &cand.disk_id);
+
         registry.register(ActiveMount {
             vol_id,
             disk_id: cand.disk_id.clone(),
@@ -2541,6 +2544,7 @@ pub async fn mount_volumes(
             role: cand.vol.role.clone(),
             mount_path: actual_path.clone(),
             read_only: req.read_only,
+            disk_ejectable,
         });
 
         mounted_out.push(MountedVolume {
@@ -2709,30 +2713,90 @@ async fn verify_mounted_path(dev_id: &str, expected_mount_path: &Path) -> Option
     None
 }
 
+/// Returns `true` if `stdout`/`stderr` indicates a permanent permission/read-only/auth mount
+/// failure that should NOT be retried as a transient post-unlock race.
+#[inline]
+pub fn is_permanent_mount_error_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    let s1 = String::from_utf8_lossy(stdout);
+    let s2 = String::from_utf8_lossy(stderr);
+    let combined = format!("{s1} {s2}").to_ascii_lowercase();
+    combined.contains("operation not permitted")
+        || combined.contains("permission denied")
+        || combined.contains("read-only file system")
+        || combined.contains("erofs")
+        || combined.contains("eperm")
+        || combined.contains("eacces")
+        || combined.contains("passphrase")
+        || combined.contains("authentication")
+        || combined.contains("volume is locked")
+}
+
+/// Decides whether a failed mount subprocess on `attempt` (1-based) should be retried:
+/// - `Resource busy` / `EBUSY`: up to 3 retries (4 attempts total) across all mount binaries.
+/// - Transient `mount_apfs` / `mount` failure (e.g. post-`unlockVolume` APFS race): up to
+///   2 retries (3 attempts total) unless the error is a permanent permission/read-only failure.
+#[inline]
+pub fn should_retry_mount_failure(
+    program: &str,
+    attempt: u32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> bool {
+    if is_resource_busy_output(stdout, stderr) {
+        return attempt < 4;
+    }
+    (program == MOUNT_APFS_BIN || program == MOUNT_BIN)
+        && attempt < 3
+        && !is_permanent_mount_error_output(stdout, stderr)
+}
+
+enum MountCmdOutcome {
+    Output(std::process::Output),
+    AlreadyMounted(PathBuf),
+}
+
 async fn run_mount_cmd_retry_busy(
     dev_id: &str,
+    mount_path: &Path,
     program: &str,
     args: &[&str],
-) -> Result<std::process::Output, DiskError> {
+) -> Result<MountCmdOutcome, DiskError> {
     let norm_dev = normalize_dev_id(dev_id);
     for attempt in 1..=4 {
         let out = run_cmd(program, args).await?;
-        if out.status.success() || !is_resource_busy_output(&out.stdout, &out.stderr) || attempt == 4
-        {
-            return Ok(out);
+        if out.status.success() {
+            return Ok(MountCmdOutcome::Output(out));
         }
-        // Check if `diskarbitrationd` raced in and auto-mounted `dev_id`; if so, unmount immediately.
+        if !should_retry_mount_failure(program, attempt, &out.stdout, &out.stderr) {
+            return Ok(MountCmdOutcome::Output(out));
+        }
+        let busy = is_resource_busy_output(&out.stdout, &out.stderr);
+        // Check live kernel mounts: either already mounted at target or `diskarbitrationd`
+        // raced in and auto-mounted elsewhere (e.g. `/Volumes/<Name>`).
         let live = tokio::task::spawn_blocking(query_live_mounts)
             .await
             .unwrap_or_default();
         if let Some(lm) = live.get(&norm_dev) {
+            let live_path = PathBuf::from(&lm.mount_point);
+            if live_path == mount_path {
+                info!(
+                    "{} {} returned non-zero but {} is already mounted at {}",
+                    program,
+                    args.join(" "),
+                    norm_dev,
+                    live_path.display()
+                );
+                return Ok(MountCmdOutcome::AlreadyMounted(live_path));
+            }
             warn!(
-                "{} {} hit Resource busy because {} was auto-mounted at {}; unmounting and retrying (attempt {}/4)",
+                "{} {} failed (busy={}) because {} was auto-mounted at {}; unmounting and retrying (attempt {}/{})",
                 program,
                 args.join(" "),
+                busy,
                 norm_dev,
                 lm.mount_point,
-                attempt
+                attempt,
+                if busy { 4 } else { 3 }
             );
             let um_args: &[&str] = if attempt >= 2 {
                 &["-f", lm.mount_point.as_str()]
@@ -2740,17 +2804,24 @@ async fn run_mount_cmd_retry_busy(
                 &[lm.mount_point.as_str()]
             };
             let _ = run_cmd(UMOUNT_BIN, um_args).await;
-            continue;
+            if busy {
+                continue;
+            }
+        } else {
+            let stderr_trim = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            warn!(
+                "{} {} failed (busy={}, attempt {}/{}): {}; retrying in 150ms",
+                program,
+                args.join(" "),
+                busy,
+                attempt,
+                if busy { 4 } else { 3 },
+                stderr_trim
+            );
         }
-        warn!(
-            "{} {} returned Resource busy (attempt {}/4); retrying in 150ms",
-            program,
-            args.join(" "),
-            attempt
-        );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    unreachable!("loop returns on attempt == 4")
+    unreachable!("loop returns when attempt reaches max")
 }
 
 async fn mount_single_volume(
@@ -2793,30 +2864,33 @@ async fn mount_single_volume(
         direct_args.push(&dev_node);
         direct_args.push(&mnt_str);
 
-        let out = run_mount_cmd_retry_busy(dev_id, direct_bin, &direct_args).await?;
-        if out.status.success() {
-            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
-                info!(
-                    "mounted {} via {} opts=[{}] at {}",
-                    dev_node,
-                    direct_bin,
-                    opt_str,
-                    actual.display()
+        match run_mount_cmd_retry_busy(dev_id, mount_path, direct_bin, &direct_args).await? {
+            MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
+            MountCmdOutcome::Output(out) if out.status.success() => {
+                if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                    info!(
+                        "mounted {} via {} opts=[{}] at {}",
+                        dev_node,
+                        direct_bin,
+                        opt_str,
+                        actual.display()
+                    );
+                    return Ok(actual);
+                }
+                warn!(
+                    "{} {} exited 0 but {} is not mounted; trying fallback",
+                    direct_bin, dev_node, mnt_str
                 );
-                return Ok(actual);
             }
-            warn!(
-                "{} {} exited 0 but {} is not mounted; trying fallback",
-                direct_bin, dev_node, mnt_str
-            );
-        } else {
-            warn!(
-                "{} {} failed ({}): {}",
-                direct_bin,
-                dev_node,
-                opt_str,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            MountCmdOutcome::Output(out) => {
+                warn!(
+                    "{} {} failed ({}): {}",
+                    direct_bin,
+                    dev_node,
+                    opt_str,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
     }
 
@@ -2830,31 +2904,34 @@ async fn mount_single_volume(
     mount_args.push(&mnt_str);
 
     if Path::new(MOUNT_BIN).exists() {
-        let out = run_mount_cmd_retry_busy(dev_id, MOUNT_BIN, &mount_args).await?;
-        if out.status.success() {
-            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
-                info!(
-                    "mounted {} ({}) via `mount -t {}` opts=[{}] at {}",
-                    dev_node,
-                    fs,
-                    fs,
-                    opt_str,
-                    actual.display()
+        match run_mount_cmd_retry_busy(dev_id, mount_path, MOUNT_BIN, &mount_args).await? {
+            MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
+            MountCmdOutcome::Output(out) if out.status.success() => {
+                if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                    info!(
+                        "mounted {} ({}) via `mount -t {}` opts=[{}] at {}",
+                        dev_node,
+                        fs,
+                        fs,
+                        opt_str,
+                        actual.display()
+                    );
+                    return Ok(actual);
+                }
+                warn!(
+                    "mount -t {} {} exited 0 but {} is not mounted; trying fallback",
+                    fs, dev_node, mnt_str
                 );
-                return Ok(actual);
             }
-            warn!(
-                "mount -t {} {} exited 0 but {} is not mounted; trying fallback",
-                fs, dev_node, mnt_str
-            );
-        } else {
-            warn!(
-                "mount -t {} {} failed ({}): {}",
-                fs,
-                dev_node,
-                opt_str,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            MountCmdOutcome::Output(out) => {
+                warn!(
+                    "mount -t {} {} failed ({}): {}",
+                    fs,
+                    dev_node,
+                    opt_str,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
     }
 
@@ -2871,35 +2948,38 @@ async fn mount_single_volume(
     du_args.push(&mnt_str);
     du_args.push(dev_id);
 
-    let out = run_mount_cmd_retry_busy(dev_id, DISKUTIL_BIN, &du_args).await?;
-    if out.status.success() {
-        if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
-            if actual != mount_path {
-                warn!(
-                    "diskutil mount -mountPoint {} mounted {} at {} instead",
-                    mnt_str,
-                    dev_id,
-                    actual.display()
-                );
-            } else {
-                info!(
-                    "mounted {} via diskutil mount (read_only={}, noowners={}) at {}",
-                    dev_id, read_only, ignore_permissions, mnt_str
-                );
+    match run_mount_cmd_retry_busy(dev_id, mount_path, DISKUTIL_BIN, &du_args).await? {
+        MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
+        MountCmdOutcome::Output(out) if out.status.success() => {
+            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                if actual != mount_path {
+                    warn!(
+                        "diskutil mount -mountPoint {} mounted {} at {} instead",
+                        mnt_str,
+                        dev_id,
+                        actual.display()
+                    );
+                } else {
+                    info!(
+                        "mounted {} via diskutil mount (read_only={}, noowners={}) at {}",
+                        dev_id, read_only, ignore_permissions, mnt_str
+                    );
+                }
+                return Ok(actual);
             }
-            return Ok(actual);
+            warn!(
+                "diskutil mount -mountPoint {} {} exited 0 as a no-op (not mounted); trying minimal diskutil mount",
+                mnt_str, dev_id
+            );
         }
-        warn!(
-            "diskutil mount -mountPoint {} {} exited 0 as a no-op (not mounted); trying minimal diskutil mount",
-            mnt_str, dev_id
-        );
-    } else {
-        warn!(
-            "diskutil mount -mountPoint {} {} failed: {}",
-            mnt_str,
-            dev_id,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        MountCmdOutcome::Output(out) => {
+            warn!(
+                "diskutil mount -mountPoint {} {} failed: {}",
+                mnt_str,
+                dev_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
     }
 
     // Attempt 4: Minimal `diskutil mount [readOnly] <dev>` (in case -mountOptions or -mountPoint
@@ -2910,7 +2990,10 @@ async fn mount_single_volume(
     }
     min_args.push(dev_id);
 
-    let min_out = run_mount_cmd_retry_busy(dev_id, DISKUTIL_BIN, &min_args).await?;
+    let min_out = match run_mount_cmd_retry_busy(dev_id, mount_path, DISKUTIL_BIN, &min_args).await? {
+        MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
+        MountCmdOutcome::Output(out) => out,
+    };
     if min_out.status.success() {
         if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
             warn!(
@@ -2927,6 +3010,29 @@ async fn mount_single_volume(
         darwin_errno::EIO,
         format!("all mount strategies failed for {dev_id}: {err_msg}"),
     ))
+}
+
+/// Returns `true` iff the physical disk matching `disk_id` is ejectable or removable.
+/// Fixed virtual buses (`virtio-blk`, `nvme`, `ahci`) return `false` so `unmount_all` skips
+/// futile `diskutil eject` calls (~800ms) after mandatory `diskutil unmountDisk` succeeds.
+pub fn is_disk_ejectable(disks: &[DiskInfo], disk_id: &str) -> bool {
+    let target = normalize_dev_id(disk_id);
+    disks
+        .iter()
+        .find(|d| normalize_dev_id(&d.dev_id) == target)
+        .map(|d| d.ejectable || d.removable)
+        .unwrap_or(false)
+}
+
+/// Collects deduplicated whole-disk identifiers that should be passed to `diskutil eject`.
+pub fn select_ejectable_whole_disks(active: &[ActiveMount]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in active {
+        if m.disk_ejectable && !out.contains(&m.disk_id) {
+            out.push(m.disk_id.clone());
+        }
+    }
+    out
 }
 
 /// Strictly unmounts all managed volumes, issues `libc::sync()`, runs `diskutil unmountDisk`
@@ -3039,13 +3145,15 @@ pub async fn unmount_all(
         }
     }
 
-    // Best-effort `diskutil eject` after `unmountDisk` has succeeded.
+    // Best-effort `diskutil eject` after `unmountDisk` has succeeded, ONLY for ejectable/removable
+    // physical disks (skipping fixed virtual buses like `virtio-blk` saves ~800ms per eject).
+    let ejectable_disks = select_ejectable_whole_disks(&active);
     let mut eject_attempted = false;
     let mut eject_succeeded = false;
-    if req.eject && !whole_disks.is_empty() {
+    if req.eject && !ejectable_disks.is_empty() {
         eject_attempted = true;
         let mut all_ejected = true;
-        for disk in &whole_disks {
+        for disk in &ejectable_disks {
             let out = run_cmd(DISKUTIL_BIN, &["eject", disk]).await?;
             if !out.status.success() {
                 all_ejected = false;
@@ -3058,6 +3166,11 @@ pub async fn unmount_all(
             }
         }
         eject_succeeded = all_ejected;
+    } else if req.eject && !whole_disks.is_empty() {
+        debug!(
+            "skipping diskutil eject for non-ejectable virtual disk(s): {:?}",
+            whole_disks
+        );
     }
 
     // Final sync & clean registry
@@ -3793,5 +3906,152 @@ mod tests {
         let (bs, cap, _free) = query_mounted_statfs(Path::new("/")).expect("statfs(/) should succeed");
         assert!(bs > 0);
         assert!(cap > 0);
+    }
+
+    #[test]
+    fn transient_post_unlock_mount_retry_policy() {
+        // Transient post-unlock mount_apfs / mount errors retry up to 2 times (attempts 1 and 2, stop on 3).
+        assert!(should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            1,
+            b"",
+            b"mount_apfs: volume could not be mounted: Input/output error"
+        ));
+        assert!(should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            2,
+            b"",
+            b"mount_apfs: volume could not be mounted: Invalid argument"
+        ));
+        assert!(!should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            3,
+            b"",
+            b"mount_apfs: volume could not be mounted: Input/output error"
+        ));
+        assert!(should_retry_mount_failure(
+            MOUNT_BIN,
+            1,
+            b"",
+            b"mount: transient error"
+        ));
+        // Permanent permission/read-only/locked failures must NOT be retried.
+        assert!(!should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            1,
+            b"",
+            b"mount_apfs: Operation not permitted"
+        ));
+        assert!(!should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            1,
+            b"",
+            b"mount_apfs: Read-only file system"
+        ));
+        assert!(!should_retry_mount_failure(
+            MOUNT_APFS_BIN,
+            1,
+            b"",
+            b"mount_apfs: volume is locked"
+        ));
+        // Resource busy still retries up to attempt 3 (4 total) for all mount binaries including diskutil.
+        assert!(should_retry_mount_failure(
+            DISKUTIL_BIN,
+            3,
+            b"",
+            b"Volume failed to mount: Resource busy"
+        ));
+        assert!(!should_retry_mount_failure(
+            DISKUTIL_BIN,
+            4,
+            b"",
+            b"Volume failed to mount: Resource busy"
+        ));
+        // Non-busy failure on diskutil does NOT trigger transient mount_apfs retry.
+        assert!(!should_retry_mount_failure(
+            DISKUTIL_BIN,
+            1,
+            b"",
+            b"Volume failed to mount: Input/output error"
+        ));
+    }
+
+    #[test]
+    fn ejectable_disk_detection_skips_fixed_virtio_and_keeps_removable_usb() {
+        let disks = vec![
+            DiskInfo {
+                dev_id: "disk0".into(),
+                media_name: "Apple Inc. ANYMACFS-TGT Media".into(),
+                size_bytes: 70_368_744_177_664,
+                sector_size: 512,
+                protocol: "PCI".into(),
+                removable: false,
+                internal: true,
+                ejectable: false,
+                partitions: vec![],
+            },
+            DiskInfo {
+                dev_id: "disk20".into(),
+                media_name: "QEMU QEMU HARDDISK Media".into(),
+                size_bytes: 4_294_967_296,
+                sector_size: 512,
+                protocol: "USB".into(),
+                removable: true,
+                internal: false,
+                ejectable: true,
+                partitions: vec![],
+            },
+        ];
+
+        assert!(!is_disk_ejectable(&disks, "disk0"));
+        assert!(!is_disk_ejectable(&disks, "/dev/disk0"));
+        assert!(is_disk_ejectable(&disks, "disk20"));
+        assert!(!is_disk_ejectable(&disks, "disk99"));
+
+        let active = vec![
+            ActiveMount {
+                vol_id: 1,
+                disk_id: "disk0".into(),
+                container_dev: Some("disk21".into()),
+                dev_id: "disk21s1".into(),
+                name: "BenchPlain".into(),
+                uuid: "u1".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                mount_path: PathBuf::from("/Volumes/anymacfs_mnt/vol_1"),
+                read_only: false,
+                disk_ejectable: is_disk_ejectable(&disks, "disk0"),
+            },
+            ActiveMount {
+                vol_id: 2,
+                disk_id: "disk20".into(),
+                container_dev: None,
+                dev_id: "disk20s1".into(),
+                name: "UsbHfs".into(),
+                uuid: "u2".into(),
+                fs_type: "hfs".into(),
+                role: "None".into(),
+                mount_path: PathBuf::from("/Volumes/anymacfs_mnt/vol_2"),
+                read_only: false,
+                disk_ejectable: is_disk_ejectable(&disks, "disk20"),
+            },
+            ActiveMount {
+                vol_id: 3,
+                disk_id: "disk20".into(),
+                container_dev: None,
+                dev_id: "disk20s2".into(),
+                name: "UsbHfs2".into(),
+                uuid: "u3".into(),
+                fs_type: "hfs".into(),
+                role: "None".into(),
+                mount_path: PathBuf::from("/Volumes/anymacfs_mnt/vol_3"),
+                read_only: false,
+                disk_ejectable: is_disk_ejectable(&disks, "disk20"),
+            },
+        ];
+
+        // Fixed virtio-blk `disk0` skipped; removable USB `disk20` included once (deduplicated).
+        assert_eq!(select_ejectable_whole_disks(&active), vec!["disk20"]);
+        assert!(select_ejectable_whole_disks(&active[..1]).is_empty());
     }
 }

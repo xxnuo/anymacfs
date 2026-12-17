@@ -1431,6 +1431,7 @@ mod tests {
             role: "None".into(),
             mount_path: root.clone(),
             read_only,
+            disk_ejectable: false,
         });
 
         let fs = FsState::new();

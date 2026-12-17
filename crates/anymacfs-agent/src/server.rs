@@ -2621,6 +2621,7 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
             role: "None".into(),
             mount_path: root.clone(),
             read_only: false,
+            disk_ejectable: false,
         });
         state.fs.sync_volumes(&state.mounts);
 
@@ -2995,6 +2996,7 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
             role: "None".into(),
             mount_path: root.clone(),
             read_only: false,
+            disk_ejectable: false,
         });
         state.fs.sync_volumes(&state.mounts);
 
@@ -3214,6 +3216,7 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
             role: "None".into(),
             mount_path: root.clone(),
             read_only: false,
+            disk_ejectable: false,
         });
         state.fs.sync_volumes(&state.mounts);
 
