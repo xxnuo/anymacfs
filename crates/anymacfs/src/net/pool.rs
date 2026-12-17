@@ -1773,4 +1773,60 @@ mod tests {
         }
         parked.await.unwrap().unwrap();
     }
+
+    #[tokio::test]
+    async fn mux_throughput_scales_with_queue_depth_vs_serial_channel() {
+        let token = [0x28u8; 32];
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (addr, _) = spawn_pipelined_mock(token, delayed_echo_handler(order)).await;
+        let n = 200usize;
+        let payload = req_payload(2, &[0u8; 512]);
+
+        // Serial channel (Ctrl): one request in flight at a time.
+        let serial = Arc::new(
+            PooledConn::connect_and_auth(addr, token, ChannelRole::Ctrl, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
+        assert!(!serial.is_multiplexed());
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..n {
+            let c = Arc::clone(&serial);
+            let p = payload.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut out = Vec::new();
+                c.call_into(Opcode::Read, 0, &p, &mut out).await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let serial_elapsed = t0.elapsed();
+
+        let mux = Arc::new(
+            PooledConn::connect_and_auth(addr, token, ChannelRole::Read, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..n {
+            let c = Arc::clone(&mux);
+            let p = payload.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut out = Vec::new();
+                c.call_into(Opcode::Read, 0, &p, &mut out).await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let mux_elapsed = t0.elapsed();
+        eprintln!("serial: {serial_elapsed:?}, multiplexed: {mux_elapsed:?} for {n} x 2 ms requests");
+        assert!(
+            mux_elapsed * 5 < serial_elapsed,
+            "multiplexed {mux_elapsed:?} should be >=5x faster than serial {serial_elapsed:?}"
+        );
+    }
 }
