@@ -1,6 +1,8 @@
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -757,7 +759,6 @@ pub fn set_dir_nocow(dir: &Path) {
 
 /// Verifies `tmp_ram` size, flushes it to disk, locks permissions to `0444`, and atomically
 /// renames it to `dst_ram`. Caller MUST have already terminated the `share=on` QEMU process.
-#[allow(dead_code)]
 pub fn finalize_ram_file_readonly(
     tmp_ram: &Path,
     dst_ram: &Path,
@@ -790,46 +791,19 @@ fn is_all_zero(buf: &[u8]) -> bool {
         && suffix.iter().all(|&b| b == 0)
 }
 
-/// Locates QEMU's `memory-backend-memfd` file descriptor under `/proc/<pid>/fd/` matching
-/// `expected_bytes`. Prefers links containing `memfd:memory-backend-memfd` and falls back to any
-/// `memfd:` entry with matching exact length.
-pub fn find_qemu_memfd_path(pid: u32, expected_bytes: u64) -> Result<PathBuf, SnapshotError> {
-    let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
-    let mut fallback: Option<PathBuf> = None;
-
-    for entry in fs::read_dir(&fd_dir)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        let Ok(target) = fs::read_link(&path) else {
-            continue;
-        };
-        let target_str = target.to_string_lossy();
-        if !target_str.contains("memfd:") {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.len() != expected_bytes {
-            continue;
-        }
-        if target_str.contains("memfd:memory-backend-memfd") {
-            return Ok(path);
-        }
-        if fallback.is_none() {
-            fallback = Some(path);
-        }
+/// Probes available writable bytes on `dir` using POSIX `statvfs(2)`.
+/// Returns `None` if `dir` does not exist or is mounted read-only.
+pub fn probe_dir_avail_bytes(dir: &Path) -> Option<u64> {
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
     }
-
-    fallback.ok_or_else(|| {
-        SnapshotError::MigrationFailed(format!(
-            "failed locating QEMU memory-backend-memfd ({expected_bytes} bytes) under {}",
-            fd_dir.display()
-        ))
-    })
+    if (st.f_flag & libc::ST_RDONLY) != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 /// Sequentially copies `expected_bytes` from `src` (starting at offset 0) into `tmp_ram`, skipping
@@ -876,7 +850,7 @@ pub fn copy_sparse_to_readonly(
         total_read = total_read.saturating_add(filled as u64);
         if total_read > expected_bytes {
             return Err(SnapshotError::MigrationFailed(format!(
-                "memfd RAM read exceeded expected size ({total_read} > {expected_bytes} bytes)"
+                "staged RAM read exceeded expected size ({total_read} > {expected_bytes} bytes)"
             )));
         }
 
@@ -895,7 +869,7 @@ pub fn copy_sparse_to_readonly(
 
     if total_read != expected_bytes {
         return Err(SnapshotError::MigrationFailed(format!(
-            "memfd RAM dump truncated: read {total_read} bytes, expected {expected_bytes} bytes"
+            "staged RAM copy truncated: read {total_read} bytes, expected {expected_bytes} bytes"
         )));
     }
 
@@ -910,18 +884,38 @@ pub fn copy_sparse_to_readonly(
     Ok((written_bytes, sparse_zero_bytes))
 }
 
-/// Dumps a paused QEMU process's `memory-backend-memfd` RAM into a sparse, read-only (`0444`)
-/// `ram.bin` snapshot file. Caller MUST invoke this while QEMU is paused (`stop`) and BEFORE
-/// `qmp.quit()`.
-pub fn dump_qemu_memfd_to_ram_file(
-    qemu_pid: u32,
+/// Copies a staged tmpfs RAM file (`src_ram`) sparsely into `tmp_ram` -> `0444` `dst_ram`.
+pub fn copy_staged_ram_to_readonly(
+    src_ram: &Path,
     tmp_ram: &Path,
     dst_ram: &Path,
     expected_bytes: u64,
 ) -> Result<(u64, u64), SnapshotError> {
-    let memfd_path = find_qemu_memfd_path(qemu_pid, expected_bytes)?;
-    let mut src = File::open(&memfd_path)?;
+    let mut src = File::open(src_ram)?;
     copy_sparse_to_readonly(&mut src, tmp_ram, dst_ram, expected_bytes)
+}
+
+/// Validates that an `x-ignore-shared` `vmstate.bin` did not silently include guest RAM.
+/// A genuine `x-ignore-shared` vmstate is ~2-10 MiB; anything >= `ram_bytes / 2` (for RAM >= 64 MiB)
+/// proves QEMU did not ignore the RAMBlock (e.g. missing `RAM_NAMED_FILE`).
+pub fn validate_x_ignore_shared_vmstate_size(
+    vmstate_bytes: u64,
+    expected_ram_bytes: u64,
+) -> Result<(), SnapshotError> {
+    if vmstate_bytes == 0 {
+        return Err(SnapshotError::MigrationFailed(
+            "x-ignore-shared snapshot produced an empty vmstate.bin file".into(),
+        ));
+    }
+    let max_expected = (expected_ram_bytes / 2).max(64 * 1024 * 1024);
+    if expected_ram_bytes >= 64 * 1024 * 1024 && vmstate_bytes >= max_expected {
+        return Err(SnapshotError::MigrationFailed(format!(
+            "x-ignore-shared vmstate.bin is unexpectedly large ({} MiB for {} MiB RAM); QEMU did not ignore RAMBlock",
+            vmstate_bytes / (1024 * 1024),
+            expected_ram_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(())
 }
 
 pub fn check_zstd_available() -> Result<(), SnapshotError> {
@@ -1331,29 +1325,21 @@ mod tests {
     }
 
     #[test]
-    fn copy_sparse_to_readonly_preserves_bytes_skips_holes_and_finds_memfd() {
-        use std::os::fd::FromRawFd;
+    fn copy_staged_ram_skips_zero_holes_locks_0444_and_guards_vmstate_size() {
+        let tmp = test_tmp_dir("staged-ram-sparse");
+        let total = 4 * 1024 * 1024u64; // 4 MiB: [0..1M zero] [1M..2M data] [2M..4M zero]
 
-        let tmp = test_tmp_dir("memfd-sparse");
-        let total = 4 * 1024 * 1024u64; // 4 MiB: [0..1M zero] [1M..2M data] [2M..3M zero] [3M..4M zero]
-
-        // Create a real Linux memfd named like QEMU's `memory-backend-memfd`.
-        let name = std::ffi::CString::new("memory-backend-memfd").unwrap();
-        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
-        assert!(raw_fd >= 0, "memfd_create failed");
-        let mut memfd = unsafe { File::from_raw_fd(raw_fd) };
-
+        let staged = tmp.join("staged-ram.bin");
         let mut expected = vec![0u8; total as usize];
         for (i, b) in expected[1024 * 1024..2 * 1024 * 1024].iter_mut().enumerate() {
             *b = ((i % 251) as u8).wrapping_add(1);
         }
-        memfd.write_all(&expected).unwrap();
-        memfd.flush().unwrap();
+        fs::write(&staged, &expected).unwrap();
 
         let tmp_ram = tmp.join("ram.bin.tmp");
         let dst_ram = tmp.join("ram.bin");
         let (written, skipped) =
-            dump_qemu_memfd_to_ram_file(std::process::id(), &tmp_ram, &dst_ram, total).unwrap();
+            copy_staged_ram_to_readonly(&staged, &tmp_ram, &dst_ram, total).unwrap();
 
         assert_eq!(written, 1024 * 1024);
         assert_eq!(skipped, 3 * 1024 * 1024);
@@ -1366,7 +1352,13 @@ mod tests {
         assert_eq!(dumped.len(), total as usize);
         assert_eq!(dumped, expected);
 
-        drop(memfd);
+        // Guard rejects multi-GiB vmstate.bin (catches missing RAM_NAMED_FILE regressions)
+        let four_gib = 4 * 1024 * 1024 * 1024u64;
+        assert!(validate_x_ignore_shared_vmstate_size(2_500_000, four_gib).is_ok());
+        assert!(validate_x_ignore_shared_vmstate_size(0, four_gib).is_err());
+        assert!(validate_x_ignore_shared_vmstate_size(3_500_000_000, four_gib).is_err());
+        assert!(probe_dir_avail_bytes(&tmp).unwrap_or(0) > 0);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

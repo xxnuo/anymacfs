@@ -2,9 +2,11 @@ pub mod args;
 pub mod qmp;
 pub mod snapshot;
 
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,11 +36,12 @@ use args::{
 use qmp::{QmpClient, QmpError};
 use snapshot::{
     build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
-    check_zstd_available, copy_file_atomic, dump_qemu_memfd_to_ram_file, net_vsock_cid,
-    peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir,
-    validate_snapshot, write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError,
-    SnapshotExpectation, SnapshotMode, SnapshotPaths, RAM_FILENAME, VMSTATE_BIN_FILENAME,
-    VMSTATE_FILENAME,
+    check_zstd_available, copy_file_atomic, copy_staged_ram_to_readonly,
+    finalize_ram_file_readonly, net_vsock_cid, peek_snapshot_vsock_cid, probe_dir_avail_bytes,
+    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir, validate_snapshot,
+    validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic, write_snapshot_token_atomic,
+    SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths, RAM_FILENAME,
+    VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
 
 #[allow(dead_code)]
@@ -209,12 +212,17 @@ impl QemuVm {
 
         // Snapshot miss or invalidated: cold-boot without real target disk (STAGE_TO_RAM=1),
         // wait for agent + diskarbitrationd warmup, freeze and save snapshot.
-        // For `SharedRam`, boot on pure in-RAM `memory-backend-memfd,share=on` (zero btrfs/disk
-        // mmap writeback during cold boot) and copy sparsely into `0444` `ram.bin` while paused.
-        let save_ram_backend = match snap_mode {
-            SnapshotMode::SharedRam => Some(RamBackendSpec::MemfdShare),
-            SnapshotMode::Zstd => None,
+        // For `SharedRam`, stage `memory-backend-file,share=on` on in-RAM `tmpfs` (`/dev/shm`
+        // or a private root-mounted `tmpfs`) so QEMU sets `RAM_NAMED_FILE` (required for
+        // `x-ignore-shared` ~2.4 MiB `vmstate.bin`) with ZERO btrfs mmap writeback during boot.
+        let mut ram_stage = if snap_mode == SnapshotMode::SharedRam {
+            Some(RamStageGuard::prepare(&cfg.run_dir, &snap_dir, cfg.ram_mib)?)
+        } else {
+            None
         };
+        let save_ram_backend = ram_stage
+            .as_ref()
+            .map(|s| RamBackendSpec::FileShare(s.ram_path().to_path_buf()));
 
         let mut vm = Self::launch_internal(
             cfg,
@@ -236,6 +244,9 @@ impl QemuVm {
                     "FAST_BOOT cold-boot agent wait timed out (110s); retrying once"
                 );
                 vm.shutdown(None).await;
+                if let Some(ref stage) = ram_stage {
+                    stage.reset_file()?;
+                }
                 vm = Self::launch_internal(
                     cfg,
                     recovery,
@@ -309,12 +320,16 @@ impl QemuVm {
 
         match snap_mode {
             SnapshotMode::SharedRam => {
+                let stage = ram_stage
+                    .take()
+                    .expect("ram_stage must be prepared for SharedRam");
                 let saved_cid = match save_vm_snapshot_shared_ram(
                     &mut vm,
                     qmp,
                     cfg,
                     boot_img,
                     &snap_dir,
+                    stage,
                     qemu_ver,
                     hotplug_bus,
                 )
@@ -969,6 +984,7 @@ async fn save_vm_snapshot_shared_ram(
     cfg: &RuntimeConfig,
     boot_img: &BootImgArtifacts,
     snap_dir: &Path,
+    mut ram_stage: RamStageGuard,
     qemu_version: Option<String>,
     hotplug_bus: HotplugBus,
 ) -> Result<Option<u32>, QemuError> {
@@ -982,13 +998,11 @@ async fn save_vm_snapshot_shared_ram(
 
     let tmp_vmstate = snap_dir.join(format!("{VMSTATE_BIN_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_vmstate);
-    let tmp_ram = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_ram);
-    let mut tmp_ram_guard = TempFileGuard::new(tmp_ram.clone());
 
     info!(
         dir = %snap_dir.display(),
-        "pausing VM and saving FAST_BOOT snapshot via x-ignore-shared memory-backend-memfd"
+        stage = ram_stage.kind_label(),
+        "pausing VM and saving FAST_BOOT snapshot via x-ignore-shared memory-backend-file"
     );
     qmp.stop().await?;
     qmp.migrate_set_capabilities(&[("x-ignore-shared", true)])
@@ -1006,24 +1020,6 @@ async fn save_vm_snapshot_shared_ram(
     }
 
     let tmp_len = fs::metadata(&tmp_vmstate).map(|m| m.len()).unwrap_or(0);
-    if tmp_len == 0 {
-        let _ = fs::remove_file(&tmp_vmstate);
-        return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(
-            "x-ignore-shared snapshot produced an empty vmstate.bin file".into(),
-        )));
-    }
-
-    let run_ovmf_vars = vm.run_dir.join("OVMF_VARS.fd");
-    if let Err(e) = copy_file_atomic(&run_ovmf_vars, &paths.ovmf_vars) {
-        let _ = fs::remove_file(&tmp_vmstate);
-        return Err(QemuError::Snapshot(e));
-    }
-
-    if let Err(e) = write_snapshot_token_atomic(snap_dir, &vm.token) {
-        let _ = fs::remove_file(&tmp_vmstate);
-        return Err(QemuError::Snapshot(e));
-    }
-
     let saved_vsock_cid = net_vsock_cid(&vm.tap.mode);
     let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
     let expectation = SnapshotExpectation::new(
@@ -1042,40 +1038,70 @@ async fn save_vm_snapshot_shared_ram(
     let expected_ram_bytes = expectation.expected_ram_bytes();
     let meta = expectation.to_meta();
 
-    // Dump QEMU's paused in-RAM `memory-backend-memfd` sparsely to `ram.bin` (`0444`) BEFORE
-    // quitting QEMU so the memfd remains open and frozen during the sequential copy.
-    let qemu_pid = vm.pid().ok_or_else(|| {
+    if let Err(e) = validate_x_ignore_shared_vmstate_size(tmp_len, expected_ram_bytes) {
         let _ = fs::remove_file(&tmp_vmstate);
-        QemuError::Snapshot(SnapshotError::MigrationFailed(
-            "QEMU process exited before memfd RAM dump".into(),
-        ))
-    })?;
-    let dump_tmp = tmp_ram.clone();
-    let dump_dst = paths.ram_bin.clone();
-    let dump_res = tokio::task::spawn_blocking(move || {
-        dump_qemu_memfd_to_ram_file(qemu_pid, &dump_tmp, &dump_dst, expected_ram_bytes)
-    })
-    .await
-    .map_err(|e| {
-        QemuError::Snapshot(SnapshotError::MigrationFailed(format!(
-            "memfd RAM dump task panicked: {e}"
-        )))
-    })?;
-    let (written_bytes, sparse_zero_bytes) = match dump_res {
-        Ok(stats) => {
-            tmp_ram_guard.disarm();
-            stats
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_vmstate);
-            return Err(QemuError::Snapshot(e));
-        }
-    };
+        return Err(QemuError::Snapshot(e));
+    }
 
-    // Release the 4 GiB anonymous memfd now that `ram.bin` is safely synced, 0444, and renamed.
+    let run_ovmf_vars = vm.run_dir.join("OVMF_VARS.fd");
+    if let Err(e) = copy_file_atomic(&run_ovmf_vars, &paths.ovmf_vars) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    if let Err(e) = write_snapshot_token_atomic(snap_dir, &vm.token) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    // Quit the `share=on` QEMU process BEFORE finalizing/copying RAM so zero writable mappings
+    // remain (instant when staged on tmpfs).
     let _ = qmp.quit().await;
     drop(qmp);
     vm.shutdown(None).await;
+
+    let (written_bytes, sparse_zero_bytes) = if ram_stage.is_in_snap_dir() {
+        // Fallback path: stage file is already inside `snap_dir`; lock `0444` and rename in place.
+        if let Err(e) =
+            finalize_ram_file_readonly(ram_stage.ram_path(), &paths.ram_bin, expected_ram_bytes)
+        {
+            let _ = fs::remove_file(&tmp_vmstate);
+            return Err(QemuError::Snapshot(e));
+        }
+        ram_stage.disarm_file();
+        (expected_ram_bytes, 0)
+    } else {
+        // Tmpfs stage (`/dev/shm` or private mounted `tmpfs`): copy sparsely to `snap_dir/ram.bin`
+        // (`0444`) and let `ram_stage` drop immediately afterwards to free tmpfs RAM & unmount.
+        let tmp_ram = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
+        let mut tmp_ram_guard = TempFileGuard::new(tmp_ram.clone());
+        let src_ram = ram_stage.ram_path().to_path_buf();
+        let dst_ram = paths.ram_bin.clone();
+        let copy_res = tokio::task::spawn_blocking(move || {
+            copy_staged_ram_to_readonly(&src_ram, &tmp_ram, &dst_ram, expected_ram_bytes)
+        })
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_vmstate);
+            QemuError::Snapshot(SnapshotError::MigrationFailed(format!(
+                "staged RAM sparse copy task panicked: {e}"
+            )))
+        })?;
+        match copy_res {
+            Ok(stats) => {
+                tmp_ram_guard.disarm();
+                stats
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_vmstate);
+                return Err(QemuError::Snapshot(e));
+            }
+        }
+    };
+
+    // Explicitly drop `ram_stage` now to free tmpfs RAM (and unmount private tmpfs if mounted)
+    // before spawning the restored CoW VM.
+    drop(ram_stage);
 
     if let Err(e) = fs::rename(&tmp_vmstate, &paths.vmstate_bin) {
         let _ = fs::remove_file(&tmp_vmstate);
@@ -1091,7 +1117,7 @@ async fn save_vm_snapshot_shared_ram(
         ram_mib = cfg.ram_mib,
         written_mib = written_bytes / (1024 * 1024),
         sparse_skipped_mib = sparse_zero_bytes / (1024 * 1024),
-        "saved FAST_BOOT x-ignore-shared snapshot from memfd (ram.bin locked 0444)"
+        "saved FAST_BOOT x-ignore-shared snapshot (ram.bin locked 0444)"
     );
     Ok(saved_vsock_cid)
 }
@@ -1319,6 +1345,181 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(ref path) = self.path {
             let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// RAII staging area for `memory-backend-file,share=on` during `FAST_BOOT` snapshot save.
+///
+/// Prefers in-RAM `tmpfs` so QEMU sets `RAM_NAMED_FILE` (required for `x-ignore-shared`) with
+/// zero disk/btrfs mmap writeback during cold boot:
+/// 1. `/dev/shm/anymacfs-ram-save-<pid>-<seq>.bin` (`0600`) when `/dev/shm` has >= `ram_mib + 256 MiB` free.
+/// 2. Private `tmpfs` mounted at `<run_dir>/ram-stage-<pid>-<seq>` when `euid == 0` (e.g. Docker default 64 MiB `/dev/shm`).
+/// 3. Fallback `<snap_dir>/ram.bin.tmp.<pid>` (with `set_dir_nocow`) if both are unavailable.
+struct RamStageGuard {
+    ram_path: PathBuf,
+    unlink_file_on_drop: bool,
+    mounted_tmpfs_dir: Option<PathBuf>,
+    in_snap_dir: bool,
+    kind_label: &'static str,
+}
+
+impl RamStageGuard {
+    fn prepare(run_dir: &Path, snap_dir: &Path, ram_mib: u64) -> Result<Self, QemuError> {
+        let required_bytes = ram_mib.saturating_add(256).saturating_mul(1024 * 1024);
+        let pid = std::process::id();
+        let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        // 1. Prefer `/dev/shm` when it has sufficient free tmpfs space (native host default).
+        let dev_shm = Path::new("/dev/shm");
+        if probe_dir_avail_bytes(dev_shm).is_some_and(|avail| avail >= required_bytes) {
+            let shm_path = dev_shm.join(format!("anymacfs-ram-save-{pid}-{seq}.bin"));
+            let _ = fs::remove_file(&shm_path);
+            if OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&shm_path)
+                .is_ok()
+            {
+                info!(
+                    path = %shm_path.display(),
+                    ram_mib,
+                    "staging FAST_BOOT snapshot save RAM on /dev/shm tmpfs"
+                );
+                return Ok(Self {
+                    ram_path: shm_path,
+                    unlink_file_on_drop: true,
+                    mounted_tmpfs_dir: None,
+                    in_snap_dir: false,
+                    kind_label: "dev-shm-tmpfs",
+                });
+            }
+        }
+
+        // 2. When running as root (e.g. Docker container with 64 MiB `/dev/shm`), mount a private
+        //    tmpfs under `run_dir` sized `ram_mib + 256 MiB`.
+        if unsafe { libc::geteuid() } == 0 {
+            let stage_dir = run_dir.join(format!("ram-stage-{pid}-{seq}"));
+            if fs::create_dir_all(&stage_dir).is_ok() {
+                let mount_ok = (|| -> bool {
+                    let Ok(src) = CString::new("tmpfs") else {
+                        return false;
+                    };
+                    let Ok(tgt) = CString::new(stage_dir.as_os_str().as_bytes()) else {
+                        return false;
+                    };
+                    let Ok(fstype) = CString::new("tmpfs") else {
+                        return false;
+                    };
+                    let Ok(opts) =
+                        CString::new(format!("size={}M,mode=0700", ram_mib.saturating_add(256)))
+                    else {
+                        return false;
+                    };
+                    unsafe {
+                        libc::mount(
+                            src.as_ptr(),
+                            tgt.as_ptr(),
+                            fstype.as_ptr(),
+                            0,
+                            opts.as_ptr().cast::<libc::c_void>(),
+                        ) == 0
+                    }
+                })();
+                if mount_ok {
+                    let ram_path = stage_dir.join("ram.bin");
+                    if OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&ram_path)
+                        .is_ok()
+                    {
+                        info!(
+                            dir = %stage_dir.display(),
+                            ram_mib,
+                            "mounted private tmpfs for FAST_BOOT snapshot save RAM"
+                        );
+                        return Ok(Self {
+                            ram_path,
+                            unlink_file_on_drop: true,
+                            mounted_tmpfs_dir: Some(stage_dir),
+                            in_snap_dir: false,
+                            kind_label: "private-tmpfs",
+                        });
+                    }
+                    // Cleanup mount if creating ram.bin somehow failed.
+                    if let Ok(tgt) = CString::new(stage_dir.as_os_str().as_bytes()) {
+                        unsafe {
+                            libc::umount2(tgt.as_ptr(), libc::MNT_DETACH);
+                        }
+                    }
+                }
+                let _ = fs::remove_dir(&stage_dir);
+            }
+        }
+
+        // 3. Fallback: stage directly inside `snap_dir` (with best-effort btrfs NOCOW).
+        fs::create_dir_all(snap_dir)?;
+        set_dir_nocow(snap_dir);
+        let fallback_path = snap_dir.join(format!("{RAM_FILENAME}.tmp.{pid}"));
+        let _ = fs::remove_file(&fallback_path);
+        warn!(
+            path = %fallback_path.display(),
+            ram_mib,
+            "insufficient /dev/shm and unable to mount private tmpfs; falling back to disk-backed FAST_BOOT save RAM"
+        );
+        Ok(Self {
+            ram_path: fallback_path,
+            unlink_file_on_drop: true,
+            mounted_tmpfs_dir: None,
+            in_snap_dir: true,
+            kind_label: "snap-dir-fallback",
+        })
+    }
+
+    fn ram_path(&self) -> &Path {
+        &self.ram_path
+    }
+
+    fn is_in_snap_dir(&self) -> bool {
+        self.in_snap_dir
+    }
+
+    fn kind_label(&self) -> &'static str {
+        self.kind_label
+    }
+
+    fn reset_file(&self) -> Result<(), QemuError> {
+        let _ = fs::remove_file(&self.ram_path);
+        if !self.in_snap_dir {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&self.ram_path)?;
+        }
+        Ok(())
+    }
+
+    fn disarm_file(&mut self) {
+        self.unlink_file_on_drop = false;
+    }
+}
+
+impl Drop for RamStageGuard {
+    fn drop(&mut self) {
+        if self.unlink_file_on_drop {
+            let _ = fs::remove_file(&self.ram_path);
+        }
+        if let Some(ref mount_dir) = self.mounted_tmpfs_dir {
+            if let Ok(c_dir) = CString::new(mount_dir.as_os_str().as_bytes()) {
+                unsafe {
+                    libc::umount2(c_dir.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+            let _ = fs::remove_dir(mount_dir);
         }
     }
 }
@@ -1739,5 +1940,39 @@ mod tests {
                 (0x7f14_0000_0000, 0x1000_0000),
             ]
         );
+    }
+
+    #[test]
+    fn ram_stage_guard_stages_0600_on_dev_shm_and_cleans_up_on_drop() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-ram-stage")
+            .join(format!("{}", std::process::id()));
+        let run_dir = base.join("run");
+        let snap_dir = base.join("snap");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let staged_path = {
+            let guard = RamStageGuard::prepare(&run_dir, &snap_dir, 1).unwrap();
+            let p = guard.ram_path().to_path_buf();
+            if guard.kind_label() == "dev-shm-tmpfs" {
+                assert!(p.starts_with("/dev/shm"));
+                assert_eq!(
+                    fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert!(!guard.is_in_snap_dir());
+            }
+            p
+        };
+        assert!(!staged_path.exists(), "RamStageGuard must unlink staged file on drop");
+
+        // Requesting huge RAM exceeds /dev/shm and falls back to snap_dir cleanly
+        let fb = RamStageGuard::prepare(&run_dir, &snap_dir, 1_000_000_000).unwrap();
+        assert!(fb.is_in_snap_dir());
+        assert_eq!(fb.kind_label(), "snap-dir-fallback");
+        assert!(fb.ram_path().starts_with(&snap_dir));
+        drop(fb);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
