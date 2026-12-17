@@ -1298,17 +1298,24 @@ struct FuseIoUringPlan {
     bufpool: bool,
 }
 
-fn is_fuse_io_uring_disabled_by_env() -> bool {
+/// Returns `true` only when `ANYMACFS_FUSE_IO_URING` explicitly opts in to experimental
+/// `FUSE over io_uring` (`force` or `experimental-uring`).
+///
+/// Default is strictly off (`false`) because Linux 7.3.x `fs/fuse/dev_uring.c` has a kernel bug
+/// where in-flight `FRRS_FUSE_REQ` (`state=3`) entries can wedge in an unabortable D-state
+/// deadlock (even `/sys/fs/fuse/connections/<N>/abort` cannot release them until reboot). Standard
+/// multi-worker `/dev/fuse` (`FUSE_DEV_IOC_CLONE`) is the safe, high-throughput default.
+fn is_fuse_io_uring_forced_by_env() -> bool {
     match std::env::var("ANYMACFS_FUSE_IO_URING") {
-        Ok(val) => parse_fuse_io_uring_disabled(&val),
+        Ok(val) => parse_fuse_io_uring_forced(&val),
         Err(_) => false,
     }
 }
 
-fn parse_fuse_io_uring_disabled(val: &str) -> bool {
+fn parse_fuse_io_uring_forced(val: &str) -> bool {
     matches!(
         val.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no" | "disabled"
+        "force" | "experimental-uring"
     )
 }
 
@@ -1365,21 +1372,27 @@ fn log_uring_unavailable(init_in: &FuseInitIn) {
     match fs::read_to_string(KERNEL_FUSE_URING_PARAM) {
         Ok(v) if v.trim().eq_ignore_ascii_case("n") || v.trim() == "0" => info!(
             "FUSE over io_uring inactive: kernel module parameter fuse.enable_uring=N \
-             (enable with `echo Y > {KERNEL_FUSE_URING_PARAM}` as root or `options fuse enable_uring=1`; \
-             root mounts enable it automatically unless ANYMACFS_FUSE_IO_URING=0); using /dev/fuse workers"
+             (enable with `echo Y > {KERNEL_FUSE_URING_PARAM}` as root or `options fuse enable_uring=1`, \
+             and opt in explicitly via ANYMACFS_FUSE_IO_URING=force); using /dev/fuse workers"
         ),
         Ok(_) => info!("FUSE over io_uring not offered by this kernel; using /dev/fuse workers"),
         Err(_) => info!("kernel has no FUSE over io_uring support; using /dev/fuse workers"),
     }
 }
 
+/// Returns `true` only when running as root (`euid == 0`) AND `ANYMACFS_FUSE_IO_URING` explicitly
+/// opts in (`force` or `experimental-uring`).
+///
+/// `anymacfs` NEVER flips `/sys/module/fuse/parameters/enable_uring` to `Y` by default—even as
+/// root—to guard against the Linux 7.3.x `fs/fuse/dev_uring.c` `FRRS_FUSE_REQ (state=3)`
+/// unabortable D-state kernel deadlock.
 fn should_auto_enable_kernel_uring(euid: u32, env_val: Option<&str>) -> bool {
-    euid == 0 && !env_val.is_some_and(parse_fuse_io_uring_disabled)
+    euid == 0 && env_val.is_some_and(parse_fuse_io_uring_forced)
 }
 
-/// When running as root (`euid == 0`) and `ANYMACFS_FUSE_IO_URING` is not disabled (`0`/`false`),
-/// automatically flips `/sys/module/fuse/parameters/enable_uring` from `N` to `Y\n` before
-/// `mount(2)` so the kernel offers `FUSE_OVER_IO_URING` in `FUSE_INIT`. Never fatal.
+/// Strictly opt-in (`ANYMACFS_FUSE_IO_URING=force` or `experimental-uring` with `euid == 0`):
+/// flips `/sys/module/fuse/parameters/enable_uring` to `Y\n` before `mount(2)`. Never executed by
+/// default and never fatal.
 fn maybe_enable_kernel_uring() {
     let env_val = std::env::var("ANYMACFS_FUSE_IO_URING").ok();
     if !should_auto_enable_kernel_uring(unsafe { libc::geteuid() }, env_val.as_deref()) {
@@ -1388,7 +1401,7 @@ fn maybe_enable_kernel_uring() {
     match fs::read_to_string(KERNEL_FUSE_URING_PARAM) {
         Ok(v) if v.trim().eq_ignore_ascii_case("y") || v.trim() == "1" => {}
         Ok(_) => match fs::write(KERNEL_FUSE_URING_PARAM, "Y\n") {
-            Ok(()) => info!("enabled kernel fuse.enable_uring=Y for root FUSE over io_uring"),
+            Ok(()) => info!("enabled kernel fuse.enable_uring=Y (experimental FUSE over io_uring opt-in)"),
             Err(e) => debug!(error = %e, "could not enable fuse.enable_uring"),
         },
         Err(_) => {}
@@ -1491,7 +1504,7 @@ fn perform_fuse_init(
 
     match fs.negotiate_init(&init_in) {
         Ok((mut init_out, caps)) => {
-            let allow_uring = !is_fuse_io_uring_disabled_by_env();
+            let allow_uring = is_fuse_io_uring_forced_by_env();
             let plan = negotiate_uring_init_flags(
                 &init_in,
                 &mut init_out,
@@ -3078,29 +3091,39 @@ mod tests {
     }
 
     #[test]
-    fn env_flag_parsing_respects_disable_values() {
-        assert!(parse_fuse_io_uring_disabled("0"));
-        assert!(parse_fuse_io_uring_disabled("false"));
-        assert!(parse_fuse_io_uring_disabled("FALSE"));
-        assert!(parse_fuse_io_uring_disabled(" off "));
-        assert!(parse_fuse_io_uring_disabled("no"));
-        assert!(!parse_fuse_io_uring_disabled("auto"));
-        assert!(!parse_fuse_io_uring_disabled("1"));
-        assert!(!parse_fuse_io_uring_disabled("true"));
+    fn env_flag_parsing_is_strictly_opt_in() {
+        assert!(!parse_fuse_io_uring_forced(""));
+        assert!(!parse_fuse_io_uring_forced("0"));
+        assert!(!parse_fuse_io_uring_forced("false"));
+        assert!(!parse_fuse_io_uring_forced("FALSE"));
+        assert!(!parse_fuse_io_uring_forced(" off "));
+        assert!(!parse_fuse_io_uring_forced("no"));
+        assert!(!parse_fuse_io_uring_forced("auto"));
+        assert!(!parse_fuse_io_uring_forced("1"));
+        assert!(!parse_fuse_io_uring_forced("true"));
+        assert!(parse_fuse_io_uring_forced("force"));
+        assert!(parse_fuse_io_uring_forced(" FORCE "));
+        assert!(parse_fuse_io_uring_forced("experimental-uring"));
+        assert!(parse_fuse_io_uring_forced("EXPERIMENTAL-URING"));
     }
 
     #[test]
     fn auto_enable_kernel_uring_and_bus_aware_bdi_tuning_policy() {
-        // Root enables fuse.enable_uring by default unless explicitly disabled.
-        assert!(should_auto_enable_kernel_uring(0, None));
-        assert!(should_auto_enable_kernel_uring(0, Some("auto")));
-        assert!(should_auto_enable_kernel_uring(0, Some("force")));
+        // Strictly opt-in even as root: never touches /sys/module/fuse/parameters/enable_uring
+        // unless ANYMACFS_FUSE_IO_URING=force or experimental-uring.
+        assert!(!should_auto_enable_kernel_uring(0, None));
         assert!(!should_auto_enable_kernel_uring(0, Some("0")));
         assert!(!should_auto_enable_kernel_uring(0, Some("false")));
         assert!(!should_auto_enable_kernel_uring(0, Some("off")));
-        // Non-root never attempts to write sysfs.
+        assert!(!should_auto_enable_kernel_uring(0, Some("auto")));
+        assert!(!should_auto_enable_kernel_uring(0, Some("1")));
+        assert!(!should_auto_enable_kernel_uring(0, Some("true")));
+        assert!(should_auto_enable_kernel_uring(0, Some("force")));
+        assert!(should_auto_enable_kernel_uring(0, Some("experimental-uring")));
+        // Non-root never attempts to write sysfs even when forced.
         assert!(!should_auto_enable_kernel_uring(1000, None));
         assert!(!should_auto_enable_kernel_uring(1000, Some("force")));
+        assert!(!should_auto_enable_kernel_uring(1000, Some("experimental-uring")));
 
         // Bus-aware bdi read_ahead_kb: USB BOT preserves kernel default, fast bus sets 4096 KiB,
         // explicit ANYMACFS_BDI_RA_KB overrides both.

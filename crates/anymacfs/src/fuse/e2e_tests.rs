@@ -492,18 +492,14 @@ async fn sequential_read_prefetch_reduces_rpcs_and_invalidates_on_write_and_trun
         return;
     };
     let mp = m.mp.clone();
-    let is_root = unsafe { libc::geteuid() } == 0;
-    if is_root {
-        let uring_enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
-            .map(|v| v.trim().eq_ignore_ascii_case("y") || v.trim() == "1")
-            .unwrap_or(false);
-        if uring_enabled && std::env::var("ANYMACFS_FUSE_IO_URING").ok().as_deref() != Some("0") {
-            assert!(
-                m.handle.as_ref().unwrap().io_uring_active,
-                "root mount with enable_uring=Y must activate FUSE over io_uring"
-            );
-        }
-    }
+    // FUSE over io_uring must remain strictly opt-in (off by default, even as root).
+    // WARNING: NEVER run `fuse_uring` in-process inside test binaries or run `sudo cargo test`
+    // with `/sys/module/fuse/parameters/enable_uring=Y` — Linux 7.3.x `fs/fuse/dev_uring.c` can
+    // wedge `FRRS_FUSE_REQ (state=3)` in an unabortable D-state kernel deadlock until reboot.
+    assert!(
+        !m.handle.as_ref().unwrap().io_uring_active,
+        "FUSE over io_uring must remain inactive by default"
+    );
 
     // 1. Sequential read of 4 MiB + 17 KiB: in non-root mode Linux kernel chops buffered reads
     // into ~33 x 128 KiB FUSE_READs; user-space 1 MiB prefetch coalesces them into <= 8 RPCs.
