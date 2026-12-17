@@ -197,7 +197,42 @@ impl QemuVm {
             }
         };
 
-        // Close probe TCP connections before freezing VM RAM so vmstate.zst contains zero stale client sockets.
+        // Warm up guest diskarbitrationd/diskutil before freezing VM RAM. Under zero-TCP vsock
+        // (no en0 wait), the agent answers Ping ~20s before diskarbitrationd finishes starting;
+        // waiting for a non-empty `OP_LIST_DISKS` here bakes a warm diskarbitrationd into
+        // vmstate.zst and eliminates the post-restore hotplug stall.
+        let da_start = std::time::Instant::now();
+        let da_deadline = da_start + Duration::from_secs(60);
+        loop {
+            let remaining = da_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("timed out (60s) warming guest diskarbitrationd before FAST_BOOT snapshot; proceeding");
+                break;
+            }
+            match tokio::time::timeout(remaining, pool.list_disks()).await {
+                Ok(Ok(resp)) if !resp.disks.is_empty() => {
+                    info!(
+                        disks = resp.disks.len(),
+                        elapsed_ms = da_start.elapsed().as_millis() as u64,
+                        "guest diskarbitrationd warmed before FAST_BOOT snapshot"
+                    );
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    debug!("guest diskarbitrationd returned 0 disks during warmup; retrying");
+                }
+                Ok(Err(e)) => {
+                    debug!(error = %e, "OP_LIST_DISKS warmup failed; retrying");
+                }
+                Err(_) => {
+                    warn!("OP_LIST_DISKS warmup timed out before FAST_BOOT snapshot; proceeding");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        // Close probe connections before freezing VM RAM so vmstate.zst contains zero stale client sockets.
         drop(pool);
         tokio::time::sleep(Duration::from_millis(50)).await;
 

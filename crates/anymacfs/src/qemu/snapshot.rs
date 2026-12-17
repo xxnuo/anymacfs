@@ -80,10 +80,9 @@ pub struct SnapshotExpectation {
     pub vsock_cid: Option<u32>,
 }
 
-/// Bump whenever any guest-visible QEMU device parameter that is part of the saved vmstate changes
-/// (virtio-net queues/vectors/features, xhci/PCIe topology, ...). Old snapshots then fail
-/// validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 2;
+/// Bump whenever any guest-visible QEMU device parameter or pre-snapshot guest warmup state
+/// changes. Old snapshots then fail validation and are rebuilt by a cold boot.
+pub const DEVICE_LAYOUT_REV: u32 = 3;
 
 /// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
 pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
