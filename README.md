@@ -1,6 +1,6 @@
 # anymacfs
 
-> Mount any macOS-supported filesystem read/write using microVM, built with Rust
+> A lightweight Rust tool for plug-and-play, full R/W mounting of APFS and any macOS-supported filesystem via microVM using macOS built-in support.
 
 `anymacfs` 是面向 Linux x86_64 的 APFS / HFS+ 读写挂载工具：通过无头 QEMU/KVM 运行极简 Apple macOS Recovery（原版 XNU + `APFS.kext` + `diskutil`），经纯 Rust FUSE3 驱动暴露给宿主机，提供**单文件本地应用（约 16 MiB）**与**Docker 容器（约 90 MiB）**两种交付形态，并内置 WebUI、REST API 与网页终端。
 
