@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -27,7 +27,7 @@ use crate::fuse::fs::{
     FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, FUSE_ACCESS, FUSE_BATCH_FORGET, FUSE_CREATE,
     FUSE_DEV_BUF_SIZE, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR,
     FUSE_GETATTR, FUSE_GETXATTR, FUSE_INIT, FUSE_INIT_EXT, FUSE_LINK, FUSE_LISTXATTR, FUSE_LSEEK,
-    FUSE_MAX_WRITE, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
+    FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
     FUSE_RENAME2, FUSE_SETATTR, FUSE_SETXATTR, FUSE_WRITE,
 };
 use crate::fuse::{
@@ -310,6 +310,105 @@ pub struct FuseSessionHandle {
     workers: Vec<JoinHandle<()>>,
     _master_fd: Option<Arc<AsyncFd<FuseDevFd>>>,
     unmounted: bool,
+    fs: Arc<AnymacFs>,
+    active_tasks: Arc<ActiveTasks>,
+}
+
+/// Counts dispatched FUSE request tasks (separate from idle worker permits waiting on
+/// `/dev/fuse` readiness) so `drain_pending()` returns immediately when no request is in flight.
+struct ActiveTasks {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
+impl ActiveTasks {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveTaskGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveTaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_idle(&self, timeout: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            let pending = self.count.load(Ordering::Acquire);
+            if pending == 0 {
+                return 0;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.count.load(Ordering::Acquire);
+            }
+        }
+    }
+}
+
+struct ActiveTaskGuard {
+    tracker: Arc<ActiveTasks>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
+/// Max number of FUSE requests being processed concurrently by one session.
+const MAX_INFLIGHT_REQUESTS: usize = 256;
+/// Max number of idle request contexts (buffers) kept for reuse.
+const MAX_FREE_CONTEXTS: usize = 48;
+
+/// Reusable per-request buffers (request, response and RPC scratch).
+struct ReqCtx {
+    req_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+    rpc_scratch: Vec<u8>,
+}
+
+/// Free-list of `ReqCtx`: the big buffers are zero-allocated lazily by the OS once and then
+/// recycled, instead of being re-created for every `/dev/fuse` read.
+struct CtxPool {
+    free: std::sync::Mutex<Vec<ReqCtx>>,
+    buf_len: usize,
+}
+
+impl CtxPool {
+    fn new(buf_len: usize) -> Self {
+        Self {
+            free: std::sync::Mutex::new(Vec::new()),
+            buf_len,
+        }
+    }
+
+    fn take(&self) -> ReqCtx {
+        if let Some(ctx) = self.free.lock().unwrap().pop() {
+            return ctx;
+        }
+        ReqCtx {
+            req_buf: vec![0u8; self.buf_len],
+            resp_buf: Vec::with_capacity(self.buf_len),
+            rpc_scratch: Vec::with_capacity(self.buf_len),
+        }
+    }
+
+    fn put(&self, mut ctx: ReqCtx) {
+        ctx.resp_buf.clear();
+        ctx.rpc_scratch.clear();
+        let mut free = self.free.lock().unwrap();
+        if free.len() < MAX_FREE_CONTEXTS {
+            free.push(ctx);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -367,9 +466,24 @@ impl FuseSessionHandle {
             }
         }
 
+        self.drain_pending().await;
+
         self._master_fd = None;
         self.unmounted = true;
         unmount_res
+    }
+
+    /// Waits for every request still being processed and for all asynchronous guest
+    /// `RELEASE`/`RELEASEDIR` calls so that the guest sees all closes before sync/eject.
+    pub async fn drain_pending(&self) {
+        let tasks_left = self.active_tasks.wait_idle(Duration::from_secs(10)).await;
+        if tasks_left > 0 {
+            warn!(pending = tasks_left, "timed out waiting for in-flight FUSE requests to finish");
+        }
+        let left = self.fs.drain_closes(Duration::from_secs(15)).await;
+        if left > 0 {
+            warn!(pending = left, "timed out waiting for asynchronous guest closes");
+        }
     }
 }
 
@@ -585,6 +699,8 @@ pub async fn mount_and_serve(
             reason: format!("stale-mount heal task panicked: {e}"),
         })??;
 
+    maybe_force_enable_kernel_uring();
+
     let counters = Arc::new(FuseCounters::new());
     let shutting_down = Arc::new(AtomicBool::new(false));
     let fs = Arc::new(AnymacFs::new(
@@ -635,11 +751,15 @@ pub async fn mount_and_serve(
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    let ctxs = Arc::new(CtxPool::new(fs.max_write() + 4096));
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
+    let active_tasks = Arc::new(ActiveTasks::new());
 
     if uring_plan.enabled {
         let fuse_raw = fuse_fd.as_raw_fd();
         let bufpool = uring_plan.bufpool;
-        match tokio::task::spawn_blocking(move || setup_fuse_io_uring_queues(fuse_raw, bufpool))
+        let uring_max_write = fs.max_write();
+        match tokio::task::spawn_blocking(move || setup_fuse_io_uring_queues(fuse_raw, bufpool, uring_max_write))
             .await
         {
             Ok(Ok(queues)) => {
@@ -663,9 +783,12 @@ pub async fn mount_and_serve(
                 // which Linux FUSE over io_uring still routes through /dev/fuse.
                 let dev_async = Arc::clone(&master_async);
                 let fs_dev = Arc::clone(&fs);
+                let ctxs_dev = Arc::clone(&ctxs);
+                let inflight_dev = Arc::clone(&inflight);
+                let active_dev = Arc::clone(&active_tasks);
                 let stop_dev = stop_rx.clone();
                 workers.push(tokio::spawn(async move {
-                    fuse_worker_loop(0, dev_async, fs_dev, stop_dev).await;
+                    fuse_worker_loop(0, dev_async, fs_dev, stop_dev, ctxs_dev, inflight_dev, active_dev).await;
                 }));
 
                 for queue in queues {
@@ -696,6 +819,8 @@ pub async fn mount_and_serve(
                     "FUSE3 filesystem mounted via FUSE over io_uring (sqe128) data plane"
                 );
 
+                let mp_tune = cfg.mount_point.clone();
+                tokio::task::spawn_blocking(move || tune_bdi(&mp_tune));
                 return Ok(FuseSessionHandle {
                     mount_point: cfg.mount_point,
                     io_uring_active: true,
@@ -707,6 +832,8 @@ pub async fn mount_and_serve(
                     workers,
                     _master_fd: Some(master_async),
                     unmounted: false,
+                    fs: Arc::clone(&fs),
+                    active_tasks: Arc::clone(&active_tasks),
                 });
             }
             Ok(Err(err)) => {
@@ -767,8 +894,11 @@ pub async fn mount_and_serve(
 
         let fs_w = Arc::clone(&fs);
         let stop_w = stop_rx.clone();
+        let ctxs_w = Arc::clone(&ctxs);
+        let inflight_w = Arc::clone(&inflight);
+        let active_w = Arc::clone(&active_tasks);
         workers.push(tokio::spawn(async move {
-            fuse_worker_loop(worker_id, dev_async, fs_w, stop_w).await;
+            fuse_worker_loop(worker_id, dev_async, fs_w, stop_w, ctxs_w, inflight_w, active_w).await;
         }));
     }
 
@@ -783,6 +913,8 @@ pub async fn mount_and_serve(
         "FUSE3 filesystem mounted via pure-Rust /dev/fuse driver"
     );
 
+    let mp_tune = cfg.mount_point.clone();
+    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune));
     Ok(FuseSessionHandle {
         mount_point: cfg.mount_point,
         io_uring_active: false,
@@ -794,6 +926,8 @@ pub async fn mount_and_serve(
         workers,
         _master_fd: Some(master_async),
         unmounted: false,
+        fs,
+        active_tasks,
     })
 }
 
@@ -1118,6 +1252,64 @@ where
     }
 }
 
+const KERNEL_FUSE_URING_PARAM: &str = "/sys/module/fuse/parameters/enable_uring";
+
+/// One INFO line explaining why FUSE over io_uring is inactive, with the exact fix.
+fn log_uring_unavailable(init_in: &FuseInitIn) {
+    let over_uring_bit = (FUSE_OVER_IO_URING >> 32) as u32;
+    let offered = (init_in.flags & FUSE_INIT_EXT) != 0 && (init_in.flags2 & over_uring_bit) != 0;
+    if offered {
+        return;
+    }
+    match fs::read_to_string(KERNEL_FUSE_URING_PARAM) {
+        Ok(v) if v.trim().eq_ignore_ascii_case("n") || v.trim() == "0" => info!(
+            "FUSE over io_uring inactive: kernel module parameter fuse.enable_uring=N \
+             (enable with `echo Y > {KERNEL_FUSE_URING_PARAM}` as root or `options fuse enable_uring=1`; \
+             set ANYMACFS_FUSE_IO_URING=force to let a root process do it); using /dev/fuse workers"
+        ),
+        Ok(_) => info!("FUSE over io_uring not offered by this kernel; using /dev/fuse workers"),
+        Err(_) => info!("kernel has no FUSE over io_uring support; using /dev/fuse workers"),
+    }
+}
+
+/// `ANYMACFS_FUSE_IO_URING=force` with euid 0: flips `fuse.enable_uring` before mounting so the
+/// kernel offers `FUSE_OVER_IO_URING` in `FUSE_INIT`. Never done implicitly, never fatal.
+fn maybe_force_enable_kernel_uring() {
+    let forced = std::env::var("ANYMACFS_FUSE_IO_URING")
+        .map(|v| v.trim().eq_ignore_ascii_case("force"))
+        .unwrap_or(false);
+    if !forced || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    match fs::read_to_string(KERNEL_FUSE_URING_PARAM) {
+        Ok(v) if v.trim().eq_ignore_ascii_case("y") || v.trim() == "1" => {}
+        Ok(_) => match fs::write(KERNEL_FUSE_URING_PARAM, "Y") {
+            Ok(()) => info!("enabled kernel fuse.enable_uring (ANYMACFS_FUSE_IO_URING=force)"),
+            Err(e) => debug!(error = %e, "could not enable fuse.enable_uring"),
+        },
+        Err(_) => {}
+    }
+}
+
+/// Best-effort bdi tuning for the fresh mount (needs root; silently skipped otherwise):
+/// the kernel caps `max_readahead` by the bdi `read_ahead_kb` (128 KiB by default) and FUSE
+/// writeback caching is throttled by a tiny default `max_ratio`.
+fn tune_bdi(mount_point: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = fs::metadata(mount_point) else {
+        return;
+    };
+    let dev = md.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let base = format!("/sys/class/bdi/{major}:{minor}");
+    for (knob, val) in [("read_ahead_kb", "8192"), ("max_ratio", "20")] {
+        if let Err(e) = fs::write(format!("{base}/{knob}"), val) {
+            debug!(knob, error = %e, "bdi tuning not applied");
+        }
+    }
+}
+
 fn perform_fuse_init(
     fuse_fd: &OwnedFd,
     fs: &AnymacFs,
@@ -1182,6 +1374,9 @@ fn perform_fuse_init(
                 allow_uring,
                 probe_io_uring_sqe128_support,
             );
+            if allow_uring && !plan.enabled {
+                log_uring_unavailable(&init_in);
+            }
             write_fuse_reply_sync(fuse_fd.as_raw_fd(), hdr.unique, 0, as_bytes(&init_out))
                 .map_err(|e| FuseError::InitFailed(format!("writing FUSE_INIT reply failed: {e}")))?;
             Ok((caps, plan))
@@ -1228,12 +1423,27 @@ async fn fuse_worker_loop(
     dev: Arc<AsyncFd<FuseDevFd>>,
     fs: Arc<AnymacFs>,
     mut stop_rx: watch::Receiver<bool>,
+    ctxs: Arc<CtxPool>,
+    inflight: Arc<Semaphore>,
+    active_tasks: Arc<ActiveTasks>,
 ) {
-    let mut req_buf = vec![0u8; FUSE_DEV_BUF_SIZE];
-    let mut resp_buf = Vec::with_capacity(FUSE_DEV_BUF_SIZE);
-    let mut rpc_scratch = Vec::with_capacity(FUSE_DEV_BUF_SIZE);
+    let hdr_len = std::mem::size_of::<FuseInHeader>();
 
     loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        // The permit is held while waiting for a request and handed to the processing task,
+        // bounding the number of concurrently served requests (and thus buffers).
+        let permit = tokio::select! {
+            p = Arc::clone(&inflight).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+            _ = stop_rx.changed() => continue,
+        };
+        let mut ctx = ctxs.take();
+
         let n = loop {
             let mut guard = tokio::select! {
                 res = dev.readable() => match res {
@@ -1254,8 +1464,8 @@ async fn fuse_worker_loop(
             let rc = unsafe {
                 libc::read(
                     dev.get_ref().as_raw_fd(),
-                    req_buf.as_mut_ptr().cast(),
-                    req_buf.len(),
+                    ctx.req_buf.as_mut_ptr().cast(),
+                    ctx.req_buf.len(),
                 )
             };
             if rc >= 0 {
@@ -1282,44 +1492,61 @@ async fn fuse_worker_loop(
             }
         };
 
-        if n < std::mem::size_of::<FuseInHeader>() {
+        if n < hdr_len {
+            ctxs.put(ctx);
             continue;
         }
-        let Ok(hdr) = read_pod::<FuseInHeader>(&req_buf[..n]) else {
+        let Ok(hdr) = read_pod::<FuseInHeader>(&ctx.req_buf[..n]) else {
+            ctxs.put(ctx);
             continue;
         };
-        let hdr_len = std::mem::size_of::<FuseInHeader>();
         let end = (hdr.len as usize).min(n);
-        let body = if end > hdr_len {
-            &req_buf[hdr_len..end]
-        } else {
-            &[]
-        };
 
-        let reply = fs
-            .dispatch(&hdr, body, &mut resp_buf, &mut rpc_scratch)
-            .await;
+        // FORGET never replies and never suspends: handle inline to keep kernel ordering.
+        if hdr.opcode == FUSE_FORGET || hdr.opcode == FUSE_BATCH_FORGET {
+            let body: &[u8] = if end > hdr_len { &ctx.req_buf[hdr_len..end] } else { &[] };
+            let _ = fs.dispatch(&hdr, body, &mut ctx.resp_buf, &mut ctx.rpc_scratch).await;
+            ctxs.put(ctx);
+            drop(permit);
+            continue;
+        }
 
-        let write_res = match reply {
-            FuseReply::NoReply => continue,
-            FuseReply::Ok => {
-                write_fuse_reply_sync(dev.get_ref().as_raw_fd(), hdr.unique, 0, &resp_buf)
-            }
-            FuseReply::Errno(errno) => {
-                write_fuse_reply_sync(dev.get_ref().as_raw_fd(), hdr.unique, -errno, &[])
-            }
-        };
+        let fs_t = Arc::clone(&fs);
+        let dev_t = Arc::clone(&dev);
+        let ctxs_t = Arc::clone(&ctxs);
+        let task_guard = active_tasks.enter();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _task_guard = task_guard;
+            let ReqCtx {
+                req_buf,
+                resp_buf,
+                rpc_scratch,
+            } = &mut ctx;
+            let body: &[u8] = if end > hdr_len { &req_buf[hdr_len..end] } else { &[] };
+            let reply = fs_t.dispatch(&hdr, body, resp_buf, rpc_scratch).await;
 
-        if let Err(e) = write_res {
-            match e.raw_os_error() {
-                // Kernel cancels interrupted requests with ENOENT on reply write.
-                Some(libc::ENOENT) => continue,
-                Some(libc::ENODEV) | Some(libc::EBADF) | Some(libc::ECONNABORTED) => return,
-                _ => {
-                    debug!(worker_id, unique = hdr.unique, opcode = hdr.opcode, error = %e, "write reply to /dev/fuse failed");
+            let write_res = match reply {
+                FuseReply::NoReply => Ok(()),
+                FuseReply::Ok => {
+                    write_fuse_reply_sync(dev_t.get_ref().as_raw_fd(), hdr.unique, 0, resp_buf)
+                }
+                FuseReply::Errno(errno) => {
+                    write_fuse_reply_sync(dev_t.get_ref().as_raw_fd(), hdr.unique, -errno, &[])
+                }
+            };
+            if let Err(e) = write_res {
+                match e.raw_os_error() {
+                    // Kernel cancels interrupted requests with ENOENT on reply write.
+                    Some(libc::ENOENT) | Some(libc::ENODEV) | Some(libc::EBADF)
+                    | Some(libc::ECONNABORTED) => {}
+                    _ => {
+                        debug!(unique = hdr.unique, opcode = hdr.opcode, error = %e, "write reply to /dev/fuse failed");
+                    }
                 }
             }
-        }
+            ctxs_t.put(ctx);
+        });
     }
 }
 
@@ -1418,7 +1645,19 @@ fn normalize_mount_path(p: &Path) -> String {
             .map(|cwd| cwd.join(p))
             .unwrap_or_else(|_| p.to_path_buf())
     };
-    let s = abs.to_string_lossy();
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => normalized.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::Normal(seg) => normalized.push(seg),
+            std::path::Component::Prefix(pref) => normalized.push(pref.as_os_str()),
+        }
+    }
+    let s = normalized.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() {
         "/".to_string()
@@ -2032,11 +2271,12 @@ impl IoUringQueueState {
 fn setup_fuse_io_uring_queues(
     fuse_raw_fd: RawFd,
     try_bufpool: bool,
+    max_write: usize,
 ) -> Result<Vec<IoUringQueue>, std::io::Error> {
     let nr_queues = possible_cpu_count().clamp(1, u16::MAX as usize);
     let queue_depth = if nr_queues <= 8 { 8usize } else { 4usize };
     let page_sz = page_size();
-    let chunk_sz = round_up((FUSE_MAX_WRITE as usize).max(FUSE_MIN_READ_BUFFER), page_sz);
+    let chunk_sz = round_up(max_write.max(FUSE_MIN_READ_BUFFER), page_sz);
     let header_stride = round_up(size_of::<FuseUringReqHeader>(), page_sz);
 
     let mut queues = Vec::with_capacity(nr_queues);
@@ -2750,7 +2990,7 @@ mod tests {
             return;
         }
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let res = setup_fuse_io_uring_queues(owned.as_raw_fd(), true);
+        let res = setup_fuse_io_uring_queues(owned.as_raw_fd(), true, crate::fuse::fs::FUSE_MAX_WRITE as usize);
         assert!(res.is_err(), "unmounted /dev/fuse must reject FUSE_IO_URING_CMD_REGISTER");
     }
 

@@ -1,15 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::{offset_of, size_of};
-use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::{
     linux_to_proto_open_flags, linux_to_proto_rename_flags, linux_to_proto_xattr_flags,
-    FallocateReq, FlushReq, FsyncReq, GetattrReq, GetxattrReq, GetxattrResp, HandleTarget,
-    LinkReq, ListxattrReq, ListxattrResp, MkdirReq, MknodReq, NodeTarget, OpenReq, OpenResp,
+    FallocateReq, FsyncReq, GetattrReq, GetxattrReq, GetxattrResp, HandleTarget,
+    DirEntryPlus, LinkReq, ListxattrReq, ListxattrResp, MkdirReq, MknodReq, NodeTarget, OpenReq, OpenResp,
     PathTarget, PROTO_FALLOC_DEFAULT, PROTO_FALLOC_KEEP_SIZE, PROTO_O_APPEND, PROTO_O_CREAT,
     PROTO_O_RDWR, PROTO_O_TRUNC, PROTO_O_WRONLY, PROTO_RENAME_EXCHANGE, ReaddirPlusReq,
     ReaddirPlusResp, ReadReq, ReadlinkResp, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq,
@@ -17,11 +16,12 @@ use anymacfs_proto::fs::{
     SETATTR_ATIME, SETATTR_ATIME_NOW, SETATTR_GID, SETATTR_MODE, SETATTR_MTIME,
     SETATTR_MTIME_NOW, SETATTR_SIZE, SETATTR_UID,
 };
-use anymacfs_proto::{read_frame_into, write_frame_vectored, FrameHeader, Opcode};
-use tokio::io::AsyncWriteExt;
+use anymacfs_proto::Opcode;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::fuse::cache::{
     join_rel_path, ATTR_TTL, ENTRY_TTL, FUSE_ROOT_ID, InodeTable, MetadataCache, NodeIdentity,
+    NEGATIVE_TTL,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, MountedVolumeRoute,
@@ -118,12 +118,28 @@ pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_FH: u32 = 1 << 6;
 pub const FATTR_ATIME_NOW: u32 = 1 << 7;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+pub const FATTR_CTIME: u32 = 1 << 10;
 
 // Size limits
+/// Minimum `max_write` (always granted: the kernel default `fs.fuse.max_pages_limit` is 256 pages).
 pub const FUSE_MAX_WRITE: u32 = 1024 * 1024; // 1 MiB
-pub const FUSE_MAX_READAHEAD: u32 = 2 * 1024 * 1024; // 2 MiB
+/// `max_readahead` we ask for; the kernel can only lower it (it is capped by the bdi
+/// `read_ahead_kb`, which the session raises via sysfs when permitted).
+pub const FUSE_MAX_READAHEAD: u32 = 8 * 1024 * 1024; // 8 MiB
 pub const FUSE_MAX_PAGES_VAL: u16 = 256; // 256 * 4 KiB = 1 MiB
+/// Largest request size (in pages) we are willing to negotiate when the host raised
+/// `/proc/sys/fs/fuse/max_pages_limit` (4 MiB).
+pub const FUSE_DESIRED_MAX_PAGES: u32 = 1024;
 pub const FUSE_DEV_BUF_SIZE: usize = 1024 * 1024 + 4096;
+/// `max_background` / `congestion_threshold` advertised to the kernel.
+pub const FUSE_MAX_BACKGROUND: u16 = 128;
+pub const FUSE_CONGESTION_THRESHOLD: u16 = 96;
+/// Upper bound of concurrently pending asynchronous guest `RELEASE` / `RELEASEDIR` calls.
+const MAX_ASYNC_CLOSES: usize = 256;
+// FUSE_OPEN_OUT flags used for directories
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
+pub const FUSE_ASYNC_DIO: u32 = 1 << 15;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -554,6 +570,102 @@ pub enum FuseReply {
 // AnymacFs Core Filesystem Handler
 // ============================================================================
 
+/// Per-open-file state (`fh`).
+struct OpenFile {
+    vol_id: u32,
+    #[allow(dead_code)]
+    ino: u64,
+    /// `true` when the handle was opened with `O_APPEND` (parallel sub-writes would reorder).
+    append: bool,
+    /// Sticky errno of a failed `WRITE` on this handle, surfaced (once) by `FLUSH`/`FSYNC`.
+    write_err: AtomicI32,
+    /// Write-behind time updates (`SETATTR` mtime via this handle) still in flight.
+    attr_pending: AtomicUsize,
+    attr_notify: Notify,
+}
+
+impl OpenFile {
+    fn new(vol_id: u32, ino: u64, append: bool) -> Arc<Self> {
+        Arc::new(Self {
+            vol_id,
+            ino,
+            append,
+            write_err: AtomicI32::new(0),
+            attr_pending: AtomicUsize::new(0),
+            attr_notify: Notify::new(),
+        })
+    }
+
+    /// Waits until every write-behind time update of this handle reached the guest.
+    async fn wait_attr_idle(&self) {
+        loop {
+            let notified = self.attr_notify.notified();
+            if self.attr_pending.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Per-open-directory state (`dh`), also used to detect a fully enumerated directory.
+struct OpenDir {
+    vol_id: u32,
+    ino: u64,
+    /// `MetadataCache::listing_token()` taken before the guest `OPENDIR`.
+    token: u64,
+    /// Names seen so far by a contiguous listing starting at offset 0.
+    names: HashSet<String>,
+    /// Guest cookie the next `READDIR` of a contiguous listing must start at.
+    next_guest_off: u64,
+    /// `false` once the listing was seeked / interrupted (completeness can no longer be proven).
+    contiguous: bool,
+    /// FUSE offset after the last entry once the guest reported EOF (further reads are empty).
+    eof_fuse_off: Option<u64>,
+    /// Large guest batch fetched ahead: the kernel asks for one page of dirents per
+    /// `READDIR(PLUS)`, so most requests are served from this buffer without any RPC.
+    prefetch: Option<Arc<DirPrefetch>>,
+}
+
+/// A batch of guest directory entries starting at guest cookie `start`.
+struct DirPrefetch {
+    start: u64,
+    entries: Vec<DirEntryPlus>,
+    eof: bool,
+    fetched_at: Instant,
+}
+
+impl DirPrefetch {
+    /// Index of the first entry that begins at guest cookie `offset` (`entries[i].off` is the
+    /// cookie *after* entry `i`).
+    fn index_for(&self, offset: u64) -> Option<usize> {
+        if offset == self.start {
+            return Some(0);
+        }
+        self.entries
+            .binary_search_by_key(&offset, |e| e.off)
+            .ok()
+            .map(|i| i + 1)
+    }
+}
+
+/// Bounded asynchronous completion of guest `RELEASE` / `RELEASEDIR` calls.
+struct CloseTracker {
+    pending: AtomicUsize,
+    notify: Notify,
+    permits: Arc<Semaphore>,
+}
+
+impl CloseTracker {
+    fn new() -> Self {
+        Self {
+            pending: AtomicUsize::new(0),
+            notify: Notify::new(),
+            permits: Arc::new(Semaphore::new(MAX_ASYNC_CLOSES)),
+        }
+    }
+}
+
 pub struct AnymacFs {
     pool: Arc<AgentPool>,
     config: FuseMountConfig,
@@ -563,12 +675,16 @@ pub struct AnymacFs {
     shutting_down: Arc<AtomicBool>,
     next_virtual_dh: AtomicU64,
     virtual_dirs: Mutex<HashMap<u64, ()>>,
-    /// Tracks open file handles (`fh -> (vol_id, ino)`).
-    open_files: Mutex<HashMap<u64, (u32, u64)>>,
-    /// Tracks open guest directory handles (`dh -> (vol_id, ino)`).
-    open_dirs: Mutex<HashMap<u64, (u32, u64)>>,
-    /// Tracks TCP connections poisoned by mid-flight future cancellation or framing desync.
-    poisoned_conns: Mutex<HashSet<RawFd>>,
+    /// Tracks open file handles (`fh -> OpenFile`).
+    open_files: Mutex<HashMap<u64, Arc<OpenFile>>>,
+    /// Tracks open guest directory handles (`dh -> OpenDir`).
+    open_dirs: Mutex<HashMap<u64, OpenDir>>,
+    closes: Arc<CloseTracker>,
+    /// Negotiated `max_write` (bytes) after `FUSE_INIT`.
+    max_write: AtomicU32,
+    /// Flipped to `true` if any Linux-only system/security xattr is explicitly written on this
+    /// mount; while `false`, kernel probes like `security.capability` return `ENODATA` locally.
+    linux_sys_xattr_written: AtomicBool,
 }
 
 impl AnymacFs {
@@ -591,8 +707,53 @@ impl AnymacFs {
             virtual_dirs: Mutex::new(HashMap::new()),
             open_files: Mutex::new(HashMap::new()),
             open_dirs: Mutex::new(HashMap::new()),
-            poisoned_conns: Mutex::new(HashSet::new()),
+            closes: Arc::new(CloseTracker::new()),
+            max_write: AtomicU32::new(FUSE_MAX_WRITE),
+            linux_sys_xattr_written: AtomicBool::new(false),
         })
+    }
+
+    /// Negotiated `max_write` in bytes (valid after `FUSE_INIT`).
+    pub fn max_write(&self) -> usize {
+        self.max_write.load(Ordering::Relaxed) as usize
+    }
+
+    /// Waits until every asynchronous guest `RELEASE` / `RELEASEDIR` has completed (or `timeout`
+    /// elapsed). Returns the number of closes still pending.
+    pub async fn drain_closes(&self, timeout: std::time::Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.closes.notify.notified();
+            let pending = self.closes.pending.load(Ordering::Acquire);
+            if pending == 0 {
+                return 0;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.closes.pending.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    /// Spawns `fut` as a bounded background close; runs it inline when the bound is reached
+    /// (back-pressure) so pending closes never grow without limit.
+    async fn spawn_close<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        match Arc::clone(&self.closes.permits).try_acquire_owned() {
+            Ok(permit) => {
+                self.closes.pending.fetch_add(1, Ordering::AcqRel);
+                let tracker = Arc::clone(&self.closes);
+                tokio::spawn(async move {
+                    fut.await;
+                    drop(permit);
+                    if tracker.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        tracker.notify.notify_waiters();
+                    }
+                });
+            }
+            Err(_) => fut.await,
+        }
     }
 
     pub fn routed_volumes(&self) -> Vec<MountedVolumeRoute> {
@@ -609,9 +770,19 @@ impl AnymacFs {
         &self.shutting_down
     }
 
-    /// Negotiates `FUSE_INIT` parameters (protocol >= 7.31, `max_write = 1 MiB`,
-    /// `WritebackCache` enabled unless `read_only = true`).
+    /// Negotiates `FUSE_INIT` parameters (protocol >= 7.31, `max_write` up to the kernel's
+    /// `fs.fuse.max_pages_limit`, `WritebackCache` enabled unless `read_only = true`).
     pub fn negotiate_init(&self, init_in: &FuseInitIn) -> Result<(FuseInitOut, FuseCapabilitiesInfo), i32> {
+        let (out, caps) = self.negotiate_init_with_limit(init_in, kernel_max_pages_limit())?;
+        self.max_write.store(out.max_write, Ordering::Relaxed);
+        Ok((out, caps))
+    }
+
+    pub fn negotiate_init_with_limit(
+        &self,
+        init_in: &FuseInitIn,
+        max_pages_limit: u32,
+    ) -> Result<(FuseInitOut, FuseCapabilitiesInfo), i32> {
         if init_in.major != FUSE_KERNEL_VERSION {
             return Err(libc::EPROTO);
         }
@@ -627,6 +798,7 @@ impl AnymacFs {
             | FUSE_AUTO_INVAL_DATA
             | FUSE_MAX_PAGES
             | FUSE_CACHE_SYMLINKS
+            | FUSE_ASYNC_DIO
             | FUSE_SPLICE_READ
             | FUSE_SPLICE_WRITE
             | FUSE_SPLICE_MOVE
@@ -638,18 +810,28 @@ impl AnymacFs {
 
         // Explicitly keep FUSE_NO_OPEN_SUPPORT / FUSE_NO_OPENDIR_SUPPORT false so we track fh/dh.
         let flags = (init_in.flags & wanted) & !(FUSE_NO_OPEN_SUPPORT | FUSE_NO_OPENDIR_SUPPORT);
+        // The kernel can only lower this value; it is capped by the bdi `read_ahead_kb`.
         let max_readahead = init_in.max_readahead.min(FUSE_MAX_READAHEAD);
+
+        // Request size: honour a raised kernel limit (up to 4 MiB), never go below 1 MiB.
+        let pages = if (flags & FUSE_MAX_PAGES) != 0 {
+            FUSE_DESIRED_MAX_PAGES
+                .min(max_pages_limit.max(u32::from(FUSE_MAX_PAGES_VAL)))
+                .clamp(u32::from(FUSE_MAX_PAGES_VAL), u32::from(u16::MAX))
+        } else {
+            u32::from(FUSE_MAX_PAGES_VAL)
+        };
 
         let mut out = FuseInitOut::default();
         out.major = FUSE_KERNEL_VERSION;
         out.minor = minor;
         out.max_readahead = max_readahead;
         out.flags = flags;
-        out.max_background = 64;
-        out.congestion_threshold = 48;
-        out.max_write = FUSE_MAX_WRITE;
+        out.max_background = FUSE_MAX_BACKGROUND;
+        out.congestion_threshold = FUSE_CONGESTION_THRESHOLD;
+        out.max_write = pages * 4096;
         out.time_gran = 1;
-        out.max_pages = FUSE_MAX_PAGES_VAL;
+        out.max_pages = pages as u16;
         if (init_in.flags & FUSE_INIT_EXT) != 0 {
             out.flags |= FUSE_INIT_EXT;
         }
@@ -830,6 +1012,44 @@ impl AnymacFs {
         }
     }
 
+    /// Applies kernel forgets and drops cache state of inodes that disappeared from the table.
+    fn forget_inodes(&self, items: &[(u64, u64)]) {
+        let mut gone: Vec<u64> = Vec::new();
+        {
+            let mut inodes = self.inodes.write().unwrap();
+            for &(ino, n) in items {
+                inodes.forget(ino, n);
+                if inodes.get(ino).is_none() {
+                    gone.push(ino);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            let mut cache = self.cache.write().unwrap();
+            for ino in gone {
+                cache.forget_inode(ino);
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_vol_id(&self, ino: u64) -> Result<u32, i32> {
+        match self.inodes.read().unwrap().get(ino) {
+            Some(NodeIdentity::VolumePath { vol_id, .. }) => Ok(*vol_id),
+            Some(NodeIdentity::VirtualRoot) => Err(libc::EROFS),
+            None => Err(libc::ENOENT),
+        }
+    }
+
+    /// Replies a kernel-cacheable negative dentry (`nodeid == 0` with a valid timeout).
+    fn push_negative_entry(&self, resp_buf: &mut Vec<u8>) {
+        let entry = FuseEntryOut {
+            entry_valid: NEGATIVE_TTL.as_secs(),
+            ..FuseEntryOut::default()
+        };
+        push_pod(resp_buf, &entry);
+    }
+
     /// Dispatches a single Linux FUSE request and appends response payload (if any) into `resp_buf`.
     /// `resp_buf` is cleared at the start of every call and reused across requests.
     pub async fn dispatch(
@@ -845,7 +1065,7 @@ impl AnymacFs {
         let res = match hdr.opcode {
             FUSE_FORGET => {
                 if let Ok(fin) = read_pod::<FuseForgetIn>(body) {
-                    self.inodes.write().unwrap().forget(hdr.nodeid, fin.nlookup);
+                    self.forget_inodes(&[(hdr.nodeid, fin.nlookup)]);
                 }
                 return FuseReply::NoReply;
             }
@@ -853,13 +1073,14 @@ impl AnymacFs {
                 if let Ok(bf) = read_pod::<FuseBatchForgetIn>(body) {
                     let mut rest = &body[size_of::<FuseBatchForgetIn>()..];
                     let max_items = (rest.len() / size_of::<FuseForgetOne>()).min(bf.count as usize);
-                    let mut inodes = self.inodes.write().unwrap();
+                    let mut items = Vec::with_capacity(max_items);
                     for _ in 0..max_items {
                         if let Ok(item) = read_pod::<FuseForgetOne>(rest) {
-                            inodes.forget(item.nodeid, item.nlookup);
+                            items.push((item.nodeid, item.nlookup));
                         }
                         rest = &rest[size_of::<FuseForgetOne>()..];
                     }
+                    self.forget_inodes(&items);
                 }
                 return FuseReply::NoReply;
             }
@@ -1000,16 +1221,17 @@ impl AnymacFs {
         let now = Instant::now();
         {
             let cache = self.cache.read().unwrap();
-            if cache.is_negative(parent_ino, name, now) {
-                self.counters.inc_cache_hits();
-                return Err(libc::ENOENT);
-            }
             if let Some((cached_ino, cached_attr)) = cache.get_dentry(parent_ino, name, now) {
                 self.counters.inc_cache_hits();
                 if let Some(gen) = self.inodes.write().unwrap().inc_lookup(cached_ino) {
                     push_pod(resp_buf, &self.to_entry_out(cached_ino, gen, cached_attr));
                     return Ok(());
                 }
+            }
+            if cache.dir_lacks(parent_ino, name, now) || cache.is_negative(parent_ino, name, now) {
+                self.counters.inc_cache_hits();
+                self.push_negative_entry(resp_buf);
+                return Ok(());
             }
         }
 
@@ -1040,7 +1262,8 @@ impl AnymacFs {
                     .write()
                     .unwrap()
                     .insert_negative(parent_ino, name, Instant::now());
-                Err(libc::ENOENT)
+                self.push_negative_entry(resp_buf);
+                Ok(())
             }
             Err(e) => Err(e),
         }
@@ -1101,6 +1324,66 @@ impl AnymacFs {
         self.check_writable()?;
         let sa_in = read_pod::<FuseSetattrIn>(body)?;
         let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+
+        // Write-behind of the kernel's writeback-cache time flush (`fuse_flush_times`: exactly
+        // MTIME|CTIME|FH): the kernel owns mtime/ctime of a file it wrote, so the update is
+        // applied to the guest asynchronously. It is ordered before the handle's FSYNC/RELEASE
+        // and drained before unmount; a failure is reported by the handle's next FLUSH/FSYNC.
+        if sa_in.valid == (FATTR_MTIME | FATTR_CTIME | FATTR_FH)
+            && sa_in.fh != 0
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            let file = self.open_files.lock().unwrap().get(&sa_in.fh).cloned();
+            let last = self.cache.read().unwrap().peek_attr_any(ino);
+            if let (Some(file), Some(mut attr)) = (file, last) {
+                let req = SetattrReq {
+                    target: NodeTarget::Handle(HandleTarget::new(vol_id, sa_in.fh)),
+                    valid: SETATTR_MTIME,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: sa_in.mtime as i64,
+                    mtime_nsec: sa_in.mtimensec,
+                    crtime_sec: 0,
+                    crtime_nsec: 0,
+                    flags: 0,
+                }
+                .encode()
+                .map_err(|_| libc::EINVAL)?;
+                file.attr_pending.fetch_add(1, Ordering::AcqRel);
+                let conn = Arc::clone(self.pool.meta_conn());
+                let f = Arc::clone(&file);
+                self.spawn_close(async move {
+                    let mut out = Vec::new();
+                    if let Err(e) = call_conn(&conn, Opcode::Setattr, 0, &[&req], &mut out).await {
+                        f.write_err.store(e, Ordering::Release);
+                    }
+                    if f.attr_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        f.attr_notify.notify_waiters();
+                    }
+                })
+                .await;
+                attr.mtime_sec = sa_in.mtime as i64;
+                attr.mtime_nsec = sa_in.mtimensec;
+                attr.ctime_sec = sa_in.ctime as i64;
+                attr.ctime_nsec = sa_in.ctimensec;
+                // `fuse_flush_times` ignores the returned attributes, and setting `attr_valid = 0`
+                // ensures no caller caches synthetic `blocks`/timestamps from this fast path.
+                push_pod(
+                    resp_buf,
+                    &FuseAttrOut {
+                        attr_valid: 0,
+                        attr_valid_nsec: 0,
+                        dummy: 0,
+                        attr: self.to_fuse_attr(attr, ino),
+                    },
+                );
+                return Ok(());
+            }
+        }
 
         let target = if (sa_in.valid & FATTR_FH) != 0 && sa_in.fh != 0 {
             NodeTarget::Handle(HandleTarget::new(vol_id, sa_in.fh))
@@ -1217,8 +1500,7 @@ impl AnymacFs {
                 .lookup_or_insert_with_guest(vol_id, &link_rel, attr.ino, true);
         {
             let mut cache = self.cache.write().unwrap();
-            cache.invalidate_dir_entry(parent_ino, name, Some(child_ino));
-            cache.insert_dentry(parent_ino, name, child_ino, attr, Instant::now());
+            cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
         }
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
@@ -1266,8 +1548,7 @@ impl AnymacFs {
                 .lookup_or_insert_with_guest(vol_id, &child_rel, attr.ino, true);
         {
             let mut cache = self.cache.write().unwrap();
-            cache.invalidate_dir_entry(parent_ino, name, Some(child_ino));
-            cache.insert_dentry(parent_ino, name, child_ino, attr, Instant::now());
+            cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
         }
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
@@ -1305,8 +1586,8 @@ impl AnymacFs {
                 .lookup_or_insert_with_guest(vol_id, &child_rel, attr.ino, true);
         {
             let mut cache = self.cache.write().unwrap();
-            cache.invalidate_dir_entry(parent_ino, name, Some(child_ino));
-            cache.insert_dentry(parent_ino, name, child_ino, attr, Instant::now());
+            cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
+            cache.mark_new_dir_empty(child_ino, Instant::now());
         }
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
@@ -1330,10 +1611,11 @@ impl AnymacFs {
             .await?;
 
         let removed_ino = self.inodes.write().unwrap().unlink_path(vol_id, &child_rel);
-        self.cache
-            .write()
-            .unwrap()
-            .invalidate_dir_entry(parent_ino, name, removed_ino);
+        {
+            let mut cache = self.cache.write().unwrap();
+            cache.record_removed(parent_ino, name, removed_ino, false);
+            cache.insert_negative(parent_ino, name, Instant::now());
+        }
         Ok(())
     }
 
@@ -1355,10 +1637,11 @@ impl AnymacFs {
             .await?;
 
         let removed_ino = self.inodes.write().unwrap().unlink_path(vol_id, &child_rel);
-        self.cache
-            .write()
-            .unwrap()
-            .invalidate_dir_entry(parent_ino, name, removed_ino);
+        {
+            let mut cache = self.cache.write().unwrap();
+            cache.record_removed(parent_ino, name, removed_ino, true);
+            cache.insert_negative(parent_ino, name, Instant::now());
+        }
         Ok(())
     }
 
@@ -1414,13 +1697,15 @@ impl AnymacFs {
             (moved, replaced)
         };
 
-        self.cache.write().unwrap().invalidate_rename(
+        self.cache.write().unwrap().record_renamed(
             old_parent_ino,
             old_name,
             newdir_ino,
             new_name,
             moved_ino,
             replaced_ino,
+            (proto_flags & PROTO_RENAME_EXCHANGE) != 0,
+            Instant::now(),
         );
         Ok(())
     }
@@ -1463,8 +1748,7 @@ impl AnymacFs {
         );
         {
             let mut cache = self.cache.write().unwrap();
-            cache.invalidate_dir_entry(new_parent_ino, new_name, Some(link_in.oldnodeid));
-            cache.insert_dentry(new_parent_ino, new_name, child_ino, attr, Instant::now());
+            cache.record_created(new_parent_ino, new_name, child_ino, attr, Instant::now());
         }
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
@@ -1504,7 +1788,10 @@ impl AnymacFs {
         self.call_rpc(self.pool.meta_conn(), Opcode::Open, 0, &req, rpc_scratch)
             .await?;
         let resp = OpenResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
-        self.open_files.lock().unwrap().insert(resp.fh, (vol_id, ino));
+        self.open_files.lock().unwrap().insert(
+            resp.fh,
+            OpenFile::new(vol_id, ino, (proto_flags & PROTO_O_APPEND) != 0),
+        );
 
         if (proto_flags & PROTO_O_TRUNC) != 0 {
             let mut cache = self.cache.write().unwrap();
@@ -1514,8 +1801,11 @@ impl AnymacFs {
 
         let out_flags = if (open_in.flags as i32 & libc::O_DIRECT) != 0 {
             FOPEN_DIRECT_IO
-        } else {
+        } else if (proto_flags & PROTO_O_TRUNC) != 0 {
             0
+        } else {
+            // Exclusive mount: retain clean page cache across re-opens of unchanged files.
+            FOPEN_KEEP_CACHE
         };
         push_pod(
             resp_buf,
@@ -1560,20 +1850,19 @@ impl AnymacFs {
                 .write()
                 .unwrap()
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
-        self.open_files
-            .lock()
-            .unwrap()
-            .insert(resp.fh, (vol_id, child_ino));
+        self.open_files.lock().unwrap().insert(
+            resp.fh,
+            OpenFile::new(vol_id, child_ino, (proto_flags & PROTO_O_APPEND) != 0),
+        );
         {
             let mut cache = self.cache.write().unwrap();
-            cache.invalidate_dir_entry(parent_ino, name, Some(child_ino));
-            cache.insert_dentry(parent_ino, name, child_ino, resp.attr, Instant::now());
+            cache.record_created(parent_ino, name, child_ino, resp.attr, Instant::now());
         }
 
         let out_flags = if (create_in.flags as i32 & libc::O_DIRECT) != 0 {
             FOPEN_DIRECT_IO
         } else {
-            0
+            FOPEN_KEEP_CACHE
         };
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, resp.attr));
         push_pod(
@@ -1595,21 +1884,143 @@ impl AnymacFs {
         _rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rd_in = read_pod::<FuseReadIn>(body)?;
-        let (vol_id, _) = self.resolve_volume_path(ino)?;
+        let vol_id = self.resolve_vol_id(ino)?;
 
-        let req = ReadReq {
-            vol_id,
-            fh: rd_in.fh,
-            offset: rd_in.offset,
-            size: rd_in.size,
+        let chunks = split_chunks(rd_in.size as usize);
+        if chunks <= 1 {
+            let req = ReadReq {
+                vol_id,
+                fh: rd_in.fh,
+                offset: rd_in.offset,
+                size: rd_in.size,
+            }
+            .encode();
+            // Zero-extra-copy: read response frame payload directly into `resp_buf`.
+            self.call_rpc(self.pool.read_conn(), Opcode::Read, 0, &req, resp_buf)
+                .await?;
+        } else {
+            self.read_split(vol_id, &rd_in, chunks, resp_buf).await?;
         }
-        .encode();
-
-        // Zero-extra-copy: read response frame payload directly into `resp_buf`.
-        self.call_rpc(self.pool.read_conn(), Opcode::Read, 0, &req, resp_buf)
-            .await?;
         self.counters.add_read_bytes(resp_buf.len() as u64);
         Ok(())
+    }
+
+    /// Large read: sub-RPCs over distinct pooled connections in parallel (pipelines the guest
+    /// `pread` of one chunk with the network transfer of another). Any failed chunk fails the
+    /// whole request (a short read would be taken as EOF by the kernel); the result is cut at
+    /// the first short chunk.
+    async fn read_split(
+        &self,
+        vol_id: u32,
+        rd_in: &FuseReadIn,
+        chunks: usize,
+        resp_buf: &mut Vec<u8>,
+    ) -> Result<(), i32> {
+        let total = rd_in.size as usize;
+        let chunk_len = chunk_len_for(total, chunks);
+        let mut plan: Vec<(u64, usize)> = Vec::with_capacity(chunks);
+        let mut done = 0usize;
+        while done < total {
+            let len = chunk_len.min(total - done);
+            plan.push((rd_in.offset + done as u64, len));
+            done += len;
+        }
+        let reqs: Vec<[u8; ReadReq::ENCODED_LEN]> = plan
+            .iter()
+            .map(|&(offset, len)| {
+                ReadReq {
+                    vol_id,
+                    fh: rd_in.fh,
+                    offset,
+                    size: len as u32,
+                }
+                .encode()
+            })
+            .collect();
+        let conns: Vec<&Arc<PooledConn>> = plan.iter().map(|_| self.pool.read_conn()).collect();
+
+        let mut bufs: Vec<Vec<u8>> = (1..plan.len()).map(|_| Vec::new()).collect();
+        let (first, rest) = {
+            let first_fut = async { call_conn(conns[0], Opcode::Read, 0, &[&reqs[0]], resp_buf).await };
+            let rest_futs = bufs.iter_mut().enumerate().map(|(i, b)| {
+                let (conn, req) = (conns[i + 1], &reqs[i + 1]);
+                async move { call_conn(conn, Opcode::Read, 0, &[req], b).await }
+            });
+            futures_util::future::join(first_fut, futures_util::future::join_all(rest_futs)).await
+        };
+        first?;
+        for r in rest {
+            r?;
+        }
+        // `resp_buf` holds chunk 0; append following chunks while every previous one was full.
+        let mut prev_full = resp_buf.len() == plan[0].1;
+        for (i, b) in bufs.iter().enumerate() {
+            if !prev_full {
+                break;
+            }
+            resp_buf.extend_from_slice(b);
+            prev_full = b.len() == plan[i + 1].1;
+        }
+        Ok(())
+    }
+
+    /// Large write: sub-writes at disjoint offsets over distinct connections in parallel.
+    async fn write_split(
+        &self,
+        vol_id: u32,
+        wr_in: &FuseWriteIn,
+        data: &[u8],
+        chunks: usize,
+    ) -> Result<u32, i32> {
+        let chunk_len = chunk_len_for(data.len(), chunks);
+        let pieces: Vec<(u64, &[u8])> = data
+            .chunks(chunk_len)
+            .enumerate()
+            .map(|(i, d)| (wr_in.offset + (i * chunk_len) as u64, d))
+            .collect();
+        let hdrs: Vec<[u8; WriteHeader::ENCODED_LEN]> = pieces
+            .iter()
+            .map(|&(offset, _)| {
+                WriteHeader {
+                    vol_id,
+                    fh: wr_in.fh,
+                    offset,
+                    write_flags: wr_in.write_flags,
+                }
+                .encode()
+            })
+            .collect();
+        let conns: Vec<&Arc<PooledConn>> = pieces.iter().map(|_| self.pool.write_conn()).collect();
+        let mut outs: Vec<Vec<u8>> = pieces.iter().map(|_| Vec::new()).collect();
+        let results = futures_util::future::join_all(outs.iter_mut().enumerate().map(|(i, o)| {
+            let (conn, hdr, piece) = (conns[i], &hdrs[i], pieces[i].1);
+            async move { call_conn(conn, Opcode::Write, 0, &[hdr, piece], o).await }
+        }))
+        .await;
+
+        let mut written = 0u32;
+        let mut first_err = None;
+        let mut contiguous = true;
+        for (i, r) in results.into_iter().enumerate() {
+            match r {
+                Ok(()) => {
+                    let w = WriteResp::decode(&outs[i]).map_err(|_| libc::EIO)?.written;
+                    if contiguous {
+                        written += w;
+                        contiguous = w as usize == pieces[i].1.len();
+                    }
+                }
+                Err(e) => {
+                    contiguous = false;
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) if written == 0 => Err(e),
+            // A failed tail chunk after a fully written prefix is reported as a short write.
+            _ => Ok(written),
+        }
     }
 
     async fn op_write(
@@ -1627,7 +2038,7 @@ impl AnymacFs {
             return Err(libc::EINVAL);
         }
         let data = &body[data_off..data_off + write_len];
-        let (vol_id, _) = self.resolve_volume_path(ino)?;
+        let vol_id = self.resolve_vol_id(ino)?;
 
         let wr_hdr = WriteHeader {
             vol_id,
@@ -1637,74 +2048,111 @@ impl AnymacFs {
         }
         .encode();
 
-        self.call_rpc_vectored(
-            self.pool.write_conn(),
-            Opcode::Write,
-            0,
-            &[&wr_hdr, data],
-            rpc_scratch,
-        )
-        .await?;
-
-        let wr_resp = WriteResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
-        self.counters.add_write_bytes(wr_resp.written as u64);
-        self.cache.write().unwrap().invalidate_inode(ino);
+        let is_append = (wr_in.flags as i32 & libc::O_APPEND) != 0
+            || self
+                .open_files
+                .lock()
+                .unwrap()
+                .get(&wr_in.fh)
+                .is_some_and(|f| f.append);
+        let chunks = if is_append {
+            1
+        } else {
+            split_chunks(data.len())
+        };
+        let outcome: Result<u32, i32> = if chunks <= 1 {
+            match self
+                .call_rpc_vectored(
+                    self.pool.write_conn(),
+                    Opcode::Write,
+                    0,
+                    &[&wr_hdr, data],
+                    rpc_scratch,
+                )
+                .await
+            {
+                Ok(()) => WriteResp::decode(rpc_scratch)
+                    .map(|r| r.written)
+                    .map_err(|_| libc::EIO),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.write_split(vol_id, &wr_in, data, chunks).await
+        };
+        let written = match outcome {
+            Ok(w) => w,
+            Err(e) => {
+                // Remember the failure on the handle so FLUSH/FSYNC can still surface it.
+                if let Some(f) = self.open_files.lock().unwrap().get(&wr_in.fh) {
+                    f.write_err.store(e, Ordering::Release);
+                }
+                // Guest state of the range is unknown now.
+                self.invalidate_attr_if_cached(ino);
+                return Err(e);
+            }
+        };
+        self.counters.add_write_bytes(written as u64);
+        self.record_write_attr_update(ino, wr_in.offset.saturating_add(written as u64));
 
         push_pod(
             resp_buf,
             &FuseWriteOut {
-                size: wr_resp.written,
+                size: written,
                 padding: 0,
             },
         );
         Ok(())
     }
 
+    /// `FUSE_FLUSH` (every `close(2)`): every `FUSE_WRITE` is already a synchronous guest
+    /// `pwrite` (the kernel pushed all dirty pages before sending FLUSH), so there is nothing
+    /// left to push. Durability stays with `FSYNC`, the asynchronous `RELEASE` and the
+    /// unmount-time full sync. A recorded failed write on the handle is reported once.
     async fn op_flush(
         &self,
         body: &[u8],
-        rpc_scratch: &mut Vec<u8>,
+        _rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         if self.config.read_only {
             return Ok(());
         }
         let fl_in = read_pod::<FuseFlushIn>(body)?;
-        let Some((vol_id, _)) = self.open_files.lock().unwrap().get(&fl_in.fh).copied() else {
-            return Ok(());
-        };
-        let req = FlushReq {
-            vol_id,
-            fh: fl_in.fh,
-            lock_owner: fl_in.lock_owner,
-        }
-        .encode();
-        match self
-            .call_rpc(self.pool.write_conn(), Opcode::Flush, 0, &req, rpc_scratch)
-            .await
-        {
-            Ok(()) | Err(libc::ENOSYS) => Ok(()),
-            Err(e) => Err(e),
+        let file = self.open_files.lock().unwrap().get(&fl_in.fh).cloned();
+        match file {
+            Some(f) => match f.write_err.swap(0, Ordering::AcqRel) {
+                0 => Ok(()),
+                e => Err(e),
+            },
+            None => Ok(()),
         }
     }
 
     async fn op_release(
         &self,
         body: &[u8],
-        rpc_scratch: &mut Vec<u8>,
+        _rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rel_in = read_pod::<FuseReleaseIn>(body)?;
-        let Some((vol_id, _)) = self.open_files.lock().unwrap().remove(&rel_in.fh) else {
+        let Some(file) = self.open_files.lock().unwrap().remove(&rel_in.fh) else {
             return Ok(());
         };
         let req = ReleaseReq {
-            vol_id,
+            vol_id: file.vol_id,
             fh: rel_in.fh,
             flags: rel_in.flags,
         }
         .encode();
-        let _ = self
-            .call_rpc(self.pool.meta_conn(), Opcode::Release, 0, &req, rpc_scratch)
-            .await;
+        // Local state is gone; the guest close completes asynchronously (bounded, drained
+        // before unmount by `drain_closes`).
+        let conn = Arc::clone(self.pool.meta_conn());
+        self.spawn_close(async move {
+            file.wait_attr_idle().await;
+            let mut out = Vec::new();
+            if let Err(e) = call_conn(&conn, Opcode::Release, 0, &[&req], &mut out).await {
+                tracing::warn!(errno = e, "asynchronous guest RELEASE failed");
+            }
+        })
+        .await;
         Ok(())
     }
 
@@ -1717,11 +2165,16 @@ impl AnymacFs {
             return Ok(());
         }
         let fs_in = read_pod::<FuseFsyncIn>(body)?;
-        let Some((vol_id, _)) = self.open_files.lock().unwrap().get(&fs_in.fh).copied() else {
+        let Some(file) = self.open_files.lock().unwrap().get(&fs_in.fh).cloned() else {
             return Ok(());
         };
+        file.wait_attr_idle().await;
+        let pending_err = file.write_err.swap(0, Ordering::AcqRel);
+        if pending_err != 0 {
+            return Err(pending_err);
+        }
         let req = FsyncReq {
-            vol_id,
+            vol_id: file.vol_id,
             fh: fs_in.fh,
             datasync: (fs_in.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0,
         }
@@ -1849,19 +2302,37 @@ impl AnymacFs {
                 let req = PathTarget::new(vol_id, rel_path)
                     .encode()
                     .map_err(|_| libc::EINVAL)?;
+                // Taken before the guest snapshots the directory (see `listing_token`).
+                let token = self.cache.read().unwrap().listing_token();
                 self.call_rpc(self.pool.meta_conn(), Opcode::Opendir, 0, &req, rpc_scratch)
                     .await?;
                 let resp =
                     anymacfs_proto::fs::OpendirResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
-                self.open_dirs
-                    .lock()
-                    .unwrap()
-                    .insert(resp.dh, (vol_id, ino));
+                self.open_dirs.lock().unwrap().insert(
+                    resp.dh,
+                    OpenDir {
+                        vol_id,
+                        ino,
+                        token,
+                        names: HashSet::new(),
+                        next_guest_off: 0,
+                        contiguous: true,
+                        eof_fuse_off: None,
+                        prefetch: None,
+                    },
+                );
+                // Exclusive mount: every mutation goes through this kernel, which invalidates
+                // its own directory cache, so repeated listings need no RPC at all.
+                let open_flags = if dir_cache_enabled() {
+                    FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR
+                } else {
+                    0
+                };
                 push_pod(
                     resp_buf,
                     &FuseOpenOut {
                         fh: resp.dh,
-                        open_flags: 0,
+                        open_flags,
                         backing_id: 0,
                     },
                 );
@@ -1879,7 +2350,7 @@ impl AnymacFs {
         rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rd_in = read_pod::<FuseReadIn>(body)?;
-        let max_out = (rd_in.size as usize).min(FUSE_MAX_WRITE as usize);
+        let max_out = (rd_in.size as usize).min(self.max_write());
         if max_out == 0 {
             return Ok(());
         }
@@ -1935,31 +2406,89 @@ impl AnymacFs {
         }
 
         let guest_offset = offset.saturating_sub(2);
-        let req = ReaddirPlusReq {
-            vol_id,
-            dh: rd_in.fh,
-            offset: guest_offset,
-            max_bytes: (max_out as u32).clamp(4096, 512 * 1024),
-        }
-        .encode();
 
-        self.call_rpc(
-            self.pool.meta_conn(),
-            Opcode::Readdirplus,
-            0,
-            &req,
-            rpc_scratch,
-        )
-        .await?;
-        let rdp = ReaddirPlusResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
+        // A previous call already hit EOF of this handle's snapshot: answer locally.
+        if rd_in.offset == 0 {
+            if let Some(d) = self.open_dirs.lock().unwrap().get_mut(&rd_in.fh) {
+                // rewinddir: restart the contiguous-listing bookkeeping and drop stale prefetch.
+                d.names.clear();
+                d.next_guest_off = 0;
+                d.contiguous = true;
+                d.eof_fuse_off = None;
+                d.prefetch = None;
+            }
+        } else if self
+            .open_dirs
+            .lock()
+            .unwrap()
+            .get(&rd_in.fh)
+            .is_some_and(|d| d.eof_fuse_off == Some(offset))
+        {
+            return Ok(());
+        }
+
+        // Serve from the prefetched batch when it covers `guest_offset`. The guest's
+        // `open_dirs` snapshot is immutable for the lifetime of `dh`, so keeping the
+        // host batch for the handle's lifetime never loses freshness relative to the guest.
+        let (cached, dir_token) = {
+            let guard = self.open_dirs.lock().unwrap();
+            let d = guard.get(&rd_in.fh);
+            let token = d.map(|d| d.token);
+            let hit = d.and_then(|d| d.prefetch.clone()).and_then(|pf| {
+                pf.index_for(guest_offset)
+                    .filter(|&i| i < pf.entries.len() || pf.eof)
+                    .map(|i| (pf, i))
+            });
+            (hit, token)
+        };
+        let (pf, first_idx) = match cached {
+            Some(hit) => hit,
+            None => {
+                let req = ReaddirPlusReq {
+                    vol_id,
+                    dh: rd_in.fh,
+                    offset: guest_offset,
+                    max_bytes: DIR_PREFETCH_BYTES,
+                }
+                .encode();
+                self.call_rpc(
+                    self.pool.meta_conn(),
+                    Opcode::Readdirplus,
+                    0,
+                    &req,
+                    rpc_scratch,
+                )
+                .await?;
+                let rdp = ReaddirPlusResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
+                let pf = Arc::new(DirPrefetch {
+                    start: guest_offset,
+                    entries: rdp.entries,
+                    eof: rdp.eof,
+                    fetched_at: Instant::now(),
+                });
+                if let Some(d) = self.open_dirs.lock().unwrap().get_mut(&rd_in.fh) {
+                    d.prefetch = Some(Arc::clone(&pf));
+                }
+                (pf, 0)
+            }
+        };
 
         let dir_rel = match self.resolve_node(dir_ino)? {
             NodeIdentity::VolumePath { rel_path, .. } => rel_path,
             NodeIdentity::VirtualRoot => String::new(),
         };
 
-        let now = Instant::now();
-        for entry in rdp.entries {
+        // Only populate MetadataCache from this listing when no namespace mutation has
+        // occurred since OPENDIR and the batch was fetched within ENTRY_TTL.
+        let cache_batch = dir_token.is_some_and(|t| {
+            self.cache.read().unwrap().listing_token() == t && pf.fetched_at.elapsed() < ENTRY_TTL
+        });
+        let batch_ts = pf.fetched_at;
+        let eof = pf.eof;
+        let mut consumed_all = true;
+        let mut last_off = guest_offset;
+        let mut seen_names: Vec<String> = Vec::new();
+        for entry in &pf.entries[first_idx..] {
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
@@ -1973,6 +2502,7 @@ impl AnymacFs {
                 // Only allocate + increment nlookup if the entry actually fits in `resp_buf`.
                 let needed = direntplus_wire_size(entry.name.len());
                 if resp_buf.len() + needed > max_out {
+                    consumed_all = false;
                     break;
                 }
                 let (c_ino, c_gen) =
@@ -1980,17 +2510,20 @@ impl AnymacFs {
                         .write()
                         .unwrap()
                         .lookup_or_insert_with_guest(vol_id, &child_rel, entry.attr.ino, true);
-                self.cache.write().unwrap().insert_dentry(
-                    dir_ino,
-                    &entry.name,
-                    c_ino,
-                    entry.attr,
-                    now,
-                );
+                if cache_batch {
+                    self.cache.write().unwrap().insert_dentry(
+                        dir_ino,
+                        &entry.name,
+                        c_ino,
+                        entry.attr,
+                        batch_ts,
+                    );
+                }
                 (c_ino, c_gen, true)
             } else {
                 let needed = dirent_wire_size(entry.name.len());
                 if resp_buf.len() + needed > max_out {
+                    consumed_all = false;
                     break;
                 }
                 // FUSE_READDIR never sends FUSE_FORGET, so never insert nlookup=0 entries
@@ -2018,8 +2551,40 @@ impl AnymacFs {
                 entry.attr,
                 count_lookup,
             ) {
+                consumed_all = false;
                 break;
             }
+            last_off = entry.off;
+            seen_names.push(entry.name.clone());
+        }
+
+        // Track contiguous enumeration; a fully listed, unmodified directory becomes
+        // "known complete" so absent names are answered without any RPC.
+        let mut promote: Option<(u64, HashSet<String>, u64)> = None;
+        if let Some(d) = self.open_dirs.lock().unwrap().get_mut(&rd_in.fh) {
+            if guest_offset != d.next_guest_off {
+                d.contiguous = false;
+            }
+            if d.contiguous {
+                d.names.extend(seen_names);
+                if d.names.len() > MAX_TRACKED_LISTING_NAMES {
+                    d.contiguous = false;
+                    d.names = HashSet::new();
+                }
+            }
+            d.next_guest_off = last_off;
+            if consumed_all && eof {
+                d.eof_fuse_off = Some(last_off.saturating_add(2));
+                if d.contiguous {
+                    promote = Some((d.ino, std::mem::take(&mut d.names), d.token));
+                }
+            }
+        }
+        if let Some((ino, names, token)) = promote {
+            self.cache
+                .write()
+                .unwrap()
+                .mark_dir_complete(ino, names, token, Instant::now());
         }
 
         Ok(())
@@ -2215,29 +2780,28 @@ impl AnymacFs {
     async fn op_releasedir(
         &self,
         body: &[u8],
-        rpc_scratch: &mut Vec<u8>,
+        _rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rel_in = read_pod::<FuseReleaseIn>(body)?;
         if self.virtual_dirs.lock().unwrap().remove(&rel_in.fh).is_some() {
             return Ok(());
         }
-        let Some((vol_id, _)) = self.open_dirs.lock().unwrap().remove(&rel_in.fh) else {
+        let Some(dir) = self.open_dirs.lock().unwrap().remove(&rel_in.fh) else {
             return Ok(());
         };
         let req = ReleasedirReq {
-            vol_id,
+            vol_id: dir.vol_id,
             dh: rel_in.fh,
         }
         .encode();
-        let _ = self
-            .call_rpc(
-                self.pool.meta_conn(),
-                Opcode::Releasedir,
-                0,
-                &req,
-                rpc_scratch,
-            )
-            .await;
+        let conn = Arc::clone(self.pool.meta_conn());
+        self.spawn_close(async move {
+            let mut out = Vec::new();
+            if let Err(e) = call_conn(&conn, Opcode::Releasedir, 0, &[&req], &mut out).await {
+                tracing::warn!(errno = e, "asynchronous guest RELEASEDIR failed");
+            }
+        })
+        .await;
         Ok(())
     }
 
@@ -2274,6 +2838,10 @@ impl AnymacFs {
     ) -> Result<(), i32> {
         let gx_in = read_pod::<FuseGetxattrIn>(body)?;
         let (name, _) = parse_cstr(&body[size_of::<FuseGetxattrIn>()..])?;
+        if is_linux_kernel_xattr(name) && !self.linux_sys_xattr_written.load(Ordering::Acquire) {
+            self.counters.inc_cache_hits();
+            return Err(libc::ENODATA);
+        }
         let (vol_id, rel_path) = match self.resolve_node(ino)? {
             NodeIdentity::VirtualRoot => return Err(libc::ENODATA),
             NodeIdentity::VolumePath { vol_id, rel_path } => (vol_id, rel_path),
@@ -2392,6 +2960,9 @@ impl AnymacFs {
         .encode()
         .map_err(|_| libc::EINVAL)?;
 
+        if is_linux_kernel_xattr(name) {
+            self.linux_sys_xattr_written.store(true, Ordering::Release);
+        }
         self.call_rpc(self.pool.meta_conn(), Opcode::Setxattr, 0, &req, rpc_scratch)
             .await?;
         self.cache.write().unwrap().invalidate_inode(ino);
@@ -2453,80 +3024,100 @@ impl AnymacFs {
         payload_slices: &[&[u8]],
         out_buf: &mut Vec<u8>,
     ) -> Result<(), i32> {
-        struct RpcInFlightGuard<'a> {
-            fs: &'a AnymacFs,
-            raw_fd: RawFd,
-            armed: bool,
-        }
-
-        impl Drop for RpcInFlightGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.fs.poisoned_conns.lock().unwrap().insert(self.raw_fd);
-                    unsafe {
-                        libc::shutdown(self.raw_fd, libc::SHUT_RDWR);
-                    }
-                }
-            }
-        }
-
-        if self.poisoned_conns.lock().unwrap().contains(&conn.raw_fd) {
-            return Err(libc::EIO);
-        }
-
-        let total_len: usize = payload_slices.iter().map(|s| s.len()).sum();
-        let payload_len = u32::try_from(total_len).map_err(|_| libc::E2BIG)?;
-
-        let _rpc_guard = conn.rpc_lock.lock().await;
-        if self.poisoned_conns.lock().unwrap().contains(&conn.raw_fd) {
-            return Err(libc::EIO);
-        }
-
-        let req_id = conn.next_request_id();
-        let req_hdr = FrameHeader::request(opcode, req_id, payload_len, aux);
-
-        // Guard against mid-frame future cancellation while writing request or reading response:
-        // if dropped while armed, mark the socket poisoned and shut it down so subsequent RPCs
-        // never observe desynchronized framing bytes.
-        let mut inflight_guard = RpcInFlightGuard {
-            fs: self,
-            raw_fd: conn.raw_fd,
-            armed: true,
-        };
-
-        {
-            let mut writer = conn.writer.lock().await;
-            write_frame_vectored(&mut *writer, &req_hdr, payload_slices)
-                .await
-                .map_err(|_| libc::EIO)?;
-            writer.flush().await.map_err(|_| libc::EIO)?;
-        }
-
-        let resp_hdr = {
-            let mut reader = conn.reader.lock().await;
-            read_frame_into(&mut *reader, out_buf)
-                .await
-                .map_err(proto_err_to_errno)?
-        };
-
-        if resp_hdr.request_id != req_id || resp_hdr.opcode != opcode {
-            // Keep inflight_guard armed so this desynchronized connection is poisoned on return.
-            return Err(libc::EIO);
-        }
-
-        inflight_guard.armed = false;
-
-        if resp_hdr.is_error() {
-            let err = if resp_hdr.status_or_aux > 0 {
-                resp_hdr.status_or_aux
-            } else {
-                libc::EIO
-            };
-            return Err(err);
-        }
-
-        Ok(())
+        call_conn(conn, opcode, aux, payload_slices, out_buf).await
     }
+
+    /// Drops cached attributes of `ino` without taking the write lock when nothing is cached
+    /// (the common case during streaming writes).
+    #[inline]
+    fn invalidate_attr_if_cached(&self, ino: u64) {
+        if self.cache.read().unwrap().has_attr(ino) {
+            self.cache.write().unwrap().invalidate_inode(ino);
+        }
+    }
+
+    /// Marks `ino` stale and bumps its remembered size for write-behind `SETATTR`, taking the
+    /// write lock only when needed.
+    #[inline]
+    fn record_write_attr_update(&self, ino: u64, end_offset: u64) {
+        if self.cache.read().unwrap().needs_write_update(ino, end_offset) {
+            self.cache.write().unwrap().record_write_size(ino, end_offset);
+        }
+    }
+}
+
+/// Linux-only kernel/VFS xattrs probed automatically on writes (`security.capability`),
+/// `ls -l`/`cp` (`security.selinux`, `system.posix_acl_*`) that do not exist on macOS APFS.
+#[inline]
+fn is_linux_kernel_xattr(name: &str) -> bool {
+    matches!(
+        name,
+        "security.capability"
+            | "security.selinux"
+            | "security.ima"
+            | "security.evm"
+            | "system.posix_acl_access"
+            | "system.posix_acl_default"
+    )
+}
+
+/// Issues one multiplexed RPC on `conn` and maps every failure to a Linux errno.
+async fn call_conn(
+    conn: &PooledConn,
+    opcode: Opcode,
+    aux: i32,
+    payload_slices: &[&[u8]],
+    out_buf: &mut Vec<u8>,
+) -> Result<(), i32> {
+    conn.call_vectored_into(opcode, aux, payload_slices, out_buf)
+        .await
+        .map_err(rpc_err_to_errno)
+}
+
+/// Requests of at least this many bytes are split into parallel sub-RPCs.
+const SPLIT_MIN_BYTES: usize = 512 * 1024;
+/// Target sub-RPC size (the actual size is the request divided evenly, 4 KiB aligned).
+const SPLIT_CHUNK_BYTES: usize = 256 * 1024;
+const SPLIT_MAX_CHUNKS: usize = 8;
+
+/// Number of parallel sub-RPCs for a request of `len` bytes (`1` = no split).
+fn split_chunks(len: usize) -> usize {
+    if len < SPLIT_MIN_BYTES {
+        1
+    } else {
+        len.div_ceil(SPLIT_CHUNK_BYTES).clamp(1, SPLIT_MAX_CHUNKS)
+    }
+}
+
+/// Even, 4 KiB-aligned chunk length covering `total` bytes in at most `chunks` pieces.
+fn chunk_len_for(total: usize, chunks: usize) -> usize {
+    total.div_ceil(chunks).div_ceil(4096) * 4096
+}
+
+/// Bytes requested from the guest per directory batch (the agent caps it at 16 MiB).
+/// 1 MiB holds ~7,000 entries, so a 5,000-file directory is fetched in a single RPC.
+const DIR_PREFETCH_BYTES: u32 = 1024 * 1024;
+
+/// Upper bound of names remembered per in-progress directory listing.
+const MAX_TRACKED_LISTING_NAMES: usize = 262_144;
+
+/// Kernel directory-listing cache (`FOPEN_CACHE_DIR`); disable with `ANYMACFS_FUSE_DIR_CACHE=0`.
+fn dir_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("ANYMACFS_FUSE_DIR_CACHE").as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Reads the kernel's `fs.fuse.max_pages_limit` (default 256 pages = 1 MiB per request).
+fn kernel_max_pages_limit() -> u32 {
+    std::fs::read_to_string("/proc/sys/fs/fuse/max_pages_limit")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(256)
 }
 
 #[inline]
@@ -2576,7 +3167,6 @@ fn proto_err_to_errno(e: anymacfs_proto::ProtoError) -> i32 {
     }
 }
 
-#[allow(dead_code)]
 fn rpc_err_to_errno(e: RpcError) -> i32 {
     match e {
         RpcError::RemoteErrno { errno, .. } => {
@@ -2599,7 +3189,8 @@ mod tests {
     use std::time::Duration;
 
     use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
-    use anymacfs_proto::{read_frame, write_frame};
+    use anymacfs_proto::{read_frame, write_frame, FrameHeader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     async fn spawn_dummy_agent() -> (std::net::SocketAddr, [u8; 32]) {
@@ -3517,8 +4108,23 @@ mod tests {
         let mut hdr = FuseInHeader::default();
 
         // Insert a colliding numeric handle id into both open_files and open_dirs.
-        fs.open_files.lock().unwrap().insert(777, (1, FUSE_ROOT_ID));
-        fs.open_dirs.lock().unwrap().insert(777, (1, FUSE_ROOT_ID));
+        fs.open_files.lock().unwrap().insert(
+            777,
+            OpenFile::new(1, FUSE_ROOT_ID, false),
+        );
+        fs.open_dirs.lock().unwrap().insert(
+            777,
+            OpenDir {
+                vol_id: 1,
+                ino: FUSE_ROOT_ID,
+                token: 0,
+                names: HashSet::new(),
+                next_guest_off: 0,
+                contiguous: true,
+                eof_fuse_off: None,
+                prefetch: None,
+            },
+        );
 
         // Releasing dir handle 777 must NOT remove file handle 777.
         hdr.opcode = FUSE_RELEASEDIR;
@@ -3580,5 +4186,139 @@ mod tests {
         ));
         assert!(!resp.is_empty());
         assert_eq!(fs.inodes.read().unwrap().len(), initial_inodes);
+    }
+
+    #[tokio::test]
+    async fn flush_surfaces_deferred_write_error_once_and_xattr_short_circuits_linux_probes() {
+        let (addr, token) = spawn_dummy_agent().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let counters = Arc::new(FuseCounters::new());
+        let fs = AnymacFs::new(
+            Arc::new(pool),
+            FuseMountConfig {
+                mount_point: PathBuf::from("/tmp/unused"),
+                read_only: false,
+                ignore_permissions: true,
+                puid: 1000,
+                pgid: 1000,
+                worker_count: 2,
+            },
+            &[test_volume()],
+            Arc::clone(&counters),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Inject a handle with a deferred write error; first FLUSH returns it, second returns Ok.
+        let fh_entry = OpenFile::new(1, FUSE_ROOT_ID, false);
+        fh_entry.write_err.store(libc::ENOSPC, Ordering::Release);
+        fs.open_files.lock().unwrap().insert(999, fh_entry);
+
+        let mut hdr = FuseInHeader::default();
+        hdr.opcode = FUSE_FLUSH;
+        hdr.nodeid = FUSE_ROOT_ID;
+        let fl_body = as_bytes(&FuseFlushIn {
+            fh: 999,
+            unused: 0,
+            padding: 0,
+            lock_owner: 0,
+        });
+        assert!(matches!(
+            fs.dispatch(&hdr, fl_body, &mut resp, &mut scratch).await,
+            FuseReply::Errno(e) if e == libc::ENOSPC
+        ));
+        assert!(matches!(
+            fs.dispatch(&hdr, fl_body, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+
+        // Linux-only security.capability probe returns ENODATA locally (cache hit, 0 RPC).
+        hdr.opcode = FUSE_GETXATTR;
+        let gx_hdr = FuseGetxattrIn { size: 0, padding: 0 };
+        let cap_body = [as_bytes(&gx_hdr), b"security.capability\0"].concat();
+        let hits_before = counters.snapshot().cache_hits;
+        assert!(matches!(
+            fs.dispatch(&hdr, &cap_body, &mut resp, &mut scratch).await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+        assert_eq!(counters.snapshot().cache_hits, hits_before + 1);
+
+        // User xattrs still forward to the guest agent normally.
+        let user_body = [as_bytes(&gx_hdr), b"user.custom\0"].concat();
+        assert!(matches!(
+            fs.dispatch(&hdr, &user_body, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let out = read_pod::<FuseGetxattrOut>(&resp).unwrap();
+        assert_eq!(out.size, 3);
+    }
+
+    #[tokio::test]
+    async fn init_negotiation_tunes_concurrency_and_honours_max_pages_limit() {
+        let (addr, token) = spawn_dummy_agent().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            addr,
+            token,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let fs = AnymacFs::new(
+            Arc::new(pool),
+            FuseMountConfig {
+                mount_point: PathBuf::from("/tmp/unused"),
+                read_only: false,
+                ignore_permissions: true,
+                puid: 1000,
+                pgid: 1000,
+                worker_count: 0,
+            },
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut init_in = FuseInitIn::default();
+        init_in.major = FUSE_KERNEL_VERSION;
+        init_in.minor = 40;
+        init_in.max_readahead = 8 * 1024 * 1024;
+        init_in.flags = FUSE_ASYNC_READ
+            | FUSE_ASYNC_DIO
+            | FUSE_WRITEBACK_CACHE
+            | FUSE_PARALLEL_DIROPS
+            | FUSE_DO_READDIRPLUS
+            | FUSE_READDIRPLUS_AUTO
+            | FUSE_MAX_PAGES;
+
+        // Default kernel limit (256 pages = 1 MiB)
+        let (out_256, caps_256) = fs.negotiate_init_with_limit(&init_in, 256).unwrap();
+        assert_eq!(out_256.max_pages, 256);
+        assert_eq!(out_256.max_write, 1024 * 1024);
+        assert_eq!(out_256.max_readahead, 8 * 1024 * 1024);
+        assert_eq!(out_256.max_background, FUSE_MAX_BACKGROUND);
+        assert_eq!(out_256.congestion_threshold, FUSE_CONGESTION_THRESHOLD);
+        assert!(caps_256.writeback_cache && caps_256.async_read && caps_256.parallel_dirops);
+        assert_ne!(out_256.flags & FUSE_ASYNC_DIO, 0);
+
+        // Raised kernel limit (1024 pages = 4 MiB)
+        let (out_1024, _) = fs.negotiate_init_with_limit(&init_in, 1024).unwrap();
+        assert_eq!(out_1024.max_pages, 1024);
+        assert_eq!(out_1024.max_write, 4 * 1024 * 1024);
     }
 }

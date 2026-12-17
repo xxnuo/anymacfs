@@ -18,6 +18,11 @@ pub const ATTR_TTL: Duration = Duration::from_secs(30);
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(15);
 
 /// Upper bounds for in-memory cache tables to prevent unbounded memory growth.
+pub const COMPLETE_DIR_TTL: Duration = Duration::from_secs(30);
+
+const MAX_COMPLETE_DIRS: usize = 4_096;
+const MAX_COMPLETE_DIR_NAMES: usize = 262_144;
+const MAX_COMPLETE_NAMES_TOTAL: usize = 1_048_576;
 const CACHE_PRUNE_THRESHOLD: usize = 16_384;
 const CACHE_HARD_CAP: usize = 65_536;
 
@@ -624,7 +629,6 @@ fn uuid_prefix_8(uuid: &str, vol_id: u32) -> String {
 #[derive(Debug, Clone)]
 pub struct CachedDentry {
     pub ino: u64,
-    pub attr: StatAttr,
     pub expires_at: Instant,
 }
 
@@ -632,15 +636,88 @@ pub struct CachedDentry {
 struct CachedAttr {
     attr: StatAttr,
     expires_at: Instant,
+    /// Invalidated (e.g. by a write): never served, but the last known value stays available
+    /// through `peek_attr_any` for write-behind time updates.
+    stale: bool,
 }
 
-/// Exclusive-mount local metadata cache (`dentry_cache`, `attr_cache`, `negative_cache`)
-/// with bounded capacity and active invalidation on mutating operations.
+/// Authoritative child-name set of a directory whose full listing is known
+/// (created by `MKDIR` on this mount, or fully enumerated via `READDIR(PLUS)` without any
+/// concurrent namespace mutation).
+///
+/// Tracks both exact names and ASCII-lowercased reference counts so `dir_lacks` is safe on
+/// both case-sensitive and case-insensitive APFS volumes.
+#[derive(Debug)]
+struct CompleteDir {
+    names: HashSet<String>,
+    lower_counts: HashMap<String, u32>,
+    expires_at: Instant,
+}
+
+impl CompleteDir {
+    fn from_names(names: HashSet<String>, expires_at: Instant) -> Self {
+        let mut lower_counts = HashMap::with_capacity(names.len());
+        for n in &names {
+            if n.is_ascii() {
+                *lower_counts.entry(n.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        Self {
+            names,
+            lower_counts,
+            expires_at,
+        }
+    }
+
+    fn insert_name(&mut self, name: &str) -> bool {
+        if self.names.insert(name.to_string()) {
+            if name.is_ascii() {
+                *self.lower_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_name(&mut self, name: &str) -> bool {
+        if self.names.remove(name) {
+            if name.is_ascii() {
+                let lower = name.to_ascii_lowercase();
+                if let Some(cnt) = self.lower_counts.get_mut(&lower) {
+                    if *cnt <= 1 {
+                        self.lower_counts.remove(&lower);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Exclusive-mount local metadata cache (`dentry_cache`, `attr_cache`, `negative_cache`,
+/// known-complete directories) with bounded capacity and precise updates on mutating operations.
+///
+/// Dentries only carry the child inode number; attributes live in `attr_cache` so that an
+/// attribute invalidation (`WRITE`, `SETATTR`, ...) is O(1) and never needs a table scan.
+///
+/// `negative_cache` is bucketed by `(parent_ino, name.to_ascii_lowercase())` holding exact
+/// `(name, expires_at)` pairs: exact lookups never false-hit across case on case-sensitive
+/// volumes, while creating/renaming any case variant clears the whole bucket in O(1) for
+/// case-insensitive APFS volumes.
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     dentry_cache: HashMap<(u64, String), CachedDentry>,
     attr_cache: HashMap<u64, CachedAttr>,
-    negative_cache: HashMap<(u64, String), Instant>,
+    negative_cache: HashMap<(u64, String), Vec<(String, Instant)>>,
+    complete_dirs: HashMap<u64, CompleteDir>,
+    complete_names_total: usize,
+    /// Bumped by every namespace mutation; lets a directory listing detect concurrent changes.
+    mutation_seq: u64,
 }
 
 impl MetadataCache {
@@ -648,30 +725,91 @@ impl MetadataCache {
         Self::default()
     }
 
+    /// Returns `(ino, attr)` only when both the dentry and the child's attributes are fresh.
     pub fn get_dentry(&self, parent_ino: u64, name: &str, now: Instant) -> Option<(u64, StatAttr)> {
         let entry = self.dentry_cache.get(&(parent_ino, name.to_string()))?;
-        if now < entry.expires_at {
-            Some((entry.ino, entry.attr))
-        } else {
-            None
+        if now >= entry.expires_at {
+            return None;
         }
+        let attr = self.get_attr(entry.ino, now)?;
+        Some((entry.ino, attr))
     }
 
     pub fn is_negative(&self, parent_ino: u64, name: &str, now: Instant) -> bool {
+        if !name.is_ascii() {
+            return false;
+        }
+        let key = (parent_ino, name.to_ascii_lowercase());
         self.negative_cache
-            .get(&(parent_ino, name.to_string()))
-            .is_some_and(|&exp| now < exp)
+            .get(&key)
+            .is_some_and(|bucket| bucket.iter().any(|(n, exp)| n == name && now < *exp))
+    }
+
+    /// `true` when `parent_ino` is a known-complete directory that cannot contain `name`
+    /// (neither exact match nor ASCII case-folding match; non-ASCII conservatively falls through).
+    pub fn dir_lacks(&self, parent_ino: u64, name: &str, now: Instant) -> bool {
+        if !name.is_ascii() {
+            return false;
+        }
+        self.complete_dirs.get(&parent_ino).is_some_and(|d| {
+            now < d.expires_at && !d.lower_counts.contains_key(&name.to_ascii_lowercase())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn is_dir_complete(&self, dir_ino: u64, now: Instant) -> bool {
+        self.complete_dirs
+            .get(&dir_ino)
+            .is_some_and(|d| now < d.expires_at)
+    }
+
+    /// `true` when a write to `ino` reaching `end_offset` requires updating `attr_cache`
+    /// (either it is still fresh and must be marked stale, or its recorded size is smaller).
+    pub fn needs_write_update(&self, ino: u64, end_offset: u64) -> bool {
+        self.attr_cache
+            .get(&ino)
+            .is_some_and(|e| !e.stale || e.attr.size < end_offset)
+    }
+
+    /// Marks `ino`'s cached attributes stale and advances the remembered size to at least
+    /// `end_offset` so `peek_attr_any` stays coherent for write-behind time updates.
+    pub fn record_write_size(&mut self, ino: u64, end_offset: u64) {
+        if let Some(e) = self.attr_cache.get_mut(&ino) {
+            e.stale = true;
+            if e.attr.size < end_offset {
+                e.attr.size = end_offset;
+            }
+        }
+    }
+
+    /// `true` when a fresh (servable) attribute entry exists.
+    pub fn has_attr(&self, ino: u64) -> bool {
+        self.attr_cache.get(&ino).is_some_and(|e| !e.stale)
+    }
+
+    /// Last known attributes regardless of freshness (never use for authoritative answers).
+    pub fn peek_attr_any(&self, ino: u64) -> Option<StatAttr> {
+        self.attr_cache.get(&ino).map(|e| e.attr)
     }
 
     pub fn get_attr(&self, ino: u64, now: Instant) -> Option<StatAttr> {
         let entry = self.attr_cache.get(&ino)?;
-        if now < entry.expires_at {
+        if !entry.stale && now < entry.expires_at {
             Some(entry.attr)
         } else {
             None
         }
     }
 
+    fn clear_negative(&mut self, parent_ino: u64, name: &str) {
+        if name.is_ascii() {
+            self.negative_cache
+                .remove(&(parent_ino, name.to_ascii_lowercase()));
+        }
+    }
+
+    /// Records a positive lookup result (does not alter directory completeness: callers that
+    /// create names must use `record_created`).
     pub fn insert_dentry(
         &mut self,
         parent_ino: u64,
@@ -681,13 +819,12 @@ impl MetadataCache {
         now: Instant,
     ) {
         self.maybe_prune(now);
+        self.clear_negative(parent_ino, name);
         let key = (parent_ino, name.to_string());
-        self.negative_cache.remove(&key);
         self.dentry_cache.insert(
             key,
             CachedDentry {
                 ino,
-                attr,
                 expires_at: now + ENTRY_TTL,
             },
         );
@@ -696,6 +833,7 @@ impl MetadataCache {
             CachedAttr {
                 attr,
                 expires_at: now + ATTR_TTL,
+                stale: false,
             },
         );
     }
@@ -707,24 +845,191 @@ impl MetadataCache {
             CachedAttr {
                 attr,
                 expires_at: now + ATTR_TTL,
+                stale: false,
             },
         );
     }
 
     pub fn insert_negative(&mut self, parent_ino: u64, name: &str, now: Instant) {
         self.maybe_prune(now);
-        let key = (parent_ino, name.to_string());
-        self.dentry_cache.remove(&key);
-        self.negative_cache.insert(key, now + NEGATIVE_TTL);
+        self.dentry_cache.remove(&(parent_ino, name.to_string()));
+        if !name.is_ascii() {
+            return;
+        }
+        let exp = now + NEGATIVE_TTL;
+        let bucket = self
+            .negative_cache
+            .entry((parent_ino, name.to_ascii_lowercase()))
+            .or_default();
+        if let Some((_, existing_exp)) = bucket.iter_mut().find(|(n, _)| n == name) {
+            *existing_exp = exp;
+        } else {
+            bucket.push((name.to_string(), exp));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Known-complete directory tracking
+    // ------------------------------------------------------------------
+
+    /// Token to take **before** sending `OPENDIR` to the guest; a listing may only be promoted
+    /// to complete if no namespace mutation happened since.
+    pub fn listing_token(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    /// Promotes a fully enumerated directory to known-complete if nothing mutated since `token`.
+    pub fn mark_dir_complete(
+        &mut self,
+        dir_ino: u64,
+        names: HashSet<String>,
+        token: u64,
+        now: Instant,
+    ) -> bool {
+        if token != self.mutation_seq || names.len() > MAX_COMPLETE_DIR_NAMES {
+            return false;
+        }
+        self.install_complete(dir_ino, names, now);
+        true
+    }
+
+    /// A directory just created by `MKDIR` on this mount is known to be empty.
+    pub fn mark_new_dir_empty(&mut self, dir_ino: u64, now: Instant) {
+        self.install_complete(dir_ino, HashSet::new(), now);
+    }
+
+    fn install_complete(&mut self, dir_ino: u64, names: HashSet<String>, now: Instant) {
+        if self.complete_dirs.len() >= MAX_COMPLETE_DIRS
+            || self.complete_names_total + names.len() > MAX_COMPLETE_NAMES_TOTAL
+        {
+            self.complete_dirs.clear();
+            self.complete_names_total = 0;
+        }
+        let count = names.len();
+        self.complete_names_total += count;
+        if let Some(old) = self.complete_dirs.insert(
+            dir_ino,
+            CompleteDir::from_names(names, now + COMPLETE_DIR_TTL),
+        ) {
+            self.complete_names_total = self.complete_names_total.saturating_sub(old.names.len());
+        }
+    }
+
+    /// Drops directory completeness state for `dir_ino` (rmdir, replaced by rename, forget).
+    pub fn drop_dir_state(&mut self, dir_ino: u64) {
+        if let Some(old) = self.complete_dirs.remove(&dir_ino) {
+            self.complete_names_total = self.complete_names_total.saturating_sub(old.names.len());
+        }
+    }
+
+    /// Drops everything cached for an inode the kernel no longer references.
+    pub fn forget_inode(&mut self, ino: u64) {
+        self.attr_cache.remove(&ino);
+        self.drop_dir_state(ino);
+    }
+
+    fn complete_add(&mut self, parent_ino: u64, name: &str, now: Instant) {
+        let expired = self
+            .complete_dirs
+            .get(&parent_ino)
+            .is_some_and(|d| now >= d.expires_at);
+        if expired {
+            self.drop_dir_state(parent_ino);
+            return;
+        }
+        if let Some(d) = self.complete_dirs.get_mut(&parent_ino) {
+            if d.insert_name(name) {
+                self.complete_names_total += 1;
+            }
+            d.expires_at = now + COMPLETE_DIR_TTL;
+        }
+    }
+
+    fn complete_remove(&mut self, parent_ino: u64, name: &str) {
+        if let Some(d) = self.complete_dirs.get_mut(&parent_ino) {
+            if d.remove_name(name) {
+                self.complete_names_total = self.complete_names_total.saturating_sub(1);
+            }
+        }
+    }
+
+    /// A name was created (create/mknod/mkdir/symlink/link): keeps the parent's name set exact
+    /// and installs the positive dentry.
+    pub fn record_created(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        ino: u64,
+        attr: StatAttr,
+        now: Instant,
+    ) {
+        self.mutation_seq += 1;
+        self.attr_cache.remove(&parent_ino);
+        self.complete_add(parent_ino, name, now);
+        self.insert_dentry(parent_ino, name, ino, attr, now);
+    }
+
+    /// A name was removed (unlink/rmdir). `removed_ino` loses its cached attributes (nlink
+    /// changed or inode gone); a removed directory also loses its completeness state.
+    pub fn record_removed(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        removed_ino: Option<u64>,
+        was_dir: bool,
+    ) {
+        self.mutation_seq += 1;
+        self.invalidate_dir_entry(parent_ino, name, removed_ino);
+        self.complete_remove(parent_ino, name);
+        if let (true, Some(ino)) = (was_dir, removed_ino) {
+            self.drop_dir_state(ino);
+        }
+    }
+
+    /// Updates caches after `RENAME`/`RENAME2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_renamed(
+        &mut self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        moved_ino: Option<u64>,
+        replaced_ino: Option<u64>,
+        exchange: bool,
+        now: Instant,
+    ) {
+        self.mutation_seq += 1;
+        self.invalidate_rename(
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            moved_ino,
+            replaced_ino,
+        );
+        if exchange {
+            self.complete_add(old_parent, old_name, now);
+            self.complete_add(new_parent, new_name, now);
+        } else {
+            self.complete_remove(old_parent, old_name);
+            self.complete_add(new_parent, new_name, now);
+            if let Some(r) = replaced_ino {
+                // A replaced directory is gone; a replaced file may stay referenced by handles.
+                if Some(r) != moved_ino {
+                    self.drop_dir_state(r);
+                }
+            }
+        }
     }
 
     /// Actively invalidates cached attributes for `ino` (e.g., on `WRITE`, `SETATTR`, `FALLOCATE`,
-    /// `SETXATTR`, `REMOVEXATTR`). Also refreshes any cached dentries pointing to `ino` by
-    /// removing them if `clear_dentries` is requested.
+    /// `SETXATTR`, `REMOVEXATTR`). Dentries pointing at `ino` need no scan: their attributes are
+    /// served from `attr_cache`, so a missing attr already forces a fresh lookup.
     pub fn invalidate_inode(&mut self, ino: u64) {
-        self.attr_cache.remove(&ino);
-        // Ensure stale StatAttr embedded in any dentry entry for `ino` is not served on lookup.
-        self.dentry_cache.retain(|_, v| v.ino != ino);
+        if let Some(e) = self.attr_cache.get_mut(&ino) {
+            e.stale = true;
+        }
     }
 
     /// Actively invalidates a single `(parent_ino, name)` entry and the parent directory's mtime/nlink.
@@ -733,7 +1038,7 @@ impl MetadataCache {
         if let Some(removed) = self.dentry_cache.remove(&key) {
             self.attr_cache.remove(&removed.ino);
         }
-        self.negative_cache.remove(&key);
+        self.clear_negative(parent_ino, name);
         self.attr_cache.remove(&parent_ino);
         if let Some(c) = child_ino {
             self.invalidate_inode(c);
@@ -759,6 +1064,9 @@ impl MetadataCache {
         self.dentry_cache.clear();
         self.attr_cache.clear();
         self.negative_cache.clear();
+        self.complete_dirs.clear();
+        self.complete_names_total = 0;
+        self.mutation_seq += 1;
     }
 
     fn maybe_prune(&mut self, now: Instant) {
@@ -775,10 +1083,24 @@ impl MetadataCache {
             }
         }
         if self.negative_cache.len() > CACHE_PRUNE_THRESHOLD {
-            self.negative_cache.retain(|_, &mut exp| now < exp);
+            self.negative_cache.retain(|_, bucket| {
+                bucket.retain(|(_, exp)| now < *exp);
+                !bucket.is_empty()
+            });
             if self.negative_cache.len() > CACHE_HARD_CAP {
                 self.negative_cache.clear();
             }
+        }
+        if self.complete_dirs.len() > CACHE_PRUNE_THRESHOLD / 8 {
+            let mut total = 0usize;
+            self.complete_dirs.retain(|_, d| {
+                let keep = now < d.expires_at;
+                if keep {
+                    total += d.names.len();
+                }
+                keep
+            });
+            self.complete_names_total = total;
         }
     }
 }
@@ -976,5 +1298,203 @@ mod tests {
         // New lookup with same guest_ino allocates a fresh fuse_ino after full eviction.
         let (ino_new, _) = table.lookup_or_insert_with_guest(1, "reused.txt", 50001, true);
         assert_ne!(ino_new, ino_a);
+    }
+
+    fn file_attr(ino: u64) -> StatAttr {
+        StatAttr {
+            ino,
+            size: 1,
+            mode: 0o100644,
+            ..Default::default()
+        }
+    }
+
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn new_dir_is_known_empty_and_tracks_created_and_removed_names() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_new_dir_empty(10, now);
+        assert!(c.dir_lacks(10, "a", now));
+
+        c.record_created(10, "a", 11, file_attr(1), now);
+        assert!(!c.dir_lacks(10, "a", now));
+        assert!(c.dir_lacks(10, "b", now));
+        assert_eq!(c.get_dentry(10, "a", now).unwrap().0, 11);
+
+        c.record_removed(10, "a", Some(11), false);
+        assert!(c.dir_lacks(10, "a", now));
+        assert!(c.get_dentry(10, "a", now).is_none());
+        assert!(c.get_attr(11, now).is_none());
+
+        // Unknown directories never answer authoritatively.
+        assert!(!c.dir_lacks(99, "a", now));
+    }
+
+    #[test]
+    fn listing_is_only_trusted_when_no_mutation_happened_since_token() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+
+        let token = c.listing_token();
+        assert!(c.mark_dir_complete(5, names(&["x", "y"]), token, now));
+        assert!(c.dir_lacks(5, "z", now));
+        assert!(!c.dir_lacks(5, "x", now));
+
+        // A create anywhere between OPENDIR and EOF invalidates the proof.
+        let token = c.listing_token();
+        c.record_created(6, "q", 77, file_attr(2), now);
+        assert!(!c.mark_dir_complete(8, names(&["a"]), token, now));
+        assert!(!c.dir_lacks(8, "b", now));
+
+        // So does an unlink, a rename and a clear.
+        let token = c.listing_token();
+        c.record_removed(6, "q", Some(77), false);
+        assert!(!c.mark_dir_complete(8, names(&[]), token, now));
+        let token = c.listing_token();
+        c.record_renamed(6, "a", 6, "b", None, None, false, now);
+        assert!(!c.mark_dir_complete(8, names(&[]), token, now));
+        let token = c.listing_token();
+        c.clear();
+        assert!(!c.mark_dir_complete(8, names(&[]), token, now));
+    }
+
+    #[test]
+    fn completeness_expires_and_mutations_refresh_it() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_new_dir_empty(3, now);
+        let late = now + COMPLETE_DIR_TTL + Duration::from_secs(1);
+        assert!(!c.dir_lacks(3, "a", late));
+        // A tracked mutation proves the set is still exact and renews the lease.
+        let near_end = now + COMPLETE_DIR_TTL - Duration::from_secs(1);
+        c.record_created(3, "a", 4, file_attr(1), near_end);
+        assert!(c.dir_lacks(3, "b", near_end + COMPLETE_DIR_TTL - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn rename_moves_names_between_complete_dirs_and_handles_replace_and_exchange() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_dir_complete(1, names(&["a", "keep"]), c.listing_token(), now);
+        c.mark_dir_complete(2, names(&["b", "sub"]), c.listing_token(), now);
+        c.mark_new_dir_empty(30, now); // inode of directory "sub"
+
+        // a (dir 1) -> a2 (dir 2)
+        c.record_renamed(1, "a", 2, "a2", Some(100), None, false, now);
+        assert!(c.dir_lacks(1, "a", now));
+        assert!(!c.dir_lacks(1, "keep", now));
+        assert!(!c.dir_lacks(2, "a2", now));
+
+        // replacing directory "sub" (ino 30) by rename drops its completeness state
+        c.record_renamed(1, "keep", 2, "sub", Some(101), Some(30), false, now);
+        assert!(c.dir_lacks(1, "keep", now));
+        assert!(!c.dir_lacks(2, "sub", now));
+        assert!(!c.dir_lacks(30, "anything-is-unknown-now", now));
+
+        // exchange keeps both names present on both sides
+        c.record_renamed(2, "a2", 2, "b", Some(100), Some(102), true, now);
+        assert!(!c.dir_lacks(2, "a2", now));
+        assert!(!c.dir_lacks(2, "b", now));
+    }
+
+    #[test]
+    fn rmdir_and_forget_drop_directory_state() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_new_dir_empty(1, now);
+        c.mark_new_dir_empty(40, now);
+        c.record_created(1, "d", 40, StatAttr { mode: 0o040755, ino: 9, ..Default::default() }, now);
+        assert!(c.dir_lacks(40, "x", now));
+
+        c.record_removed(1, "d", Some(40), true);
+        assert!(!c.dir_lacks(40, "x", now), "removed dir must not answer");
+        assert!(c.dir_lacks(1, "d", now));
+
+        c.mark_new_dir_empty(41, now);
+        c.insert_attr(41, file_attr(1), now);
+        c.forget_inode(41);
+        assert!(!c.dir_lacks(41, "x", now));
+        assert!(c.get_attr(41, now).is_none());
+    }
+
+    #[test]
+    fn negative_entry_cleared_by_create_and_attr_invalidation_hides_stale_dentry() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.insert_negative(1, "n", now);
+        assert!(c.is_negative(1, "n", now));
+        c.record_created(1, "n", 50, file_attr(5), now);
+        assert!(!c.is_negative(1, "n", now));
+        assert!(c.get_dentry(1, "n", now).is_some());
+
+        // a write invalidates the attributes in O(1); the dentry alone is never served
+        c.invalidate_inode(50);
+        assert!(c.get_dentry(1, "n", now).is_none());
+
+        // hardlink: removing one name invalidates the shared inode attributes
+        c.insert_dentry(1, "l1", 60, file_attr(6), now);
+        c.insert_dentry(1, "l2", 60, file_attr(6), now);
+        c.record_removed(1, "l1", Some(60), false);
+        assert!(c.get_dentry(1, "l2", now).is_none(), "nlink changed: re-fetch attrs");
+    }
+
+    #[test]
+    fn complete_dir_bookkeeping_stays_bounded() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        for ino in 0..(MAX_COMPLETE_DIRS as u64 + 10) {
+            c.mark_new_dir_empty(ino + 1000, now);
+        }
+        assert!(c.complete_dirs.len() <= MAX_COMPLETE_DIRS);
+        let huge: HashSet<String> = (0..MAX_COMPLETE_DIR_NAMES + 1).map(|i| i.to_string()).collect();
+        assert!(!c.mark_dir_complete(1, huge, c.listing_token(), now));
+    }
+
+    #[test]
+    fn case_insensitive_and_non_ascii_names_are_handled_safely() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_new_dir_empty(10, now);
+
+        // Negative cache remembers exact case, but creating a different-case variant clears it
+        // in O(1) so case-insensitive APFS never observes a stale ENOENT.
+        c.insert_negative(10, "foo.txt", now);
+        assert!(c.is_negative(10, "foo.txt", now));
+        assert!(!c.is_negative(10, "Foo.txt", now));
+
+        c.record_created(10, "Foo.txt", 11, file_attr(1), now);
+        assert!(!c.is_negative(10, "foo.txt", now));
+        assert!(!c.dir_lacks(10, "Foo.txt", now));
+        // Different-case lookup conservatively falls through to guest on complete dir.
+        assert!(!c.dir_lacks(10, "foo.txt", now));
+        // Truly absent ASCII name still short-circuits locally.
+        assert!(c.dir_lacks(10, "bar.txt", now));
+        // Non-ASCII names conservatively fall through (APFS/HFS+ Unicode normalization).
+        assert!(!c.dir_lacks(10, "café.txt", now));
+        c.insert_negative(10, "café.txt", now);
+        assert!(!c.is_negative(10, "café.txt", now));
+
+        // When both "Foo.txt" and "foo.txt" exist (case-sensitive volume), removing one keeps
+        // the lowercase refcount > 0 until the last case variant is removed.
+        c.record_created(10, "foo.txt", 12, file_attr(2), now);
+        c.record_removed(10, "Foo.txt", Some(11), false);
+        assert!(!c.dir_lacks(10, "FOO.TXT", now));
+        c.record_removed(10, "foo.txt", Some(12), false);
+        assert!(c.dir_lacks(10, "FOO.TXT", now));
+    }
+
+    #[test]
+    fn expired_complete_dir_is_dropped_not_resurrected_on_mutation() {
+        let mut c = MetadataCache::new();
+        let now = Instant::now();
+        c.mark_new_dir_empty(7, now);
+        let expired = now + COMPLETE_DIR_TTL + Duration::from_secs(1);
+        c.record_created(7, "late.txt", 8, file_attr(1), expired);
+        assert!(!c.dir_lacks(7, "other.txt", expired));
+        assert!(!c.is_dir_complete(7, expired));
     }
 }

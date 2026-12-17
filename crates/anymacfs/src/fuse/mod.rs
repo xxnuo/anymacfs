@@ -2,6 +2,11 @@ pub mod cache;
 pub mod fs;
 pub mod session;
 
+#[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
+mod mock_agent;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,7 +37,7 @@ pub struct FuseMountConfig {
 impl FuseMountConfig {
     pub fn from_runtime_config(cfg: &RuntimeConfig) -> Self {
         let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(4, 16))
+            .map(|n| n.get().clamp(8, 32))
             .unwrap_or(8);
         Self {
             mount_point: cfg.mount_point.clone(),
@@ -47,7 +52,7 @@ impl FuseMountConfig {
     pub fn effective_workers(&self) -> usize {
         if self.worker_count == 0 {
             std::thread::available_parallelism()
-                .map(|n| n.get().clamp(4, 16))
+                .map(|n| n.get().clamp(8, 32))
                 .unwrap_or(8)
         } else {
             self.worker_count.clamp(1, 64)
