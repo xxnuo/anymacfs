@@ -13,7 +13,6 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 | **anymacfs (This Project)** | Full R/W + native FileVault support | Official Apple drivers, safe and reliable | ~16 MB single binary (caches official recovery) | Plug-and-play, built-in Web UI, normal local folder |
 | Open-source reverse-engineered (`apfs-fuse` / `linux-apfs-rw`) | Read-only or limited write / encryption | Reverse-engineered, risky for writing | Lightweight, needs kernel build | Breaks easily on new kernels |
 | Commercial closed-source (e.g. Paragon) | Good support, paid & closed-source | Closed-source third-party driver | Depends on kernel modules | Paid license, slow kernel updates |
-| Full macOS VM (e.g. Docker-OSX) | Full support | Official Apple drivers | Needs 30-60 GB full desktop OS | Heavy setup, not a native local folder |
 
 ## How It Works
 
