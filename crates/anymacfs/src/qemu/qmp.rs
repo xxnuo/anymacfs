@@ -191,12 +191,49 @@ impl QmpClient {
         Ok(())
     }
 
+    pub async fn migrate_incoming(&mut self, uri: &str) -> Result<(), QmpError> {
+        self.execute("migrate-incoming", Some(json!({ "uri": uri })))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn migrate_set_capabilities(
+        &mut self,
+        capabilities: &[(&str, bool)],
+    ) -> Result<(), QmpError> {
+        let caps: Vec<Value> = capabilities
+            .iter()
+            .map(|(cap, state)| json!({ "capability": cap, "state": state }))
+            .collect();
+        self.execute(
+            "migrate-set-capabilities",
+            Some(json!({ "capabilities": caps })),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn query_migrate(&mut self) -> Result<Value, QmpError> {
         self.execute("query-migrate", None).await
     }
 
     pub async fn blockdev_add(&mut self, options: Value) -> Result<(), QmpError> {
         self.execute("blockdev-add", Some(options)).await?;
+        Ok(())
+    }
+
+    pub async fn blockdev_del(&mut self, node_name: &str) -> Result<(), QmpError> {
+        self.execute("blockdev-del", Some(json!({ "node-name": node_name })))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn block_resize(&mut self, node_name: &str, size: u64) -> Result<(), QmpError> {
+        self.execute(
+            "block_resize",
+            Some(json!({ "node-name": node_name, "size": size })),
+        )
+        .await?;
         Ok(())
     }
 
@@ -269,6 +306,65 @@ mod tests {
         assert!(st.running);
         assert_eq!(st.status, "running");
         client.quit().await.unwrap();
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qmp_client_migrate_capabilities_and_incoming_wire_format() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qmp-mig")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_fd = std::fs::File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!(
+            "/proc/self/fd/{}/qmp.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+        ));
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "migrate-set-capabilities");
+            assert_eq!(v["arguments"]["capabilities"][0]["capability"], "x-ignore-shared");
+            assert_eq!(v["arguments"]["capabilities"][0]["state"], true);
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "migrate-incoming");
+            assert_eq!(v["arguments"]["uri"], "file:/cache/snap/vmstate.bin");
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+        });
+
+        let mut client = QmpClient::connect(&sock, Duration::from_secs(2))
+            .await
+            .unwrap();
+        client
+            .migrate_set_capabilities(&[("x-ignore-shared", true)])
+            .await
+            .unwrap();
+        client
+            .migrate_incoming("file:/cache/snap/vmstate.bin")
+            .await
+            .unwrap();
         server.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);

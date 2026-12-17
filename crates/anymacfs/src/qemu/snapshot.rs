@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,9 +15,50 @@ use crate::config::RecoveryBus;
 use crate::net::NetMode;
 
 pub const VMSTATE_FILENAME: &str = "vmstate.zst";
+pub const VMSTATE_BIN_FILENAME: &str = "vmstate.bin";
+pub const RAM_FILENAME: &str = "ram.bin";
 pub const OVMF_VARS_FILENAME: &str = "OVMF_VARS.fd";
 pub const TOKEN_FILENAME: &str = "snapshot.token";
 pub const META_FILENAME: &str = "snapshot.meta.json";
+
+/// FAST_BOOT snapshot persistence & restore format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotMode {
+    /// Guest RAM backed by read-only (`0444`) `ram.bin` mapped `MAP_PRIVATE` CoW
+    /// (`share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`, ~2.5 MiB).
+    /// Restores in ~60-90 ms with zero streaming decompression.
+    SharedRam,
+    /// Legacy streaming zstd (`vmstate.zst`) fallback (`ANYMACFS_SNAPSHOT_MODE=zstd`).
+    Zstd,
+}
+
+impl SnapshotMode {
+    pub const DEFAULT: Self = Self::SharedRam;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedRam => "shared-ram",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shared-ram" | "shared" | "cow" | "ram" | "mmap" => Some(Self::SharedRam),
+            "zstd" | "stream" | "legacy" => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
+    /// Resolves effective snapshot mode from `ANYMACFS_SNAPSHOT_MODE` (defaults to `SharedRam`).
+    pub fn selected() -> Self {
+        std::env::var("ANYMACFS_SNAPSHOT_MODE")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or(Self::DEFAULT)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -61,6 +103,13 @@ pub struct SnapshotMeta {
     /// `AppleVirtIOSocket` and host kernel agree on the guest CID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_cid: Option<u32>,
+    /// Snapshot storage format (`shared-ram` vs `zstd`). Older snapshots without this field
+    /// deserialize to `None` (treated as legacy `Zstd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_mode: Option<SnapshotMode>,
+    /// Expected exact byte size of `ram.bin` when `snapshot_mode == Some(SharedRam)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +127,12 @@ pub struct SnapshotExpectation {
     pub qemu_version: Option<String>,
     pub device_layout: Option<String>,
     pub vsock_cid: Option<u32>,
+    pub snapshot_mode: SnapshotMode,
 }
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
 /// guest warmup state changes. Old snapshots then fail validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 4;
+pub const DEVICE_LAYOUT_REV: u32 = 5;
 
 /// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
 pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
@@ -97,6 +147,7 @@ pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
 }
 
 impl SnapshotExpectation {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         macos_version: MacOsVersion,
         cpu_cores: u32,
@@ -123,10 +174,24 @@ impl SnapshotExpectation {
             qemu_version,
             device_layout: Some(device_layout_tag(net_mode, hotplug_tag)),
             vsock_cid: net_vsock_cid(net_mode),
+            snapshot_mode: SnapshotMode::Zstd,
         }
     }
 
+    pub fn with_snapshot_mode(mut self, mode: SnapshotMode) -> Self {
+        self.snapshot_mode = mode;
+        self
+    }
+
+    pub fn expected_ram_bytes(&self) -> u64 {
+        self.ram_mib.saturating_mul(1024 * 1024)
+    }
+
     pub fn to_meta(&self) -> SnapshotMeta {
+        let ram_bytes = match self.snapshot_mode {
+            SnapshotMode::SharedRam => Some(self.expected_ram_bytes()),
+            SnapshotMode::Zstd => None,
+        };
         SnapshotMeta {
             macos_version: self.macos_version,
             cpu_cores: self.cpu_cores,
@@ -142,6 +207,8 @@ impl SnapshotExpectation {
             qemu_version: self.qemu_version.clone(),
             device_layout: self.device_layout.clone(),
             vsock_cid: self.vsock_cid,
+            snapshot_mode: Some(self.snapshot_mode),
+            ram_bytes,
         }
     }
 }
@@ -150,6 +217,8 @@ impl SnapshotExpectation {
 pub struct SnapshotPaths {
     pub dir: PathBuf,
     pub vmstate_zst: PathBuf,
+    pub vmstate_bin: PathBuf,
+    pub ram_bin: PathBuf,
     pub ovmf_vars: PathBuf,
     pub token: PathBuf,
     pub meta: PathBuf,
@@ -160,6 +229,8 @@ impl SnapshotPaths {
         let dir = dir.into();
         Self {
             vmstate_zst: dir.join(VMSTATE_FILENAME),
+            vmstate_bin: dir.join(VMSTATE_BIN_FILENAME),
+            ram_bin: dir.join(RAM_FILENAME),
             ovmf_vars: dir.join(OVMF_VARS_FILENAME),
             token: dir.join(TOKEN_FILENAME),
             meta: dir.join(META_FILENAME),
@@ -234,7 +305,6 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
     let paths = SnapshotPaths::from_dir(dir);
 
     for (label, path) in [
-        (VMSTATE_FILENAME, &paths.vmstate_zst),
         (OVMF_VARS_FILENAME, &paths.ovmf_vars),
         (TOKEN_FILENAME, &paths.token),
         (META_FILENAME, &paths.meta),
@@ -255,6 +325,65 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
         fs::read(&paths.meta).map_err(|e| format!("failed reading {META_FILENAME}: {e}"))?;
     let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|e| format!("invalid {META_FILENAME} JSON: {e}"))?;
+
+    let actual_mode = meta.snapshot_mode.unwrap_or(SnapshotMode::Zstd);
+    if actual_mode != expected.snapshot_mode {
+        return Err(format!(
+            "snapshot_mode mismatch: snapshot={}, expected={}",
+            actual_mode.as_str(),
+            expected.snapshot_mode.as_str()
+        ));
+    }
+
+    match expected.snapshot_mode {
+        SnapshotMode::SharedRam => {
+            let vmstate_meta = fs::metadata(&paths.vmstate_bin)
+                .map_err(|e| format!("missing {VMSTATE_BIN_FILENAME}: {e}"))?;
+            if !vmstate_meta.is_file() || vmstate_meta.len() == 0 {
+                return Err(format!("{VMSTATE_BIN_FILENAME} is missing or empty"));
+            }
+
+            let ram_meta = fs::metadata(&paths.ram_bin)
+                .map_err(|e| format!("missing {RAM_FILENAME}: {e}"))?;
+            if !ram_meta.is_file() {
+                return Err(format!("{RAM_FILENAME} is not a regular file"));
+            }
+            let expected_ram_bytes = expected.expected_ram_bytes();
+            if ram_meta.len() != expected_ram_bytes {
+                return Err(format!(
+                    "{RAM_FILENAME} size mismatch: actual={} bytes, expected={} bytes",
+                    ram_meta.len(),
+                    expected_ram_bytes
+                ));
+            }
+            if let Some(meta_ram_bytes) = meta.ram_bytes {
+                if meta_ram_bytes != expected_ram_bytes {
+                    return Err(format!(
+                        "{RAM_FILENAME} metadata ram_bytes mismatch: meta={meta_ram_bytes}, expected={expected_ram_bytes}"
+                    ));
+                }
+            }
+            // Enforce read-only permissions (0444 or stricter) so cached ram.bin cannot be
+            // accidentally mutated by a writable mapping.
+            let ram_mode = ram_meta.permissions().mode() & 0o777;
+            if (ram_mode & 0o222) != 0 {
+                return Err(format!(
+                    "{RAM_FILENAME} has writable permissions {:04o} (expected read-only 0444)",
+                    ram_mode
+                ));
+            }
+        }
+        SnapshotMode::Zstd => {
+            let vmstate_meta = fs::metadata(&paths.vmstate_zst)
+                .map_err(|e| format!("missing {VMSTATE_FILENAME}: {e}"))?;
+            if !vmstate_meta.is_file() {
+                return Err(format!("{VMSTATE_FILENAME} is not a regular file"));
+            }
+            if vmstate_meta.len() == 0 {
+                return Err(format!("{VMSTATE_FILENAME} is empty"));
+            }
+        }
+    }
 
     if meta.macos_version != expected.macos_version {
         return Err(format!(
@@ -357,13 +486,39 @@ pub fn list_snapshots(cache_dir: &Path) -> Result<Vec<SnapshotInfo>, SnapshotErr
         let dir_name = entry.file_name().to_string_lossy().to_string();
         let paths = SnapshotPaths::from_dir(&path);
 
-        let vmstate_bytes = fs::metadata(&paths.vmstate_zst)
+        let meta = fs::read(&paths.meta)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SnapshotMeta>(&b).ok());
+
+        let zst_bytes = fs::metadata(&paths.vmstate_zst)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let bin_bytes = fs::metadata(&paths.vmstate_bin)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let ram_bytes = fs::metadata(&paths.ram_bin)
             .ok()
             .filter(|m| m.is_file())
             .map(|m| m.len())
             .unwrap_or(0);
 
-        let complete_files = vmstate_bytes > 0
+        let is_shared_ram = meta
+            .as_ref()
+            .and_then(|m| m.snapshot_mode)
+            .map(|mode| mode == SnapshotMode::SharedRam)
+            .unwrap_or(bin_bytes > 0 && ram_bytes > 0);
+
+        let (state_present, vmstate_bytes) = if is_shared_ram {
+            (bin_bytes > 0 && ram_bytes > 0, bin_bytes.saturating_add(ram_bytes))
+        } else {
+            (zst_bytes > 0, zst_bytes)
+        };
+
+        let complete_files = state_present
             && fs::metadata(&paths.ovmf_vars)
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false)
@@ -373,10 +528,6 @@ pub fn list_snapshots(cache_dir: &Path) -> Result<Vec<SnapshotInfo>, SnapshotErr
             && fs::metadata(&paths.meta)
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false);
-
-        let meta = fs::read(&paths.meta)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<SnapshotMeta>(&b).ok());
 
         entries.push(SnapshotInfo {
             dir: path,
@@ -579,6 +730,57 @@ pub fn build_restore_incoming_uri(vmstate_path: &Path) -> String {
     build_restore_incoming_uri_with_exe(&exe, vmstate_path)
 }
 
+/// Builds a QEMU `file:` migration URI for `x-ignore-shared` (`vmstate.bin`) save/restore.
+pub fn build_file_migrate_uri(vmstate_bin_path: &Path) -> String {
+    format!("file:{}", vmstate_bin_path.display())
+}
+
+/// Best-effort sets `FS_NOCOW_FL` (`chattr +C`) on `dir` so newly created `ram.bin` avoids
+/// multi-GiB copy-on-write write amplification on btrfs. Silently ignored on other filesystems.
+pub fn set_dir_nocow(dir: &Path) {
+    // Linux UAPI <linux/fs.h>: FS_IOC_GETFLAGS = _IOR('f', 1, long), FS_IOC_SETFLAGS = _IOW('f', 2, long)
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
+    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
+    const FS_NOCOW_FL: libc::c_long = 0x0080_0000;
+
+    let Ok(dir_file) = File::open(dir) else {
+        return;
+    };
+    let fd = dir_file.as_raw_fd();
+    let mut flags: libc::c_long = 0;
+    let rc = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) };
+    if rc == 0 && (flags & FS_NOCOW_FL) == 0 {
+        flags |= FS_NOCOW_FL;
+        let _ = unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &flags) };
+    }
+}
+
+/// Verifies `tmp_ram` size, flushes it to disk, locks permissions to `0444`, and atomically
+/// renames it to `dst_ram`. Caller MUST have already terminated the `share=on` QEMU process.
+pub fn finalize_ram_file_readonly(
+    tmp_ram: &Path,
+    dst_ram: &Path,
+    expected_bytes: u64,
+) -> Result<(), SnapshotError> {
+    let meta = fs::metadata(tmp_ram)?;
+    if !meta.is_file() || meta.len() != expected_bytes {
+        return Err(SnapshotError::MigrationFailed(format!(
+            "temporary RAM snapshot {} has size {} bytes (expected {} bytes)",
+            tmp_ram.display(),
+            meta.len(),
+            expected_bytes
+        )));
+    }
+    let f = File::open(tmp_ram)?;
+    f.sync_all()?;
+    drop(f);
+
+    fs::set_permissions(tmp_ram, fs::Permissions::from_mode(0o444))?;
+    let _ = fs::remove_file(dst_ram);
+    fs::rename(tmp_ram, dst_ram)?;
+    Ok(())
+}
+
 pub fn check_zstd_available() -> Result<(), SnapshotError> {
     let exe = std::env::current_exe().map_err(|e| {
         SnapshotError::ZstdUnavailable(format!("failed resolving current executable: {e}"))
@@ -662,6 +864,7 @@ mod tests {
             qemu_version: Some("QEMU emulator version 11.1.4".into()),
             device_layout: Some("rev2;net=tap(mq=1,vhost=1);hotplug=test".into()),
             vsock_cid: None,
+            snapshot_mode: SnapshotMode::Zstd,
         }
     }
 
@@ -902,6 +1105,84 @@ mod tests {
         other_cid.vsock_cid = Some(101);
         let err3 = validate_snapshot(&tmp, &other_cid).unwrap_err();
         assert!(err3.contains("vsock_cid"), "unexpected error: {err3}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shared_ram_snapshot_validation_and_finalize_enforce_immutability() {
+        let tmp = test_tmp_dir("shared-ram");
+        let token = [0x77u8; 32];
+
+        let mut exp = sample_expectation();
+        exp.ram_mib = 1; // 1 MiB for fast unit test
+        exp.net_kind = "vsock".into();
+        exp.mtu = 0;
+        exp.net_multi_queue = None;
+        exp.vsock_cid = Some(100);
+        exp.snapshot_mode = SnapshotMode::SharedRam;
+        exp.device_layout = Some(device_layout_tag(
+            &NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            "virtio-blk-swap",
+        ));
+
+        let snap_dir = snapshot_dir(&tmp, exp.macos_version, exp.cpu_cores, exp.ram_mib);
+        fs::create_dir_all(&snap_dir).unwrap();
+        let paths = SnapshotPaths::from_dir(&snap_dir);
+
+        // Finalize ram.bin atomically with 0444 permissions
+        let tmp_ram = snap_dir.join("ram.bin.tmp");
+        fs::write(&tmp_ram, vec![0xABu8; 1024 * 1024]).unwrap();
+        finalize_ram_file_readonly(&tmp_ram, &paths.ram_bin, 1024 * 1024).unwrap();
+        assert!(!tmp_ram.exists());
+        assert_eq!(
+            fs::metadata(&paths.ram_bin).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+
+        fs::write(&paths.vmstate_bin, b"qemu-vmstate-bin").unwrap();
+        fs::write(&paths.ovmf_vars, b"ovmf-vars").unwrap();
+        write_snapshot_token_atomic(&snap_dir, &token).unwrap();
+        write_snapshot_meta_atomic(&snap_dir, &exp.to_meta()).unwrap();
+
+        assert!(validate_snapshot(&snap_dir, &exp).is_ok());
+
+        // list_snapshots recognizes SharedRam snapshots and sums vmstate.bin + ram.bin
+        let listed = list_snapshots(&tmp).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].complete_files);
+        assert_eq!(listed[0].vmstate_bytes, 1024 * 1024 + 16);
+
+        // Expecting Zstd against a SharedRam snapshot must fail cleanly
+        let mut zstd_exp = exp.clone();
+        zstd_exp.snapshot_mode = SnapshotMode::Zstd;
+        let err_mode = validate_snapshot(&snap_dir, &zstd_exp).unwrap_err();
+        assert!(err_mode.contains("snapshot_mode"), "unexpected: {err_mode}");
+
+        // Writable ram.bin must be rejected (protects against CoW mutation bugs)
+        fs::set_permissions(&paths.ram_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        let err_perm = validate_snapshot(&snap_dir, &exp).unwrap_err();
+        assert!(err_perm.contains("writable"), "unexpected: {err_perm}");
+
+        // Wrong ram.bin size must be rejected
+        fs::write(&paths.ram_bin, b"too-short").unwrap();
+        fs::set_permissions(&paths.ram_bin, fs::Permissions::from_mode(0o444)).unwrap();
+        let err_sz = validate_snapshot(&snap_dir, &exp).unwrap_err();
+        assert!(err_sz.contains("size mismatch"), "unexpected: {err_sz}");
+
+        assert_eq!(SnapshotMode::DEFAULT, SnapshotMode::SharedRam);
+        assert_eq!(SnapshotMode::parse("zstd"), Some(SnapshotMode::Zstd));
+        assert_eq!(
+            SnapshotMode::parse("shared-ram"),
+            Some(SnapshotMode::SharedRam)
+        );
+        assert_eq!(
+            build_file_migrate_uri(Path::new("/cache/snap/vmstate.bin")),
+            "file:/cache/snap/vmstate.bin"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

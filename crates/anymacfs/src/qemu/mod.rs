@@ -22,20 +22,23 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{is_container_env, RuntimeConfig};
+use crate::config::{is_container_env, DiskBus, RuntimeConfig};
 use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
-    select_aio_and_cache, HostProbes, QemuArgsError, QemuLaunchSpec, TargetDiskSpec,
-    HOTPLUG_BLOCKDEV_NODE,
+    probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache, HostProbes,
+    HotplugBus, QemuArgsError, QemuLaunchSpec, RamFileSpec, TargetDiskSpec,
+    FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
 };
 use qmp::{QmpClient, QmpError};
 use snapshot::{
-    build_restore_incoming_uri, build_save_migrate_uri, check_zstd_available, copy_file_atomic,
-    peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, snapshot_dir,
+    build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
+    check_zstd_available, copy_file_atomic, finalize_ram_file_readonly, net_vsock_cid,
+    peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir,
     validate_snapshot, write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError,
-    SnapshotExpectation, SnapshotPaths, VMSTATE_FILENAME,
+    SnapshotExpectation, SnapshotMode, SnapshotPaths, RAM_FILENAME, VMSTATE_BIN_FILENAME,
+    VMSTATE_FILENAME,
 };
 
 #[allow(dead_code)]
@@ -78,6 +81,8 @@ pub struct QemuVm {
     serial_tail_stop: Arc<AtomicBool>,
     serial_tail_task: Option<JoinHandle<()>>,
     target_hotplugged: Arc<tokio::sync::Mutex<bool>>,
+    hotplug_bus: HotplugBus,
+    effective_target_bus: DiskBus,
     cleaned_up: bool,
 }
 
@@ -100,22 +105,38 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<Self, QemuError> {
-        Self::launch_internal(cfg, recovery, boot_img, false, cfg.fast_boot, None).await
+        let hotplug_bus = effective_hotplug_bus(cfg);
+        Self::launch_internal(
+            cfg,
+            recovery,
+            boot_img,
+            false,
+            cfg.fast_boot,
+            hotplug_bus,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Launches a `FAST_BOOT=1` VM:
-    /// - If a matching snapshot (`vmstate.zst` + `OVMF_VARS.fd` + `0600` `snapshot.token` + `snapshot.meta.json`)
-    ///   exists, restores RAM/device state via `-incoming "exec:zstd -dc ..."`, hotplugs `cfg.target`
-    ///   onto `xhci.0` via QMP `blockdev-add` + `device_add`, resumes with `cont`, and returns `(vm, true)`.
-    /// - Otherwise cold-boots once without `target` (`STAGE_TO_RAM=1` unmounts 9p in guest), waits for
-    ///   `wait_for_agent`, pauses VM via `stop`, migrates state to `vmstate.zst`, atomically persists
-    ///   snapshot artifacts, hotplugs `cfg.target` (if any), resumes with `cont`, and returns `(vm, false)`.
+    /// - Default (`SnapshotMode::SharedRam` + `HotplugBus::VirtioBlkSwap`):
+    ///   restores guest RAM in <0.1s via read-only (`0444`) `ram.bin` (`MAP_PRIVATE` CoW
+    ///   `share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`), swapping the
+    ///   pre-attached 64 TiB `null-co` `virtio-blk-pci` (`serial=ANYMACFS-TGT`) directly to the
+    ///   real target `-drive id=target` at launch time.
+    /// - Safe fallbacks: `ANYMACFS_SNAPSHOT_MODE=zstd` (streaming `vmstate.zst`) and
+    ///   `ANYMACFS_HOTPLUG_BUS=usb` (`nec-usb-xhci` + `usb-storage` QMP hotplug).
     pub async fn launch_fast_boot(
         cfg: &RuntimeConfig,
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<(Self, bool), QemuError> {
-        check_zstd_available()?;
+        let snap_mode = SnapshotMode::selected();
+        if snap_mode == SnapshotMode::Zstd {
+            check_zstd_available()?;
+        }
+        let hotplug_bus = effective_hotplug_bus(cfg);
 
         let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
         let snap_dir = snapshot_dir(&cfg.cache_dir, cfg.macos_version, norm_cores, cfg.ram_mib);
@@ -139,17 +160,30 @@ impl QemuVm {
             cfg.agent_port,
             cfg.recovery_bus,
             qemu_ver.clone(),
-            hotplug_tag(cfg),
-        );
+            hotplug_bus.tag(),
+        )
+        .with_snapshot_mode(snap_mode);
 
         match validate_snapshot(&snap_dir, &expected) {
             Ok(_meta) => {
                 info!(
                     dir = %snap_dir.display(),
                     net = tap.mode.label(),
-                    "matched valid FAST_BOOT snapshot; restoring VM state via zstd"
+                    mode = snap_mode.as_str(),
+                    bus = hotplug_bus.tag(),
+                    "matched valid FAST_BOOT snapshot; restoring VM state"
                 );
-                match Self::try_restore_snapshot(cfg, recovery, boot_img, tap, &snap_dir).await {
+                match Self::try_restore_snapshot(
+                    cfg,
+                    recovery,
+                    boot_img,
+                    tap,
+                    &snap_dir,
+                    snap_mode,
+                    hotplug_bus,
+                )
+                .await
+                {
                     Ok(vm) => return Ok((vm, true)),
                     Err(err) => {
                         warn!(
@@ -165,15 +199,44 @@ impl QemuVm {
                 drop(tap);
                 info!(
                     dir = %snap_dir.display(),
+                    mode = snap_mode.as_str(),
+                    bus = hotplug_bus.tag(),
                     reason = %reason,
                     "no reusable FAST_BOOT snapshot; cold-booting to create snapshot"
                 );
             }
         }
 
-        // Snapshot miss or invalidated: cold-boot without target disk (STAGE_TO_RAM=1),
-        // wait for agent, freeze and save vmstate.zst, then hotplug target and resume.
-        let mut vm = Self::launch_internal(cfg, recovery, boot_img, true, true, None).await?;
+        // Snapshot miss or invalidated: cold-boot without real target disk (STAGE_TO_RAM=1),
+        // wait for agent + diskarbitrationd warmup, freeze and save snapshot.
+        let mut tmp_ram_guard = if snap_mode == SnapshotMode::SharedRam {
+            fs::create_dir_all(&snap_dir)?;
+            set_dir_nocow(&snap_dir);
+            let tmp_ram = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
+            let _ = fs::remove_file(&tmp_ram);
+            Some(TempFileGuard::new(tmp_ram))
+        } else {
+            None
+        };
+
+        let make_save_ram_spec = |guard: &Option<TempFileGuard>| {
+            guard.as_ref().map(|g| RamFileSpec {
+                path: g.path().to_path_buf(),
+                writable_share: true,
+            })
+        };
+
+        let mut vm = Self::launch_internal(
+            cfg,
+            recovery,
+            boot_img,
+            true,
+            true,
+            hotplug_bus,
+            make_save_ram_spec(&tmp_ram_guard),
+            None,
+        )
+        .await?;
         let first_wait = vm.wait_for_agent(Duration::from_secs(110)).await;
         let pool_res = match first_wait {
             Ok(ok) => Ok(ok),
@@ -183,7 +246,20 @@ impl QemuVm {
                     "FAST_BOOT cold-boot agent wait timed out (110s); retrying once"
                 );
                 vm.shutdown(None).await;
-                vm = Self::launch_internal(cfg, recovery, boot_img, true, true, None).await?;
+                if let Some(ref g) = tmp_ram_guard {
+                    let _ = fs::remove_file(g.path());
+                }
+                vm = Self::launch_internal(
+                    cfg,
+                    recovery,
+                    boot_img,
+                    true,
+                    true,
+                    hotplug_bus,
+                    make_save_ram_spec(&tmp_ram_guard),
+                    None,
+                )
+                .await?;
                 vm.wait_for_agent(Duration::from_secs(150)).await
             }
             Err(e) => Err(e),
@@ -199,8 +275,8 @@ impl QemuVm {
 
         // Warm up guest diskarbitrationd/diskutil before freezing VM RAM. Under zero-TCP vsock
         // (no en0 wait), the agent answers Ping ~20s before diskarbitrationd finishes starting;
-        // waiting for a non-empty `OP_LIST_DISKS` here bakes a warm diskarbitrationd into
-        // vmstate.zst and eliminates the post-restore hotplug stall.
+        // waiting for a non-empty `OP_LIST_DISKS` here bakes a warm diskarbitrationd into the
+        // snapshot and eliminates the post-restore hotplug stall.
         let da_start = std::time::Instant::now();
         let da_deadline = da_start + Duration::from_secs(60);
         loop {
@@ -232,7 +308,7 @@ impl QemuVm {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        // Close probe connections before freezing VM RAM so vmstate.zst contains zero stale client sockets.
+        // Close probe connections before freezing VM RAM so the snapshot contains zero stale client sockets.
         drop(pool);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -244,33 +320,123 @@ impl QemuVm {
             }
         };
 
-        if let Err(e) = save_vm_snapshot(&mut vm, &mut qmp, cfg, boot_img, &snap_dir, qemu_ver).await
-        {
-            vm.shutdown(None).await;
-            return Err(e);
-        }
+        match snap_mode {
+            SnapshotMode::SharedRam => {
+                let tmp_ram = tmp_ram_guard
+                    .as_ref()
+                    .expect("tmp_ram_guard set for SharedRam")
+                    .path()
+                    .to_path_buf();
+                let saved_cid = match save_vm_snapshot_shared_ram(
+                    &mut vm,
+                    qmp,
+                    cfg,
+                    boot_img,
+                    &snap_dir,
+                    &tmp_ram,
+                    qemu_ver,
+                    hotplug_bus,
+                )
+                .await
+                {
+                    Ok(cid) => {
+                        if let Some(ref mut g) = tmp_ram_guard {
+                            g.disarm();
+                        }
+                        cid
+                    }
+                    Err(e) => {
+                        vm.shutdown(None).await;
+                        return Err(e);
+                    }
+                };
 
-        if cfg.target.is_some() {
-            if let Err(e) = hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes).await {
-                vm.shutdown(None).await;
-                return Err(e);
+                // Immediately restore from the read-only (`0444`) `ram.bin` via `MAP_PRIVATE` CoW
+                // (~60-90 ms) so cached `ram.bin` is NEVER mutated and `VirtioBlkSwap` attaches the
+                // real target disk on `-drive id=target`.
+                let restore_tap = TapHandle::setup_for_env_with_cid(
+                    is_container_env(),
+                    cfg.agent_mtu,
+                    cfg.agent_port,
+                    saved_cid,
+                );
+                let restored = Self::try_restore_snapshot(
+                    cfg,
+                    recovery,
+                    boot_img,
+                    restore_tap,
+                    &snap_dir,
+                    snap_mode,
+                    hotplug_bus,
+                )
+                .await?;
+                Ok((restored, false))
             }
-            *vm.target_hotplugged.lock().await = true;
-        }
+            SnapshotMode::Zstd => {
+                if let Err(e) = save_vm_snapshot_zstd(
+                    &mut vm,
+                    &mut qmp,
+                    cfg,
+                    boot_img,
+                    &snap_dir,
+                    qemu_ver,
+                    hotplug_bus,
+                )
+                .await
+                {
+                    vm.shutdown(None).await;
+                    return Err(e);
+                }
 
-        if let Err(e) = qmp.cont().await {
-            vm.shutdown(None).await;
-            return Err(QemuError::Qmp(e));
-        }
+                if hotplug_bus.is_preattached_swap() && cfg.target.is_some() {
+                    let saved_cid = net_vsock_cid(&vm.tap.mode);
+                    let _ = qmp.quit().await;
+                    drop(qmp);
+                    vm.shutdown(None).await;
 
-        Ok((vm, false))
+                    let restore_tap = TapHandle::setup_for_env_with_cid(
+                        is_container_env(),
+                        cfg.agent_mtu,
+                        cfg.agent_port,
+                        saved_cid,
+                    );
+                    let restored = Self::try_restore_snapshot(
+                        cfg,
+                        recovery,
+                        boot_img,
+                        restore_tap,
+                        &snap_dir,
+                        snap_mode,
+                        hotplug_bus,
+                    )
+                    .await?;
+                    return Ok((restored, false));
+                }
+
+                if cfg.target.is_some() {
+                    if let Err(e) =
+                        hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes, hotplug_bus).await
+                    {
+                        vm.shutdown(None).await;
+                        return Err(e);
+                    }
+                    *vm.target_hotplugged.lock().await = true;
+                }
+
+                if let Err(e) = qmp.cont().await {
+                    vm.shutdown(None).await;
+                    return Err(QemuError::Qmp(e));
+                }
+
+                Ok((vm, false))
+            }
+        }
     }
 
-    /// Hotplugs `cfg.target` onto `xhci.0` as `usb-storage` (`target_usb`) backed by QMP
-    /// `blockdev-add` (`target_blk`). Idempotent if already attached, and safe both before and
-    /// after `wait_for_agent`.
+    /// Hotplugs `cfg.target` via QMP when using a QMP-hotplug bus (e.g. `usb-storage`).
+    /// Idempotent / no-op when `VirtioBlkSwap` already attached the target at restore time.
     pub async fn hotplug_target(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
-        if cfg.target.is_none() {
+        if cfg.target.is_none() || self.hotplug_bus.is_preattached_swap() {
             return Ok(());
         }
         let mut attached = self.target_hotplugged.lock().await;
@@ -278,7 +444,7 @@ impl QemuVm {
             return Ok(());
         }
         let mut qmp = self.connect_qmp(Duration::from_secs(10)).await?;
-        hotplug_target_on_qmp(&mut qmp, cfg, &self.probes).await?;
+        hotplug_target_on_qmp(&mut qmp, cfg, &self.probes, self.hotplug_bus).await?;
         *attached = true;
         Ok(())
     }
@@ -289,27 +455,53 @@ impl QemuVm {
         boot_img: &BootImgArtifacts,
         tap: TapHandle,
         snap_dir: &Path,
+        snap_mode: SnapshotMode,
+        hotplug_bus: HotplugBus,
     ) -> Result<Self, QemuError> {
         let paths = SnapshotPaths::from_dir(snap_dir);
         let token = read_snapshot_token(&paths.token)?;
-        let incoming_uri = build_restore_incoming_uri(&paths.vmstate_zst);
+        let (incoming_uri, ram_file) = match snap_mode {
+            SnapshotMode::SharedRam => (
+                "defer".to_string(),
+                Some(RamFileSpec {
+                    path: paths.ram_bin.clone(),
+                    writable_share: false,
+                }),
+            ),
+            SnapshotMode::Zstd => (build_restore_incoming_uri(&paths.vmstate_zst), None),
+        };
+        let omit_target = !hotplug_bus.is_preattached_swap();
 
         let mut vm = Self::launch_internal(
             cfg,
             recovery,
             boot_img,
+            omit_target,
             true,
-            true,
+            hotplug_bus,
+            ram_file,
             Some((tap, &paths.ovmf_vars, *token, incoming_uri)),
         )
         .await?;
 
         let res: Result<(), QemuError> = async {
             let mut qmp = vm.connect_qmp(Duration::from_secs(15)).await?;
-            wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(60), true).await?;
+            match snap_mode {
+                SnapshotMode::SharedRam => {
+                    qmp.migrate_set_capabilities(&[("x-ignore-shared", true)])
+                        .await?;
+                    let uri = build_file_migrate_uri(&paths.vmstate_bin);
+                    qmp.migrate_incoming(&uri).await?;
+                    wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(30), false)
+                        .await?;
+                }
+                SnapshotMode::Zstd => {
+                    wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(60), true).await?;
+                }
+            }
 
-            if cfg.target.is_some() {
-                hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes).await?;
+            if !hotplug_bus.is_preattached_swap() && cfg.target.is_some() {
+                hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes, hotplug_bus).await?;
                 *vm.target_hotplugged.lock().await = true;
             }
 
@@ -333,6 +525,8 @@ impl QemuVm {
         boot_img: &BootImgArtifacts,
         omit_target: bool,
         fast_boot: bool,
+        hotplug_bus: HotplugBus,
+        ram_file: Option<RamFileSpec>,
         restore_ctx: Option<(TapHandle, &Path, [u8; 32], String)>,
     ) -> Result<Self, QemuError> {
         let probes = probe_host(cfg.ram_mib);
@@ -426,6 +620,22 @@ impl QemuVm {
             })
         };
         let target_already_attached = target_spec.is_some();
+        let effective_target_bus = if fast_boot || incoming_exec.is_some() {
+            hotplug_bus.to_disk_bus()
+        } else {
+            cfg.disk_bus.resolve_effective()
+        };
+
+        // NOTE(integrator-2): once `opt/raw-dmg` adds `RecoveryArtifacts::raw_path`, pass
+        // `recovery.raw_path.as_deref()` as the second argument here. Until then, sibling
+        // `BaseSystem.raw` alongside `recovery.dmg_path` is automatically detected.
+        let recovery_raw = resolve_recovery_raw_path(&recovery.dmg_path, None);
+        if let Some(ref raw_path) = recovery_raw {
+            info!(
+                raw = %raw_path.display(),
+                "attaching sparse raw Recovery image (bypassing QEMU DMG decompression)"
+            );
+        }
 
         let launch_spec = QemuLaunchSpec {
             macos_version: cfg.macos_version,
@@ -436,15 +646,17 @@ impl QemuVm {
             ovmf_vars: run_ovmf_vars,
             boot_img: boot_img.boot_img_path.clone(),
             recovery_dmg: recovery.dmg_path.clone(),
+            recovery_raw,
             recovery_bus: cfg.recovery_bus,
             share_9p_dir,
             qmp_sock: qmp_sock.clone(),
             serial_log: serial_log.clone(),
             net_mode: net_mode.clone(),
             target: target_spec,
-            hotplug_bus: args::HotplugBus::selected(),
+            hotplug_bus,
             fast_boot,
             incoming_exec: incoming_exec.clone(),
+            ram_file,
             qemu_datadir,
             debug: cfg.debug,
         };
@@ -518,8 +730,31 @@ impl QemuVm {
             serial_tail_stop,
             serial_tail_task,
             target_hotplugged: Arc::new(tokio::sync::Mutex::new(target_already_attached)),
+            hotplug_bus,
+            effective_target_bus,
             cleaned_up: false,
         })
+    }
+
+    /// Returns the effective virtual disk bus used to attach the target disk
+    /// (cold boot resolves `DiskBus::Auto -> VirtioBlk`; `FAST_BOOT` reflects the active hotplug bus).
+    pub fn effective_target_bus(&self) -> DiskBus {
+        self.effective_target_bus
+    }
+
+    /// Returns the OS PID of the running QEMU child process, if alive.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
+    }
+
+    /// Best-effort cools (`MADV_COLD`) or pages out (`MADV_PAGEOUT`) QEMU's `MAP_PRIVATE`
+    /// `ram.bin` VMA when the VM is idle, using `pidfd_open` + `process_madvise` in 1 GiB chunks.
+    /// Silently returns `Ok(0)` on `EPERM` (non-root without `CAP_SYS_NICE`) or `ENOSYS`.
+    pub fn advise_idle_ram(&self, pageout: bool) -> Result<usize, std::io::Error> {
+        let Some(pid) = self.pid() else {
+            return Ok(0);
+        };
+        advise_qemu_ram_vma(pid, pageout)
     }
 
     pub fn agent_token(&self) -> [u8; 32] {
@@ -757,13 +992,119 @@ impl Drop for QemuVm {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn save_vm_snapshot(
+async fn save_vm_snapshot_shared_ram(
+    vm: &mut QemuVm,
+    mut qmp: QmpClient,
+    cfg: &RuntimeConfig,
+    boot_img: &BootImgArtifacts,
+    snap_dir: &Path,
+    tmp_ram: &Path,
+    qemu_version: Option<String>,
+    hotplug_bus: HotplugBus,
+) -> Result<Option<u32>, QemuError> {
+    fs::create_dir_all(snap_dir)?;
+    let paths = SnapshotPaths::from_dir(snap_dir);
+
+    // Ensure no stale vmstate remains valid if we fail mid-save.
+    let _ = fs::remove_file(&paths.vmstate_bin);
+    let _ = fs::remove_file(&paths.meta);
+
+    let tmp_vmstate = snap_dir.join(format!("{VMSTATE_BIN_FILENAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_vmstate);
+
+    info!(
+        dir = %snap_dir.display(),
+        "pausing VM and saving FAST_BOOT snapshot via x-ignore-shared memory-backend-file"
+    );
+    qmp.stop().await?;
+    qmp.migrate_set_capabilities(&[("x-ignore-shared", true)])
+        .await?;
+
+    let migrate_uri = build_file_migrate_uri(&tmp_vmstate);
+    if let Err(e) = qmp.migrate(&migrate_uri).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Qmp(e));
+    }
+
+    if let Err(e) = wait_for_migrate_done(vm, &mut qmp, Duration::from_secs(120), false).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(e);
+    }
+
+    let tmp_len = fs::metadata(&tmp_vmstate).map(|m| m.len()).unwrap_or(0);
+    if tmp_len == 0 {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(
+            "x-ignore-shared snapshot produced an empty vmstate.bin file".into(),
+        )));
+    }
+
+    let run_ovmf_vars = vm.run_dir.join("OVMF_VARS.fd");
+    if let Err(e) = copy_file_atomic(&run_ovmf_vars, &paths.ovmf_vars) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    if let Err(e) = write_snapshot_token_atomic(snap_dir, &vm.token) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    let saved_vsock_cid = net_vsock_cid(&vm.tap.mode);
+    let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
+    let expectation = SnapshotExpectation::new(
+        cfg.macos_version,
+        norm_cores,
+        cfg.ram_mib,
+        boot_img.identity.mac.clone(),
+        boot_img.signature.clone(),
+        &vm.tap.mode,
+        cfg.agent_port,
+        cfg.recovery_bus,
+        qemu_version,
+        hotplug_bus.tag(),
+    )
+    .with_snapshot_mode(SnapshotMode::SharedRam);
+    let expected_ram_bytes = expectation.expected_ram_bytes();
+    let meta = expectation.to_meta();
+
+    // CRITICAL: terminate the `share=on` QEMU process BEFORE fsync + chmod 0444 + rename of
+    // `ram.bin`, ensuring zero writable mappings remain and cached `ram.bin` is immutable.
+    let _ = qmp.quit().await;
+    drop(qmp);
+    vm.shutdown(None).await;
+
+    if let Err(e) = finalize_ram_file_readonly(tmp_ram, &paths.ram_bin, expected_ram_bytes) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    if let Err(e) = fs::rename(&tmp_vmstate, &paths.vmstate_bin) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Io(e));
+    }
+    let _ = fs::remove_file(&paths.vmstate_zst);
+
+    write_snapshot_meta_atomic(snap_dir, &meta)?;
+
+    info!(
+        dir = %snap_dir.display(),
+        vmstate_kib = tmp_len / 1024,
+        ram_mib = cfg.ram_mib,
+        "saved FAST_BOOT x-ignore-shared snapshot (ram.bin locked 0444)"
+    );
+    Ok(saved_vsock_cid)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_vm_snapshot_zstd(
     vm: &mut QemuVm,
     qmp: &mut QmpClient,
     cfg: &RuntimeConfig,
     boot_img: &BootImgArtifacts,
     snap_dir: &Path,
     qemu_version: Option<String>,
+    hotplug_bus: HotplugBus,
 ) -> Result<(), QemuError> {
     fs::create_dir_all(snap_dir)?;
     let paths = SnapshotPaths::from_dir(snap_dir);
@@ -774,7 +1115,7 @@ async fn save_vm_snapshot(
     let tmp_vmstate = snap_dir.join(format!("{VMSTATE_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_vmstate);
 
-    info!(dir = %snap_dir.display(), "pausing VM and saving FAST_BOOT snapshot via QMP migrate");
+    info!(dir = %snap_dir.display(), "pausing VM and saving FAST_BOOT snapshot via QMP migrate (zstd)");
     qmp.stop().await?;
 
     let migrate_uri = build_save_migrate_uri(&tmp_vmstate);
@@ -818,8 +1159,9 @@ async fn save_vm_snapshot(
         cfg.agent_port,
         cfg.recovery_bus,
         qemu_version,
-        hotplug_tag(cfg),
+        hotplug_bus.tag(),
     )
+    .with_snapshot_mode(SnapshotMode::Zstd)
     .to_meta();
     if let Err(e) = write_snapshot_meta_atomic(snap_dir, &meta) {
         let _ = fs::remove_file(&tmp_vmstate);
@@ -827,11 +1169,13 @@ async fn save_vm_snapshot(
     }
 
     fs::rename(&tmp_vmstate, &paths.vmstate_zst)?;
+    let _ = fs::remove_file(&paths.vmstate_bin);
+    let _ = fs::remove_file(&paths.ram_bin);
 
     info!(
         dir = %snap_dir.display(),
         vmstate_mib = tmp_len / (1024 * 1024),
-        "saved FAST_BOOT snapshot successfully"
+        "saved FAST_BOOT zstd snapshot successfully"
     );
     Ok(())
 }
@@ -878,7 +1222,7 @@ async fn wait_for_migrate_done(
             ))));
         }
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -886,6 +1230,7 @@ async fn hotplug_target_on_qmp(
     qmp: &mut QmpClient,
     cfg: &RuntimeConfig,
     probes: &HostProbes,
+    bus: HotplugBus,
 ) -> Result<(), QemuError> {
     let Some(ref target_str) = cfg.target else {
         return Ok(());
@@ -899,18 +1244,12 @@ async fn hotplug_target_on_qmp(
 
     let blockdev_opts =
         build_hotplug_blockdev_add(&target_path, &format, cfg.read_only, aio, cache_direct, is_blk);
-    let bus = args::HotplugBus::selected();
     let device_opts = build_hotplug_device_adds(bus, sector_sizes.as_ref());
 
     qmp.blockdev_add(blockdev_opts).await?;
     for dev in device_opts {
         if let Err(e) = qmp.device_add(dev).await {
-            let _ = qmp
-                .execute(
-                    "blockdev-del",
-                    Some(serde_json::json!({ "node-name": HOTPLUG_BLOCKDEV_NODE })),
-                )
-                .await;
+            let _ = qmp.blockdev_del(HOTPLUG_BLOCKDEV_NODE).await;
             return Err(QemuError::Qmp(e));
         }
     }
@@ -925,6 +1264,67 @@ async fn hotplug_target_on_qmp(
         "hotplugged target disk via QMP"
     );
     Ok(())
+}
+
+/// Resolves the effective FAST_BOOT hotplug bus, automatically falling back from `VirtioBlkSwap`
+/// to `UsbStorage` if the target is a native 4Kn physical drive (`logical_block_size != 512`) or
+/// exceeds the 64 TiB placeholder capacity.
+fn effective_hotplug_bus(cfg: &RuntimeConfig) -> HotplugBus {
+    let selected = HotplugBus::selected();
+    if !selected.is_preattached_swap() {
+        return selected;
+    }
+    if let Some(ref target_str) = cfg.target {
+        let target_path = Path::new(target_str);
+        if let Some(sz) = probe_block_sector_sizes(target_path) {
+            if sz.logical != 512 {
+                warn!(
+                    target = %target_str,
+                    logical_block_size = sz.logical,
+                    "target has non-512B logical sector size; falling back from virtio-blk-swap to usb-storage hotplug"
+                );
+                return HotplugBus::UsbStorage;
+            }
+        }
+        if let Some(bytes) = probe_target_size_bytes(target_path) {
+            if bytes > FAST_BOOT_PLACEHOLDER_BYTES {
+                warn!(
+                    target = %target_str,
+                    size_bytes = bytes,
+                    max_bytes = FAST_BOOT_PLACEHOLDER_BYTES,
+                    "target exceeds 64 TiB placeholder limit; falling back from virtio-blk-swap to usb-storage hotplug"
+                );
+                return HotplugBus::UsbStorage;
+            }
+        }
+    }
+    selected
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempFileGuard path present")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 struct LaunchCleanupGuard {
@@ -1044,9 +1444,143 @@ fn scale_boot_timeout(base: Duration) -> Duration {
         .map_or(base, |f| base.mul_f64(f))
 }
 
-/// Short tag of the hotplug disk topology (part of the snapshot `device_layout` fingerprint).
-fn hotplug_tag(_cfg: &RuntimeConfig) -> &'static str {
-    args::HotplugBus::selected().tag()
+/// Returns `true` when optional deep-idle `MADV_PAGEOUT` is explicitly enabled via
+/// `ANYMACFS_IDLE_PAGEOUT=1` (default is `false`: only zero-swap `MADV_COLD` is used on idle).
+#[allow(dead_code)]
+pub fn idle_pageout_enabled() -> bool {
+    std::env::var("ANYMACFS_IDLE_PAGEOUT")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Parses `/proc/<pid>/maps` and returns `(start_addr, len)` pairs for every `rw-p` VMA backed
+/// by a `ram.bin` snapshot file.
+pub fn find_ram_bin_vmas(maps_text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for line in maps_text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        if perms != "rw-p" {
+            continue;
+        }
+        // Skip offset, dev, inode (3 fields) to reach the optional pathname column.
+        let Some(_) = fields.next() else { continue };
+        let Some(_) = fields.next() else { continue };
+        let Some(_) = fields.next() else { continue };
+        let rest: String = fields.collect::<Vec<_>>().join(" ");
+        let trimmed = rest.trim_end_matches(" (deleted)");
+        if !trimmed.ends_with("/ram.bin") && trimmed != "ram.bin" {
+            continue;
+        }
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        if let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) {
+            if end > start {
+                out.push((start, end - start));
+            }
+        }
+    }
+    out
+}
+
+/// Best-effort applies `process_madvise(MADV_COLD | MADV_PAGEOUT)` to every `rw-p` `ram.bin` VMA
+/// of QEMU process `pid`, iterating in 1 GiB chunks (safely under Linux `MAX_RW_COUNT` ~2 GiB).
+///
+/// Silently returns `Ok(0)` when unprivileged (`EPERM`), unsupported (`ENOSYS`), or when QEMU
+/// is not using a `ram.bin` `memory-backend-file`.
+pub fn advise_qemu_ram_vma(pid: u32, pageout: bool) -> Result<usize, std::io::Error> {
+    // Linux UAPI <asm-generic/mman-common.h> (kernel >= 5.4)
+    const MADV_COLD: libc::c_int = 20;
+    const MADV_PAGEOUT: libc::c_int = 21;
+    // Stay strictly under Linux `MAX_RW_COUNT` (2,147,479,552 bytes) per `process_madvise` call.
+    const CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
+    let maps_path = format!("/proc/{pid}/maps");
+    let maps = match fs::read_to_string(&maps_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let vmas = find_ram_bin_vmas(&maps);
+    if vmas.is_empty() {
+        return Ok(0);
+    }
+
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
+    if pidfd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::ESRCH)
+        ) {
+            return Ok(0);
+        }
+        return Err(err);
+    }
+
+    let advice = if pageout { MADV_PAGEOUT } else { MADV_COLD };
+    let mut total_advised: usize = 0;
+    let mut result: Result<usize, std::io::Error> = Ok(0);
+
+    'outer: for (base, len) in vmas {
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(CHUNK_BYTES);
+            let iov = libc::iovec {
+                iov_base: (base + offset) as *mut libc::c_void,
+                iov_len: chunk,
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_process_madvise,
+                    pidfd as libc::c_int,
+                    &iov as *const libc::iovec,
+                    1 as libc::size_t,
+                    advice,
+                    0 as libc::c_uint,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::ESRCH) | Some(libc::EINVAL)
+                ) {
+                    debug!(
+                        pid,
+                        errno = ?err.raw_os_error(),
+                        "process_madvise skipped (unprivileged or unsupported)"
+                    );
+                    result = Ok(total_advised);
+                    break 'outer;
+                }
+                result = Err(err);
+                break 'outer;
+            }
+            total_advised = total_advised.saturating_add(rc as usize);
+            offset += chunk;
+        }
+    }
+
+    unsafe {
+        libc::close(pidfd as libc::c_int);
+    }
+    result.map(|_| total_advised)
 }
 
 fn spawn_serial_tailer(serial_log: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<()> {
@@ -1189,5 +1723,25 @@ mod tests {
         assert!(run_ok.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_ram_bin_vmas_matches_only_private_writable_ram_mappings() {
+        let sample = "\
+55aa00000000-55aa00100000 r-xp 00000000 00:1a 123 /usr/local/bin/qemu-system-x86_64
+7f1000000000-7f1100000000 rw-p 00000000 00:1a 456 /cache/snapshots/sequoia-4c-4096m/ram.bin
+7f1200000000-7f1200004000 r--p 00000000 00:1a 456 /cache/snapshots/sequoia-4c-4096m/ram.bin
+7f1300000000-7f1300004000 rw-s 00000000 00:1a 456 /cache/snapshots/sequoia-4c-4096m/ram.bin
+7f1400000000-7f1410000000 rw-p 00000000 00:1a 789 /cache/snapshots/other/ram.bin (deleted)
+7f1500000000-7f1500010000 rw-p 00000000 00:00 0
+";
+        let vmas = find_ram_bin_vmas(sample);
+        assert_eq!(
+            vmas,
+            vec![
+                (0x7f10_0000_0000, 0x1_0000_0000),
+                (0x7f14_0000_0000, 0x1000_0000),
+            ]
+        );
     }
 }

@@ -16,6 +16,7 @@ use crate::net::NetMode;
 
 const BLKSSZGET: libc::Ioctl = 0x1268;
 const BLKPBSZGET: libc::Ioctl = 0x127B;
+const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
 // ROT13-encoded Apple SMC OSK key (decoded at runtime, never stored in plaintext).
 const ROT13_OSK: &str = "bheuneqjbexolgurfrjbeqfthneqrqcyrnfrqbagfgrny(p)NccyrPbzchgreVap";
@@ -89,6 +90,14 @@ pub struct HostProbes {
     pub cpu: HostCpuInfo,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamFileSpec {
+    pub path: PathBuf,
+    /// `true` during snapshot save (`share=on`); `false` during restore
+    /// (`share=off,readonly=on,rom=off` -> `rw-p` `MAP_PRIVATE` CoW on `0444` file).
+    pub writable_share: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct QemuLaunchSpec {
@@ -100,6 +109,10 @@ pub struct QemuLaunchSpec {
     pub ovmf_vars: PathBuf,
     pub boot_img: PathBuf,
     pub recovery_dmg: PathBuf,
+    /// Optional pre-decompressed sparse raw Recovery image (`BaseSystem.raw`).
+    /// When `Some`, QEMU attaches it as `format=raw` via `select_aio_and_cache` instead of
+    /// slow single-threaded `format=dmg` decompression.
+    pub recovery_raw: Option<PathBuf>,
     pub recovery_bus: RecoveryBus,
     pub share_9p_dir: PathBuf,
     pub qmp_sock: PathBuf,
@@ -109,6 +122,8 @@ pub struct QemuLaunchSpec {
     pub hotplug_bus: HotplugBus,
     pub fast_boot: bool,
     pub incoming_exec: Option<String>,
+    /// Optional `memory-backend-file` backing guest RAM for `x-ignore-shared` snapshots.
+    pub ram_file: Option<RamFileSpec>,
     pub qemu_datadir: Option<PathBuf>,
     pub debug: bool,
 }
@@ -297,6 +312,25 @@ pub fn probe_block_sector_sizes(path: &Path) -> Option<SectorSizes> {
             logical: logical as u32,
             physical: pbsz,
         })
+    } else {
+        None
+    }
+}
+
+/// Probes total byte size of a target image file or Linux block device.
+pub fn probe_target_size_bytes(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
+        let file = File::open(path).ok()?;
+        let mut size: u64 = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut size) };
+        if rc == 0 && size > 0 {
+            Some(size)
+        } else {
+            None
+        }
+    } else if meta.is_file() {
+        Some(meta.len())
     } else {
         None
     }
@@ -540,10 +574,14 @@ pub fn find_ovmf_pair(assets_dir: &Path) -> Result<OvmfPair, QemuArgsError> {
     Err(QemuArgsError::OvmfNotFound { searched })
 }
 
-/// Bus the FAST_BOOT target disk is hot-plugged onto after snapshot restore.
+/// Bus the FAST_BOOT target disk is attached/hot-plugged onto after snapshot restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotplugBus {
-    /// `usb-storage` (bulk-only transport) on `nec-usb-xhci` (`msi=off`).
+    /// Pre-attached 64 TiB `null-co` `virtio-blk-pci` (`iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT`)
+    /// in snapshot, swapped at `-incoming` restore to the real target `-drive id=target` and re-probed
+    /// inside macOS via `open("/dev/rdiskX", O_RDWR); close(fd);` (5.7-6.3 GB/s seq, 200+ MB/s 4K QD1).
+    VirtioBlkSwap,
+    /// `usb-storage` (bulk-only transport) on `nec-usb-xhci` (`msi=off`) — safe fallback.
     UsbStorage,
     /// `usb-storage` (bulk-only transport) on `qemu-xhci` (MSI-X enabled).
     QemuXhci,
@@ -556,15 +594,15 @@ pub enum HotplugBus {
 }
 
 impl HotplugBus {
-    /// Default hotplug bus: `nec-usb-xhci` (`msi=off`) + `usb-storage`.
-    /// Live Sequoia 15.6.1 Recovery testing proved PCIe hotplug (`nvme`/`virtio-blk` on
-    /// `pcie-root-port` with ACPI hotplug on or off), `usb-uas`, and `virtio-blk` `block_resize`
-    /// are not enumerated by macOS; `qemu-xhci` (MSI-X) stalls `diskutil` after snapshot restore
-    /// and caps 1M seq at 536 MB/s vs 1297 MB/s on `nec-usb-xhci`.
-    pub const DEFAULT: Self = Self::UsbStorage;
+    /// Default FAST_BOOT target bus: pre-attached 64 TiB `null-co` `virtio-blk-pci` swapped on
+    /// `-incoming` restore (empirically proven on Sequoia 15.6.1 Recovery: ~14x faster 4K QD1
+    /// than `usb-storage` BOT, 9-88ms partition probe, works for `.img`/`.qcow2`/`/dev/sdX`/`--read-only`).
+    /// Set `ANYMACFS_HOTPLUG_BUS=usb` to revert to `nec-usb-xhci` + `usb-storage`.
+    pub const DEFAULT: Self = Self::VirtioBlkSwap;
 
     pub const fn tag(self) -> &'static str {
         match self {
+            Self::VirtioBlkSwap => "virtio-blk-swap",
             Self::UsbStorage => "usb-storage",
             Self::QemuXhci => "qemu-xhci",
             Self::UsbUas => "usb-uas",
@@ -575,16 +613,17 @@ impl HotplugBus {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "virtio-blk-swap" | "swap" | "virtio-blk" | "virtio" => Some(Self::VirtioBlkSwap),
             "usb" | "usb-storage" | "bot" | "nec-xhci" => Some(Self::UsbStorage),
             "qemu-xhci" | "xhci-msix" => Some(Self::QemuXhci),
             "uas" | "usb-uas" => Some(Self::UsbUas),
             "nvme" | "nvme-rp" => Some(Self::Nvme),
-            "virtio-blk" | "virtio-blk-rp" | "virtio" => Some(Self::VirtioBlk),
+            "virtio-blk-rp" => Some(Self::VirtioBlk),
             _ => None,
         }
     }
 
-    /// Effective bus: `ANYMACFS_HOTPLUG_BUS` override (experiments), else `DEFAULT`.
+    /// Effective bus: `ANYMACFS_HOTPLUG_BUS` override, else `DEFAULT`.
     pub fn selected() -> Self {
         std::env::var("ANYMACFS_HOTPLUG_BUS")
             .ok()
@@ -595,6 +634,59 @@ impl HotplugBus {
     pub const fn uses_xhci(self) -> bool {
         matches!(self, Self::UsbStorage | Self::QemuXhci | Self::UsbUas)
     }
+
+    /// Returns `true` when the target `virtio-blk-pci` device is baked into the snapshot using a
+    /// 64 TiB `null-co` placeholder and swapped to the real `-drive id=target` at `-incoming` restore.
+    pub const fn is_preattached_swap(self) -> bool {
+        matches!(self, Self::VirtioBlkSwap)
+    }
+
+    /// Maps this hotplug bus to the corresponding effective [`DiskBus`].
+    pub const fn to_disk_bus(self) -> DiskBus {
+        match self {
+            Self::VirtioBlkSwap | Self::VirtioBlk => DiskBus::VirtioBlk,
+            Self::UsbStorage | Self::QemuXhci | Self::UsbUas => DiskBus::Usb,
+            Self::Nvme => DiskBus::Nvme,
+        }
+    }
+}
+
+pub const FAST_BOOT_TARGET_IOTHREAD: &str = "io0";
+pub const FAST_BOOT_TARGET_DEVICE_ID: &str = "vblk_target";
+pub const FAST_BOOT_TARGET_DRIVE_ID: &str = "target";
+pub const FAST_BOOT_TARGET_SERIAL: &str = "ANYMACFS-TGT";
+/// 64 TiB (`null-co`, 0 bytes on host disk) so one snapshot covers any target disk up to 64 TiB.
+pub const FAST_BOOT_PLACEHOLDER_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+
+/// Resolves an optional sparse `BaseSystem.raw` path for the Recovery drive.
+///
+/// Respects `ANYMACFS_RECOVERY_FORMAT=dmg` (forces DMG fallback for debugging/A-B tests).
+/// Otherwise prefers `explicit_raw` (wired from `RecoveryArtifacts::raw_path`) if it is a
+/// non-empty regular file, and falls back to `recovery_dmg.with_extension("raw")` when present.
+pub fn resolve_recovery_raw_path(
+    recovery_dmg: &Path,
+    explicit_raw: Option<&Path>,
+) -> Option<PathBuf> {
+    if std::env::var("ANYMACFS_RECOVERY_FORMAT")
+        .ok()
+        .map(|v| v.trim().eq_ignore_ascii_case("dmg"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    let is_valid = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    };
+
+    if let Some(p) = explicit_raw {
+        return is_valid(p).then(|| p.to_path_buf());
+    }
+
+    let sibling = recovery_dmg.with_extension("raw");
+    is_valid(&sibling).then_some(sibling)
 }
 
 pub const HOTPLUG_ROOT_PORT: &str = "hp_rp0";
@@ -700,6 +792,7 @@ pub fn build_hotplug_device_adds(
             "drive": HOTPLUG_BLOCKDEV_NODE,
             "serial": "ANYMACFS01"
         }))],
+        HotplugBus::VirtioBlkSwap => vec![],
         HotplugBus::VirtioBlk => vec![with_sizes(serde_json::json!({
             "driver": "virtio-blk-pci",
             "id": "target_vblk",
@@ -717,6 +810,18 @@ pub fn build_hotplug_device_adds(
 pub fn hotplug_boot_args(bus: HotplugBus) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     match bus {
+        HotplugBus::VirtioBlkSwap => {
+            args.push("-object".into());
+            args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
+            args.push("-blockdev".into());
+            args.push(format!(
+                "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
+            ));
+            args.push("-device".into());
+            args.push(format!(
+                "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}"
+            ));
+        }
         HotplugBus::UsbStorage | HotplugBus::UsbUas => {
             args.push("-device".into());
             args.push("nec-usb-xhci,id=xhci".into());
@@ -760,12 +865,33 @@ pub fn build_qemu_args(
         ("OVMF_CODE", &spec.ovmf_code),
         ("OVMF_VARS", &spec.ovmf_vars),
         ("boot.img", &spec.boot_img),
-        ("BaseSystem.dmg", &spec.recovery_dmg),
     ] {
         if !p.is_file() {
             return Err(QemuArgsError::MissingFile(format!(
                 "{label}: {}",
                 p.display()
+            )));
+        }
+    }
+    if let Some(ref raw_path) = spec.recovery_raw {
+        if !raw_path.is_file() {
+            return Err(QemuArgsError::MissingFile(format!(
+                "BaseSystem.raw: {}",
+                raw_path.display()
+            )));
+        }
+    } else if !spec.recovery_dmg.is_file() {
+        return Err(QemuArgsError::MissingFile(format!(
+            "BaseSystem.dmg: {}",
+            spec.recovery_dmg.display()
+        )));
+    }
+
+    if let Some(ref rf) = spec.ram_file {
+        if !rf.writable_share && !rf.path.is_file() {
+            return Err(QemuArgsError::MissingFile(format!(
+                "ram.bin: {}",
+                rf.path.display()
             )));
         }
     }
@@ -781,12 +907,16 @@ pub fn build_qemu_args(
 
     // Base machine & headless settings
     let accel = if probes.kvm_available { "kvm" } else { "tcg" };
-    args.push("-machine".into());
-    args.push(if probes.kvm_available {
-        "q35,accel=kvm,kernel-irqchip=on".into()
+    let mut machine_arg = if probes.kvm_available {
+        "q35,accel=kvm,kernel-irqchip=on".to_string()
     } else {
         format!("q35,accel={accel}")
-    });
+    };
+    if spec.ram_file.is_some() {
+        machine_arg.push_str(",memory-backend=pc.ram");
+    }
+    args.push("-machine".into());
+    args.push(machine_arg);
 
     args.extend([
         "-global".into(),
@@ -824,7 +954,24 @@ pub fn build_qemu_args(
 
     args.push("-m".into());
     args.push(spec.ram_mib.to_string());
-    if probes.hugepages_available {
+    if let Some(ref rf) = spec.ram_file {
+        args.push("-object".into());
+        if rf.writable_share {
+            args.push(format!(
+                "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=on",
+                spec.ram_mib,
+                rf.path.display()
+            ));
+        } else {
+            // `share=off,readonly=on,rom=off` maps `0444` `ram.bin` as `rw-p` (MAP_PRIVATE CoW)
+            // on QEMU 10.2.4 & 11.1.4 so guest writes never mutate the cached RAM template.
+            args.push(format!(
+                "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=off,readonly=on,rom=off",
+                spec.ram_mib,
+                rf.path.display()
+            ));
+        }
+    } else if probes.hugepages_available {
         info!(
             free_mib = probes.hugepages_free_mib,
             ram_mib = spec.ram_mib,
@@ -849,8 +996,21 @@ pub fn build_qemu_args(
         spec.ovmf_vars.display()
     ));
 
-    // Boot image (OpenCore ESP) + BaseSystem.dmg (Recovery)
+    // Boot image (OpenCore ESP) + BaseSystem.{raw,dmg} (Recovery)
     let (boot_aio, boot_cache) = select_aio_and_cache(&spec.boot_img, probes.io_uring_allowed);
+    let recovery_drive_arg = if let Some(ref raw_path) = spec.recovery_raw {
+        let (rec_aio, rec_cache) = select_aio_and_cache(raw_path, probes.io_uring_allowed);
+        format!(
+            "id=recovery,if=none,file={},format=raw,cache={rec_cache},aio={},readonly=on",
+            raw_path.display(),
+            rec_aio.as_str()
+        )
+    } else {
+        format!(
+            "id=recovery,if=none,file={},format=dmg,readonly=on",
+            spec.recovery_dmg.display()
+        )
+    };
     match spec.recovery_bus {
         RecoveryBus::VirtioBlk => {
             args.push("-drive".into());
@@ -863,10 +1023,7 @@ pub fn build_qemu_args(
             args.push("virtio-blk-pci,drive=opencore,bootindex=1".into());
 
             args.push("-drive".into());
-            args.push(format!(
-                "id=recovery,if=none,file={},format=dmg,readonly=on",
-                spec.recovery_dmg.display()
-            ));
+            args.push(recovery_drive_arg);
             args.push("-device".into());
             args.push("virtio-blk-pci,drive=recovery,bootindex=2".into());
         }
@@ -884,90 +1041,125 @@ pub fn build_qemu_args(
             args.push("ide-hd,bus=ahci_sys.0,drive=opencore,bootindex=1".into());
 
             args.push("-drive".into());
-            args.push(format!(
-                "id=recovery,if=none,file={},format=dmg,readonly=on",
-                spec.recovery_dmg.display()
-            ));
+            args.push(recovery_drive_arg);
             args.push("-device".into());
             args.push("ide-hd,bus=ahci_sys.1,drive=recovery,bootindex=2".into());
         }
     }
 
-    // Target disk (optional when running --probe-only, FAST_BOOT snapshot creation, or -incoming restore)
+    // Target disk (cold boot, FAST_BOOT VirtioBlkSwap restore/save, or QMP-hotplug)
     let mut xhci_attached = false;
-    if spec.incoming_exec.is_none() {
-        if let Some(ref target) = spec.target {
-            let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
-            let mut drive_arg = format!(
-                "id=target,if=none,file={},format={},cache={t_cache},aio={}",
-                target.path.display(),
-                target.format,
-                t_aio.as_str()
-            );
-            if target.read_only {
-                drive_arg.push_str(",readonly=on");
+    let is_fast_boot = spec.fast_boot || spec.incoming_exec.is_some();
+    if is_fast_boot && spec.hotplug_bus.is_preattached_swap() {
+        args.push("-object".into());
+        args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
+        if spec.incoming_exec.is_some() {
+            if let Some(ref target) = spec.target {
+                let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
+                let mut drive_arg = format!(
+                    "id={FAST_BOOT_TARGET_DRIVE_ID},if=none,file={},format={},cache={t_cache},aio={}",
+                    target.path.display(),
+                    target.format,
+                    t_aio.as_str()
+                );
+                if target.read_only {
+                    drive_arg.push_str(",readonly=on");
+                } else {
+                    drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+                }
+                args.push("-drive".into());
+                args.push(drive_arg);
             } else {
-                drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+                args.push("-blockdev".into());
+                args.push(format!(
+                    "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
+                ));
             }
-            args.push("-drive".into());
-            args.push(drive_arg);
-
-            let block_props = target
-                .sector_sizes
-                .as_ref()
-                .map(|s| {
-                    format!(
-                        ",logical_block_size={},physical_block_size={}",
-                        s.logical, s.physical
-                    )
-                })
-                .unwrap_or_default();
-
-            // Cold-boot `Auto` defaults to VirtioBlk (9 GB/s seq, 52.5k 4K IOPS on Sequoia vs NVMe 25.6k).
-            match target.bus {
-                DiskBus::Auto | DiskBus::VirtioBlk => {
-                    args.push("-object".into());
-                    args.push("iothread,id=io0".into());
-                    args.push("-device".into());
-                    args.push(format!(
-                        "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
-                    ));
-                }
-                DiskBus::Nvme => {
-                    args.push("-device".into());
-                    args.push(format!(
-                        "nvme,drive=target,serial=ANYMACFS01,ioeventfd=on{block_props}"
-                    ));
-                }
-                DiskBus::Sata => {
-                    args.push("-device".into());
-                    args.push("ich9-ahci,id=ahci_target".into());
-                    args.push("-device".into());
-                    args.push(format!(
-                        "ide-hd,bus=ahci_target.0,drive=target{block_props}"
-                    ));
-                }
-                DiskBus::Usb => {
-                    args.push("-device".into());
-                    args.push("nec-usb-xhci,id=xhci".into());
-                    args.push("-global".into());
-                    args.push("nec-usb-xhci.msi=off".into());
-                    args.push("-device".into());
-                    args.push(format!(
-                        "usb-storage,bus=xhci.0,drive=target,removable=on{block_props}"
-                    ));
-                    xhci_attached = true;
-                }
-            }
+        } else {
+            args.push("-blockdev".into());
+            args.push(format!(
+                "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
+            ));
         }
-    } else if spec.target.is_some() {
-        debug!("incoming snapshot restore mode: omitting CLI target disk (hotplugged via QMP)");
-    }
+        args.push("-device".into());
+        args.push(format!(
+            "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}"
+        ));
+    } else {
+        if spec.incoming_exec.is_none() {
+            if let Some(ref target) = spec.target {
+                let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
+                let mut drive_arg = format!(
+                    "id=target,if=none,file={},format={},cache={t_cache},aio={}",
+                    target.path.display(),
+                    target.format,
+                    t_aio.as_str()
+                );
+                if target.read_only {
+                    drive_arg.push_str(",readonly=on");
+                } else {
+                    drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+                }
+                args.push("-drive".into());
+                args.push(drive_arg);
 
-    if spec.fast_boot || spec.incoming_exec.is_some() {
-        let bus = spec.hotplug_bus;
-        if !(bus.uses_xhci() && xhci_attached) {
-            args.extend(hotplug_boot_args(bus));
+                let block_props = target
+                    .sector_sizes
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            ",logical_block_size={},physical_block_size={}",
+                            s.logical, s.physical
+                        )
+                    })
+                    .unwrap_or_default();
+
+                // Cold-boot `Auto` defaults to VirtioBlk (9 GB/s seq, 52.5k 4K IOPS on Sequoia vs NVMe 25.6k).
+                match target.bus {
+                    DiskBus::Auto | DiskBus::VirtioBlk => {
+                        args.push("-object".into());
+                        args.push("iothread,id=io0".into());
+                        args.push("-device".into());
+                        args.push(format!(
+                            "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
+                        ));
+                    }
+                    DiskBus::Nvme => {
+                        args.push("-device".into());
+                        args.push(format!(
+                            "nvme,drive=target,serial=ANYMACFS01,ioeventfd=on{block_props}"
+                        ));
+                    }
+                    DiskBus::Sata => {
+                        args.push("-device".into());
+                        args.push("ich9-ahci,id=ahci_target".into());
+                        args.push("-device".into());
+                        args.push(format!(
+                            "ide-hd,bus=ahci_target.0,drive=target{block_props}"
+                        ));
+                    }
+                    DiskBus::Usb => {
+                        args.push("-device".into());
+                        args.push("nec-usb-xhci,id=xhci".into());
+                        args.push("-global".into());
+                        args.push("nec-usb-xhci.msi=off".into());
+                        args.push("-device".into());
+                        args.push(format!(
+                            "usb-storage,bus=xhci.0,drive=target,removable=on{block_props}"
+                        ));
+                        xhci_attached = true;
+                    }
+                }
+            }
+        } else if spec.target.is_some() {
+            debug!("incoming snapshot restore mode: omitting CLI target disk (hotplugged via QMP)");
+        }
+
+        if is_fast_boot {
+            let bus = spec.hotplug_bus;
+            if !(bus.uses_xhci() && xhci_attached) {
+                args.extend(hotplug_boot_args(bus));
+            }
         }
     }
 
@@ -1197,6 +1389,7 @@ mod tests {
             ovmf_vars,
             boot_img,
             recovery_dmg: dmg,
+            recovery_raw: None,
             recovery_bus: RecoveryBus::VirtioBlk,
             share_9p_dir: dir.join("9p"),
             qmp_sock: dir.join("qmp.sock"),
@@ -1224,6 +1417,7 @@ mod tests {
             hotplug_bus: HotplugBus::UsbStorage,
             fast_boot: false,
             incoming_exec: None,
+            ram_file: None,
             qemu_datadir: Some(dir.clone()),
             debug: false,
         };
@@ -1302,6 +1496,7 @@ mod tests {
             ovmf_vars: ovmf_vars.clone(),
             boot_img: boot_img.clone(),
             recovery_dmg: dmg.clone(),
+            recovery_raw: None,
             recovery_bus: RecoveryBus::VirtioBlk,
             share_9p_dir: dir.join("9p"),
             qmp_sock: dir.join("qmp.sock"),
@@ -1318,6 +1513,7 @@ mod tests {
             hotplug_bus: HotplugBus::UsbStorage,
             fast_boot: true,
             incoming_exec: None,
+            ram_file: None,
             qemu_datadir: None,
             debug: false,
         };
@@ -1422,13 +1618,17 @@ mod tests {
 
     #[test]
     fn hotplug_bus_parse_and_tags_are_stable() {
+        assert_eq!(HotplugBus::DEFAULT, HotplugBus::VirtioBlkSwap);
         assert_eq!(HotplugBus::parse("UAS"), Some(HotplugBus::UsbUas));
         assert_eq!(HotplugBus::parse("qemu-xhci"), Some(HotplugBus::QemuXhci));
         assert_eq!(HotplugBus::parse("nvme"), Some(HotplugBus::Nvme));
-        assert_eq!(HotplugBus::parse("virtio-blk"), Some(HotplugBus::VirtioBlk));
+        assert_eq!(HotplugBus::parse("virtio-blk"), Some(HotplugBus::VirtioBlkSwap));
+        assert_eq!(HotplugBus::parse("virtio-blk-swap"), Some(HotplugBus::VirtioBlkSwap));
+        assert_eq!(HotplugBus::parse("virtio-blk-rp"), Some(HotplugBus::VirtioBlk));
         assert_eq!(HotplugBus::parse("usb"), Some(HotplugBus::UsbStorage));
         assert_eq!(HotplugBus::parse("floppy"), None);
         let tags: std::collections::HashSet<_> = [
+            HotplugBus::VirtioBlkSwap,
             HotplugBus::UsbStorage,
             HotplugBus::QemuXhci,
             HotplugBus::UsbUas,
@@ -1438,7 +1638,7 @@ mod tests {
         .into_iter()
         .map(HotplugBus::tag)
         .collect();
-        assert_eq!(tags.len(), 5);
+        assert_eq!(tags.len(), 6);
     }
 
     #[test]
@@ -1502,6 +1702,7 @@ mod tests {
             ovmf_vars,
             boot_img,
             recovery_dmg: dmg,
+            recovery_raw: None,
             recovery_bus: RecoveryBus::VirtioBlk,
             share_9p_dir: dir.join("9p"),
             qmp_sock: dir.join("qmp.sock"),
@@ -1520,6 +1721,7 @@ mod tests {
             hotplug_bus: HotplugBus::QemuXhci,
             fast_boot: false,
             incoming_exec: None,
+            ram_file: None,
             qemu_datadir: None,
             debug: false,
         };
@@ -1540,6 +1742,217 @@ mod tests {
         assert!(!joined.contains("virtio-net-pci"));
         assert!(joined.contains("iothread,id=io0"));
         assert!(joined.contains("virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_qemu_args_raw_recovery_drive_uses_format_raw_and_aio() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-raw-rec")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let dmg = dir.join("BaseSystem.dmg");
+        let raw = dir.join("BaseSystem.raw");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &dmg, &raw] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        // Sibling fallback resolves BaseSystem.raw from BaseSystem.dmg
+        assert_eq!(resolve_recovery_raw_path(&dmg, None), Some(raw.clone()));
+        assert_eq!(
+            resolve_recovery_raw_path(&dmg, Some(&raw)),
+            Some(raw.clone())
+        );
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        for bus in [RecoveryBus::VirtioBlk, RecoveryBus::Sata] {
+            let spec = QemuLaunchSpec {
+                macos_version: MacOsVersion::Sequoia,
+                cpu_cores: 4,
+                ram_mib: 4096,
+                mac_address: "00:16:CB:11:22:33".into(),
+                ovmf_code: ovmf_code.clone(),
+                ovmf_vars: ovmf_vars.clone(),
+                boot_img: boot_img.clone(),
+                recovery_dmg: dmg.clone(),
+                recovery_raw: Some(raw.clone()),
+                recovery_bus: bus,
+                share_9p_dir: dir.join("9p"),
+                qmp_sock: dir.join("qmp.sock"),
+                serial_log: dir.join("serial.log"),
+                net_mode: NetMode::Vsock {
+                    cid: 100,
+                    port: 19999,
+                },
+                target: None,
+                hotplug_bus: HotplugBus::VirtioBlkSwap,
+                fast_boot: false,
+                incoming_exec: None,
+                ram_file: None,
+                qemu_datadir: None,
+                debug: false,
+            };
+
+            let args = build_qemu_args(&spec, &probes).unwrap();
+            let rec_drive = args
+                .iter()
+                .find(|a| a.starts_with("id=recovery,"))
+                .expect("recovery drive arg");
+            assert!(
+                rec_drive.contains(&format!("file={},format=raw,", raw.display())),
+                "expected raw recovery drive, got: {rec_drive}"
+            );
+            assert!(rec_drive.ends_with(",readonly=on"));
+            assert!(!rec_drive.contains("format=dmg"));
+        }
+
+        // Empty BaseSystem.raw is ignored by resolver
+        fs::write(&raw, b"").unwrap();
+        assert_eq!(resolve_recovery_raw_path(&dmg, None), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_qemu_args_fast_boot_virtio_blk_swap_and_shared_ram_topology() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-vblk-swap")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let dmg = dir.join("BaseSystem.dmg");
+        let target_img = dir.join("target.img");
+        let ram_bin = dir.join("ram.bin");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &dmg, &target_img, &ram_bin] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            // Even when hugepages are available, memory-backend-file must suppress -mem-path /dev/hugepages.
+            hugepages_available: true,
+            hugepages_free_mib: 8192,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        let save_spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code: ovmf_code.clone(),
+            ovmf_vars: ovmf_vars.clone(),
+            boot_img: boot_img.clone(),
+            recovery_dmg: dmg.clone(),
+            recovery_raw: None,
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: None,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: true,
+            incoming_exec: None,
+            ram_file: Some(RamFileSpec {
+                path: dir.join("ram.bin.tmp"),
+                writable_share: true,
+            }),
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        let save_args = build_qemu_args(&save_spec, &probes).unwrap();
+        let save_joined = save_args.join(" ");
+        assert!(save_joined.contains("q35,accel=kvm,kernel-irqchip=on,memory-backend=pc.ram"));
+        assert!(save_joined.contains(&format!(
+            "memory-backend-file,id=pc.ram,size=4096M,mem-path={},share=on",
+            dir.join("ram.bin.tmp").display()
+        )));
+        assert!(!save_joined.contains("/dev/hugepages"));
+        assert!(save_joined.contains("iothread,id=io0"));
+        assert!(save_joined.contains(&format!(
+            "driver=null-co,node-name=target,size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
+        )));
+        assert!(save_joined.contains(
+            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT"
+        ));
+        assert!(!save_joined.contains("xhci"));
+        assert!(!save_joined.contains("+invtsc"));
+
+        // Restore swaps ONLY the target backend to the real image and opens ram.bin as MAP_PRIVATE CoW.
+        let mut restore_spec = save_spec.clone();
+        restore_spec.incoming_exec = Some("defer".into());
+        restore_spec.ram_file = Some(RamFileSpec {
+            path: ram_bin.clone(),
+            writable_share: false,
+        });
+        restore_spec.target = Some(TargetDiskSpec {
+            path: target_img.clone(),
+            format: "raw".into(),
+            bus: DiskBus::Auto,
+            read_only: false,
+            sector_sizes: None,
+        });
+
+        let restore_args = build_qemu_args(&restore_spec, &probes).unwrap();
+        let restore_joined = restore_args.join(" ");
+        assert!(restore_joined.contains("q35,accel=kvm,kernel-irqchip=on,memory-backend=pc.ram"));
+        assert!(restore_joined.contains(&format!(
+            "memory-backend-file,id=pc.ram,size=4096M,mem-path={},share=off,readonly=on,rom=off",
+            ram_bin.display()
+        )));
+        assert!(!restore_joined.contains("driver=null-co"));
+        assert!(restore_joined.contains(&format!(
+            "id=target,if=none,file={},format=raw,",
+            target_img.display()
+        )));
+        assert!(restore_joined.contains("discard=unmap,detect-zeroes=unmap"));
+        assert!(restore_joined.contains(
+            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT"
+        ));
+        assert!(restore_args.windows(2).any(|w| w[0] == "-incoming" && w[1] == "defer"));
+
+        // Read-only target on restore passes readonly=on without discard=unmap.
+        restore_spec.target.as_mut().unwrap().read_only = true;
+        let ro_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
+        assert!(ro_joined.contains(",readonly=on"));
+        assert!(!ro_joined.contains("discard=unmap"));
+
+        // Missing ram.bin on restore must fail cleanly.
+        restore_spec.ram_file = Some(RamFileSpec {
+            path: dir.join("missing-ram.bin"),
+            writable_share: false,
+        });
+        assert!(matches!(
+            build_qemu_args(&restore_spec, &probes),
+            Err(QemuArgsError::MissingFile(_))
+        ));
+
+        assert_eq!(HotplugBus::VirtioBlkSwap.to_disk_bus(), DiskBus::VirtioBlk);
+        assert_eq!(HotplugBus::UsbStorage.to_disk_bus(), DiskBus::Usb);
+        assert_eq!(HotplugBus::Nvme.to_disk_bus(), DiskBus::Nvme);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
