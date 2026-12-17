@@ -27,6 +27,7 @@ pub const OP_SHELL_PTY: u8 = 0x08;
 pub const OP_SYNC_ALL: u8 = 0x09;
 pub const OP_SHELL_RESIZE: u8 = 0x0A;
 pub const OP_SHELL_EXIT: u8 = 0x0B;
+pub const OP_RESCAN_DISKS: u8 = 0x0C;
 pub const OP_SHUTDOWN: u8 = 0x0F;
 
 // Data-plane node/metadata opcodes (0x20..=0x2F)
@@ -103,6 +104,7 @@ pub enum Opcode {
     SyncAll = OP_SYNC_ALL,
     ShellResize = OP_SHELL_RESIZE,
     ShellExit = OP_SHELL_EXIT,
+    RescanDisks = OP_RESCAN_DISKS,
     Shutdown = OP_SHUTDOWN,
 
     Lookup = OP_LOOKUP,
@@ -178,6 +180,7 @@ impl TryFrom<u8> for Opcode {
             OP_SYNC_ALL => Ok(Self::SyncAll),
             OP_SHELL_RESIZE => Ok(Self::ShellResize),
             OP_SHELL_EXIT => Ok(Self::ShellExit),
+            OP_RESCAN_DISKS => Ok(Self::RescanDisks),
             OP_SHUTDOWN => Ok(Self::Shutdown),
 
             OP_LOOKUP => Ok(Self::Lookup),
@@ -675,6 +678,7 @@ mod tests {
             OP_SYNC_ALL,
             OP_SHELL_RESIZE,
             OP_SHELL_EXIT,
+            OP_RESCAN_DISKS,
             OP_SHUTDOWN,
             OP_LOOKUP,
             OP_GETATTR,

@@ -127,6 +127,12 @@ pub struct PingResponse {
     pub en0_ip: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RescanDisksResponse {
+    #[serde(default)]
+    pub probed: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListDisksResponse {
     pub disks: Vec<DiskInfo>,
@@ -461,6 +467,13 @@ mod tests {
         let raw_disks = encode_json(&disks).unwrap();
         let decoded_disks: ListDisksResponse = decode_json(&raw_disks).unwrap();
         assert_eq!(disks, decoded_disks);
+
+        let rescan = RescanDisksResponse {
+            probed: vec!["disk0".into()],
+        };
+        let raw_rescan = encode_json(&rescan).unwrap();
+        let decoded_rescan: RescanDisksResponse = decode_json(&raw_rescan).unwrap();
+        assert_eq!(rescan, decoded_rescan);
 
         let resize = ShellResize {
             cols: 120,

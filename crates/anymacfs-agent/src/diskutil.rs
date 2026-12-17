@@ -3,13 +3,13 @@ use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{
     ApfsContainerInfo, DiskInfo, FsckCheckRequest, FsckCheckResponse, ListDisksResponse,
-    MountVolumesRequest, MountVolumesResponse, MountedVolume, UnmountAllRequest,
-    UnmountAllResponse, UnlockVolumeRequest, UnlockVolumeResponse, VolumeInfo,
+    MountVolumesRequest, MountVolumesResponse, MountedVolume, RescanDisksResponse,
+    UnmountAllRequest, UnmountAllResponse, UnlockVolumeRequest, UnlockVolumeResponse, VolumeInfo,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 const DISKUTIL_BIN: &str = "/usr/sbin/diskutil";
+const IOREG_BIN: &str = "/usr/sbin/ioreg";
 const MOUNT_BIN: &str = "/sbin/mount";
 const MOUNT_APFS_BIN: &str = "/sbin/mount_apfs";
 const MOUNT_HFS_BIN: &str = "/sbin/mount_hfs";
@@ -24,6 +25,8 @@ const UMOUNT_BIN: &str = "/sbin/umount";
 const FSCK_APFS_BIN: &str = "/sbin/fsck_apfs";
 const FSCK_HFS_BIN: &str = "/sbin/fsck_hfs";
 const MOUNT_BASE_DIR: &str = "/Volumes/anymacfs_mnt";
+const TARGET_SERIAL_MARKER: &str = "ANYMACFS-TGT";
+const LIST_CACHE_TTL: Duration = Duration::from_millis(1500);
 
 /// Darwin errno constants (always mapped cleanly before returning to wire/host).
 #[allow(dead_code)]
@@ -213,6 +216,492 @@ pub fn parse_plist_dict(xml_bytes: &[u8]) -> Result<plist::Dictionary, DiskError
             "diskutil plist root is not a dictionary",
         )
     })
+}
+
+pub fn parse_plist_array(xml_bytes: &[u8]) -> Result<Vec<plist::Value>, DiskError> {
+    let val = plist::Value::from_reader(Cursor::new(xml_bytes)).map_err(|e| {
+        DiskError::new(
+            darwin_errno::EIO,
+            format!("failed to parse ioreg plist XML: {e}"),
+        )
+    })?;
+    val.into_array().ok_or_else(|| {
+        DiskError::new(darwin_errno::EIO, "ioreg plist root is not an array")
+    })
+}
+
+/// Live mounted filesystem metadata obtained in-process via `getfsstat(2)` / `statfs(2)`.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMountInfo {
+    pub mount_point: String,
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+    #[allow(dead_code)]
+    pub block_size: u32,
+    #[allow(dead_code)]
+    pub read_only: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn cstr_from_cchar_buf(buf: &[libc::c_char]) -> String {
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Returns all currently mounted block devices keyed by normalized `dev_id` (e.g. `"disk21s1"`).
+#[cfg(target_os = "macos")]
+pub fn query_live_mounts() -> HashMap<String, LiveMountInfo> {
+    let mut out = HashMap::new();
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return out;
+    }
+    let cap = (count as usize).saturating_add(8);
+    let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+    let bufsize = (entries.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), bufsize, libc::MNT_NOWAIT) };
+    if got <= 0 {
+        return out;
+    }
+    for st in &entries[..(got as usize).min(entries.len())] {
+        let from = cstr_from_cchar_buf(&st.f_mntfromname);
+        if !from.starts_with("/dev/disk") && !from.starts_with("/dev/rdisk") {
+            continue;
+        }
+        let dev_id = normalize_dev_id(&from);
+        let mount_point = cstr_from_cchar_buf(&st.f_mntonname);
+        if dev_id.is_empty() || mount_point.is_empty() {
+            continue;
+        }
+        let bsize = if st.f_bsize > 0 { st.f_bsize } else { 4096 };
+        let capacity_bytes = st.f_blocks.saturating_mul(bsize as u64);
+        let free_blocks = if st.f_bavail > 0 || st.f_bfree == 0 {
+            st.f_bavail
+        } else {
+            st.f_bfree
+        };
+        let free_bytes = free_blocks.saturating_mul(bsize as u64);
+        let read_only = (st.f_flags & (libc::MNT_RDONLY as u32)) != 0;
+        out.insert(
+            dev_id,
+            LiveMountInfo {
+                mount_point,
+                capacity_bytes,
+                free_bytes,
+                block_size: bsize,
+                read_only,
+            },
+        );
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn query_live_mounts() -> HashMap<String, LiveMountInfo> {
+    HashMap::new()
+}
+
+/// Queries `(block_size, capacity_bytes, free_bytes)` directly from `statfs(2)` in <0.1ms.
+#[cfg(target_os = "macos")]
+pub fn query_mounted_statfs(path: &Path) -> Option<(u32, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let bsize = if st.f_bsize > 0 { st.f_bsize } else { 4096 };
+    let cap = st.f_blocks.saturating_mul(bsize as u64);
+    let free = st.f_bavail.saturating_mul(bsize as u64);
+    Some((bsize, cap, free))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn query_mounted_statfs(path: &Path) -> Option<(u32, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let bsize = u32::try_from(st.f_bsize).ok().filter(|&b| b > 0).unwrap_or(4096);
+    let cap = (st.f_blocks as u64).saturating_mul(bsize as u64);
+    let free = (st.f_bavail as u64).saturating_mul(bsize as u64);
+    Some((bsize, cap, free))
+}
+
+/// Zero-SDK-dependency macOS IOKit + CoreFoundation loader via `dlopen`/`dlsym`.
+/// Used to locate `ANYMACFS-TGT` `IOMedia` nodes in <1ms without spawning `ioreg`/`diskutil`.
+#[cfg(target_os = "macos")]
+mod iokit_dyn {
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    type FnIOServiceMatching = unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void;
+    type FnIOServiceGetMatchingServices =
+        unsafe extern "C" fn(u32, *mut libc::c_void, *mut u32) -> i32;
+    type FnIOIteratorNext = unsafe extern "C" fn(u32) -> u32;
+    type FnIOObjectRelease = unsafe extern "C" fn(u32) -> i32;
+    type FnIORegistryEntryGetName = unsafe extern "C" fn(u32, *mut libc::c_char) -> i32;
+    type FnIORegistryEntryCreateCFProperty =
+        unsafe extern "C" fn(u32, *const libc::c_void, *const libc::c_void, u32) -> *const libc::c_void;
+    type FnCFStringCreateWithCString =
+        unsafe extern "C" fn(*const libc::c_void, *const libc::c_char, u32) -> *const libc::c_void;
+    type FnCFStringGetCString =
+        unsafe extern "C" fn(*const libc::c_void, *mut libc::c_char, libc::c_long, u32) -> u8;
+    type FnCFGetTypeID = unsafe extern "C" fn(*const libc::c_void) -> libc::c_ulong;
+    type FnCFStringGetTypeID = unsafe extern "C" fn() -> libc::c_ulong;
+    type FnCFRelease = unsafe extern "C" fn(*const libc::c_void);
+
+    struct IoKitFns {
+        io_service_matching: FnIOServiceMatching,
+        io_service_get_matching_services: FnIOServiceGetMatchingServices,
+        io_iterator_next: FnIOIteratorNext,
+        io_object_release: FnIOObjectRelease,
+        io_registry_entry_get_name: FnIORegistryEntryGetName,
+        io_registry_entry_create_cf_property: FnIORegistryEntryCreateCFProperty,
+        cf_string_create_with_cstring: FnCFStringCreateWithCString,
+        cf_string_get_cstring: FnCFStringGetCString,
+        cf_get_type_id: FnCFGetTypeID,
+        cf_string_get_type_id: FnCFStringGetTypeID,
+        cf_release: FnCFRelease,
+    }
+
+    // SAFETY: Function pointers loaded from immutable dyld system frameworks are Sync + Send.
+    unsafe impl Send for IoKitFns {}
+    unsafe impl Sync for IoKitFns {}
+
+    static IOKIT: OnceLock<Option<IoKitFns>> = OnceLock::new();
+
+    unsafe fn load_sym<T>(handle: *mut libc::c_void, name: &CStr) -> Option<T> {
+        let ptr = libc::dlsym(handle, name.as_ptr());
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute_copy(&ptr))
+    }
+
+    fn get_fns() -> Option<&'static IoKitFns> {
+        IOKIT
+            .get_or_init(|| unsafe {
+                let io = libc::dlopen(
+                    c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                    libc::RTLD_LAZY,
+                );
+                let cf = libc::dlopen(
+                    c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                    libc::RTLD_LAZY,
+                );
+                if io.is_null() || cf.is_null() {
+                    return None;
+                }
+                Some(IoKitFns {
+                    io_service_matching: load_sym(io, c"IOServiceMatching")?,
+                    io_service_get_matching_services: load_sym(
+                        io,
+                        c"IOServiceGetMatchingServices",
+                    )?,
+                    io_iterator_next: load_sym(io, c"IOIteratorNext")?,
+                    io_object_release: load_sym(io, c"IOObjectRelease")?,
+                    io_registry_entry_get_name: load_sym(io, c"IORegistryEntryGetName")?,
+                    io_registry_entry_create_cf_property: load_sym(
+                        io,
+                        c"IORegistryEntryCreateCFProperty",
+                    )?,
+                    cf_string_create_with_cstring: load_sym(cf, c"CFStringCreateWithCString")?,
+                    cf_string_get_cstring: load_sym(cf, c"CFStringGetCString")?,
+                    cf_get_type_id: load_sym(cf, c"CFGetTypeID")?,
+                    cf_string_get_type_id: load_sym(cf, c"CFStringGetTypeID")?,
+                    cf_release: load_sym(cf, c"CFRelease")?,
+                })
+            })
+            .as_ref()
+    }
+
+    /// Finds whole-disk BSD names (e.g. `["disk0"]`) whose `IOMedia` registry name contains
+    /// `needle` (case-insensitive) in <1ms.
+    pub fn find_whole_disks_matching_name(needle: &str) -> Option<Vec<String>> {
+        let fns = get_fns()?;
+        let needle_lower = needle.to_ascii_lowercase();
+        let mut results = Vec::new();
+        unsafe {
+            let matching = (fns.io_service_matching)(c"IOMedia".as_ptr());
+            if matching.is_null() {
+                return None;
+            }
+            let mut iter: u32 = 0;
+            // IOServiceGetMatchingServices consumes one reference to `matching`.
+            let kr = (fns.io_service_get_matching_services)(0, matching, &mut iter);
+            if kr != 0 || iter == 0 {
+                return Some(results);
+            }
+            let bsd_key = (fns.cf_string_create_with_cstring)(
+                std::ptr::null(),
+                c"BSD Name".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let cf_str_tid = (fns.cf_string_get_type_id)();
+
+            loop {
+                let svc = (fns.io_iterator_next)(iter);
+                if svc == 0 {
+                    break;
+                }
+                let mut name_buf = [0 as libc::c_char; 128];
+                if (fns.io_registry_entry_get_name)(svc, name_buf.as_mut_ptr()) == 0 {
+                    let name = CStr::from_ptr(name_buf.as_ptr()).to_string_lossy();
+                    if name.to_ascii_lowercase().contains(&needle_lower) && !bsd_key.is_null() {
+                        let val = (fns.io_registry_entry_create_cf_property)(
+                            svc,
+                            bsd_key,
+                            std::ptr::null(),
+                            0,
+                        );
+                        if !val.is_null() {
+                            if (fns.cf_get_type_id)(val) == cf_str_tid {
+                                let mut bsd_buf = [0 as libc::c_char; 64];
+                                if (fns.cf_string_get_cstring)(
+                                    val,
+                                    bsd_buf.as_mut_ptr(),
+                                    bsd_buf.len() as libc::c_long,
+                                    K_CF_STRING_ENCODING_UTF8,
+                                ) != 0
+                                {
+                                    let bsd = super::normalize_dev_id(
+                                        &CStr::from_ptr(bsd_buf.as_ptr()).to_string_lossy(),
+                                    );
+                                    if super::is_whole_disk_dev_id(&bsd) && !results.contains(&bsd) {
+                                        results.push(bsd);
+                                    }
+                                }
+                            }
+                            (fns.cf_release)(val);
+                        }
+                    }
+                }
+                let _ = (fns.io_object_release)(svc);
+            }
+            if !bsd_key.is_null() {
+                (fns.cf_release)(bsd_key);
+            }
+            let _ = (fns.io_object_release)(iter);
+        }
+        Some(results)
+    }
+}
+
+/// Returns `true` if `dev_id` is a whole-disk BSD identifier like `"disk0"` (not a slice `"disk0s1"`).
+pub fn is_whole_disk_dev_id(dev_id: &str) -> bool {
+    let Some(rest) = dev_id.strip_prefix("disk") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Derives parent whole-disk id from a partition or volume id (`"disk21s1"` -> `Some("disk21")`).
+pub fn parent_whole_disk_id(dev_id: &str) -> Option<String> {
+    let norm = normalize_dev_id(dev_id);
+    let rest = norm.strip_prefix("disk")?;
+    let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 0 {
+        return None;
+    }
+    Some(format!("disk{}", &rest[..digits_end]))
+}
+
+/// Triggers XNU `IOMediaBSDClient::close()` synchronous partition + APFS reprobe on a
+/// swapped `virtio-blk-pci` whole disk (`open("/dev/r<diskN>", O_RDWR); close(fd);`).
+/// Writes 0 bytes; succeeds even on host `readonly=on` because snapshot `IOMedia` is writable.
+pub fn reprobe_raw_disk(dev_id: &str) -> Result<bool, DiskError> {
+    let norm = normalize_dev_id(dev_id);
+    if !is_whole_disk_dev_id(&norm) {
+        return Err(DiskError::new(
+            darwin_errno::EINVAL,
+            format!("cannot reprobe non-whole-disk identifier: {dev_id}"),
+        ));
+    }
+    let rpath = format!("/dev/r{norm}");
+    let c_path = std::ffi::CString::new(rpath.as_str()).map_err(|_| {
+        DiskError::new(darwin_errno::EINVAL, format!("invalid raw disk path: {rpath}"))
+    })?;
+    let mut fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EROFS || raw == libc::EACCES {
+            fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        }
+        if fd < 0 {
+            let err2 = std::io::Error::last_os_error();
+            debug!("reprobe_raw_disk({}) open failed: {}", rpath, err2);
+            return Ok(false);
+        }
+    }
+    let t0 = Instant::now();
+    unsafe {
+        libc::close(fd);
+    }
+    info!(
+        "reprobed raw disk {} via open(O_RDWR)+close() in {:.1}ms",
+        rpath,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn disk_has_dev_slices(dev_id: &str) -> bool {
+    let norm = normalize_dev_id(dev_id);
+    Path::new(&format!("/dev/{norm}s1")).exists() || Path::new(&format!("/dev/{norm}s2")).exists()
+}
+
+/// Pre-probes any unpartitioned `ANYMACFS-TGT` whole disk in <1ms (IOKit) + 9-88ms (`open+close`)
+/// BEFORE spawning `ioreg`, so `OP_LIST_DISKS` only needs a single `ioreg` pass.
+async fn pre_probe_unpartitioned_target_disks(
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mounted_keys: HashSet<String> = live_mounts.keys().cloned().collect();
+        tokio::task::spawn_blocking(move || {
+            let mut probed = Vec::new();
+            let Some(candidates) = iokit_dyn::find_whole_disks_matching_name(TARGET_SERIAL_MARKER)
+            else {
+                return probed;
+            };
+            for dev_id in candidates {
+                if mounted_keys.contains(&dev_id) || disk_has_dev_slices(&dev_id) {
+                    continue;
+                }
+                if matches!(reprobe_raw_disk(&dev_id), Ok(true)) {
+                    probed.push(dev_id);
+                }
+            }
+            probed
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = live_mounts;
+        Vec::new()
+    }
+}
+
+/// Explicit `OP_RESCAN_DISKS` RPC handler: reprobes any unpartitioned `ANYMACFS-TGT` whole disk.
+pub async fn rescan_disks() -> Result<RescanDisksResponse, DiskError> {
+    invalidate_list_cache();
+    let live_mounts = tokio::task::spawn_blocking(query_live_mounts)
+        .await
+        .unwrap_or_default();
+    let mut probed = pre_probe_unpartitioned_target_disks(&live_mounts).await;
+    if probed.is_empty() {
+        // Fallback if IOKit dlopen didn't locate it: inspect ioreg XML once.
+        if let Ok(parsed) = query_ioreg_iomedia(&live_mounts).await {
+            for d in &parsed.disks {
+                if d.media_name
+                    .to_ascii_uppercase()
+                    .contains(TARGET_SERIAL_MARKER)
+                    && !d.has_any_partition
+                    && classify_partition_fs(&d.content).is_none()
+                    && !live_mounts.contains_key(&d.dev_id)
+                {
+                    let dev = d.dev_id.clone();
+                    if tokio::task::spawn_blocking(move || reprobe_raw_disk(&dev))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        == Some(true)
+                    {
+                        probed.push(d.dev_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(RescanDisksResponse { probed })
+}
+
+struct CachedDiskList {
+    fetched_at: Instant,
+    response: ListDisksResponse,
+}
+
+static LAST_DISK_LIST: OnceLock<StdMutex<Option<CachedDiskList>>> = OnceLock::new();
+
+fn list_cache() -> &'static StdMutex<Option<CachedDiskList>> {
+    LAST_DISK_LIST.get_or_init(|| StdMutex::new(None))
+}
+
+pub fn invalidate_list_cache() {
+    if let Ok(mut guard) = list_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn store_list_cache(resp: &ListDisksResponse) {
+    if let Ok(mut guard) = list_cache().lock() {
+        *guard = Some(CachedDiskList {
+            fetched_at: Instant::now(),
+            response: resp.clone(),
+        });
+    }
+}
+
+/// Returns a freshly cached `ListDisksResponse` for `mount_volumes` when `OP_LIST_DISKS` ran
+/// within `LIST_CACHE_TTL` and the target disk already has at least one unlocked mountable volume.
+fn take_fresh_cached_list_for_mount(disk_id: &str) -> Option<ListDisksResponse> {
+    let mut guard = list_cache().lock().ok()?;
+    let cached = guard.take()?;
+    if cached.fetched_at.elapsed() > LIST_CACHE_TTL {
+        return None;
+    }
+    let has_target_apfs = cached.response.containers.iter().any(|c| {
+        let store_matches = c
+            .physical_store
+            .split(',')
+            .any(|s| !s.is_empty() && dev_belongs_to_disk(s, disk_id));
+        (normalize_dev_id(&c.container_dev) == disk_id || store_matches) && !c.volumes.is_empty()
+    });
+    let has_target_hfs = cached.response.disks.iter().any(|d| {
+        dev_belongs_to_disk(&d.dev_id, disk_id)
+            && d.partitions.iter().any(|p| p.fs_type == "hfs")
+    });
+    if !has_target_apfs && !has_target_hfs {
+        return None;
+    }
+    // Never serve a cached snapshot if any volume on `disk_id` was marked locked (might have been unlocked externally).
+    let any_locked = cached
+        .response
+        .containers
+        .iter()
+        .filter(|c| {
+            c.physical_store
+                .split(',')
+                .any(|s| !s.is_empty() && dev_belongs_to_disk(s, disk_id))
+                || normalize_dev_id(&c.container_dev) == disk_id
+        })
+        .flat_map(|c| c.volumes.iter())
+        .any(|v| v.locked)
+        || cached
+            .response
+            .disks
+            .iter()
+            .filter(|d| dev_belongs_to_disk(&d.dev_id, disk_id))
+            .flat_map(|d| d.partitions.iter())
+            .any(|p| p.locked);
+    if any_locked {
+        return None;
+    }
+    Some(cached.response)
 }
 
 fn dict_str(d: &plist::Dictionary, key: &str) -> Option<String> {
@@ -588,12 +1077,553 @@ pub fn parse_diskutil_list_dict(dict: &plist::Dictionary) -> ParsedDiskList {
 }
 
 fn classify_partition_fs(content: &str) -> Option<&'static str> {
-    match content {
-        "Apple_APFS" | "EF57347C-0000-11AA-AA11-00306543ECAC" => Some("apfs"),
-        "Apple_HFS" | "Apple_HFSX" | "48465300-0000-11AA-AA11-00306543ECAC" => Some("hfs"),
-        "Apple_CoreStorage" | "53746F72-6167-11AA-AA11-00306543ECAC" => Some("corestorage"),
-        _ => None,
+    if content.eq_ignore_ascii_case("Apple_APFS")
+        || content.eq_ignore_ascii_case("EF57347C-0000-11AA-AA11-00306543ECAC")
+        || content.eq_ignore_ascii_case("7C3457EF-0000-11AA-AA11-00306543ECAC")
+    {
+        Some("apfs")
+    } else if content.eq_ignore_ascii_case("Apple_HFS")
+        || content.eq_ignore_ascii_case("Apple_HFSX")
+        || content.eq_ignore_ascii_case("48465300-0000-11AA-AA11-00306543ECAC")
+    {
+        Some("hfs")
+    } else if content.eq_ignore_ascii_case("Apple_CoreStorage")
+        || content.eq_ignore_ascii_case("53746F72-6167-11AA-AA11-00306543ECAC")
+    {
+        Some("corestorage")
+    } else {
+        None
     }
+}
+
+/// Maps Apple APFS `RoleValue` integer (from `ioreg` `AppleAPFSVolume`) to role string(s)
+/// matching `diskutil apfs list -plist` `Roles`.
+pub fn apfs_role_from_value(role_val: u64) -> String {
+    match role_val {
+        0 => "None".to_string(),
+        0x0001 => "System".to_string(),
+        0x0002 => "User".to_string(),
+        0x0004 => "Recovery".to_string(),
+        0x0008 => "VM".to_string(),
+        0x0010 => "Preboot".to_string(),
+        0x0020 => "Installer".to_string(),
+        0x0040 => "Data".to_string(),
+        0x0080 => "Baseband".to_string(),
+        0x00C0 => "Update".to_string(),
+        0x0100 => "xART".to_string(),
+        0x0140 => "Hardware".to_string(),
+        0x0180 => "Backup".to_string(),
+        0x0200 => "Sidecar".to_string(),
+        0x0240 => "Enterprise".to_string(),
+        0x0280 => "Prelogin".to_string(),
+        0x02C0 => "iSCPreboot".to_string(),
+        other => {
+            // Handle rare bitmask combinations of base roles (< 0x100).
+            let mut roles = Vec::new();
+            for (bit, name) in [
+                (0x0001u64, "System"),
+                (0x0002, "User"),
+                (0x0004, "Recovery"),
+                (0x0008, "VM"),
+                (0x0010, "Preboot"),
+                (0x0020, "Installer"),
+                (0x0040, "Data"),
+                (0x0080, "Baseband"),
+            ] {
+                if (other & bit) != 0 {
+                    roles.push(name);
+                }
+            }
+            if roles.is_empty() {
+                format!("Role(0x{other:x})")
+            } else {
+                roles.join(",")
+            }
+        }
+    }
+}
+
+fn infer_protocol_from_media_name(media_name: &str, removable: bool, ejectable: bool) -> String {
+    let lower = media_name.to_ascii_lowercase();
+    if lower.contains("apple disk image") || lower == "disk image" || lower.contains("ram disk") {
+        "Disk Image".to_string()
+    } else if lower.contains("anymacfs-tgt") || lower.contains("virtio") {
+        "PCI".to_string()
+    } else if lower.contains("nvme") {
+        "NVMe".to_string()
+    } else if lower.contains("usb") {
+        "USB".to_string()
+    } else if lower.contains("sata") || lower.contains("ahci") {
+        "SATA".to_string()
+    } else if lower.contains("qemu") && (removable || ejectable) {
+        "USB".to_string()
+    } else {
+        "Unknown".to_string()
+    }
+}
+
+fn is_system_mount_point(mp: Option<&str>) -> bool {
+    let Some(mp) = mp.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    mp == "/" || mp.starts_with("/System/Volumes/") || mp.starts_with("/private/var/")
+}
+
+#[derive(Debug, Clone)]
+pub struct IoregDiskEntry {
+    pub dev_id: String,
+    pub media_name: String,
+    pub size_bytes: u64,
+    pub sector_size: u32,
+    pub protocol: String,
+    pub removable: bool,
+    pub internal: bool,
+    pub ejectable: bool,
+    pub content: String,
+    pub has_any_partition: bool,
+    pub partitions: Vec<VolumeInfo>,
+}
+
+#[derive(Debug, Default)]
+pub struct ParsedIoregMedia {
+    pub disks: Vec<IoregDiskEntry>,
+    pub containers: Vec<ApfsContainerInfo>,
+    pub has_corestorage: bool,
+}
+
+#[derive(Default)]
+struct IoregWalkState {
+    disks: Vec<IoregDiskEntry>,
+    disk_idx: HashMap<String, usize>,
+    containers: Vec<ApfsContainerInfo>,
+    cont_idx: HashMap<String, usize>,
+    has_corestorage: bool,
+}
+
+impl IoregWalkState {
+    fn ensure_container(&mut self, container_dev: &str) -> usize {
+        if let Some(&i) = self.cont_idx.get(container_dev) {
+            return i;
+        }
+        let i = self.containers.len();
+        self.containers.push(ApfsContainerInfo {
+            container_dev: container_dev.to_string(),
+            uuid: String::new(),
+            physical_store: String::new(),
+            capacity_bytes: 0,
+            free_bytes: 0,
+            volumes: Vec::new(),
+        });
+        self.cont_idx.insert(container_dev.to_string(), i);
+        i
+    }
+
+    fn ensure_disk(&mut self, dev_id: &str) -> usize {
+        if let Some(&i) = self.disk_idx.get(dev_id) {
+            return i;
+        }
+        let i = self.disks.len();
+        self.disks.push(IoregDiskEntry {
+            dev_id: dev_id.to_string(),
+            media_name: dev_id.to_string(),
+            size_bytes: 0,
+            sector_size: 512,
+            protocol: "Unknown".to_string(),
+            removable: false,
+            internal: false,
+            ejectable: false,
+            content: String::new(),
+            has_any_partition: false,
+            partitions: Vec::new(),
+        });
+        self.disk_idx.insert(dev_id.to_string(), i);
+        i
+    }
+
+    fn upsert_partition(&mut self, whole_dev: &str, vol: VolumeInfo) {
+        let di = self.ensure_disk(whole_dev);
+        self.disks[di].has_any_partition = true;
+        if let Some(existing) = self.disks[di]
+            .partitions
+            .iter_mut()
+            .find(|p| p.dev_id == vol.dev_id)
+        {
+            if existing.mount_point.is_none() {
+                existing.mount_point = vol.mount_point;
+            }
+            if existing.uuid.is_empty() {
+                existing.uuid = vol.uuid;
+            }
+            if existing.capacity_bytes == 0 {
+                existing.capacity_bytes = vol.capacity_bytes;
+            }
+            if existing.free_bytes == 0 {
+                existing.free_bytes = vol.free_bytes;
+            }
+        } else {
+            self.disks[di].partitions.push(vol);
+        }
+    }
+
+    fn walk_node(
+        &mut self,
+        d: &plist::Dictionary,
+        anc_whole: Option<&str>,
+        anc_store: Option<&str>,
+        anc_container: Option<&str>,
+        anc_scheme_uuid: Option<&str>,
+        live_mounts: &HashMap<String, LiveMountInfo>,
+    ) {
+        let io_class = dict_str(d, "IOObjectClass").unwrap_or_default();
+        let entry_name = dict_str(d, "IORegistryEntryName").unwrap_or_default();
+        let bsd_name = dict_str(d, "BSD Name")
+            .map(|s| normalize_dev_id(&s))
+            .unwrap_or_default();
+        let content = dict_str(d, "Content").unwrap_or_default();
+        let whole = dict_bool(d, "Whole").unwrap_or(false);
+
+        let mut next_whole = anc_whole.map(str::to_string);
+        let mut next_store = anc_store.map(str::to_string);
+        let mut next_container = anc_container.map(str::to_string);
+        let mut next_scheme_uuid = anc_scheme_uuid.map(str::to_string);
+
+        if io_class == "AppleAPFSContainerScheme" {
+            if let Some(u) = dict_str(d, "UUID")
+                .or_else(|| dict_str(d, "ContainerUUID"))
+                .filter(|s| !s.is_empty())
+            {
+                next_scheme_uuid = Some(u);
+            }
+        }
+
+        let is_apfs_volume = io_class == "AppleAPFSVolume"
+            || content.eq_ignore_ascii_case("41504653-0000-11AA-AA11-00306543ECAC");
+        let is_apfs_container = !is_apfs_volume
+            && (io_class == "AppleAPFSContainer"
+                || content.eq_ignore_ascii_case("EF57347C-0000-11AA-AA11-00306543ECAC"));
+
+        if is_apfs_volume && !bsd_name.is_empty() {
+            let cont_dev = anc_container
+                .map(str::to_string)
+                .or_else(|| parent_whole_disk_id(&bsd_name))
+                .unwrap_or_default();
+            if !cont_dev.is_empty() {
+                let ci = self.ensure_container(&cont_dev);
+                let live = live_mounts.get(&bsd_name);
+                let name = dict_str(d, "FullName")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| dict_str(d, "Name").filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        if !entry_name.is_empty() && entry_name != "AppleAPFSVolume" {
+                            Some(entry_name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| bsd_name.clone());
+                let uuid = dict_str(d, "UUID")
+                    .or_else(|| dict_str(d, "APFSVolumeUUID"))
+                    .unwrap_or_default();
+                let role = if let Some(arr) = dict_array(d, "Role").or_else(|| dict_array(d, "Roles")) {
+                    let parts: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_string().map(str::to_string))
+                        .collect();
+                    if parts.is_empty() {
+                        apfs_role_from_value(dict_u64(d, "RoleValue").unwrap_or(0))
+                    } else {
+                        parts.join(",")
+                    }
+                } else if let Some(s) = dict_str(d, "Role").filter(|s| !s.is_empty()) {
+                    s
+                } else {
+                    apfs_role_from_value(dict_u64(d, "RoleValue").unwrap_or(0))
+                };
+                let encrypted = dict_bool(d, "Encrypted")
+                    .or_else(|| dict_bool(d, "FileVault"))
+                    .unwrap_or(false);
+                let locked = dict_bool(d, "Locked").unwrap_or(false);
+                let size_raw = dict_u64(d, "Size").unwrap_or(0);
+                let cont_cap = self.containers[ci].capacity_bytes;
+                let capacity_bytes = if size_raw > 0 {
+                    size_raw
+                } else if let Some(lm) = live {
+                    lm.capacity_bytes
+                } else {
+                    cont_cap
+                };
+                let free_bytes = live
+                    .map(|lm| lm.free_bytes)
+                    .unwrap_or(self.containers[ci].free_bytes);
+                let mount_point = live.map(|lm| lm.mount_point.clone());
+
+                let vol = VolumeInfo {
+                    dev_id: bsd_name.clone(),
+                    name,
+                    uuid,
+                    fs_type: "apfs".to_string(),
+                    role,
+                    encrypted,
+                    locked,
+                    mount_point,
+                    capacity_bytes,
+                    free_bytes,
+                };
+                if let Some(existing) = self.containers[ci]
+                    .volumes
+                    .iter_mut()
+                    .find(|v| v.dev_id == vol.dev_id)
+                {
+                    if existing.uuid.is_empty() {
+                        existing.uuid = vol.uuid;
+                    }
+                    if existing.mount_point.is_none() {
+                        existing.mount_point = vol.mount_point;
+                    }
+                    if existing.capacity_bytes == 0 {
+                        existing.capacity_bytes = vol.capacity_bytes;
+                    }
+                    if existing.free_bytes == 0 {
+                        existing.free_bytes = vol.free_bytes;
+                    }
+                    existing.encrypted |= vol.encrypted;
+                    existing.locked |= vol.locked;
+                } else {
+                    self.containers[ci].volumes.push(vol);
+                }
+            }
+        } else if is_apfs_container && !bsd_name.is_empty() {
+            let ci = self.ensure_container(&bsd_name);
+            let uuid = dict_str(d, "UUID")
+                .or_else(|| dict_str(d, "ContainerUUID"))
+                .filter(|s| !s.is_empty())
+                .or_else(|| anc_scheme_uuid.map(str::to_string))
+                .unwrap_or_default();
+            let size = dict_u64(d, "Size").unwrap_or(0);
+            let c = &mut self.containers[ci];
+            if c.uuid.is_empty() && !uuid.is_empty() {
+                c.uuid = uuid;
+            }
+            if c.capacity_bytes == 0 && size > 0 {
+                c.capacity_bytes = size;
+            }
+            if let Some(store) = anc_store {
+                if !store.is_empty() {
+                    if c.physical_store.is_empty() {
+                        c.physical_store = store.to_string();
+                    } else if !c.physical_store.split(',').any(|s| s == store) {
+                        c.physical_store.push(',');
+                        c.physical_store.push_str(store);
+                    }
+                }
+            }
+            next_container = Some(bsd_name);
+        } else if whole && is_whole_disk_dev_id(&bsd_name) {
+            let di = self.ensure_disk(&bsd_name);
+            let media_name = if !entry_name.is_empty() {
+                entry_name.clone()
+            } else {
+                bsd_name.clone()
+            };
+            let size_bytes = dict_u64(d, "Size").unwrap_or(0);
+            let sector_size = dict_u32(d, "Preferred Block Size")
+                .or_else(|| dict_u32(d, "Logical Block Size"))
+                .filter(|&b| b > 0)
+                .unwrap_or(512);
+            let removable = dict_bool(d, "Removable").unwrap_or(false);
+            let ejectable = dict_bool(d, "Ejectable").unwrap_or(false);
+            let protocol = infer_protocol_from_media_name(&media_name, removable, ejectable);
+            let internal = !removable && !ejectable && protocol != "Disk Image";
+
+            let entry = &mut self.disks[di];
+            entry.media_name = media_name;
+            if size_bytes > 0 {
+                entry.size_bytes = size_bytes;
+            }
+            entry.sector_size = sector_size;
+            entry.protocol = protocol;
+            entry.removable = removable;
+            entry.internal = internal;
+            entry.ejectable = ejectable;
+            if !content.is_empty() {
+                entry.content = content.clone();
+            }
+
+            // Whole-disk unpartitioned HFS+ / CoreStorage media
+            if let Some(fs_type) = classify_partition_fs(&content) {
+                let live = live_mounts.get(&bsd_name);
+                if fs_type == "hfs" {
+                    self.upsert_partition(
+                        &bsd_name,
+                        VolumeInfo {
+                            dev_id: bsd_name.clone(),
+                            name: if !entry_name.is_empty() {
+                                entry_name.clone()
+                            } else {
+                                bsd_name.clone()
+                            },
+                            uuid: dict_str(d, "UUID").unwrap_or_default(),
+                            fs_type: "hfs".to_string(),
+                            role: "None".to_string(),
+                            encrypted: false,
+                            locked: false,
+                            mount_point: live.map(|l| l.mount_point.clone()),
+                            capacity_bytes: live
+                                .map(|l| l.capacity_bytes)
+                                .filter(|&s| s > 0)
+                                .unwrap_or(size_bytes),
+                            free_bytes: live.map(|l| l.free_bytes).unwrap_or(0),
+                        },
+                    );
+                } else if fs_type == "corestorage" {
+                    self.has_corestorage = true;
+                }
+            }
+            next_whole = Some(bsd_name);
+        } else if !whole && !bsd_name.is_empty() && bsd_name.starts_with("disk") {
+            let parent_whole = anc_whole
+                .map(str::to_string)
+                .or_else(|| parent_whole_disk_id(&bsd_name));
+            if let Some(pw) = parent_whole {
+                let di = self.ensure_disk(&pw);
+                self.disks[di].has_any_partition = true;
+
+                let size_bytes = dict_u64(d, "Size").unwrap_or(0);
+                let uuid = dict_str(d, "UUID").unwrap_or_default();
+                let live = live_mounts.get(&bsd_name);
+
+                match classify_partition_fs(&content) {
+                    Some("apfs") => {
+                        self.upsert_partition(
+                            &pw,
+                            VolumeInfo {
+                                dev_id: bsd_name.clone(),
+                                name: if !entry_name.is_empty() {
+                                    entry_name.clone()
+                                } else {
+                                    bsd_name.clone()
+                                },
+                                uuid,
+                                fs_type: "apfs_container_store".to_string(),
+                                role: "None".to_string(),
+                                encrypted: false,
+                                locked: false,
+                                mount_point: live.map(|l| l.mount_point.clone()),
+                                capacity_bytes: size_bytes,
+                                free_bytes: 0,
+                            },
+                        );
+                        next_store = Some(bsd_name);
+                    }
+                    Some("hfs") => {
+                        self.upsert_partition(
+                            &pw,
+                            VolumeInfo {
+                                dev_id: bsd_name.clone(),
+                                name: if !entry_name.is_empty() {
+                                    entry_name.clone()
+                                } else {
+                                    bsd_name.clone()
+                                },
+                                uuid,
+                                fs_type: "hfs".to_string(),
+                                role: "None".to_string(),
+                                encrypted: false,
+                                locked: false,
+                                mount_point: live.map(|l| l.mount_point.clone()),
+                                capacity_bytes: live
+                                    .map(|l| l.capacity_bytes)
+                                    .filter(|&s| s > 0)
+                                    .unwrap_or(size_bytes),
+                                free_bytes: live.map(|l| l.free_bytes).unwrap_or(0),
+                            },
+                        );
+                    }
+                    Some("corestorage") => {
+                        self.has_corestorage = true;
+                        self.upsert_partition(
+                            &pw,
+                            VolumeInfo {
+                                dev_id: bsd_name.clone(),
+                                name: if !entry_name.is_empty() {
+                                    entry_name.clone()
+                                } else {
+                                    bsd_name.clone()
+                                },
+                                uuid,
+                                fs_type: "corestorage".to_string(),
+                                role: "None".to_string(),
+                                encrypted: false,
+                                locked: false,
+                                mount_point: live.map(|l| l.mount_point.clone()),
+                                capacity_bytes: size_bytes,
+                                free_bytes: 0,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(children) = dict_array(d, "IORegistryEntryChildren") {
+            for ch in children {
+                if let Some(cd) = ch.as_dictionary() {
+                    self.walk_node(
+                        cd,
+                        next_whole.as_deref(),
+                        next_store.as_deref(),
+                        next_container.as_deref(),
+                        next_scheme_uuid.as_deref(),
+                        live_mounts,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Pure XML plist parser for `ioreg -lw0 -r -c IOMedia -a`, enriched with in-process `getfsstat`
+/// mount points and space metrics (0 `diskutil` calls on APFS disks).
+pub fn parse_ioreg_iomedia_plist(
+    xml_bytes: &[u8],
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> Result<ParsedIoregMedia, DiskError> {
+    let nodes = parse_plist_array(xml_bytes)?;
+    let mut state = IoregWalkState::default();
+    for node in &nodes {
+        if let Some(d) = node.as_dictionary() {
+            state.walk_node(d, None, None, None, None, live_mounts);
+        }
+    }
+
+    // Filter out any synthesized APFS container dev_ids that may also have been recorded as disks.
+    let cont_devs: HashSet<String> = state
+        .containers
+        .iter()
+        .map(|c| c.container_dev.clone())
+        .collect();
+    state.disks.retain(|d| !cont_devs.contains(&d.dev_id));
+
+    Ok(ParsedIoregMedia {
+        disks: state.disks,
+        containers: state.containers,
+        has_corestorage: state.has_corestorage,
+    })
+}
+
+async fn query_ioreg_iomedia(
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> Result<ParsedIoregMedia, DiskError> {
+    let out = run_cmd(IOREG_BIN, &["-lw0", "-r", "-c", "IOMedia", "-a"]).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(DiskError::new(
+            darwin_errno::EIO,
+            format!("ioreg IOMedia failed ({:?}): {}", out.status.code(), stderr),
+        ));
+    }
+    parse_ioreg_iomedia_plist(&out.stdout, live_mounts)
 }
 
 /// Queries `diskutil info -plist` concurrently for a deduplicated list of devices (max 8 in-flight).
@@ -628,13 +1658,280 @@ async fn query_disk_info_batch(dev_ids: Vec<String>) -> HashMap<String, Diskutil
 }
 
 /// Enumerates all physical disks, HFS+/CoreStorage partitions, and APFS containers/volumes.
+///
+/// Fast path:
+/// 1. Locates any unpartitioned `ANYMACFS-TGT` `virtio-blk-pci` whole disk via `dlopen(IOKit)` (<1ms)
+///    and triggers synchronous XNU partition+APFS reprobe via `open("/dev/r<disk>", O_RDWR); close()`.
+/// 2. Parses a single `ioreg -lw0 -r -c IOMedia -a` (~220ms) + in-process `getfsstat(2)` (<0.1ms),
+///    completely avoiding `diskutil`'s multi-second `diskarbitrationd` storm on APFS disks.
+/// 3. Falls back cleanly to `diskutil` for CoreStorage, non-system HFS+ label enrichment, or if
+///    `ioreg` is unavailable.
 pub async fn list_disks() -> Result<ListDisksResponse, DiskError> {
-    list_disks_filtered(None).await
+    let resp = list_disks_filtered(None).await?;
+    store_list_cache(&resp);
+    Ok(resp)
 }
 
-/// Enumerates disks and volumes, optionally restricting per-disk `diskutil info` queries
-/// to `target_disk_id` when called by `mount_volumes` to avoid probing unrelated virtual disks.
 async fn list_disks_filtered(target_disk_id: Option<&str>) -> Result<ListDisksResponse, DiskError> {
+    let live_mounts = tokio::task::spawn_blocking(query_live_mounts)
+        .await
+        .unwrap_or_default();
+
+    // 1. Stateless pre-probe for swapped `ANYMACFS-TGT` virtio-blk placeholder (before first ioreg).
+    let mut reprobed_devs = if target_disk_id.is_none() {
+        pre_probe_unpartitioned_target_disks(&live_mounts).await
+    } else {
+        Vec::new()
+    };
+
+    // 2. Fast single-call ioreg discovery (avoids 20+ diskutil info spawns and diskarbitrationd stalls).
+    if Path::new(IOREG_BIN).exists() {
+        match list_disks_via_ioreg(target_disk_id, &live_mounts, &mut reprobed_devs).await {
+            Ok(resp) if !resp.disks.is_empty() || !resp.containers.is_empty() => {
+                return Ok(resp);
+            }
+            Ok(_) => {
+                debug!("ioreg returned empty disk list; falling back to diskutil");
+            }
+            Err(e) => {
+                warn!("ioreg disk discovery failed ({e}); falling back to diskutil");
+            }
+        }
+    }
+
+    list_disks_via_diskutil(target_disk_id).await
+}
+
+async fn list_disks_via_ioreg(
+    target_disk_id: Option<&str>,
+    initial_live_mounts: &HashMap<String, LiveMountInfo>,
+    reprobed_devs: &mut Vec<String>,
+) -> Result<ListDisksResponse, DiskError> {
+    let mut live_mounts = initial_live_mounts.clone();
+    let mut parsed = query_ioreg_iomedia(&live_mounts).await?;
+
+    // Fallback reprobe check if IOKit dlopen didn't pre-probe an unpartitioned ANYMACFS-TGT disk.
+    if target_disk_id.is_none() {
+        let mut newly_probed = false;
+        for d in &parsed.disks {
+            if d.media_name
+                .to_ascii_uppercase()
+                .contains(TARGET_SERIAL_MARKER)
+                && !d.has_any_partition
+                && classify_partition_fs(&d.content).is_none()
+                && !live_mounts.contains_key(&d.dev_id)
+                && !reprobed_devs.contains(&d.dev_id)
+            {
+                let dev = d.dev_id.clone();
+                if tokio::task::spawn_blocking(move || reprobe_raw_disk(&dev))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    == Some(true)
+                {
+                    reprobed_devs.push(d.dev_id.clone());
+                    newly_probed = true;
+                }
+            }
+        }
+        if newly_probed {
+            live_mounts = tokio::task::spawn_blocking(query_live_mounts)
+                .await
+                .unwrap_or_default();
+            parsed = query_ioreg_iomedia(&live_mounts).await?;
+        }
+    }
+
+    // If we just reprobed a target disk that now shows an APFS store partition (`disk0s2`)
+    // whose synthesized AppleAPFSContainer hasn't finished attaching yet, briefly wait and re-scan.
+    if !reprobed_devs.is_empty() {
+        for delay_ms in [50u64, 100, 150] {
+            let needs_apfs_wait = reprobed_devs.iter().any(|rd| {
+                let has_store = parsed.disks.iter().any(|d| {
+                    d.dev_id == *rd
+                        && d.partitions
+                            .iter()
+                            .any(|p| p.fs_type == "apfs_container_store")
+                });
+                let has_container = parsed.containers.iter().any(|c| {
+                    c.physical_store
+                        .split(',')
+                        .any(|s| !s.is_empty() && dev_belongs_to_disk(s, rd))
+                        && !c.volumes.is_empty()
+                });
+                has_store && !has_container
+            });
+            if !needs_apfs_wait {
+                break;
+            }
+            debug!(
+                "waiting {}ms for synthesized APFS container after raw disk reprobe",
+                delay_ms
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            live_mounts = tokio::task::spawn_blocking(query_live_mounts)
+                .await
+                .unwrap_or_default();
+            parsed = query_ioreg_iomedia(&live_mounts).await?;
+        }
+    }
+
+    // Safety fallback: if a non-system disk has an `apfs_container_store` partition with no linked
+    // APFS container in `ioreg` (or a container lacks `physical_store`), enrich containers via
+    // `diskutil apfs list -plist` so unusual APFS/Fusion layouts never fail.
+    let unlinked_apfs_store = parsed.disks.iter().any(|d| {
+        if d.protocol == "Disk Image" {
+            return false;
+        }
+        if let Some(target) = target_disk_id {
+            if !dev_belongs_to_disk(&d.dev_id, target) {
+                return false;
+            }
+        }
+        d.partitions
+            .iter()
+            .filter(|p| p.fs_type == "apfs_container_store")
+            .any(|p| {
+                !parsed.containers.iter().any(|c| {
+                    c.physical_store
+                        .split(',')
+                        .any(|s| normalize_dev_id(s) == p.dev_id)
+                })
+            })
+    });
+    let container_missing_store = parsed
+        .containers
+        .iter()
+        .any(|c| c.physical_store.is_empty());
+
+    let mut containers = parsed.containers;
+    if unlinked_apfs_store || container_missing_store {
+        debug!(
+            "ioreg APFS container link incomplete (unlinked={}, missing_store={}); enriching via diskutil apfs list",
+            unlinked_apfs_store, container_missing_store
+        );
+        if let Ok(apfs_dict) = run_diskutil_plist(&["apfs", "list", "-plist"]).await {
+            let mut hints: HashMap<String, ListEntryMeta> = HashMap::new();
+            for (dev, lm) in &live_mounts {
+                hints.insert(
+                    dev.clone(),
+                    ListEntryMeta {
+                        mount_point: Some(lm.mount_point.clone()),
+                        size_bytes: Some(lm.capacity_bytes),
+                        volume_name: None,
+                        volume_uuid: None,
+                    },
+                );
+            }
+            let du_containers = parse_apfs_list_dict(&apfs_dict, &hints);
+            if !du_containers.is_empty() {
+                containers = du_containers;
+            }
+        }
+    }
+
+    // Only run `diskutil info` for non-system HFS+ partitions (0 spawns for APFS disks; 1 spawn for HFS+).
+    let mut hfs_to_enrich = Vec::new();
+    for d in &parsed.disks {
+        if d.protocol == "Disk Image" {
+            continue;
+        }
+        if let Some(target) = target_disk_id {
+            if !dev_belongs_to_disk(&d.dev_id, target) {
+                continue;
+            }
+        }
+        let disk_is_system = d
+            .partitions
+            .iter()
+            .any(|p| is_system_mount_point(p.mount_point.as_deref()));
+        if disk_is_system {
+            continue;
+        }
+        for p in &d.partitions {
+            if p.fs_type == "hfs" {
+                hfs_to_enrich.push(p.dev_id.clone());
+            }
+        }
+    }
+
+    let (hfs_info, cs_volumes) = if parsed.has_corestorage {
+        let cs_fut = async {
+            match run_diskutil_plist(&["cs", "list", "-plist"]).await {
+                Ok(d) => parse_cs_list_dict(&d),
+                Err(e) => {
+                    warn!("CoreStorage detected but diskutil cs list failed: {e}");
+                    Vec::new()
+                }
+            }
+        };
+        tokio::join!(query_disk_info_batch(hfs_to_enrich), cs_fut)
+    } else if !hfs_to_enrich.is_empty() {
+        (query_disk_info_batch(hfs_to_enrich).await, Vec::new())
+    } else {
+        (HashMap::new(), Vec::new())
+    };
+
+    let mut disks = Vec::with_capacity(parsed.disks.len());
+    for mut d in parsed.disks {
+        if let Some(target) = target_disk_id {
+            if !dev_belongs_to_disk(&d.dev_id, target) {
+                continue;
+            }
+        }
+        for p in &mut d.partitions {
+            if p.fs_type == "hfs" {
+                if let Some(info) = hfs_info.get(&p.dev_id) {
+                    if let Some(ref vn) = info.volume_name {
+                        if !vn.is_empty() {
+                            p.name = vn.clone();
+                        }
+                    }
+                    if let Some(ref vu) = info.volume_uuid {
+                        if !vu.is_empty() {
+                            p.uuid = vu.clone();
+                        }
+                    }
+                    if let Some(ref mp) = info.mount_point {
+                        p.mount_point = Some(mp.clone());
+                    }
+                    if let Some(sz) = info.size_bytes.filter(|&s| s > 0) {
+                        p.capacity_bytes = sz;
+                    }
+                    if let Some(fr) = info.free_bytes {
+                        p.free_bytes = fr;
+                    }
+                    if let Some(enc) = info.encrypted {
+                        p.encrypted = enc;
+                    }
+                    if let Some(lk) = info.locked {
+                        p.locked = lk;
+                    }
+                }
+            }
+        }
+        if !cs_volumes.is_empty() && d.partitions.iter().any(|p| p.fs_type == "corestorage") {
+            d.partitions.retain(|p| p.fs_type != "corestorage");
+            d.partitions.extend(cs_volumes.iter().cloned());
+        }
+        disks.push(DiskInfo {
+            dev_id: d.dev_id,
+            media_name: d.media_name,
+            size_bytes: d.size_bytes,
+            sector_size: d.sector_size,
+            protocol: d.protocol,
+            removable: d.removable,
+            internal: d.internal,
+            ejectable: d.ejectable,
+            partitions: d.partitions,
+        });
+    }
+
+    Ok(ListDisksResponse { disks, containers })
+}
+
+/// Legacy `diskutil list -plist` + `diskutil apfs list -plist` fallback when `ioreg` is unavailable.
+async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDisksResponse, DiskError> {
     let (list_res, apfs_res) = tokio::join!(
         run_diskutil_plist(&["list", "-plist"]),
         run_diskutil_plist(&["apfs", "list", "-plist"]),
@@ -671,9 +1968,18 @@ async fn list_disks_filtered(target_disk_id: Option<&str>) -> Result<ListDisksRe
                 continue;
             }
         }
+        // Skip Recovery RAM disks (unpartitioned small disks mounted under /private/var or empty).
+        let is_ram_disk = raw.partitions.is_empty()
+            && raw.content.is_empty()
+            && is_system_mount_point(raw.mount_point.as_deref());
+        if is_ram_disk {
+            continue;
+        }
         devs_to_query.push(raw.dev_id.clone());
         for part in &raw.partitions {
-            if classify_partition_fs(&part.content) == Some("hfs") {
+            if classify_partition_fs(&part.content) == Some("hfs")
+                && !is_system_mount_point(part.mount_point.as_deref())
+            {
                 devs_to_query.push(part.dev_id.clone());
             }
         }
@@ -892,6 +2198,7 @@ pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResp
             "dev_id must not be empty",
         ));
     }
+    invalidate_list_cache();
 
     let mut pass_buf = Zeroizing::new(req.passphrase.clone());
     let args = unlock_cmd_args(&dev_id, true);
@@ -920,12 +2227,7 @@ pub async fn unlock_volume(req: &UnlockVolumeRequest) -> Result<UnlockVolumeResp
 
     match result {
         Ok(out) if out.status.success() => {
-            if let Some(info) = query_disk_info(&dev_id).await {
-                debug!(
-                    "post-unlock diskutil info {}: locked={:?}, mount_point={:?}",
-                    dev_id, info.locked, info.mount_point
-                );
-            }
+            invalidate_list_cache();
             info!("unlocked APFS volume {} (nomount)", dev_id);
             Ok(UnlockVolumeResponse {
                 dev_id,
@@ -1057,7 +2359,13 @@ pub async fn mount_volumes(
         ));
     }
 
-    let list = list_disks_filtered(Some(&disk_id)).await?;
+    let list = match take_fresh_cached_list_for_mount(&disk_id) {
+        Some(cached) => {
+            debug!("reusing fresh OP_LIST_DISKS snapshot for mount_volumes({})", disk_id);
+            cached
+        }
+        None => list_disks_filtered(Some(&disk_id)).await?,
+    };
     let mut candidates: Vec<CandidateVolume> = Vec::new();
     let mut saw_corestorage = false;
 
@@ -1155,20 +2463,15 @@ pub async fn mount_volumes(
         let vol_id = registry.allocate_vol_id();
         let mount_path = PathBuf::from(format!("{MOUNT_BASE_DIR}/vol_{vol_id}"));
 
-        // Check both the earlier `list_disks` snapshot and fresh `diskutil info` in case
-        // `diskarbitrationd` auto-mounted the volume in the meantime.
-        let fresh_info = query_disk_info(&cand.vol.dev_id).await;
-        if fresh_info.as_ref().and_then(|i| i.locked) == Some(true) {
-            return Err(DiskError::new(
-                darwin_errno::EACCES,
-                format!(
-                    "volume {} ({}) is locked; unlock with OP_UNLOCK_VOLUME first",
-                    cand.vol.dev_id, cand.vol.name
-                ),
-            ));
-        }
-        let fresh_mp = fresh_info.and_then(|i| i.mount_point);
-        let pre_mp = fresh_mp.or_else(|| cand.vol.mount_point.clone());
+        // Check live kernel mount table via `getfsstat(2)` (<0.1ms) in case `diskarbitrationd`
+        // auto-mounted the volume right after reprobe/hotplug, avoiding `diskutil info` (~340ms).
+        let live_mounts = tokio::task::spawn_blocking(query_live_mounts)
+            .await
+            .unwrap_or_default();
+        let pre_mp = live_mounts
+            .get(&cand.vol.dev_id)
+            .map(|m| m.mount_point.clone())
+            .or_else(|| cand.vol.mount_point.clone());
         if let Some(existing_mp) = pre_mp {
             ensure_unmounted(&cand.vol.dev_id, &existing_mp, cand.vol.encrypted).await?;
             if cand.vol.encrypted {
@@ -1211,21 +2514,21 @@ pub async fn mount_volumes(
         )
         .await?;
 
-        let post_info = query_disk_info(&cand.vol.dev_id).await;
-        let block_size = post_info
-            .as_ref()
-            .and_then(|i| i.sector_size)
-            .filter(|&b| b > 0)
-            .unwrap_or(4096);
-        let capacity_bytes = post_info
-            .as_ref()
-            .and_then(|i| i.size_bytes)
-            .filter(|&s| s > 0)
-            .unwrap_or(cand.vol.capacity_bytes);
-        let free_bytes = post_info
-            .as_ref()
-            .and_then(|i| i.free_bytes)
-            .unwrap_or(cand.vol.free_bytes);
+        // Read block_size, capacity_bytes, and free_bytes in-process via `statfs(2)` (<0.05ms)
+        // instead of spawning `diskutil info -plist` (~340ms).
+        let stat_path = actual_path.clone();
+        let statfs_res = tokio::task::spawn_blocking(move || query_mounted_statfs(&stat_path))
+            .await
+            .ok()
+            .flatten();
+        let (block_size, capacity_bytes, free_bytes) = match statfs_res {
+            Some((bs, cap, free)) => (
+                bs,
+                if cap > 0 { cap } else { cand.vol.capacity_bytes },
+                free,
+            ),
+            None => (4096, cand.vol.capacity_bytes, cand.vol.free_bytes),
+        };
 
         registry.register(ActiveMount {
             vol_id,
@@ -1261,16 +2564,16 @@ pub async fn mount_volumes(
 }
 
 /// Actively unmounts a pre-existing mount (e.g. auto-mounted by `diskarbitrationd`)
-/// with retries until `diskutil info` reports `MountPoint` is gone.
-/// When `prefer_umount` is true (e.g. encrypted APFS volume), tries `/sbin/umount` before
-/// `diskutil unmount` so macOS avoids unnecessarily re-locking the volume.
+/// trying fast `/sbin/umount` first (~220ms vs `diskutil unmount` ~1.5s, and avoids re-locking
+/// encrypted APFS volumes), verifying unmount via in-process `getfsstat(2)` (<0.1ms).
 async fn ensure_unmounted(
     dev_id: &str,
     initial_mount_point: &str,
     prefer_umount: bool,
 ) -> Result<(), DiskError> {
+    let norm_dev = normalize_dev_id(dev_id);
     let mut current_mp = Some(initial_mount_point.to_string());
-    let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
+    let dev_node = format!("/dev/{norm_dev}");
 
     for attempt in 1..=5 {
         debug!(
@@ -1279,11 +2582,16 @@ async fn ensure_unmounted(
         );
 
         let mut unmounted_ok = false;
-        if prefer_umount {
-            if let Some(ref mp) = current_mp {
-                if let Ok(uout) = run_cmd(UMOUNT_BIN, &[mp]).await {
-                    unmounted_ok = uout.status.success();
-                }
+        // Fast path: `/sbin/umount <mp>` works for both unencrypted and encrypted APFS/HFS+
+        // without waiting on `diskarbitrationd` or re-locking FileVault volumes.
+        if let Some(ref mp) = current_mp {
+            if let Ok(uout) = run_cmd(UMOUNT_BIN, &[mp]).await {
+                unmounted_ok = uout.status.success();
+            }
+        }
+        if !unmounted_ok {
+            if let Ok(uout) = run_cmd(UMOUNT_BIN, &[&dev_node]).await {
+                unmounted_ok = uout.status.success();
             }
         }
 
@@ -1300,30 +2608,28 @@ async fn ensure_unmounted(
             }
         }
 
-        match query_disk_info(dev_id).await {
-            Some(info) => {
-                if info.mount_point.is_none() {
-                    info!("unmounted pre-existing mount of {}", dev_id);
-                    return Ok(());
-                }
-                current_mp = info.mount_point;
+        let live = tokio::task::spawn_blocking(query_live_mounts)
+            .await
+            .unwrap_or_default();
+        if let Some(still) = live.get(&norm_dev) {
+            current_mp = Some(still.mount_point.clone());
+        } else if cfg!(target_os = "macos") {
+            info!("unmounted pre-existing mount of {}", dev_id);
+            return Ok(());
+        } else if let Some(ref mp) = current_mp {
+            let mp_path = PathBuf::from(mp);
+            let active = tokio::task::spawn_blocking(move || is_mount_point_active(&mp_path))
+                .await
+                .unwrap_or(false);
+            if !active {
+                return Ok(());
             }
-            None => {
-                // `diskutil info` unavailable; check if the old mount point is no longer active.
-                if let Some(ref mp) = current_mp {
-                    let mp_path = PathBuf::from(mp);
-                    let active = tokio::task::spawn_blocking(move || is_mount_point_active(&mp_path))
-                        .await
-                        .unwrap_or(false);
-                    if !active {
-                        return Ok(());
-                    }
-                }
-            }
+        } else {
+            return Ok(());
         }
 
         if attempt < 5 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
@@ -1372,6 +2678,21 @@ async fn verify_mounted_path(dev_id: &str, expected_mount_path: &Path) -> Option
         return Some(expected_mount_path.to_path_buf());
     }
 
+    let norm_dev = normalize_dev_id(dev_id);
+    let live = tokio::task::spawn_blocking(query_live_mounts)
+        .await
+        .unwrap_or_default();
+    if let Some(lm) = live.get(&norm_dev) {
+        let mp_path = PathBuf::from(&lm.mount_point);
+        let mp_check = mp_path.clone();
+        let active = tokio::task::spawn_blocking(move || is_mount_point_active(&mp_check))
+            .await
+            .unwrap_or(false);
+        if active {
+            return Some(mp_path);
+        }
+    }
+
     if let Some(info) = query_disk_info(dev_id).await {
         if let Some(mp) = info.mount_point {
             let mp_path = PathBuf::from(&mp);
@@ -1388,22 +2709,48 @@ async fn verify_mounted_path(dev_id: &str, expected_mount_path: &Path) -> Option
     None
 }
 
-async fn run_cmd_retry_busy(program: &str, args: &[&str]) -> Result<std::process::Output, DiskError> {
-    for attempt in 1..=3 {
+async fn run_mount_cmd_retry_busy(
+    dev_id: &str,
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output, DiskError> {
+    let norm_dev = normalize_dev_id(dev_id);
+    for attempt in 1..=4 {
         let out = run_cmd(program, args).await?;
-        if out.status.success() || !is_resource_busy_output(&out.stdout, &out.stderr) || attempt == 3
+        if out.status.success() || !is_resource_busy_output(&out.stdout, &out.stderr) || attempt == 4
         {
             return Ok(out);
         }
+        // Check if `diskarbitrationd` raced in and auto-mounted `dev_id`; if so, unmount immediately.
+        let live = tokio::task::spawn_blocking(query_live_mounts)
+            .await
+            .unwrap_or_default();
+        if let Some(lm) = live.get(&norm_dev) {
+            warn!(
+                "{} {} hit Resource busy because {} was auto-mounted at {}; unmounting and retrying (attempt {}/4)",
+                program,
+                args.join(" "),
+                norm_dev,
+                lm.mount_point,
+                attempt
+            );
+            let um_args: &[&str] = if attempt >= 2 {
+                &["-f", lm.mount_point.as_str()]
+            } else {
+                &[lm.mount_point.as_str()]
+            };
+            let _ = run_cmd(UMOUNT_BIN, um_args).await;
+            continue;
+        }
         warn!(
-            "{} {} returned Resource busy (attempt {}/3); retrying in 250ms",
+            "{} {} returned Resource busy (attempt {}/4); retrying in 150ms",
             program,
             args.join(" "),
             attempt
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    unreachable!("loop returns on attempt == 3")
+    unreachable!("loop returns on attempt == 4")
 }
 
 async fn mount_single_volume(
@@ -1430,7 +2777,50 @@ async fn mount_single_volume(
         _ => "apfs",
     };
 
-    // Attempt 1: `/sbin/mount -t <fs> [-o rdonly,noowners] /dev/<dev> <mount_path>`
+    // Attempt 1 (FAST PATH): `/sbin/mount_apfs` or `/sbin/mount_hfs` directly (~230ms vs
+    // `diskutil mount` ~1.5s, skipping `/sbin/mount` wrapper process).
+    let direct_bin = if fs == "hfs" {
+        MOUNT_HFS_BIN
+    } else {
+        MOUNT_APFS_BIN
+    };
+    if Path::new(direct_bin).exists() {
+        let mut direct_args: Vec<&str> = Vec::new();
+        if !opt_str.is_empty() {
+            direct_args.push("-o");
+            direct_args.push(&opt_str);
+        }
+        direct_args.push(&dev_node);
+        direct_args.push(&mnt_str);
+
+        let out = run_mount_cmd_retry_busy(dev_id, direct_bin, &direct_args).await?;
+        if out.status.success() {
+            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
+                info!(
+                    "mounted {} via {} opts=[{}] at {}",
+                    dev_node,
+                    direct_bin,
+                    opt_str,
+                    actual.display()
+                );
+                return Ok(actual);
+            }
+            warn!(
+                "{} {} exited 0 but {} is not mounted; trying fallback",
+                direct_bin, dev_node, mnt_str
+            );
+        } else {
+            warn!(
+                "{} {} failed ({}): {}",
+                direct_bin,
+                dev_node,
+                opt_str,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    // Attempt 2: `/sbin/mount -t <fs> [-o rdonly,noowners] /dev/<dev> <mount_path>`
     let mut mount_args: Vec<&str> = vec!["-t", fs];
     if !opt_str.is_empty() {
         mount_args.push("-o");
@@ -1440,7 +2830,7 @@ async fn mount_single_volume(
     mount_args.push(&mnt_str);
 
     if Path::new(MOUNT_BIN).exists() {
-        let out = run_cmd_retry_busy(MOUNT_BIN, &mount_args).await?;
+        let out = run_mount_cmd_retry_busy(dev_id, MOUNT_BIN, &mount_args).await?;
         if out.status.success() {
             if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
                 info!(
@@ -1468,48 +2858,6 @@ async fn mount_single_volume(
         }
     }
 
-    // Attempt 2: `/sbin/mount_apfs` or `/sbin/mount_hfs` directly
-    let direct_bin = if fs == "hfs" {
-        MOUNT_HFS_BIN
-    } else {
-        MOUNT_APFS_BIN
-    };
-    if Path::new(direct_bin).exists() {
-        let mut direct_args: Vec<&str> = Vec::new();
-        if !opt_str.is_empty() {
-            direct_args.push("-o");
-            direct_args.push(&opt_str);
-        }
-        direct_args.push(&dev_node);
-        direct_args.push(&mnt_str);
-
-        let out = run_cmd_retry_busy(direct_bin, &direct_args).await?;
-        if out.status.success() {
-            if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
-                info!(
-                    "mounted {} via {} opts=[{}] at {}",
-                    dev_node,
-                    direct_bin,
-                    opt_str,
-                    actual.display()
-                );
-                return Ok(actual);
-            }
-            warn!(
-                "{} {} exited 0 but {} is not mounted; trying fallback",
-                direct_bin, dev_node, mnt_str
-            );
-        } else {
-            warn!(
-                "{} {} failed ({}): {}",
-                direct_bin,
-                dev_node,
-                opt_str,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-    }
-
     // Attempt 3: Fallback to `/usr/sbin/diskutil mount [readOnly] [-mountOptions noowners] -mountPoint <path> <dev>`
     let mut du_args: Vec<&str> = vec!["mount"];
     if read_only {
@@ -1523,7 +2871,7 @@ async fn mount_single_volume(
     du_args.push(&mnt_str);
     du_args.push(dev_id);
 
-    let out = run_cmd_retry_busy(DISKUTIL_BIN, &du_args).await?;
+    let out = run_mount_cmd_retry_busy(dev_id, DISKUTIL_BIN, &du_args).await?;
     if out.status.success() {
         if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
             if actual != mount_path {
@@ -1562,7 +2910,7 @@ async fn mount_single_volume(
     }
     min_args.push(dev_id);
 
-    let min_out = run_cmd_retry_busy(DISKUTIL_BIN, &min_args).await?;
+    let min_out = run_mount_cmd_retry_busy(dev_id, DISKUTIL_BIN, &min_args).await?;
     if min_out.status.success() {
         if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
             warn!(
@@ -1587,6 +2935,7 @@ pub async fn unmount_all(
     registry: &MountRegistry,
     req: &UnmountAllRequest,
 ) -> Result<UnmountAllResponse, DiskError> {
+    invalidate_list_cache();
     let active = registry.snapshot();
 
     // Flush XNU unified buffer cache before unmounting.
@@ -1716,6 +3065,7 @@ pub async fn unmount_all(
         libc::sync();
     }
     registry.clear();
+    invalidate_list_cache();
 
     Ok(UnmountAllResponse {
         unmounted_volumes,
@@ -2057,5 +3407,391 @@ mod tests {
 
         let filtered = assemble_disks(&parsed_list, &container_devs, &[], &info_map, Some("disk9"));
         assert!(filtered.is_empty());
+    }
+
+    const SAMPLE_IOREG_IOMEDIA_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>Apple Inc. ANYMACFS-TGT Media</string>
+        <key>BSD Name</key>
+        <string>disk0</string>
+        <key>Content</key>
+        <string>GUID_partition_scheme</string>
+        <key>Size</key>
+        <integer>70368744177664</integer>
+        <key>Preferred Block Size</key>
+        <integer>512</integer>
+        <key>Whole</key>
+        <true/>
+        <key>Removable</key>
+        <false/>
+        <key>Ejectable</key>
+        <false/>
+        <key>IORegistryEntryChildren</key>
+        <array>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOGUIDPartitionScheme</string>
+                <key>IORegistryEntryChildren</key>
+                <array>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>EFI System Partition</string>
+                        <key>BSD Name</key>
+                        <string>disk0s1</string>
+                        <key>Content</key>
+                        <string>C12A7328-F81F-11D2-BA4B-00A0C93EC93B</string>
+                        <key>Size</key>
+                        <integer>209715200</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>Apple_APFS</string>
+                        <key>BSD Name</key>
+                        <string>disk0s2</string>
+                        <key>Content</key>
+                        <string>7C3457EF-0000-11AA-AA11-00306543ECAC</string>
+                        <key>Size</key>
+                        <integer>4086259712</integer>
+                        <key>Whole</key>
+                        <false/>
+                        <key>IORegistryEntryChildren</key>
+                        <array>
+                            <dict>
+                                <key>IOObjectClass</key>
+                                <string>AppleAPFSContainerScheme</string>
+                                <key>UUID</key>
+                                <string>CONT-UUID-IOREG</string>
+                                <key>IORegistryEntryChildren</key>
+                                <array>
+                                    <dict>
+                                        <key>IOObjectClass</key>
+                                        <string>AppleAPFSContainer</string>
+                                        <key>BSD Name</key>
+                                        <string>disk21</string>
+                                        <key>Content</key>
+                                        <string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+                                        <key>Size</key>
+                                        <integer>4086259712</integer>
+                                        <key>Whole</key>
+                                        <true/>
+                                        <key>IORegistryEntryChildren</key>
+                                        <array>
+                                            <dict>
+                                                <key>IOObjectClass</key>
+                                                <string>AppleAPFSVolume</string>
+                                                <key>BSD Name</key>
+                                                <string>disk21s1</string>
+                                                <key>FullName</key>
+                                                <string>BenchVault</string>
+                                                <key>UUID</key>
+                                                <string>258D9A89-7997-4FF6-9ABD-F061761579B5</string>
+                                                <key>Content</key>
+                                                <string>41504653-0000-11AA-AA11-00306543ECAC</string>
+                                                <key>RoleValue</key>
+                                                <integer>64</integer>
+                                                <key>Encrypted</key>
+                                                <true/>
+                                                <key>Locked</key>
+                                                <true/>
+                                                <key>Size</key>
+                                                <integer>4086259712</integer>
+                                                <key>Whole</key>
+                                                <false/>
+                                            </dict>
+                                            <dict>
+                                                <key>IOObjectClass</key>
+                                                <string>AppleAPFSVolume</string>
+                                                <key>BSD Name</key>
+                                                <string>disk21s2</string>
+                                                <key>FullName</key>
+                                                <string>Preboot</string>
+                                                <key>UUID</key>
+                                                <string>PREBOOT-UUID</string>
+                                                <key>Content</key>
+                                                <string>41504653-0000-11AA-AA11-00306543ECAC</string>
+                                                <key>RoleValue</key>
+                                                <integer>16</integer>
+                                                <key>Size</key>
+                                                <integer>4086259712</integer>
+                                                <key>Whole</key>
+                                                <false/>
+                                            </dict>
+                                        </array>
+                                    </dict>
+                                </array>
+                            </dict>
+                        </array>
+                    </dict>
+                </array>
+            </dict>
+        </array>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>Apple Inc. VirtIO Block Media</string>
+        <key>BSD Name</key>
+        <string>disk4</string>
+        <key>Content</key>
+        <string>GUID_partition_scheme</string>
+        <key>Size</key>
+        <integer>3221016576</integer>
+        <key>Preferred Block Size</key>
+        <integer>512</integer>
+        <key>Whole</key>
+        <true/>
+        <key>IORegistryEntryChildren</key>
+        <array>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOMedia</string>
+                <key>IORegistryEntryName</key>
+                <string>disk image</string>
+                <key>BSD Name</key>
+                <string>disk4s1</string>
+                <key>Content</key>
+                <string>48465300-0000-11AA-AA11-00306543ECAC</string>
+                <key>Size</key>
+                <integer>2877042688</integer>
+                <key>Whole</key>
+                <false/>
+            </dict>
+        </array>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>Apple disk image Media</string>
+        <key>BSD Name</key>
+        <string>disk5</string>
+        <key>Size</key>
+        <integer>10485760</integer>
+        <key>Whole</key>
+        <true/>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>QEMU QEMU HARDDISK Media</string>
+        <key>BSD Name</key>
+        <string>disk20</string>
+        <key>Content</key>
+        <string>GUID_partition_scheme</string>
+        <key>Size</key>
+        <integer>1076887552</integer>
+        <key>Preferred Block Size</key>
+        <integer>512</integer>
+        <key>Whole</key>
+        <true/>
+        <key>Removable</key>
+        <true/>
+        <key>Ejectable</key>
+        <true/>
+        <key>IORegistryEntryChildren</key>
+        <array>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOMedia</string>
+                <key>IORegistryEntryName</key>
+                <string>TestHFS</string>
+                <key>BSD Name</key>
+                <string>disk20s1</string>
+                <key>Content</key>
+                <string>48465300-0000-11AA-AA11-00306543ECAC</string>
+                <key>Size</key>
+                <integer>1073741824</integer>
+                <key>Whole</key>
+                <false/>
+            </dict>
+        </array>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>AppleAPFSContainer</string>
+        <key>BSD Name</key>
+        <string>disk21</string>
+        <key>Content</key>
+        <string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+        <key>Size</key>
+        <integer>4086259712</integer>
+        <key>Whole</key>
+        <true/>
+    </dict>
+</array>
+</plist>"#;
+
+    #[test]
+    fn parse_ioreg_iomedia_nested_apfs_hfs_and_ram_disks() {
+        let mut live_mounts = HashMap::new();
+        live_mounts.insert(
+            "disk4s1".to_string(),
+            LiveMountInfo {
+                mount_point: "/".to_string(),
+                capacity_bytes: 2_877_042_688,
+                free_bytes: 512_000_000,
+                block_size: 4096,
+                read_only: true,
+            },
+        );
+        live_mounts.insert(
+            "disk20s1".to_string(),
+            LiveMountInfo {
+                mount_point: "/Volumes/TestHFS".to_string(),
+                capacity_bytes: 1_073_741_824,
+                free_bytes: 900_000_000,
+                block_size: 4096,
+                read_only: false,
+            },
+        );
+
+        let parsed = parse_ioreg_iomedia_plist(SAMPLE_IOREG_IOMEDIA_PLIST, &live_mounts).unwrap();
+
+        // Synthesized APFS container `disk21` must NOT appear in physical disks (even when duplicated at root).
+        assert_eq!(parsed.disks.len(), 4);
+        assert!(parsed.disks.iter().all(|d| d.dev_id != "disk21"));
+
+        let d0 = parsed.disks.iter().find(|d| d.dev_id == "disk0").unwrap();
+        assert_eq!(d0.media_name, "Apple Inc. ANYMACFS-TGT Media");
+        assert_eq!(d0.protocol, "PCI");
+        assert_eq!(d0.size_bytes, 70_368_744_177_664);
+        assert!(d0.has_any_partition);
+        assert_eq!(d0.partitions.len(), 1);
+        assert_eq!(d0.partitions[0].dev_id, "disk0s2");
+        assert_eq!(d0.partitions[0].fs_type, "apfs_container_store");
+
+        let d4 = parsed.disks.iter().find(|d| d.dev_id == "disk4").unwrap();
+        assert_eq!(d4.partitions.len(), 1);
+        assert_eq!(d4.partitions[0].mount_point.as_deref(), Some("/"));
+        assert!(is_system_mount_point(d4.partitions[0].mount_point.as_deref()));
+
+        let d5 = parsed.disks.iter().find(|d| d.dev_id == "disk5").unwrap();
+        assert_eq!(d5.protocol, "Disk Image");
+        assert!(!d5.has_any_partition);
+
+        let d20 = parsed.disks.iter().find(|d| d.dev_id == "disk20").unwrap();
+        assert_eq!(d20.protocol, "USB");
+        assert_eq!(d20.partitions.len(), 1);
+        assert_eq!(d20.partitions[0].fs_type, "hfs");
+        assert_eq!(d20.partitions[0].mount_point.as_deref(), Some("/Volumes/TestHFS"));
+        assert_eq!(d20.partitions[0].free_bytes, 900_000_000);
+
+        // APFS container linked cleanly from disk0s2 -> disk21 -> disk21s1 + disk21s2 (no duplicates).
+        assert_eq!(parsed.containers.len(), 1);
+        let c = &parsed.containers[0];
+        assert_eq!(c.container_dev, "disk21");
+        assert_eq!(c.uuid, "CONT-UUID-IOREG");
+        assert_eq!(c.physical_store, "disk0s2");
+        assert_eq!(c.volumes.len(), 2);
+
+        let v0 = &c.volumes[0];
+        assert_eq!(v0.dev_id, "disk21s1");
+        assert_eq!(v0.name, "BenchVault");
+        assert_eq!(v0.role, "Data");
+        assert!(!is_system_apfs_role(&v0.role));
+        assert!(v0.encrypted);
+        assert!(v0.locked);
+
+        let v1 = &c.volumes[1];
+        assert_eq!(v1.dev_id, "disk21s2");
+        assert_eq!(v1.role, "Preboot");
+        assert!(is_system_apfs_role(&v1.role));
+        assert!(!v1.encrypted);
+        assert!(!v1.locked);
+    }
+
+    #[test]
+    fn apfs_role_values_and_dev_helpers() {
+        assert_eq!(apfs_role_from_value(0), "None");
+        assert_eq!(apfs_role_from_value(0x0001), "System");
+        assert_eq!(apfs_role_from_value(0x0002), "User");
+        assert_eq!(apfs_role_from_value(0x0004), "Recovery");
+        assert_eq!(apfs_role_from_value(0x0008), "VM");
+        assert_eq!(apfs_role_from_value(0x0010), "Preboot");
+        assert_eq!(apfs_role_from_value(0x0040), "Data");
+        assert_eq!(apfs_role_from_value(0x00C0), "Update");
+        assert_eq!(apfs_role_from_value(0x0100), "xART");
+        assert_eq!(apfs_role_from_value(0x0140), "Hardware");
+        assert_eq!(apfs_role_from_value(0x02C0), "iSCPreboot");
+
+        assert!(is_system_apfs_role(&apfs_role_from_value(0x0001)));
+        assert!(is_system_apfs_role(&apfs_role_from_value(0x0004)));
+        assert!(is_system_apfs_role(&apfs_role_from_value(0x0008)));
+        assert!(is_system_apfs_role(&apfs_role_from_value(0x0010)));
+        assert!(is_system_apfs_role(&apfs_role_from_value(0x00C0)));
+        assert!(!is_system_apfs_role(&apfs_role_from_value(0)));
+        assert!(!is_system_apfs_role(&apfs_role_from_value(0x0040)));
+
+        assert!(is_whole_disk_dev_id("disk0"));
+        assert!(is_whole_disk_dev_id("disk21"));
+        assert!(!is_whole_disk_dev_id("disk0s1"));
+        assert!(!is_whole_disk_dev_id("rdisk0"));
+        assert_eq!(parent_whole_disk_id("disk21s1").as_deref(), Some("disk21"));
+        assert_eq!(parent_whole_disk_id("/dev/rdisk0s2").as_deref(), Some("disk0"));
+        assert_eq!(classify_partition_fs("7C3457EF-0000-11AA-AA11-00306543ECAC"), Some("apfs"));
+        assert_eq!(classify_partition_fs("48465300-0000-11AA-AA11-00306543ECAC"), Some("hfs"));
+    }
+
+    #[test]
+    fn list_cache_reuses_unlocked_plain_and_bypasses_locked_fv() {
+        invalidate_list_cache();
+        let plain = ListDisksResponse {
+            disks: vec![],
+            containers: vec![ApfsContainerInfo {
+                container_dev: "disk21".into(),
+                uuid: "u".into(),
+                physical_store: "disk0s2".into(),
+                capacity_bytes: 4_000_000_000,
+                free_bytes: 2_000_000_000,
+                volumes: vec![VolumeInfo {
+                    dev_id: "disk21s1".into(),
+                    name: "BenchPlain".into(),
+                    uuid: "v1".into(),
+                    fs_type: "apfs".into(),
+                    role: "None".into(),
+                    encrypted: false,
+                    locked: false,
+                    mount_point: None,
+                    capacity_bytes: 4_000_000_000,
+                    free_bytes: 2_000_000_000,
+                }],
+            }],
+        };
+        store_list_cache(&plain);
+        assert!(take_fresh_cached_list_for_mount("disk9").is_none());
+
+        store_list_cache(&plain);
+        let hit = take_fresh_cached_list_for_mount("disk0").expect("should reuse fresh unlocked list");
+        assert_eq!(hit.containers[0].volumes[0].name, "BenchPlain");
+        // Single-use consume
+        assert!(take_fresh_cached_list_for_mount("disk0").is_none());
+
+        // Locked FileVault volume must NOT be served from cache.
+        let mut fv = plain.clone();
+        fv.containers[0].volumes[0].encrypted = true;
+        fv.containers[0].volumes[0].locked = true;
+        store_list_cache(&fv);
+        assert!(take_fresh_cached_list_for_mount("disk0").is_none());
+    }
+
+    #[test]
+    fn query_mounted_statfs_succeeds_on_root() {
+        let (bs, cap, _free) = query_mounted_statfs(Path::new("/")).expect("statfs(/) should succeed");
+        assert!(bs > 0);
+        assert!(cap > 0);
     }
 }
