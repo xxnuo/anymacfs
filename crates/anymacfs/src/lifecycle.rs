@@ -2192,7 +2192,7 @@ where
     }
 
     let hotplug_deadline = if cfg.fast_boot {
-        Some(tokio::time::Instant::now() + Duration::from_secs(15))
+        Some(tokio::time::Instant::now() + Duration::from_secs(30))
     } else {
         None
     };
