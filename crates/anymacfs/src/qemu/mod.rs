@@ -28,13 +28,13 @@ use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
     probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache, HostProbes,
-    HotplugBus, QemuArgsError, QemuLaunchSpec, RamFileSpec, TargetDiskSpec,
+    HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, TargetDiskSpec,
     FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
 };
 use qmp::{QmpClient, QmpError};
 use snapshot::{
     build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
-    check_zstd_available, copy_file_atomic, finalize_ram_file_readonly, net_vsock_cid,
+    check_zstd_available, copy_file_atomic, dump_qemu_memfd_to_ram_file, net_vsock_cid,
     peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir,
     validate_snapshot, write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError,
     SnapshotExpectation, SnapshotMode, SnapshotPaths, RAM_FILENAME, VMSTATE_BIN_FILENAME,
@@ -209,21 +209,11 @@ impl QemuVm {
 
         // Snapshot miss or invalidated: cold-boot without real target disk (STAGE_TO_RAM=1),
         // wait for agent + diskarbitrationd warmup, freeze and save snapshot.
-        let mut tmp_ram_guard = if snap_mode == SnapshotMode::SharedRam {
-            fs::create_dir_all(&snap_dir)?;
-            set_dir_nocow(&snap_dir);
-            let tmp_ram = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
-            let _ = fs::remove_file(&tmp_ram);
-            Some(TempFileGuard::new(tmp_ram))
-        } else {
-            None
-        };
-
-        let make_save_ram_spec = |guard: &Option<TempFileGuard>| {
-            guard.as_ref().map(|g| RamFileSpec {
-                path: g.path().to_path_buf(),
-                writable_share: true,
-            })
+        // For `SharedRam`, boot on pure in-RAM `memory-backend-memfd,share=on` (zero btrfs/disk
+        // mmap writeback during cold boot) and copy sparsely into `0444` `ram.bin` while paused.
+        let save_ram_backend = match snap_mode {
+            SnapshotMode::SharedRam => Some(RamBackendSpec::MemfdShare),
+            SnapshotMode::Zstd => None,
         };
 
         let mut vm = Self::launch_internal(
@@ -233,7 +223,7 @@ impl QemuVm {
             true,
             true,
             hotplug_bus,
-            make_save_ram_spec(&tmp_ram_guard),
+            save_ram_backend.clone(),
             None,
         )
         .await?;
@@ -246,9 +236,6 @@ impl QemuVm {
                     "FAST_BOOT cold-boot agent wait timed out (110s); retrying once"
                 );
                 vm.shutdown(None).await;
-                if let Some(ref g) = tmp_ram_guard {
-                    let _ = fs::remove_file(g.path());
-                }
                 vm = Self::launch_internal(
                     cfg,
                     recovery,
@@ -256,7 +243,7 @@ impl QemuVm {
                     true,
                     true,
                     hotplug_bus,
-                    make_save_ram_spec(&tmp_ram_guard),
+                    save_ram_backend.clone(),
                     None,
                 )
                 .await?;
@@ -322,29 +309,18 @@ impl QemuVm {
 
         match snap_mode {
             SnapshotMode::SharedRam => {
-                let tmp_ram = tmp_ram_guard
-                    .as_ref()
-                    .expect("tmp_ram_guard set for SharedRam")
-                    .path()
-                    .to_path_buf();
                 let saved_cid = match save_vm_snapshot_shared_ram(
                     &mut vm,
                     qmp,
                     cfg,
                     boot_img,
                     &snap_dir,
-                    &tmp_ram,
                     qemu_ver,
                     hotplug_bus,
                 )
                 .await
                 {
-                    Ok(cid) => {
-                        if let Some(ref mut g) = tmp_ram_guard {
-                            g.disarm();
-                        }
-                        cid
-                    }
+                    Ok(cid) => cid,
                     Err(e) => {
                         vm.shutdown(None).await;
                         return Err(e);
@@ -463,10 +439,7 @@ impl QemuVm {
         let (incoming_uri, ram_file) = match snap_mode {
             SnapshotMode::SharedRam => (
                 "defer".to_string(),
-                Some(RamFileSpec {
-                    path: paths.ram_bin.clone(),
-                    writable_share: false,
-                }),
+                Some(RamBackendSpec::FileCow(paths.ram_bin.clone())),
             ),
             SnapshotMode::Zstd => (build_restore_incoming_uri(&paths.vmstate_zst), None),
         };
@@ -526,7 +499,7 @@ impl QemuVm {
         omit_target: bool,
         fast_boot: bool,
         hotplug_bus: HotplugBus,
-        ram_file: Option<RamFileSpec>,
+        ram_file: Option<RamBackendSpec>,
         restore_ctx: Option<(TapHandle, &Path, [u8; 32], String)>,
     ) -> Result<Self, QemuError> {
         let probes = probe_host(cfg.ram_mib);
@@ -996,11 +969,11 @@ async fn save_vm_snapshot_shared_ram(
     cfg: &RuntimeConfig,
     boot_img: &BootImgArtifacts,
     snap_dir: &Path,
-    tmp_ram: &Path,
     qemu_version: Option<String>,
     hotplug_bus: HotplugBus,
 ) -> Result<Option<u32>, QemuError> {
     fs::create_dir_all(snap_dir)?;
+    set_dir_nocow(snap_dir);
     let paths = SnapshotPaths::from_dir(snap_dir);
 
     // Ensure no stale vmstate remains valid if we fail mid-save.
@@ -1009,10 +982,13 @@ async fn save_vm_snapshot_shared_ram(
 
     let tmp_vmstate = snap_dir.join(format!("{VMSTATE_BIN_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_vmstate);
+    let tmp_ram = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_ram);
+    let mut tmp_ram_guard = TempFileGuard::new(tmp_ram.clone());
 
     info!(
         dir = %snap_dir.display(),
-        "pausing VM and saving FAST_BOOT snapshot via x-ignore-shared memory-backend-file"
+        "pausing VM and saving FAST_BOOT snapshot via x-ignore-shared memory-backend-memfd"
     );
     qmp.stop().await?;
     qmp.migrate_set_capabilities(&[("x-ignore-shared", true)])
@@ -1066,16 +1042,40 @@ async fn save_vm_snapshot_shared_ram(
     let expected_ram_bytes = expectation.expected_ram_bytes();
     let meta = expectation.to_meta();
 
-    // CRITICAL: terminate the `share=on` QEMU process BEFORE fsync + chmod 0444 + rename of
-    // `ram.bin`, ensuring zero writable mappings remain and cached `ram.bin` is immutable.
+    // Dump QEMU's paused in-RAM `memory-backend-memfd` sparsely to `ram.bin` (`0444`) BEFORE
+    // quitting QEMU so the memfd remains open and frozen during the sequential copy.
+    let qemu_pid = vm.pid().ok_or_else(|| {
+        let _ = fs::remove_file(&tmp_vmstate);
+        QemuError::Snapshot(SnapshotError::MigrationFailed(
+            "QEMU process exited before memfd RAM dump".into(),
+        ))
+    })?;
+    let dump_tmp = tmp_ram.clone();
+    let dump_dst = paths.ram_bin.clone();
+    let dump_res = tokio::task::spawn_blocking(move || {
+        dump_qemu_memfd_to_ram_file(qemu_pid, &dump_tmp, &dump_dst, expected_ram_bytes)
+    })
+    .await
+    .map_err(|e| {
+        QemuError::Snapshot(SnapshotError::MigrationFailed(format!(
+            "memfd RAM dump task panicked: {e}"
+        )))
+    })?;
+    let (written_bytes, sparse_zero_bytes) = match dump_res {
+        Ok(stats) => {
+            tmp_ram_guard.disarm();
+            stats
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_vmstate);
+            return Err(QemuError::Snapshot(e));
+        }
+    };
+
+    // Release the 4 GiB anonymous memfd now that `ram.bin` is safely synced, 0444, and renamed.
     let _ = qmp.quit().await;
     drop(qmp);
     vm.shutdown(None).await;
-
-    if let Err(e) = finalize_ram_file_readonly(tmp_ram, &paths.ram_bin, expected_ram_bytes) {
-        let _ = fs::remove_file(&tmp_vmstate);
-        return Err(QemuError::Snapshot(e));
-    }
 
     if let Err(e) = fs::rename(&tmp_vmstate, &paths.vmstate_bin) {
         let _ = fs::remove_file(&tmp_vmstate);
@@ -1089,7 +1089,9 @@ async fn save_vm_snapshot_shared_ram(
         dir = %snap_dir.display(),
         vmstate_kib = tmp_len / 1024,
         ram_mib = cfg.ram_mib,
-        "saved FAST_BOOT x-ignore-shared snapshot (ram.bin locked 0444)"
+        written_mib = written_bytes / (1024 * 1024),
+        sparse_skipped_mib = sparse_zero_bytes / (1024 * 1024),
+        "saved FAST_BOOT x-ignore-shared snapshot from memfd (ram.bin locked 0444)"
     );
     Ok(saved_vsock_cid)
 }
@@ -1306,10 +1308,6 @@ struct TempFileGuard {
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("TempFileGuard path present")
     }
 
     fn disarm(&mut self) {

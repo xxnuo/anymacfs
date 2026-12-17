@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -757,6 +757,7 @@ pub fn set_dir_nocow(dir: &Path) {
 
 /// Verifies `tmp_ram` size, flushes it to disk, locks permissions to `0444`, and atomically
 /// renames it to `dst_ram`. Caller MUST have already terminated the `share=on` QEMU process.
+#[allow(dead_code)]
 pub fn finalize_ram_file_readonly(
     tmp_ram: &Path,
     dst_ram: &Path,
@@ -779,6 +780,148 @@ pub fn finalize_ram_file_readonly(
     let _ = fs::remove_file(dst_ram);
     fs::rename(tmp_ram, dst_ram)?;
     Ok(())
+}
+
+/// Fast zero check for sparse RAM dumping (checks 16 bytes per iteration via `u128`).
+fn is_all_zero(buf: &[u8]) -> bool {
+    let (prefix, aligned, suffix) = unsafe { buf.align_to::<u128>() };
+    prefix.iter().all(|&b| b == 0)
+        && aligned.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
+/// Locates QEMU's `memory-backend-memfd` file descriptor under `/proc/<pid>/fd/` matching
+/// `expected_bytes`. Prefers links containing `memfd:memory-backend-memfd` and falls back to any
+/// `memfd:` entry with matching exact length.
+pub fn find_qemu_memfd_path(pid: u32, expected_bytes: u64) -> Result<PathBuf, SnapshotError> {
+    let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+    let mut fallback: Option<PathBuf> = None;
+
+    for entry in fs::read_dir(&fd_dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let Ok(target) = fs::read_link(&path) else {
+            continue;
+        };
+        let target_str = target.to_string_lossy();
+        if !target_str.contains("memfd:") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() != expected_bytes {
+            continue;
+        }
+        if target_str.contains("memfd:memory-backend-memfd") {
+            return Ok(path);
+        }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        SnapshotError::MigrationFailed(format!(
+            "failed locating QEMU memory-backend-memfd ({expected_bytes} bytes) under {}",
+            fd_dir.display()
+        ))
+    })
+}
+
+/// Sequentially copies `expected_bytes` from `src` (starting at offset 0) into `tmp_ram`, skipping
+/// all-zero chunks sparsely via `seek` + `set_len`, then `fsync`, `chmod 0444`, and atomically
+/// renames `tmp_ram` to `dst_ram`. Returns `(written_bytes, sparse_zero_bytes)`.
+pub fn copy_sparse_to_readonly(
+    src: &mut File,
+    tmp_ram: &Path,
+    dst_ram: &Path,
+    expected_bytes: u64,
+) -> Result<(u64, u64), SnapshotError> {
+    // 1 MiB chunks give fast sequential I/O while keeping sparse zero-hole granularity tight.
+    const CHUNK_SIZE: usize = 1024 * 1024;
+
+    src.seek(SeekFrom::Start(0))?;
+    let _ = fs::remove_file(tmp_ram);
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(tmp_ram)?;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut total_read: u64 = 0;
+    let mut written_bytes: u64 = 0;
+    let mut sparse_zero_bytes: u64 = 0;
+    let mut pending_zero_skip: u64 = 0;
+
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match src.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(SnapshotError::Io(e)),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+
+        let slice = &buf[..filled];
+        total_read = total_read.saturating_add(filled as u64);
+        if total_read > expected_bytes {
+            return Err(SnapshotError::MigrationFailed(format!(
+                "memfd RAM read exceeded expected size ({total_read} > {expected_bytes} bytes)"
+            )));
+        }
+
+        if is_all_zero(slice) {
+            pending_zero_skip = pending_zero_skip.saturating_add(filled as u64);
+            sparse_zero_bytes = sparse_zero_bytes.saturating_add(filled as u64);
+        } else {
+            if pending_zero_skip > 0 {
+                dst.seek(SeekFrom::Current(pending_zero_skip as i64))?;
+                pending_zero_skip = 0;
+            }
+            dst.write_all(slice)?;
+            written_bytes = written_bytes.saturating_add(filled as u64);
+        }
+    }
+
+    if total_read != expected_bytes {
+        return Err(SnapshotError::MigrationFailed(format!(
+            "memfd RAM dump truncated: read {total_read} bytes, expected {expected_bytes} bytes"
+        )));
+    }
+
+    dst.set_len(expected_bytes)?;
+    dst.sync_all()?;
+    drop(dst);
+
+    fs::set_permissions(tmp_ram, fs::Permissions::from_mode(0o444))?;
+    let _ = fs::remove_file(dst_ram);
+    fs::rename(tmp_ram, dst_ram)?;
+
+    Ok((written_bytes, sparse_zero_bytes))
+}
+
+/// Dumps a paused QEMU process's `memory-backend-memfd` RAM into a sparse, read-only (`0444`)
+/// `ram.bin` snapshot file. Caller MUST invoke this while QEMU is paused (`stop`) and BEFORE
+/// `qmp.quit()`.
+pub fn dump_qemu_memfd_to_ram_file(
+    qemu_pid: u32,
+    tmp_ram: &Path,
+    dst_ram: &Path,
+    expected_bytes: u64,
+) -> Result<(u64, u64), SnapshotError> {
+    let memfd_path = find_qemu_memfd_path(qemu_pid, expected_bytes)?;
+    let mut src = File::open(&memfd_path)?;
+    copy_sparse_to_readonly(&mut src, tmp_ram, dst_ram, expected_bytes)
 }
 
 pub fn check_zstd_available() -> Result<(), SnapshotError> {
@@ -1184,6 +1327,46 @@ mod tests {
             "file:/cache/snap/vmstate.bin"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_sparse_to_readonly_preserves_bytes_skips_holes_and_finds_memfd() {
+        use std::os::fd::FromRawFd;
+
+        let tmp = test_tmp_dir("memfd-sparse");
+        let total = 4 * 1024 * 1024u64; // 4 MiB: [0..1M zero] [1M..2M data] [2M..3M zero] [3M..4M zero]
+
+        // Create a real Linux memfd named like QEMU's `memory-backend-memfd`.
+        let name = std::ffi::CString::new("memory-backend-memfd").unwrap();
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        assert!(raw_fd >= 0, "memfd_create failed");
+        let mut memfd = unsafe { File::from_raw_fd(raw_fd) };
+
+        let mut expected = vec![0u8; total as usize];
+        for (i, b) in expected[1024 * 1024..2 * 1024 * 1024].iter_mut().enumerate() {
+            *b = ((i % 251) as u8).wrapping_add(1);
+        }
+        memfd.write_all(&expected).unwrap();
+        memfd.flush().unwrap();
+
+        let tmp_ram = tmp.join("ram.bin.tmp");
+        let dst_ram = tmp.join("ram.bin");
+        let (written, skipped) =
+            dump_qemu_memfd_to_ram_file(std::process::id(), &tmp_ram, &dst_ram, total).unwrap();
+
+        assert_eq!(written, 1024 * 1024);
+        assert_eq!(skipped, 3 * 1024 * 1024);
+        assert!(!tmp_ram.exists());
+        assert_eq!(
+            fs::metadata(&dst_ram).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        let dumped = fs::read(&dst_ram).unwrap();
+        assert_eq!(dumped.len(), total as usize);
+        assert_eq!(dumped, expected);
+
+        drop(memfd);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

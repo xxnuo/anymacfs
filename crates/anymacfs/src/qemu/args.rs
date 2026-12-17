@@ -90,12 +90,17 @@ pub struct HostProbes {
     pub cpu: HostCpuInfo,
 }
 
+/// Guest RAM backend for `x-ignore-shared` FAST_BOOT snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RamFileSpec {
-    pub path: PathBuf,
-    /// `true` during snapshot save (`share=on`); `false` during restore
-    /// (`share=off,readonly=on,rom=off` -> `rw-p` `MAP_PRIVATE` CoW on `0444` file).
-    pub writable_share: bool,
+pub enum RamBackendSpec {
+    /// Snapshot save: pure in-RAM `memory-backend-memfd,id=pc.ram,size=<ram>M,share=on`.
+    /// Avoids slow disk-backed mmap writeback during cold boot (e.g. btrfs 4K writeback stalls)
+    /// and bypasses Docker's 64 MiB `/dev/shm` limit; dumped sparsely from `/proc/<pid>/fd/` while
+    /// QEMU is paused after `migrate`.
+    MemfdShare,
+    /// Snapshot restore: read-only (`0444`) `ram.bin` mapped `rw-p` (`MAP_PRIVATE` CoW) via
+    /// `memory-backend-file,id=pc.ram,size=<ram>M,mem-path=<path>,share=off,readonly=on,rom=off`.
+    FileCow(PathBuf),
 }
 
 #[allow(dead_code)]
@@ -122,8 +127,8 @@ pub struct QemuLaunchSpec {
     pub hotplug_bus: HotplugBus,
     pub fast_boot: bool,
     pub incoming_exec: Option<String>,
-    /// Optional `memory-backend-file` backing guest RAM for `x-ignore-shared` snapshots.
-    pub ram_file: Option<RamFileSpec>,
+    /// Optional `memory-backend-{memfd,file}` backing guest RAM for `x-ignore-shared` snapshots.
+    pub ram_file: Option<RamBackendSpec>,
     pub qemu_datadir: Option<PathBuf>,
     pub debug: bool,
 }
@@ -887,11 +892,11 @@ pub fn build_qemu_args(
         )));
     }
 
-    if let Some(ref rf) = spec.ram_file {
-        if !rf.writable_share && !rf.path.is_file() {
+    if let Some(RamBackendSpec::FileCow(ref path)) = spec.ram_file {
+        if !path.is_file() {
             return Err(QemuArgsError::MissingFile(format!(
                 "ram.bin: {}",
-                rf.path.display()
+                path.display()
             )));
         }
     }
@@ -954,22 +959,26 @@ pub fn build_qemu_args(
 
     args.push("-m".into());
     args.push(spec.ram_mib.to_string());
-    if let Some(ref rf) = spec.ram_file {
+    if let Some(ref ram_backend) = spec.ram_file {
         args.push("-object".into());
-        if rf.writable_share {
-            args.push(format!(
-                "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=on",
-                spec.ram_mib,
-                rf.path.display()
-            ));
-        } else {
-            // `share=off,readonly=on,rom=off` maps `0444` `ram.bin` as `rw-p` (MAP_PRIVATE CoW)
-            // on QEMU 10.2.4 & 11.1.4 so guest writes never mutate the cached RAM template.
-            args.push(format!(
-                "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=off,readonly=on,rom=off",
-                spec.ram_mib,
-                rf.path.display()
-            ));
+        match ram_backend {
+            RamBackendSpec::MemfdShare => {
+                // Pure in-RAM memfd avoids btrfs 4K mmap writeback stalls during cold boot and
+                // bypasses Docker's 64 MiB `/dev/shm` limit.
+                args.push(format!(
+                    "memory-backend-memfd,id=pc.ram,size={}M,share=on",
+                    spec.ram_mib
+                ));
+            }
+            RamBackendSpec::FileCow(path) => {
+                // `share=off,readonly=on,rom=off` maps `0444` `ram.bin` as `rw-p` (MAP_PRIVATE CoW)
+                // on QEMU 10.2.4 & 11.1.4 so guest writes never mutate the cached RAM template.
+                args.push(format!(
+                    "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=off,readonly=on,rom=off",
+                    spec.ram_mib,
+                    path.display()
+                ));
+            }
         }
     } else if probes.hugepages_available {
         info!(
@@ -1874,10 +1883,7 @@ mod tests {
             hotplug_bus: HotplugBus::VirtioBlkSwap,
             fast_boot: true,
             incoming_exec: None,
-            ram_file: Some(RamFileSpec {
-                path: dir.join("ram.bin.tmp"),
-                writable_share: true,
-            }),
+            ram_file: Some(RamBackendSpec::MemfdShare),
             qemu_datadir: None,
             debug: false,
         };
@@ -1885,10 +1891,7 @@ mod tests {
         let save_args = build_qemu_args(&save_spec, &probes).unwrap();
         let save_joined = save_args.join(" ");
         assert!(save_joined.contains("q35,accel=kvm,kernel-irqchip=on,memory-backend=pc.ram"));
-        assert!(save_joined.contains(&format!(
-            "memory-backend-file,id=pc.ram,size=4096M,mem-path={},share=on",
-            dir.join("ram.bin.tmp").display()
-        )));
+        assert!(save_joined.contains("memory-backend-memfd,id=pc.ram,size=4096M,share=on"));
         assert!(!save_joined.contains("/dev/hugepages"));
         assert!(save_joined.contains("iothread,id=io0"));
         assert!(save_joined.contains(&format!(
@@ -1903,10 +1906,7 @@ mod tests {
         // Restore swaps ONLY the target backend to the real image and opens ram.bin as MAP_PRIVATE CoW.
         let mut restore_spec = save_spec.clone();
         restore_spec.incoming_exec = Some("defer".into());
-        restore_spec.ram_file = Some(RamFileSpec {
-            path: ram_bin.clone(),
-            writable_share: false,
-        });
+        restore_spec.ram_file = Some(RamBackendSpec::FileCow(ram_bin.clone()));
         restore_spec.target = Some(TargetDiskSpec {
             path: target_img.clone(),
             format: "raw".into(),
@@ -1940,10 +1940,7 @@ mod tests {
         assert!(!ro_joined.contains("discard=unmap"));
 
         // Missing ram.bin on restore must fail cleanly.
-        restore_spec.ram_file = Some(RamFileSpec {
-            path: dir.join("missing-ram.bin"),
-            writable_share: false,
-        });
+        restore_spec.ram_file = Some(RamBackendSpec::FileCow(dir.join("missing-ram.bin")));
         assert!(matches!(
             build_qemu_args(&restore_spec, &probes),
             Err(QemuArgsError::MissingFile(_))
