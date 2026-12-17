@@ -2161,6 +2161,17 @@ where
         } else {
             info!("FAST_BOOT=1 首次冷启动快照已保存并热插拔目标盘，正在重连 Agent");
         }
+        let freed = anymacfs_dmg::recovery::prune_redundant_recovery_dmg(
+            &cfg.cache_dir,
+            cfg.macos_version,
+        );
+        if freed > 0 {
+            info!(
+                freed_mib = freed / (1024 * 1024),
+                freed_bytes = freed,
+                "已清理冗余 BaseSystem.dmg / BaseSystem.chunklist 缓存"
+            );
+        }
         (Some(vm), Duration::from_secs(30))
     } else {
         let vm = match QemuVm::launch(cfg, &recovery, &boot_img).await {

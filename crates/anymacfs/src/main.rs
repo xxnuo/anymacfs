@@ -491,11 +491,10 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         .mount_command
         .unwrap_or_else(|| format!("anymacfs mount {} /mnt/apfs", d.path));
 
-    // Default to sector_size / removable until integrator wires vm-r3's DiscoveredDisk fields.
     let logical_sector_size = d.sector_size;
-    let physical_sector_size = d.sector_size;
-    let is_4kn = logical_sector_size >= 4096;
-    let usb_external = d.removable;
+    let physical_sector_size = d.physical_sector_size.max(d.sector_size);
+    let is_4kn = d.is_4kn;
+    let usb_external = d.usb_external;
 
     HostDiskInfo {
         path: d.path,
@@ -1373,5 +1372,64 @@ async fn wait_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_discovered_to_host_disk_preserves_4kn_and_usb_external() {
+        let usb_512e = DiscoveredDisk {
+            path: "/dev/nonexistent_usb_test".to_string(),
+            name: "sdb".to_string(),
+            kind: disk::DiskKind::BlockDevice,
+            size_bytes: 256 * 1024 * 1024 * 1024,
+            sector_size: 512,
+            physical_sector_size: 4096,
+            is_4kn: false,
+            model: Some("ASM246X".to_string()),
+            vendor: Some("ASMT".to_string()),
+            removable: false,
+            usb_external: true,
+            read_only: false,
+            partition_table: disk::PartitionTableKind::Gpt,
+            has_apple_fs: true,
+            partitions: Vec::new(),
+            mount_command: Some("anymacfs mount /dev/sdb /mnt/apfs".to_string()),
+            note: None,
+        };
+        let mapped_usb = map_discovered_to_host_disk(usb_512e);
+        assert!(mapped_usb.usb_external);
+        assert!(!mapped_usb.removable);
+        assert!(!mapped_usb.is_4kn);
+        assert_eq!(mapped_usb.logical_sector_size, 512);
+        assert_eq!(mapped_usb.physical_sector_size, 4096);
+
+        let native_4kn = DiscoveredDisk {
+            path: "/dev/nonexistent_4kn_test".to_string(),
+            name: "nvme1n1".to_string(),
+            kind: disk::DiskKind::BlockDevice,
+            size_bytes: 1024 * 1024 * 1024 * 1024,
+            sector_size: 4096,
+            physical_sector_size: 4096,
+            is_4kn: true,
+            model: Some("NVMe 4Kn".to_string()),
+            vendor: None,
+            removable: false,
+            usb_external: false,
+            read_only: false,
+            partition_table: disk::PartitionTableKind::Gpt,
+            has_apple_fs: true,
+            partitions: Vec::new(),
+            mount_command: None,
+            note: None,
+        };
+        let mapped_4kn = map_discovered_to_host_disk(native_4kn);
+        assert!(!mapped_4kn.usb_external);
+        assert!(mapped_4kn.is_4kn);
+        assert_eq!(mapped_4kn.logical_sector_size, 4096);
+        assert_eq!(mapped_4kn.physical_sector_size, 4096);
     }
 }
