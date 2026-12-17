@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
 use anymacfs_proto::fs::{
-    DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq,
-    OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq,
-    RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteHeader, WriteResp, PROTO_FALLOC_KEEP_SIZE,
-    PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE,
-    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
+    CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq,
+    MkdirReq, NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
+    ReaddirPlusResp, ReleaseReq, RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteHeader,
+    WriteResp, PROTO_FALLOC_KEEP_SIZE, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC,
+    PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
 };
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
@@ -23,12 +23,20 @@ use tokio::net::TcpListener;
 
 pub const MOCK_TOKEN: [u8; 32] = [0x5A; 32];
 
+/// Piggybacked initial `OP_OPENDIR` directory batch budget (`256 KiB`), matching guest agent.
+const OPENDIR_INITIAL_BATCH_BYTES: usize = 256 * 1024;
+/// Maximum in-guest byte copy per fallback `OP_COPY_FILE_RANGE` call (`16 MiB`).
+const COPY_FILE_RANGE_FALLBACK_MAX: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct Node {
     ino: u64,
     mode: u32,
     data: Vec<u8>,
     mtime: i64,
+    crtime_sec: i64,
+    crtime_nsec: u32,
+    flags: u32,
 }
 
 impl Node {
@@ -63,6 +71,9 @@ impl MockFs {
                 mode: 0o040755,
                 data: Vec::new(),
                 mtime: fs.clock,
+                crtime_sec: fs.clock,
+                crtime_nsec: 0,
+                flags: 0,
             },
         );
         fs
@@ -82,11 +93,14 @@ impl MockFs {
             mtime_sec: n.mtime,
             ctime_sec: n.mtime,
             atime_sec: n.mtime,
+            crtime_sec: n.crtime_sec,
+            crtime_nsec: n.crtime_nsec,
             mode: n.mode,
             nlink: children,
             uid: 501,
             gid: 20,
             blksize: 4096,
+            flags: n.flags,
             ..Default::default()
         }
     }
@@ -123,6 +137,9 @@ impl MockFs {
             mode,
             data: Vec::new(),
             mtime,
+            crtime_sec: mtime,
+            crtime_nsec: 0,
+            flags: 0,
         };
         let attr = self.attr(&node);
         self.nodes.insert(path.to_string(), node);
@@ -135,6 +152,36 @@ impl MockFs {
             .filter(|(p, _)| !p.is_empty() && Self::parent_of(p) == dir && p.as_str() != dir)
             .map(|(p, n)| (Self::name_of(p).to_string(), n.clone()))
             .collect()
+    }
+
+    fn pack_readdirplus_batch(
+        &self,
+        snap: &[(String, Node)],
+        start_idx: usize,
+        max_bytes: usize,
+    ) -> ReaddirPlusResp {
+        let mut entries = Vec::new();
+        let mut used = ReaddirPlusResp::HEADER_OVERHEAD;
+        let mut idx = start_idx;
+        while idx < snap.len() {
+            let (name, n) = &snap[idx];
+            let kind = FileKind::from_mode(n.mode).unwrap_or(FileKind::Regular);
+            let e = DirEntryPlus {
+                ino: n.ino,
+                off: idx as u64 + 1,
+                kind,
+                name: name.clone(),
+                attr: self.attr(n),
+            };
+            if used + e.encoded_len() > max_bytes && !entries.is_empty() {
+                break;
+            }
+            used += e.encoded_len();
+            entries.push(e);
+            idx += 1;
+        }
+        let eof = idx >= snap.len();
+        ReaddirPlusResp { eof, entries }
     }
 }
 
@@ -195,6 +242,9 @@ impl MockAgent {
                         mode: if dir { 0o040755 } else { 0o100644 },
                         data: if dir { Vec::new() } else { data.to_vec() },
                         mtime,
+                        crtime_sec: mtime,
+                        crtime_nsec: 0,
+                        flags: 0,
                     },
                 );
             }
@@ -207,6 +257,19 @@ impl MockAgent {
 
     pub fn file_data(&self, path: &str) -> Option<Vec<u8>> {
         self.fs.lock().unwrap().nodes.get(path).map(|n| n.data.clone())
+    }
+
+    pub fn set_apple_meta(&self, path: &str, crtime_sec: i64, crtime_nsec: u32, flags: u32) {
+        let mut fs = self.fs.lock().unwrap();
+        if let Some(n) = fs.nodes.get_mut(path) {
+            n.crtime_sec = crtime_sec;
+            n.crtime_nsec = crtime_nsec;
+            n.flags = flags;
+        }
+    }
+
+    pub fn guest_ino_of(&self, path: &str) -> Option<u64> {
+        self.fs.lock().unwrap().nodes.get(path).map(|n| n.ino)
     }
 }
 
@@ -458,6 +521,82 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             fs.files.remove(&req.fh);
             Ok(Vec::new())
         }
+        Opcode::CopyFileRange => {
+            let req = CopyFileRangeReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            if req.src_vol_id != req.dst_vol_id {
+                return Err(libc::EXDEV);
+            }
+            let src_path = fs
+                .files
+                .get(&req.src_fh)
+                .cloned()
+                .unwrap_or_else(|| req.src_rel_path.clone());
+            let dst_path = fs
+                .files
+                .get(&req.dst_fh)
+                .cloned()
+                .unwrap_or_else(|| req.dst_rel_path.clone());
+            let src_node = fs.nodes.get(&src_path).cloned().ok_or(libc::EBADF)?;
+            let dst_existing = fs.nodes.get(&dst_path).cloned().ok_or(libc::EBADF)?;
+            if src_node.is_dir() || dst_existing.is_dir() {
+                return Err(libc::EISDIR);
+            }
+
+            let whole_file_clone = req.src_off == 0
+                && req.dst_off == 0
+                && !req.src_rel_path.is_empty()
+                && !req.dst_rel_path.is_empty()
+                && src_path != dst_path
+                && dst_existing.data.is_empty()
+                && !src_node.data.is_empty()
+                && req.len >= src_node.data.len() as u64;
+
+            let mtime = fs.tick();
+            if whole_file_clone {
+                let new_ino = fs.next_ino;
+                fs.next_ino += 1;
+                let copied = src_node.data.len() as u64;
+                let dst_node = fs.nodes.get_mut(&dst_path).ok_or(libc::EBADF)?;
+                dst_node.ino = new_ino;
+                dst_node.data = src_node.data;
+                dst_node.mtime = mtime;
+                let dst_clone = dst_node.clone();
+                let dst_attr = fs.attr(&dst_clone);
+                return Ok(CopyFileRangeResp {
+                    copied,
+                    cloned: true,
+                    dst_attr,
+                }
+                .encode()
+                .to_vec());
+            }
+
+            let start = (req.src_off as usize).min(src_node.data.len());
+            let max_copy = req.len.min(COPY_FILE_RANGE_FALLBACK_MAX) as usize;
+            let end = start.saturating_add(max_copy).min(src_node.data.len());
+            let chunk = src_node.data[start..end].to_vec();
+            let copied = chunk.len() as u64;
+
+            let dst_node = fs.nodes.get_mut(&dst_path).ok_or(libc::EBADF)?;
+            if !chunk.is_empty() {
+                let dst_off = req.dst_off as usize;
+                let dst_end = dst_off.saturating_add(chunk.len());
+                if dst_node.data.len() < dst_end {
+                    dst_node.data.resize(dst_end, 0);
+                }
+                dst_node.data[dst_off..dst_end].copy_from_slice(&chunk);
+                dst_node.mtime = mtime;
+            }
+            let dst_clone = dst_node.clone();
+            let dst_attr = fs.attr(&dst_clone);
+            Ok(CopyFileRangeResp {
+                copied,
+                cloned: false,
+                dst_attr,
+            }
+            .encode()
+            .to_vec())
+        }
         Opcode::Opendir => {
             let pt = PathTarget::decode(payload).map_err(|_| libc::EINVAL)?;
             match fs.nodes.get(&pt.rel_path) {
@@ -466,36 +605,18 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
                 None => return Err(libc::ENOENT),
             }
             let snapshot = fs.children(&pt.rel_path);
+            let initial = fs.pack_readdirplus_batch(&snapshot, 0, OPENDIR_INITIAL_BATCH_BYTES);
             let dh = fs.next_fh;
             fs.next_fh += 1;
             fs.dirs.insert(dh, snapshot);
-            Ok(OpendirResp { dh }.encode().to_vec())
+            OpendirResp::encode_with_initial(dh, &initial).map_err(|_| libc::EIO)
         }
         Opcode::Readdirplus => {
             let req = ReaddirPlusReq::decode(payload).map_err(|_| libc::EINVAL)?;
             let snap = fs.dirs.get(&req.dh).cloned().ok_or(libc::EBADF)?;
-            let mut entries = Vec::new();
-            let mut used = ReaddirPlusResp::HEADER_OVERHEAD;
-            let mut idx = req.offset as usize;
-            while idx < snap.len() {
-                let (name, n) = &snap[idx];
-                let kind = FileKind::from_mode(n.mode).unwrap_or(FileKind::Regular);
-                let e = DirEntryPlus {
-                    ino: n.ino,
-                    off: idx as u64 + 1,
-                    kind,
-                    name: name.clone(),
-                    attr: fs.attr(n),
-                };
-                if used + e.encoded_len() > req.max_bytes as usize && !entries.is_empty() {
-                    break;
-                }
-                used += e.encoded_len();
-                entries.push(e);
-                idx += 1;
-            }
-            let eof = idx >= snap.len();
-            ReaddirPlusResp { eof, entries }.encode().map_err(|_| libc::EIO)
+            let batch =
+                fs.pack_readdirplus_batch(&snap, req.offset as usize, req.max_bytes as usize);
+            batch.encode().map_err(|_| libc::EIO)
         }
         Opcode::Releasedir => {
             fs.dirs.retain(|_, _| true);

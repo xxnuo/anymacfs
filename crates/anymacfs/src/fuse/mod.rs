@@ -33,7 +33,7 @@ pub struct FuseMountConfig {
     /// Number of concurrent `/dev/fuse` reader/worker tasks (`0` = auto).
     pub worker_count: usize,
     /// `true` when the guest target disk uses a multi-queue bus (`virtio-blk` or `nvme`),
-    /// enabling double-buffered bulk reads (`READ_QD=2`, `WRITE_QD=1`, `max_readahead=2 MiB`).
+    /// enabling higher bulk I/O overlap (`READ_QD=4`, 16-way sharded `WRITE_QD=3`, `max_readahead=2 MiB`).
     /// `false` preserves `QD=1` ordered bulk I/O and `2 MiB` readahead for single-queue USB BOT.
     pub fast_disk_bus: bool,
 }

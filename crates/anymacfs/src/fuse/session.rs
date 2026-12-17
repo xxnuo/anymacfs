@@ -20,15 +20,16 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::fuse::fs::{
-    as_bytes, read_pod, AnymacFs, FuseAccessIn, FuseBatchForgetIn, FuseCreateIn, FuseFallocateIn,
-    FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn, FuseGetxattrIn, FuseInHeader,
-    FuseInitIn, FuseInitOut, FuseLinkIn, FuseLseekIn, FuseMkdirIn, FuseMknodIn, FuseOpenIn,
-    FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In, FuseRenameIn, FuseReply,
-    FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, FUSE_ACCESS, FUSE_BATCH_FORGET, FUSE_CREATE,
-    FUSE_DEV_BUF_SIZE, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR,
-    FUSE_GETATTR, FUSE_GETXATTR, FUSE_INIT, FUSE_INIT_EXT, FUSE_LINK, FUSE_LISTXATTR, FUSE_LSEEK,
-    FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
-    FUSE_RENAME2, FUSE_SETATTR, FUSE_SETXATTR, FUSE_WRITE,
+    as_bytes, read_pod, AnymacFs, FuseAccessIn, FuseBatchForgetIn, FuseCopyFileRangeIn,
+    FuseCreateIn, FuseFallocateIn, FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn,
+    FuseGetxattrIn, FuseInHeader, FuseInitIn, FuseInitOut, FuseLinkIn, FuseLseekIn, FuseMkdirIn,
+    FuseMknodIn, FuseOpenIn, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In, FuseRenameIn,
+    FuseReply, FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, FUSE_ACCESS, FUSE_BATCH_FORGET,
+    FUSE_COPY_FILE_RANGE, FUSE_COPY_FILE_RANGE_64, FUSE_CREATE, FUSE_DEV_BUF_SIZE, FUSE_FALLOCATE,
+    FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETATTR, FUSE_GETXATTR, FUSE_INIT,
+    FUSE_INIT_EXT, FUSE_LINK, FUSE_LISTXATTR, FUSE_LSEEK, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN,
+    FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS, FUSE_RELEASE, FUSE_RELEASEDIR,
+    FUSE_RENAME, FUSE_RENAME2, FUSE_SETATTR, FUSE_SETXATTR, FUSE_WRITE,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot,
@@ -315,29 +316,30 @@ pub struct FuseSessionHandle {
     active_tasks: Arc<ActiveTasks>,
 }
 
-/// Counts dispatched FUSE request tasks (separate from idle worker permits waiting on
-/// `/dev/fuse` readiness) so `drain_pending()` returns immediately when no request is in flight.
-struct ActiveTasks {
+/// Counts dispatched FUSE request tasks and background prefetch tasks (separate from idle worker
+/// permits waiting on `/dev/fuse` readiness) so `drain_pending()` returns immediately when no
+/// request or background prefetch is in flight.
+pub(crate) struct ActiveTasks {
     count: AtomicUsize,
     notify: Notify,
 }
 
 impl ActiveTasks {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
             notify: Notify::new(),
         }
     }
 
-    fn enter(self: &Arc<Self>) -> ActiveTaskGuard {
+    pub(crate) fn enter(self: &Arc<Self>) -> ActiveTaskGuard {
         self.count.fetch_add(1, Ordering::AcqRel);
         ActiveTaskGuard {
             tracker: Arc::clone(self),
         }
     }
 
-    async fn wait_idle(&self, timeout: Duration) -> usize {
+    pub(crate) async fn wait_idle(&self, timeout: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.notify.notified();
@@ -352,7 +354,7 @@ impl ActiveTasks {
     }
 }
 
-struct ActiveTaskGuard {
+pub(crate) struct ActiveTaskGuard {
     tracker: Arc<ActiveTasks>,
 }
 
@@ -714,12 +716,14 @@ pub async fn mount_and_serve(
 
     let counters = Arc::new(FuseCounters::new());
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let fs = Arc::new(AnymacFs::new(
+    let active_tasks = Arc::new(ActiveTasks::new());
+    let fs = Arc::new(AnymacFs::new_with_tasks(
         pool,
         cfg.clone(),
         volumes,
         Arc::clone(&counters),
         Arc::clone(&shutting_down),
+        Arc::clone(&active_tasks),
     )?);
     let routed_volumes = fs.routed_volumes();
 
@@ -764,7 +768,6 @@ pub async fn mount_and_serve(
     let (stop_tx, stop_rx) = watch::channel(false);
     let ctxs = Arc::new(CtxPool::new(fs.max_write() + 4096));
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
-    let active_tasks = Arc::new(ActiveTasks::new());
 
     if uring_plan.enabled {
         let fuse_raw = fuse_fd.as_raw_fd();
@@ -2638,6 +2641,7 @@ fn fuse_op_in_len(opcode: u32) -> usize {
         FUSE_ACCESS => size_of::<FuseAccessIn>(),
         FUSE_FALLOCATE => size_of::<FuseFallocateIn>(),
         FUSE_LSEEK => size_of::<FuseLseekIn>(),
+        FUSE_COPY_FILE_RANGE | FUSE_COPY_FILE_RANGE_64 => size_of::<FuseCopyFileRangeIn>(),
         _ => 0,
     }
 }

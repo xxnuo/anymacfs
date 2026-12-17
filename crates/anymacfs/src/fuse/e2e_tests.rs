@@ -38,6 +38,14 @@ fn volume() -> MountedVolume {
 }
 
 async fn mount(tag: &str, seed: impl FnOnce(&MockAgent)) -> Option<Mounted> {
+    mount_with_bus(tag, false, seed).await
+}
+
+async fn mount_with_bus(
+    tag: &str,
+    fast_disk_bus: bool,
+    seed: impl FnOnce(&MockAgent),
+) -> Option<Mounted> {
     if !Path::new("/dev/fuse").exists() {
         eprintln!("skip {tag}: no /dev/fuse");
         return None;
@@ -65,7 +73,7 @@ async fn mount(tag: &str, seed: impl FnOnce(&MockAgent)) -> Option<Mounted> {
         puid: unsafe { libc::geteuid() },
         pgid: unsafe { libc::getegid() },
         worker_count: 8,
-        fast_disk_bus: false,
+        fast_disk_bus,
     };
     match mount_and_serve(cfg, Arc::new(pool), &[volume()]).await {
         Ok(handle) => Some(Mounted {
@@ -549,5 +557,258 @@ async fn sequential_read_prefetch_reduces_rpcs_and_invalidates_on_write_and_trun
     })
     .await;
 
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opendir_piggyback_lists_small_dir_with_zero_readdirplus_rpcs() {
+    let Some(m) = mount("opendir_piggyback", |a| {
+        for i in 0..120 {
+            a.seed(&format!("small/entry_{i:03}.txt"), b"ok");
+        }
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    let names: Vec<String> = blocking(move || {
+        let mut v: Vec<String> = fs::read_dir(mp.join("small"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    })
+    .await;
+    assert_eq!(names.len(), 120);
+    assert_eq!(names[0], "entry_000.txt");
+    assert_eq!(names[119], "entry_119.txt");
+    assert_eq!(m.agent.count(Opcode::Opendir), 1);
+    assert_eq!(
+        m.agent.count(Opcode::Readdirplus),
+        0,
+        "small directory (<= 256 KiB) must execute with 0 OP_READDIRPLUS RPCs"
+    );
+
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_file_range_clone_partial_and_prefetch_invalidation_e2e() {
+    use std::os::fd::AsRawFd;
+
+    let src_data = pattern(2 * 1024 * 1024 + 13_337, 0x51);
+    let src_seed = src_data.clone();
+    let Some(m) = mount("cfr", move |a| {
+        a.seed("src.bin", &src_seed);
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+
+    // 1. Whole-file copy_file_range triggers Opcode::CopyFileRange clone path in one shot.
+    m.agent.reset_counts();
+    let mp2 = mp.clone();
+    let expected_len = src_data.len();
+    let expected_clone = src_data.clone();
+    blocking(move || {
+        let src = fs::File::open(mp2.join("src.bin")).unwrap();
+        let dst = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(mp2.join("clone.bin"))
+            .unwrap();
+        let mut off_in: libc::loff_t = 0;
+        let mut off_out: libc::loff_t = 0;
+        let n = unsafe {
+            libc::copy_file_range(
+                src.as_raw_fd(),
+                &mut off_in,
+                dst.as_raw_fd(),
+                &mut off_out,
+                expected_len,
+                0,
+            )
+        };
+        assert_eq!(
+            n,
+            expected_len as isize,
+            "copy_file_range failed: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(dst);
+        drop(src);
+        let got = fs::read(mp2.join("clone.bin")).unwrap();
+        assert_eq!(got, expected_clone);
+    })
+    .await;
+    assert_eq!(
+        m.agent.count(Opcode::CopyFileRange),
+        1,
+        "whole-file copy_file_range must execute in 1 guest CopyFileRange RPC"
+    );
+
+    // 2. Partial unaligned copy_file_range into a pre-read file invalidates read prefetch & cache.
+    let mp2 = mp.clone();
+    let src_ref = src_data.clone();
+    blocking(move || {
+        // Seed dst_part.bin with 2 MiB of 0xAA, read sequentially to warm prefetch/cache.
+        let mut init = vec![0xAAu8; 2 * 1024 * 1024];
+        fs::write(mp2.join("dst_part.bin"), &init).unwrap();
+        let pre = fs::read(mp2.join("dst_part.bin")).unwrap();
+        assert_eq!(pre, init);
+
+        let src = fs::File::open(mp2.join("src.bin")).unwrap();
+        let dst = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mp2.join("dst_part.bin"))
+            .unwrap();
+        let mut off_in: libc::loff_t = 12_345;
+        let mut off_out: libc::loff_t = 256 * 1024;
+        let copy_len = 512 * 1024usize;
+        let n = unsafe {
+            libc::copy_file_range(
+                src.as_raw_fd(),
+                &mut off_in,
+                dst.as_raw_fd(),
+                &mut off_out,
+                copy_len,
+                0,
+            )
+        };
+        assert_eq!(
+            n,
+            copy_len as isize,
+            "partial copy_file_range failed: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(dst);
+        drop(src);
+
+        init[256 * 1024..256 * 1024 + copy_len]
+            .copy_from_slice(&src_ref[12_345..12_345 + copy_len]);
+        let after = fs::read(mp2.join("dst_part.bin")).unwrap();
+        assert_eq!(after, init, "partial copy_file_range content mismatch");
+    })
+    .await;
+    assert!(m.agent.count(Opcode::CopyFileRange) >= 2);
+
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virtual_apple_xattrs_e2e() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(m) = mount("apple_xattr", |a| {
+        a.seed("tagged.bin", b"apple-meta");
+        a.set_apple_meta("tagged.bin", 1_720_000_000, 987_654_321, 0x8002);
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+
+    blocking(move || {
+        let p = mp.join("tagged.bin");
+        let c_path = CString::new(p.as_os_str().as_bytes()).unwrap();
+
+        let get_xattr = |attr_name: &str| -> String {
+            let c_name = CString::new(attr_name).unwrap();
+            let len = unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+            assert!(
+                len > 0,
+                "getxattr({attr_name}) size probe failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut buf = vec![0u8; len as usize];
+            let got = unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            assert_eq!(got, len);
+            String::from_utf8(buf).unwrap()
+        };
+
+        assert_eq!(get_xattr("user.apple.crtime_ns"), "1720000000987654321");
+        assert_eq!(get_xattr("user.apple.bsd_flags"), "0x8002");
+
+        // Writing a read-only virtual xattr must fail with EOPNOTSUPP.
+        let c_name = CString::new("user.apple.crtime_ns").unwrap();
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                b"0".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EOPNOTSUPP)
+        );
+    })
+    .await;
+    assert_eq!(
+        m.agent.count(Opcode::Getxattr),
+        0,
+        "virtual Apple xattrs must be served from StatAttr without OP_GETXATTR RPCs"
+    );
+
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proactive_n_plus_1_prefetch_fast_bus_e2e_and_clean_unmount() {
+    let data = pattern(6 * 1024 * 1024 + 32 * 1024, 0x2B);
+    let data_seed = data.clone();
+    let Some(m) = mount_with_bus("prefetch_n1", true, move |a| {
+        a.seed("big_stream.bin", &data_seed);
+    })
+    .await
+    else {
+        return;
+    };
+    m.agent
+        .delay_us
+        .store(1500, std::sync::atomic::Ordering::Relaxed);
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    let got = blocking(move || {
+        let mut buf = Vec::new();
+        fs::File::open(mp.join("big_stream.bin"))
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        buf
+    })
+    .await;
+    assert_eq!(got.len(), data.len());
+    assert!(got == data, "proactive N+1 prefetched stream mismatch");
+    let read_rpcs = m.agent.count(Opcode::Read);
+    eprintln!("proactive N+1 6MiB+32KiB read: read_rpcs={read_rpcs}");
+    assert!(
+        read_rpcs <= 9,
+        "proactive N+1 1 MiB prefetch must coalesce ~49 128 KiB reads into <= 9 RPCs (got {read_rpcs})"
+    );
+
+    // Unmount cleanly awaits all background N+1 prefetch tasks via ActiveTasks::wait_idle.
     m.finish().await;
 }
