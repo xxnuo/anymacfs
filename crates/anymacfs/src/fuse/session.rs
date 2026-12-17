@@ -1291,10 +1291,17 @@ fn maybe_force_enable_kernel_uring() {
     }
 }
 
-/// Best-effort bdi tuning for the fresh mount (needs root; silently skipped otherwise):
-/// the kernel caps `max_readahead` by the bdi `read_ahead_kb` (128 KiB by default) and FUSE
-/// writeback caching is throttled by a tiny default `max_ratio`.
+/// Optional bdi `read_ahead_kb` override (`ANYMACFS_BDI_RA_KB`, needs root).
+/// By default we keep the kernel's FUSE default `read_ahead_kb` (matching baseline) because
+/// inflating it to 8 MiB floods macOS's QD=1 USB BOT target disk.
 fn tune_bdi(mount_point: &Path) {
+    let Ok(ra_kb) = std::env::var("ANYMACFS_BDI_RA_KB") else {
+        return;
+    };
+    let ra_kb = ra_kb.trim();
+    if ra_kb.is_empty() {
+        return;
+    }
     use std::os::unix::fs::MetadataExt;
     let Ok(md) = fs::metadata(mount_point) else {
         return;
@@ -1303,10 +1310,8 @@ fn tune_bdi(mount_point: &Path) {
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     let base = format!("/sys/class/bdi/{major}:{minor}");
-    for (knob, val) in [("read_ahead_kb", "8192"), ("max_ratio", "20")] {
-        if let Err(e) = fs::write(format!("{base}/{knob}"), val) {
-            debug!(knob, error = %e, "bdi tuning not applied");
-        }
+    if let Err(e) = fs::write(format!("{base}/read_ahead_kb"), ra_kb) {
+        debug!(knob = "read_ahead_kb", error = %e, "bdi tuning not applied");
     }
 }
 

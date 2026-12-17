@@ -123,9 +123,16 @@ pub const FATTR_CTIME: u32 = 1 << 10;
 // Size limits
 /// Minimum `max_write` (always granted: the kernel default `fs.fuse.max_pages_limit` is 256 pages).
 pub const FUSE_MAX_WRITE: u32 = 1024 * 1024; // 1 MiB
-/// `max_readahead` we ask for; the kernel can only lower it (it is capped by the bdi
-/// `read_ahead_kb`, which the session raises via sysfs when permitted).
-pub const FUSE_MAX_READAHEAD: u32 = 8 * 1024 * 1024; // 8 MiB
+/// `max_readahead` we ask for (2 MiB keeps sequential readahead pipelined without flooding
+/// macOS's QD=1 USB BOT target disk with out-of-order readahead storms).
+pub const FUSE_MAX_READAHEAD: u32 = 2 * 1024 * 1024; // 2 MiB
+/// Threshold above which `FUSE_READ` / `FUSE_WRITE` requests share the FIFO bulk semaphores so
+/// sequential streams (including 128 KiB non-root kernel readahead chunks and 1 MiB root/writeback
+/// chunks) stay ordered and pipelined without thrashing QD=1 disks, while 4K random I/O and
+/// metadata run unthrottled at full queue depth.
+const BULK_IO_THRESHOLD: usize = 64 * 1024;
+const DEFAULT_BULK_READ_QD: usize = 1;
+const DEFAULT_BULK_WRITE_QD: usize = 1;
 pub const FUSE_MAX_PAGES_VAL: u16 = 256; // 256 * 4 KiB = 1 MiB
 /// Largest request size (in pages) we are willing to negotiate when the host raised
 /// `/proc/sys/fs/fuse/max_pages_limit` (4 MiB).
@@ -575,8 +582,6 @@ struct OpenFile {
     vol_id: u32,
     #[allow(dead_code)]
     ino: u64,
-    /// `true` when the handle was opened with `O_APPEND` (parallel sub-writes would reorder).
-    append: bool,
     /// Sticky errno of a failed `WRITE` on this handle, surfaced (once) by `FLUSH`/`FSYNC`.
     write_err: AtomicI32,
     /// Write-behind time updates (`SETATTR` mtime via this handle) still in flight.
@@ -585,11 +590,10 @@ struct OpenFile {
 }
 
 impl OpenFile {
-    fn new(vol_id: u32, ino: u64, append: bool) -> Arc<Self> {
+    fn new(vol_id: u32, ino: u64) -> Arc<Self> {
         Arc::new(Self {
             vol_id,
             ino,
-            append,
             write_err: AtomicI32::new(0),
             attr_pending: AtomicUsize::new(0),
             attr_notify: Notify::new(),
@@ -685,6 +689,12 @@ pub struct AnymacFs {
     /// Flipped to `true` if any Linux-only system/security xattr is explicitly written on this
     /// mount; while `false`, kernel probes like `security.capability` return `ENODATA` locally.
     linux_sys_xattr_written: AtomicBool,
+    /// Offset-ordered concurrency limit for bulk (`>= 64 KiB`) reads (keeps APFS/USB BOT
+    /// sequential readahead intact without throttling 4K random reads).
+    bulk_read_gate: Arc<OrderedBulkGate>,
+    /// Offset-ordered concurrency limit for bulk (`>= 64 KiB`) writes (prevents APFS vnode
+    /// write-lock pileup and extent fragmentation without throttling 4K random writes).
+    bulk_write_gate: Arc<OrderedBulkGate>,
 }
 
 impl AnymacFs {
@@ -710,6 +720,14 @@ impl AnymacFs {
             closes: Arc::new(CloseTracker::new()),
             max_write: AtomicU32::new(FUSE_MAX_WRITE),
             linux_sys_xattr_written: AtomicBool::new(false),
+            bulk_read_gate: OrderedBulkGate::new(bulk_io_qd(
+                "ANYMACFS_BULK_READ_QD",
+                DEFAULT_BULK_READ_QD,
+            )),
+            bulk_write_gate: OrderedBulkGate::new(bulk_io_qd(
+                "ANYMACFS_BULK_WRITE_QD",
+                DEFAULT_BULK_WRITE_QD,
+            )),
         })
     }
 
@@ -1790,7 +1808,7 @@ impl AnymacFs {
         let resp = OpenResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
         self.open_files.lock().unwrap().insert(
             resp.fh,
-            OpenFile::new(vol_id, ino, (proto_flags & PROTO_O_APPEND) != 0),
+            OpenFile::new(vol_id, ino),
         );
 
         if (proto_flags & PROTO_O_TRUNC) != 0 {
@@ -1852,7 +1870,7 @@ impl AnymacFs {
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
         self.open_files.lock().unwrap().insert(
             resp.fh,
-            OpenFile::new(vol_id, child_ino, (proto_flags & PROTO_O_APPEND) != 0),
+            OpenFile::new(vol_id, child_ino),
         );
         {
             let mut cache = self.cache.write().unwrap();
@@ -1885,154 +1903,34 @@ impl AnymacFs {
     ) -> Result<(), i32> {
         let rd_in = read_pod::<FuseReadIn>(body)?;
         let vol_id = self.resolve_vol_id(ino)?;
+        let size = rd_in.size as usize;
 
-        let chunks = split_chunks(rd_in.size as usize);
-        if chunks <= 1 {
-            let req = ReadReq {
-                vol_id,
-                fh: rd_in.fh,
-                offset: rd_in.offset,
-                size: rd_in.size,
-            }
-            .encode();
-            // Zero-extra-copy: read response frame payload directly into `resp_buf`.
-            self.call_rpc(
-                self.pool.read_conn_for_size(rd_in.size as usize),
-                Opcode::Read,
-                0,
-                &req,
-                resp_buf,
-            )
-            .await?;
+        // Order and bound concurrent bulk (>= 64 KiB) reads by offset so sequential streams
+        // stay monotonic on APFS/USB BOT; 4K random reads stay completely unthrottled.
+        let _bulk_permit = if size >= BULK_IO_THRESHOLD {
+            Some(self.bulk_read_gate.acquire(rd_in.offset, size as u64).await)
         } else {
-            self.read_split(vol_id, &rd_in, chunks, resp_buf).await?;
+            None
+        };
+
+        let req = ReadReq {
+            vol_id,
+            fh: rd_in.fh,
+            offset: rd_in.offset,
+            size: rd_in.size,
         }
+        .encode();
+        // Zero-extra-copy: read response frame payload directly into `resp_buf`.
+        self.call_rpc(
+            self.pool.read_conn_for_size(size),
+            Opcode::Read,
+            0,
+            &req,
+            resp_buf,
+        )
+        .await?;
         self.counters.add_read_bytes(resp_buf.len() as u64);
         Ok(())
-    }
-
-    /// Large read: sub-RPCs over distinct pooled connections in parallel (pipelines the guest
-    /// `pread` of one chunk with the network transfer of another). Any failed chunk fails the
-    /// whole request (a short read would be taken as EOF by the kernel); the result is cut at
-    /// the first short chunk.
-    async fn read_split(
-        &self,
-        vol_id: u32,
-        rd_in: &FuseReadIn,
-        chunks: usize,
-        resp_buf: &mut Vec<u8>,
-    ) -> Result<(), i32> {
-        let total = rd_in.size as usize;
-        let chunk_len = chunk_len_for(total, chunks);
-        let mut plan: Vec<(u64, usize)> = Vec::with_capacity(chunks);
-        let mut done = 0usize;
-        while done < total {
-            let len = chunk_len.min(total - done);
-            plan.push((rd_in.offset + done as u64, len));
-            done += len;
-        }
-        let reqs: Vec<[u8; ReadReq::ENCODED_LEN]> = plan
-            .iter()
-            .map(|&(offset, len)| {
-                ReadReq {
-                    vol_id,
-                    fh: rd_in.fh,
-                    offset,
-                    size: len as u32,
-                }
-                .encode()
-            })
-            .collect();
-        let conns: Vec<&Arc<PooledConn>> = plan
-            .iter()
-            .map(|&(_, len)| self.pool.read_conn_for_size(len))
-            .collect();
-
-        let mut bufs: Vec<Vec<u8>> = (1..plan.len()).map(|_| Vec::new()).collect();
-        let (first, rest) = {
-            let first_fut = async { call_conn(conns[0], Opcode::Read, 0, &[&reqs[0]], resp_buf).await };
-            let rest_futs = bufs.iter_mut().enumerate().map(|(i, b)| {
-                let (conn, req) = (conns[i + 1], &reqs[i + 1]);
-                async move { call_conn(conn, Opcode::Read, 0, &[req], b).await }
-            });
-            futures_util::future::join(first_fut, futures_util::future::join_all(rest_futs)).await
-        };
-        first?;
-        for r in rest {
-            r?;
-        }
-        // `resp_buf` holds chunk 0; append following chunks while every previous one was full.
-        let mut prev_full = resp_buf.len() == plan[0].1;
-        for (i, b) in bufs.iter().enumerate() {
-            if !prev_full {
-                break;
-            }
-            resp_buf.extend_from_slice(b);
-            prev_full = b.len() == plan[i + 1].1;
-        }
-        Ok(())
-    }
-
-    /// Large write: sub-writes at disjoint offsets over distinct connections in parallel.
-    async fn write_split(
-        &self,
-        vol_id: u32,
-        wr_in: &FuseWriteIn,
-        data: &[u8],
-        chunks: usize,
-    ) -> Result<u32, i32> {
-        let chunk_len = chunk_len_for(data.len(), chunks);
-        let pieces: Vec<(u64, &[u8])> = data
-            .chunks(chunk_len)
-            .enumerate()
-            .map(|(i, d)| (wr_in.offset + (i * chunk_len) as u64, d))
-            .collect();
-        let hdrs: Vec<[u8; WriteHeader::ENCODED_LEN]> = pieces
-            .iter()
-            .map(|&(offset, _)| {
-                WriteHeader {
-                    vol_id,
-                    fh: wr_in.fh,
-                    offset,
-                    write_flags: wr_in.write_flags,
-                }
-                .encode()
-            })
-            .collect();
-        let conns: Vec<&Arc<PooledConn>> = pieces
-            .iter()
-            .map(|&(_, d)| self.pool.write_conn_for_size(d.len()))
-            .collect();
-        let mut outs: Vec<Vec<u8>> = pieces.iter().map(|_| Vec::new()).collect();
-        let results = futures_util::future::join_all(outs.iter_mut().enumerate().map(|(i, o)| {
-            let (conn, hdr, piece) = (conns[i], &hdrs[i], pieces[i].1);
-            async move { call_conn(conn, Opcode::Write, 0, &[hdr, piece], o).await }
-        }))
-        .await;
-
-        let mut written = 0u32;
-        let mut first_err = None;
-        let mut contiguous = true;
-        for (i, r) in results.into_iter().enumerate() {
-            match r {
-                Ok(()) => {
-                    let w = WriteResp::decode(&outs[i]).map_err(|_| libc::EIO)?.written;
-                    if contiguous {
-                        written += w;
-                        contiguous = w as usize == pieces[i].1.len();
-                    }
-                }
-                Err(e) => {
-                    contiguous = false;
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        match first_err {
-            Some(e) if written == 0 => Err(e),
-            // A failed tail chunk after a fully written prefix is reported as a short write.
-            _ => Ok(written),
-        }
     }
 
     async fn op_write(
@@ -2052,6 +1950,18 @@ impl AnymacFs {
         let data = &body[data_off..data_off + write_len];
         let vol_id = self.resolve_vol_id(ino)?;
 
+        // Order and bound concurrent bulk (>= 64 KiB) writes by offset so sequential writes
+        // append contiguously on APFS without sparse-hole splits; 4K random writes stay unthrottled.
+        let _bulk_permit = if data.len() >= BULK_IO_THRESHOLD {
+            Some(
+                self.bulk_write_gate
+                    .acquire(wr_in.offset, data.len() as u64)
+                    .await,
+            )
+        } else {
+            None
+        };
+
         let wr_hdr = WriteHeader {
             vol_id,
             fh: wr_in.fh,
@@ -2060,36 +1970,20 @@ impl AnymacFs {
         }
         .encode();
 
-        let is_append = (wr_in.flags as i32 & libc::O_APPEND) != 0
-            || self
-                .open_files
-                .lock()
-                .unwrap()
-                .get(&wr_in.fh)
-                .is_some_and(|f| f.append);
-        let chunks = if is_append {
-            1
-        } else {
-            split_chunks(data.len())
-        };
-        let outcome: Result<u32, i32> = if chunks <= 1 {
-            match self
-                .call_rpc_vectored(
-                    self.pool.write_conn_for_size(data.len()),
-                    Opcode::Write,
-                    0,
-                    &[&wr_hdr, data],
-                    rpc_scratch,
-                )
-                .await
-            {
-                Ok(()) => WriteResp::decode(rpc_scratch)
-                    .map(|r| r.written)
-                    .map_err(|_| libc::EIO),
-                Err(e) => Err(e),
-            }
-        } else {
-            self.write_split(vol_id, &wr_in, data, chunks).await
+        let outcome: Result<u32, i32> = match self
+            .call_rpc_vectored(
+                self.pool.write_conn_for_size(data.len()),
+                Opcode::Write,
+                0,
+                &[&wr_hdr, data],
+                rpc_scratch,
+            )
+            .await
+        {
+            Ok(()) => WriteResp::decode(rpc_scratch)
+                .map(|r| r.written)
+                .map_err(|_| libc::EIO),
+            Err(e) => Err(e),
         };
         let written = match outcome {
             Ok(w) => w,
@@ -3086,24 +2980,118 @@ async fn call_conn(
         .map_err(rpc_err_to_errno)
 }
 
-/// Requests of at least this many bytes are split into parallel sub-RPCs.
-const SPLIT_MIN_BYTES: usize = 512 * 1024;
-/// Target sub-RPC size (the actual size is the request divided evenly, 4 KiB aligned).
-const SPLIT_CHUNK_BYTES: usize = 256 * 1024;
-const SPLIT_MAX_CHUNKS: usize = 8;
+/// Offset-ordered concurrency gate for bulk (`>= 64 KiB`) I/O.
+///
+/// With many `/dev/fuse` worker tasks spawning per-request Tokio tasks, sequential kernel reads
+/// and writes can race and arrive out of offset order at the guest, breaking macOS XNU sequential
+/// readahead and fragmenting APFS extents on QD=1 `usb-storage` BOT disks. This gate bounds
+/// concurrent bulk ops to `limit` and dispatches the lowest waiting `offset` first (`pop_first`),
+/// keeping ascending sequential streams strictly ordered without ever starving a slightly late
+/// lower offset. Cancel-safe.
+struct OrderedBulkGate {
+    limit: usize,
+    state: Mutex<BulkGateState>,
+}
 
-/// Number of parallel sub-RPCs for a request of `len` bytes (`1` = no split).
-fn split_chunks(len: usize) -> usize {
-    if len < SPLIT_MIN_BYTES {
-        1
-    } else {
-        len.div_ceil(SPLIT_CHUNK_BYTES).clamp(1, SPLIT_MAX_CHUNKS)
+struct BulkGateState {
+    inflight: usize,
+    next_seq: u64,
+    waiters: std::collections::BTreeMap<(u64, u64), tokio::sync::oneshot::Sender<()>>,
+}
+
+struct BulkGatePermit {
+    gate: Arc<OrderedBulkGate>,
+}
+
+impl Drop for BulkGatePermit {
+    fn drop(&mut self) {
+        self.gate.release_one();
     }
 }
 
-/// Even, 4 KiB-aligned chunk length covering `total` bytes in at most `chunks` pieces.
-fn chunk_len_for(total: usize, chunks: usize) -> usize {
-    total.div_ceil(chunks).div_ceil(4096) * 4096
+impl OrderedBulkGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            state: Mutex::new(BulkGateState {
+                inflight: 0,
+                next_seq: 0,
+                waiters: std::collections::BTreeMap::new(),
+            }),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>, offset: u64, _len: u64) -> BulkGatePermit {
+        let maybe_wait = {
+            let mut st = self.state.lock().unwrap();
+            if st.inflight < self.limit && st.waiters.is_empty() {
+                st.inflight += 1;
+                None
+            } else {
+                let seq = st.next_seq;
+                st.next_seq = st.next_seq.wrapping_add(1);
+                let key = (offset, seq);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                st.waiters.insert(key, tx);
+                Some((key, rx))
+            }
+        };
+
+        if let Some((key, rx)) = maybe_wait {
+            struct CancelGuard {
+                gate: Arc<OrderedBulkGate>,
+                key: (u64, u64),
+                acquired: bool,
+            }
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    if !self.acquired {
+                        let mut st = self.gate.state.lock().unwrap();
+                        if st.waiters.remove(&self.key).is_none() {
+                            // A slot was already handed off to us before cancellation; pass it on.
+                            OrderedBulkGate::release_locked(&mut st);
+                        }
+                    }
+                }
+            }
+
+            let mut guard = CancelGuard {
+                gate: Arc::clone(self),
+                key,
+                acquired: false,
+            };
+            let _ = rx.await;
+            guard.acquired = true;
+        }
+
+        BulkGatePermit {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn release_one(&self) {
+        let mut st = self.state.lock().unwrap();
+        Self::release_locked(&mut st);
+    }
+
+    fn release_locked(st: &mut BulkGateState) {
+        while let Some((_, tx)) = st.waiters.pop_first() {
+            if tx.send(()).is_ok() {
+                return;
+            }
+            // Waiter dropped before receiving; try the next one.
+        }
+        st.inflight = st.inflight.saturating_sub(1);
+    }
+}
+
+/// Reads an optional bulk-I/O concurrency limit override (clamped to `1..=64`).
+fn bulk_io_qd(env_key: &str, default: usize) -> usize {
+    std::env::var(env_key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(default)
 }
 
 /// Bytes requested from the guest per directory batch (the agent caps it at 16 MiB).
@@ -4122,7 +4110,7 @@ mod tests {
         // Insert a colliding numeric handle id into both open_files and open_dirs.
         fs.open_files.lock().unwrap().insert(
             777,
-            OpenFile::new(1, FUSE_ROOT_ID, false),
+            OpenFile::new(1, FUSE_ROOT_ID),
         );
         fs.open_dirs.lock().unwrap().insert(
             777,
@@ -4234,7 +4222,7 @@ mod tests {
         let mut scratch = Vec::new();
 
         // Inject a handle with a deferred write error; first FLUSH returns it, second returns Ok.
-        let fh_entry = OpenFile::new(1, FUSE_ROOT_ID, false);
+        let fh_entry = OpenFile::new(1, FUSE_ROOT_ID);
         fh_entry.write_err.store(libc::ENOSPC, Ordering::Release);
         fs.open_files.lock().unwrap().insert(999, fh_entry);
 
@@ -4322,7 +4310,7 @@ mod tests {
         let (out_256, caps_256) = fs.negotiate_init_with_limit(&init_in, 256).unwrap();
         assert_eq!(out_256.max_pages, 256);
         assert_eq!(out_256.max_write, 1024 * 1024);
-        assert_eq!(out_256.max_readahead, 8 * 1024 * 1024);
+        assert_eq!(out_256.max_readahead, FUSE_MAX_READAHEAD);
         assert_eq!(out_256.max_background, FUSE_MAX_BACKGROUND);
         assert_eq!(out_256.congestion_threshold, FUSE_CONGESTION_THRESHOLD);
         assert!(caps_256.writeback_cache && caps_256.async_read && caps_256.parallel_dirops);
@@ -4332,5 +4320,54 @@ mod tests {
         let (out_1024, _) = fs.negotiate_init_with_limit(&init_in, 1024).unwrap();
         assert_eq!(out_1024.max_pages, 1024);
         assert_eq!(out_1024.max_write, 4 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn ordered_bulk_gate_dispatches_lowest_offset_first_and_is_cancel_safe() {
+        let gate = OrderedBulkGate::new(1);
+        let first = gate.acquire(0, 128 * 1024).await;
+
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::new();
+        // Queue out-of-order offsets while the single slot is held.
+        for off in [512 * 1024, 128 * 1024, 384 * 1024, 256 * 1024] {
+            let g = Arc::clone(&gate);
+            let ord = Arc::clone(&order);
+            handles.push(tokio::spawn(async move {
+                let _p = g.acquire(off, 128 * 1024).await;
+                ord.lock().unwrap().push(off);
+            }));
+        }
+
+        // Also queue a waiter and cancel it before release to verify no slot leak.
+        let cancelled = {
+            let g = Arc::clone(&gate);
+            tokio::spawn(async move {
+                let _p = g.acquire(64 * 1024, 128 * 1024).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        // Wait until all 5 waiters are registered.
+        while gate.state.lock().unwrap().waiters.len() < 5 {
+            tokio::task::yield_now().await;
+        }
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        // Release the initial slot; all remaining waiters must execute strictly in ascending order.
+        drop(first);
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![128 * 1024, 256 * 1024, 384 * 1024, 512 * 1024]
+        );
+        assert_eq!(gate.state.lock().unwrap().inflight, 0);
+        assert!(gate.state.lock().unwrap().waiters.is_empty());
+
+        // Gate remains reusable after cancellation and drain.
+        let _again = gate.acquire(1024 * 1024, 128 * 1024).await;
+        assert_eq!(gate.state.lock().unwrap().inflight, 1);
     }
 }
