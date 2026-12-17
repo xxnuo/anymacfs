@@ -521,24 +521,19 @@ impl FsState {
     }
 
     pub fn flush(&self, req: &FlushReq) -> Result<(), i32> {
-        let file = self.pool.active_fds.get(req.vol_id, req.fh)?;
-        if file.dirty.swap(false, Ordering::AcqRel) {
-            if let Err(e) = file.sync_fd(false) {
-                file.dirty.store(true, Ordering::Release);
-                return Err(e);
-            }
-        }
+        // Validate handle existence only: POSIX close(2) / FUSE_FLUSH does not imply fsync(2).
+        // Writes are already in the guest kernel page cache via pwrite(2); explicit durability
+        // uses OP_FSYNC, OP_SYNC_ALL, and OP_UNMOUNT_ALL. Preserve `dirty` so OP_SYNC_ALL /
+        // OP_FSYNC still flush if the handle stays open.
+        let _file = self.pool.active_fds.get(req.vol_id, req.fh)?;
         Ok(())
     }
 
     pub fn release(&self, req: &ReleaseReq) -> Result<(), i32> {
+        // Close the guest FD without forcing an APFS fsync(2) on every close(2).
         let file = self.pool.active_fds.remove(req.vol_id, req.fh)?;
-        let mut sync_res = Ok(());
-        if file.dirty.swap(false, Ordering::AcqRel) {
-            sync_res = file.sync_fd(false);
-        }
         drop(file);
-        sync_res
+        Ok(())
     }
 
     pub fn fsync(&self, req: &FsyncReq) -> Result<(), i32> {
@@ -889,43 +884,10 @@ impl FsState {
     // Internal helpers
     // ========================================================================
 
-    fn stat_path(&self, vol_id: u32, vol_root: &Path, rel_path: &str) -> Result<StatAttr, i32> {
+    fn stat_path(&self, _vol_id: u32, vol_root: &Path, rel_path: &str) -> Result<StatAttr, i32> {
         let norm = normalize_rel_path(rel_path)?;
-        if let Some(cached) = self.pool.lru_pool.get(vol_id, &norm) {
-            if let Ok(attr) = fstat_fd(cached.fd) {
-                return Ok(attr);
-            }
-            self.pool.lru_pool.invalidate_path(vol_id, &norm);
-        }
-
         let c_path = resolve_host_cstr(vol_root, &norm)?;
-        let attr = lstat_cstr(&c_path)?;
-
-        // Opportunistically cache an O_RDONLY path FD for regular files/dirs to speed up future lookups.
-        if matches!(
-            FileKind::from_mode(attr.mode),
-            Some(FileKind::Regular | FileKind::Directory)
-        ) {
-            let fd = unsafe {
-                libc::open(
-                    c_path.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd >= 0 {
-                if let Ok(fd_attr) = fstat_fd(fd) {
-                    if fd_attr.ino == attr.ino {
-                        self.pool.lru_pool.insert(vol_id, norm, fd);
-                        return Ok(fd_attr);
-                    }
-                }
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-        }
-
-        Ok(attr)
+        lstat_cstr(&c_path)
     }
 
     fn setattr_fd(&self, fd: RawFd, req: &SetattrReq) -> Result<(), i32> {
