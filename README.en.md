@@ -23,42 +23,29 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 ```mermaid
 flowchart TB
     subgraph Host["Linux Host (anymacfs, Rust)"]
-        App["Host Apps / File Manager (/mnt/apfs)"]
-        Fuse["FUSE3 Client (WritebackCache / ReaddirPlus / dcache)"]
-        Orch["Orchestrator (Disk Lock / QMP FAST_BOOT Snapshot / WebUI)"]
-        RpcClient["Multiplexed Binary RPC Pool (24B Frames / Size-Affinity Lanes)"]
+        App["Apps / File Manager (/mnt/apfs)"]
+        Fuse["FUSE3 Client (Writeback Cache / Direct dcache Hit)"]
         App <--> Fuse
-        Fuse <--> RpcClient
-        Orch -.-> Fuse
     end
 
-    subgraph Transport["High-Speed Cross-VM Transport (Auto-Selected)"]
-        Link["virtio-vsock / Private-netns TAP+vhost-net (MTU 9000) / SLIRP"]
-        P9["virtio-9p Read-Only Inject (launch.sh + anymacfs-agent)"]
-    end
+    Link["High-Speed Cross-VM Channel (virtio-vsock / vhost-net + Multiplexed Binary RPC)"]
 
-    Orch -.-> P9
-    RpcClient <--> Link
-
-    subgraph Guest["QEMU/KVM Headless macOS Recovery (4 vCPU, 4 GiB, AES-NI / AVX2)"]
-        Agent["anymacfs-agent (Rust Mach-O: FD LRU Pool / Concurrent pread-pwrite / diskutil)"]
-        Apfs["Apple Official XNU + APFS.kext / HFS+ (No Desktop or Spotlight Overhead)"]
-        Blk["Block Device Layer (O_DIRECT + aio=io_uring + TRIM Passthrough)"]
+    subgraph Guest["Headless macOS Recovery (QEMU/KVM + AES-NI Acceleration)"]
+        Agent["anymacfs-agent (Concurrent File Proxy / Volume Unlock)"]
+        Apfs["Apple Official APFS / HFS+ Drivers (No Desktop Overhead)"]
         Agent <--> Apfs
-        Apfs <--> Blk
     end
 
-    Link <--> Agent
-    P9 -.-> Agent
+    Disk[("Mac External Drive or Disk Image (O_DIRECT Passthrough)")]
 
-    Disk[("Physical APFS/HFS+ Drive (/dev/sdX) or Disk Image (.img/.raw/.qcow2)")]
-    Blk <--> Disk
+    Fuse <--> Link
+    Link <--> Agent
+    Apfs <--> Disk
 ```
 
-- **FUSE3 Caching Cuts Round-Trips**: Enables `WritebackCache` and `ReaddirPlus` batch prefetching; warm directory lookups hit the Linux kernel `dcache` directly with zero cross-VM RPCs.
-- **Fast Transport + Pipelined RPC**: Automatically picks `virtio-vsock`, private-netns `TAP + vhost-net` (bypassing host firewall/conntrack), or rootless `SLIRP`, paired with 24B fixed-header multiplexed binary RPC and size-affinity lanes so bulk I/O never stalls metadata ops.
-- **Hardware Acceleration + Fast Resume**: Strips desktop and Spotlight overhead from headless Recovery, passes through `AES-NI / AVX2` for FileVault encryption speed, and restores `FAST_BOOT` memory snapshots in ~15 seconds.
-- **Zero Double-Caching Storage**: QEMU accesses the target drive via `O_DIRECT` + `io_uring` with `TRIM` passthrough, avoiding double disk usage and safely flushing/ejecting on exit.
+- **Fast Transport & Caching**: Auto-selects `virtio-vsock`, `vhost-net`, or a rootless fallback, paired with multiplexed binary RPC and FUSE3 local caching to cut cross-VM round-trips.
+- **Native Drivers + Hardware Acceleration**: Runs stripped headless Recovery with genuine Apple drivers and `AES-NI` encryption passthrough, resuming `FAST_BOOT` snapshots in ~15 seconds.
+- **Zero Double-Caching**: Accesses the target drive directly via `O_DIRECT` with no double disk usage, and safely flushes and ejects on exit.
 
 ## Quick Start
 
