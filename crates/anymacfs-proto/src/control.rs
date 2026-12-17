@@ -377,6 +377,57 @@ pub struct ShellExit {
     pub code: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApfsSnapshotInfo {
+    pub name: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub xid: Option<u64>,
+    #[serde(default)]
+    pub purgeable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListSnapshotsRequest {
+    pub dev_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ListSnapshotsResponse {
+    pub dev_id: String,
+    #[serde(default)]
+    pub snapshots: Vec<ApfsSnapshotInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateSnapshotRequest {
+    pub dev_id: String,
+    pub snapshot_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateSnapshotResponse {
+    pub dev_id: String,
+    pub snapshot_name: String,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MountSnapshotRequest {
+    pub dev_id: String,
+    pub snapshot_name: String,
+    #[serde(default)]
+    pub ignore_permissions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PrepareSnapshotResponse {
+    pub synced: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +534,105 @@ mod tests {
             ShellResize::decode(&resize.encode()).unwrap(),
             resize
         );
+    }
+
+    #[test]
+    fn snapshot_control_json_roundtrips() {
+        let list_req = ListSnapshotsRequest {
+            dev_id: "disk3s1".into(),
+        };
+        assert_eq!(
+            decode_json::<ListSnapshotsRequest>(&encode_json(&list_req).unwrap()).unwrap(),
+            list_req
+        );
+
+        let list_resp = ListSnapshotsResponse {
+            dev_id: "disk3s1".into(),
+            snapshots: vec![
+                ApfsSnapshotInfo {
+                    name: "com.anymacfs.snap-1".into(),
+                    uuid: "AAAA-BBBB-CCCC".into(),
+                    xid: Some(42),
+                    purgeable: Some(false),
+                },
+                ApfsSnapshotInfo {
+                    name: "com.anymacfs.snap-2".into(),
+                    uuid: String::new(),
+                    xid: None,
+                    purgeable: None,
+                },
+            ],
+        };
+        assert_eq!(
+            decode_json::<ListSnapshotsResponse>(&encode_json(&list_resp).unwrap()).unwrap(),
+            list_resp
+        );
+
+        // Verify serde defaults on optional/defaulted fields
+        let minimal_list: ListSnapshotsResponse =
+            decode_json(br#"{"dev_id":"disk3s1"}"#).unwrap();
+        assert_eq!(
+            minimal_list,
+            ListSnapshotsResponse {
+                dev_id: "disk3s1".into(),
+                snapshots: vec![],
+            }
+        );
+        let minimal_snap: ApfsSnapshotInfo =
+            decode_json(br#"{"name":"snap-min"}"#).unwrap();
+        assert_eq!(
+            minimal_snap,
+            ApfsSnapshotInfo {
+                name: "snap-min".into(),
+                uuid: String::new(),
+                xid: None,
+                purgeable: None,
+            }
+        );
+
+        let create_req = CreateSnapshotRequest {
+            dev_id: "disk3s1".into(),
+            snapshot_name: "com.anymacfs.snap-3".into(),
+        };
+        assert_eq!(
+            decode_json::<CreateSnapshotRequest>(&encode_json(&create_req).unwrap()).unwrap(),
+            create_req
+        );
+
+        let create_resp = CreateSnapshotResponse {
+            dev_id: "disk3s1".into(),
+            snapshot_name: "com.anymacfs.snap-3".into(),
+            created: true,
+        };
+        assert_eq!(
+            decode_json::<CreateSnapshotResponse>(&encode_json(&create_resp).unwrap()).unwrap(),
+            create_resp
+        );
+
+        let mount_req = MountSnapshotRequest {
+            dev_id: "disk3s1".into(),
+            snapshot_name: "com.anymacfs.snap-1".into(),
+            ignore_permissions: true,
+        };
+        assert_eq!(
+            decode_json::<MountSnapshotRequest>(&encode_json(&mount_req).unwrap()).unwrap(),
+            mount_req
+        );
+        let mount_req_default: MountSnapshotRequest =
+            decode_json(br#"{"dev_id":"disk3s1","snapshot_name":"snap-1"}"#).unwrap();
+        assert!(!mount_req_default.ignore_permissions);
+
+        let prep_resp = PrepareSnapshotResponse {
+            synced: true,
+            note: Some("flushed dirty pages".into()),
+        };
+        assert_eq!(
+            decode_json::<PrepareSnapshotResponse>(&encode_json(&prep_resp).unwrap()).unwrap(),
+            prep_resp
+        );
+        let prep_default: PrepareSnapshotResponse =
+            decode_json(br#"{"synced":false}"#).unwrap();
+        assert_eq!(prep_default, PrepareSnapshotResponse::default());
     }
 
     #[test]

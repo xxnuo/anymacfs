@@ -28,7 +28,11 @@ pub const OP_SYNC_ALL: u8 = 0x09;
 pub const OP_SHELL_RESIZE: u8 = 0x0A;
 pub const OP_SHELL_EXIT: u8 = 0x0B;
 pub const OP_RESCAN_DISKS: u8 = 0x0C;
+pub const OP_LIST_SNAPSHOTS: u8 = 0x0D;
+pub const OP_MOUNT_SNAPSHOT: u8 = 0x0E;
 pub const OP_SHUTDOWN: u8 = 0x0F;
+pub const OP_PREPARE_SNAPSHOT: u8 = 0x10;
+pub const OP_CREATE_SNAPSHOT: u8 = 0x11;
 
 // Data-plane node/metadata opcodes (0x20..=0x2F)
 pub const OP_LOOKUP: u8 = 0x20;
@@ -52,6 +56,7 @@ pub const OP_FLUSH: u8 = 0x33;
 pub const OP_RELEASE: u8 = 0x34;
 pub const OP_FSYNC: u8 = 0x35;
 pub const OP_FALLOCATE: u8 = 0x36;
+pub const OP_COPY_FILE_RANGE: u8 = 0x37;
 
 // Data-plane directory opcodes (0x40..=0x47)
 pub const OP_OPENDIR: u8 = 0x40;
@@ -105,7 +110,11 @@ pub enum Opcode {
     ShellResize = OP_SHELL_RESIZE,
     ShellExit = OP_SHELL_EXIT,
     RescanDisks = OP_RESCAN_DISKS,
+    ListSnapshots = OP_LIST_SNAPSHOTS,
+    MountSnapshot = OP_MOUNT_SNAPSHOT,
     Shutdown = OP_SHUTDOWN,
+    PrepareSnapshot = OP_PREPARE_SNAPSHOT,
+    CreateSnapshot = OP_CREATE_SNAPSHOT,
 
     Lookup = OP_LOOKUP,
     Getattr = OP_GETATTR,
@@ -127,6 +136,7 @@ pub enum Opcode {
     Release = OP_RELEASE,
     Fsync = OP_FSYNC,
     Fallocate = OP_FALLOCATE,
+    CopyFileRange = OP_COPY_FILE_RANGE,
 
     Opendir = OP_OPENDIR,
     Readdirplus = OP_READDIRPLUS,
@@ -181,7 +191,11 @@ impl TryFrom<u8> for Opcode {
             OP_SHELL_RESIZE => Ok(Self::ShellResize),
             OP_SHELL_EXIT => Ok(Self::ShellExit),
             OP_RESCAN_DISKS => Ok(Self::RescanDisks),
+            OP_LIST_SNAPSHOTS => Ok(Self::ListSnapshots),
+            OP_MOUNT_SNAPSHOT => Ok(Self::MountSnapshot),
             OP_SHUTDOWN => Ok(Self::Shutdown),
+            OP_PREPARE_SNAPSHOT => Ok(Self::PrepareSnapshot),
+            OP_CREATE_SNAPSHOT => Ok(Self::CreateSnapshot),
 
             OP_LOOKUP => Ok(Self::Lookup),
             OP_GETATTR => Ok(Self::Getattr),
@@ -203,6 +217,7 @@ impl TryFrom<u8> for Opcode {
             OP_RELEASE => Ok(Self::Release),
             OP_FSYNC => Ok(Self::Fsync),
             OP_FALLOCATE => Ok(Self::Fallocate),
+            OP_COPY_FILE_RANGE => Ok(Self::CopyFileRange),
 
             OP_OPENDIR => Ok(Self::Opendir),
             OP_READDIRPLUS => Ok(Self::Readdirplus),
@@ -679,7 +694,11 @@ mod tests {
             OP_SHELL_RESIZE,
             OP_SHELL_EXIT,
             OP_RESCAN_DISKS,
+            OP_LIST_SNAPSHOTS,
+            OP_MOUNT_SNAPSHOT,
             OP_SHUTDOWN,
+            OP_PREPARE_SNAPSHOT,
+            OP_CREATE_SNAPSHOT,
             OP_LOOKUP,
             OP_GETATTR,
             OP_SETATTR,
@@ -699,6 +718,7 @@ mod tests {
             OP_RELEASE,
             OP_FSYNC,
             OP_FALLOCATE,
+            OP_COPY_FILE_RANGE,
             OP_OPENDIR,
             OP_READDIRPLUS,
             OP_RELEASEDIR,
@@ -712,6 +732,21 @@ mod tests {
             assert_eq!(op.as_u8(), raw);
             assert_ne!(op.is_control(), op.is_data());
         }
+
+        for raw in [
+            OP_LIST_SNAPSHOTS,
+            OP_MOUNT_SNAPSHOT,
+            OP_PREPARE_SNAPSHOT,
+            OP_CREATE_SNAPSHOT,
+        ] {
+            let op = Opcode::try_from(raw).unwrap();
+            assert!(op.is_control());
+            assert!(!op.is_data());
+        }
+        let cfr = Opcode::try_from(OP_COPY_FILE_RANGE).unwrap();
+        assert_eq!(cfr, Opcode::CopyFileRange);
+        assert!(cfr.is_data());
+        assert!(!cfr.is_control());
     }
 
     #[tokio::test]

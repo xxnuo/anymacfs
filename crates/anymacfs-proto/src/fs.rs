@@ -723,7 +723,7 @@ impl StatfsReq {
 }
 
 // ============================================================================
-// File I/O Opcodes (0x30..=0x36)
+// File I/O Opcodes (0x30..=0x37)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -991,6 +991,83 @@ impl FallocateReq {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFileRangeReq {
+    pub src_vol_id: u32,
+    pub src_fh: u64,
+    pub src_off: u64,
+    pub dst_vol_id: u32,
+    pub dst_fh: u64,
+    pub dst_off: u64,
+    pub len: u64,
+    pub flags: u64,
+    pub src_rel_path: String,
+    pub dst_rel_path: String,
+}
+
+impl CopyFileRangeReq {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out =
+            Vec::with_capacity(60 + self.src_rel_path.len() + self.dst_rel_path.len());
+        out.extend_from_slice(&self.src_vol_id.to_le_bytes());
+        out.extend_from_slice(&self.src_fh.to_le_bytes());
+        out.extend_from_slice(&self.src_off.to_le_bytes());
+        out.extend_from_slice(&self.dst_vol_id.to_le_bytes());
+        out.extend_from_slice(&self.dst_fh.to_le_bytes());
+        out.extend_from_slice(&self.dst_off.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        put_str16(&mut out, &self.src_rel_path)?;
+        put_str16(&mut out, &self.dst_rel_path)?;
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            src_vol_id: c.get_u32()?,
+            src_fh: c.get_u64()?,
+            src_off: c.get_u64()?,
+            dst_vol_id: c.get_u32()?,
+            dst_fh: c.get_u64()?,
+            dst_off: c.get_u64()?,
+            len: c.get_u64()?,
+            flags: c.get_u64()?,
+            src_rel_path: c.get_str16()?,
+            dst_rel_path: c.get_str16()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFileRangeResp {
+    pub copied: u64,
+    pub cloned: bool,
+    pub dst_attr: StatAttr,
+}
+
+impl CopyFileRangeResp {
+    pub const ENCODED_LEN: usize = 8 + 1 + StatAttr::ENCODED_LEN;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
+        out.extend_from_slice(&self.copied.to_le_bytes());
+        out.push(u8::from(self.cloned));
+        self.dst_attr.encode_into(&mut out);
+        out.try_into()
+            .expect("CopyFileRangeResp length is fixed 109 bytes")
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            copied: c.get_u64()?,
+            cloned: c.get_u8()? != 0,
+            dst_attr: StatAttr::decode_from(&mut c)?,
+        })
+    }
+}
+
 // ============================================================================
 // Directory Opcodes (0x40..=0x42)
 // ============================================================================
@@ -1010,6 +1087,24 @@ impl OpendirResp {
     pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
         let mut c = Cursor::new(src);
         Ok(Self { dh: c.get_u64()? })
+    }
+
+    pub fn encode_with_initial(dh: u64, initial: &ReaddirPlusResp) -> Result<Vec<u8>, ProtoError> {
+        let initial_bytes = initial.encode()?;
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN + initial_bytes.len());
+        out.extend_from_slice(&dh.to_le_bytes());
+        out.extend_from_slice(&initial_bytes);
+        Ok(out)
+    }
+
+    pub fn decode_ext(src: &[u8]) -> Result<(u64, Option<ReaddirPlusResp>), ProtoError> {
+        let dh = Self::decode(src)?.dh;
+        if src.len() == Self::ENCODED_LEN {
+            Ok((dh, None))
+        } else {
+            let initial = ReaddirPlusResp::decode(&src[Self::ENCODED_LEN..])?;
+            Ok((dh, Some(initial)))
+        }
     }
 }
 
@@ -1845,6 +1940,49 @@ mod tests {
 
         let odr = OpendirResp { dh: 555 };
         assert_eq!(OpendirResp::decode(&odr.encode()).unwrap(), odr);
+        assert_eq!(OpendirResp::decode_ext(&odr.encode()).unwrap(), (555, None));
+
+        let odr_ext_bytes = OpendirResp::encode_with_initial(777, &rdp).unwrap();
+        // Legacy decoder stays wire-compatible with extended OpendirResp payloads
+        assert_eq!(OpendirResp::decode(&odr_ext_bytes).unwrap(), OpendirResp { dh: 777 });
+        assert_eq!(
+            OpendirResp::decode_ext(&odr_ext_bytes).unwrap(),
+            (777, Some(rdp.clone()))
+        );
+        assert!(matches!(
+            OpendirResp::decode_ext(&[0u8; 7]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        let cfr_req = CopyFileRangeReq {
+            src_vol_id: 1,
+            src_fh: 100,
+            src_off: 4096,
+            dst_vol_id: 1,
+            dst_fh: 200,
+            dst_off: 8192,
+            len: 65536,
+            flags: 0,
+            src_rel_path: "src/a.bin".into(),
+            dst_rel_path: "dst/b.bin".into(),
+        };
+        assert_eq!(
+            CopyFileRangeReq::decode(&cfr_req.encode().unwrap()).unwrap(),
+            cfr_req
+        );
+
+        let cfr_resp = CopyFileRangeResp {
+            copied: 65536,
+            cloned: true,
+            dst_attr: sample_attr(),
+        };
+        let cfr_resp_bytes = cfr_resp.encode();
+        assert_eq!(cfr_resp_bytes.len(), CopyFileRangeResp::ENCODED_LEN);
+        assert_eq!(CopyFileRangeResp::decode(&cfr_resp_bytes).unwrap(), cfr_resp);
+        assert!(matches!(
+            CopyFileRangeResp::decode(&cfr_resp_bytes[..CopyFileRangeResp::ENCODED_LEN - 1]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
 
         let rdpr = ReaddirPlusReq {
             vol_id: 1,
