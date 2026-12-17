@@ -133,7 +133,7 @@ pub struct SnapshotExpectation {
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
 /// guest warmup state changes. Old snapshots then fail validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 6;
+pub const DEVICE_LAYOUT_REV: u32 = 7;
 
 /// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
 pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {

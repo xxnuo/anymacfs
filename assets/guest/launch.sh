@@ -134,6 +134,30 @@ ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
   fail "failed to copy $AGENT_SRC to $AGENT_DST"
 /bin/chmod 0755 "$AGENT_DST" || true
 
+# Ad-hoc sign the guest agent with APFS snapshot entitlements so fs_snapshot_create(2)
+# succeeds under apfs.kext in macOS Recovery (best-effort if codesign is unavailable).
+if [ -x /usr/bin/codesign ]; then
+  ENT_PLIST="/tmp/anymacfs-agent.ent.plist"
+  /bin/cat > "$ENT_PLIST" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.developer.vfs.snapshot</key>
+  <true/>
+  <key>com.apple.private.apfs.snapshot</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  if /usr/bin/codesign -f -s - --entitlements "$ENT_PLIST" "$AGENT_DST" >/dev/null 2>&1; then
+    echo "[anymacfs-launch] ad-hoc signed $AGENT_DST with APFS snapshot entitlements"
+  else
+    echo "[anymacfs-launch] WARN: ad-hoc codesign failed for $AGENT_DST"
+  fi
+  /bin/rm -f "$ENT_PLIST" || true
+fi
+
 # Export runtime variables for anymacfs-agent (never log AGENT_TOKEN).
 export TRANSPORT ANYMACFS_LISTEN_VSOCK AGENT_IP AGENT_NETMASK AGENT_PORT AGENT_TOKEN MTU ACTIVE_MTU DEBUG STAGE_TO_RAM
 if [ "$TRANSPORT" != "vsock" ]; then
