@@ -42,6 +42,9 @@ use crate::fs_ops::{FsState, ReadData};
 const SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024; // 4 MiB
 const MAX_ACTIVE_PTYS: usize = 8;
 const AF_VSOCK_NUM: u16 = 40;
+/// macOS `AppleVirtIOSocket` caps single `write`/`writev` calls at 64 KiB (65,536 B); larger
+/// writes either fail or stall `kqueue` `EVFILT_WRITE`. Cap every vsock write syscall to 64 KiB.
+const MAX_VSOCK_WRITE_CHUNK: usize = 65536;
 
 // ============================================================================
 // Non-blocking AF_VSOCK async stream (Darwin/Linux) & unified AgentStream
@@ -83,6 +86,27 @@ impl AsyncVsockStream {
         let rd = Arc::clone(&self.inner);
         (AsyncVsockReadHalf(rd), AsyncVsockWriteHalf(self.inner))
     }
+
+    fn into_owned_fd(self) -> io::Result<OwnedFd> {
+        let afd = Arc::try_unwrap(self.inner).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "cannot extract OwnedFd while AsyncVsockStream is shared",
+            )
+        })?;
+        Ok(afd.into_inner())
+    }
+}
+
+fn clear_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn poll_read_async_fd(
@@ -122,9 +146,10 @@ fn poll_write_async_fd(
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
+    let len = buf.len().min(MAX_VSOCK_WRITE_CHUNK);
     loop {
         let mut guard = ready!(afd.poll_write_ready(cx))?;
-        let rc = unsafe { libc::write(afd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+        let rc = unsafe { libc::write(afd.as_raw_fd(), buf.as_ptr().cast(), len) };
         if rc >= 0 {
             return Poll::Ready(Ok(rc as usize));
         }
@@ -148,11 +173,33 @@ fn poll_writev_async_fd(
     if bufs.is_empty() {
         return Poll::Ready(Ok(0));
     }
-    let iovcnt = bufs.len().min(64) as libc::c_int;
+    let mut capped: [IoSlice<'_>; 64] = [IoSlice::new(&[]); 64];
+    let mut count = 0usize;
+    let mut budget = MAX_VSOCK_WRITE_CHUNK;
+    for s in bufs {
+        if count == capped.len() || budget == 0 {
+            break;
+        }
+        let bytes: &[u8] = s;
+        if bytes.is_empty() {
+            continue;
+        }
+        let take = bytes.len().min(budget);
+        capped[count] = IoSlice::new(&bytes[..take]);
+        count += 1;
+        budget -= take;
+    }
+    if count == 0 {
+        return Poll::Ready(Ok(0));
+    }
     loop {
         let mut guard = ready!(afd.poll_write_ready(cx))?;
         let rc = unsafe {
-            libc::writev(afd.as_raw_fd(), bufs.as_ptr().cast::<libc::iovec>(), iovcnt)
+            libc::writev(
+                afd.as_raw_fd(),
+                capped.as_ptr().cast::<libc::iovec>(),
+                count as libc::c_int,
+            )
         };
         if rc >= 0 {
             return Poll::Ready(Ok(rc as usize));
@@ -179,6 +226,12 @@ fn shutdown_write_fd(fd: RawFd) -> io::Result<()> {
         return Ok(());
     }
     Err(err)
+}
+
+impl Drop for AsyncVsockWriteHalf {
+    fn drop(&mut self) {
+        let _ = shutdown_write_fd(self.0.as_raw_fd());
+    }
 }
 
 impl AsyncRead for AsyncVsockReadHalf {
@@ -1167,9 +1220,20 @@ impl Response {
     }
 }
 
+impl AgentWriteHalf {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(w) => w.as_ref().as_raw_fd(),
+            Self::Vsock(w) => w.0.as_raw_fd(),
+        }
+    }
+}
+
 /// Single writer path of one connection: batches queued responses into one vectored write.
 async fn response_writer(mut wr: AgentWriteHalf, mut rx: mpsc::Receiver<Response>) {
+    let raw_fd = wr.raw_fd();
     let mut batch: Vec<Response> = Vec::with_capacity(WRITE_BATCH);
+    let mut had_err = false;
     loop {
         let n = rx.recv_many(&mut batch, WRITE_BATCH).await;
         if n == 0 {
@@ -1189,12 +1253,20 @@ async fn response_writer(mut wr: AgentWriteHalf, mut rx: mpsc::Receiver<Response
         };
         batch.clear();
         if let Err(e) = res {
-            debug!("response writer failed: {e}");
+            warn!("response writer failed: {e}");
+            had_err = true;
             break;
         }
     }
     rx.close();
-    // Dropping `wr` shuts down the write side so the peer (and our reader loop) notice.
+    if had_err {
+        // Wake the sibling reader and force peer EOF/error instead of leaving a half-dead socket.
+        unsafe {
+            libc::shutdown(raw_fd, libc::SHUT_RDWR);
+        }
+    } else {
+        let _ = wr.shutdown().await;
+    }
 }
 
 /// Per-(volume, file handle) ordering domain. `Write` ops run concurrently with each other but
@@ -1317,6 +1389,349 @@ fn lane_of(op: Opcode, payload: &[u8]) -> Option<((u32, u64), bool)> {
     }
 }
 
+fn read_exact_blocking(fd: RawFd, mut dst: &mut [u8]) -> io::Result<bool> {
+    let mut read_any = false;
+    while !dst.is_empty() {
+        let rc = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
+        if rc == 0 {
+            if !read_any {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading frame header",
+            ));
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        read_any = true;
+        dst = &mut dst[rc as usize..];
+    }
+    Ok(true)
+}
+
+fn read_payload_blocking(fd: RawFd, buf: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    buf.clear();
+    if len == 0 {
+        return Ok(());
+    }
+    buf.reserve(len);
+    let mut got = 0usize;
+    while got < len {
+        let spare = buf.spare_capacity_mut();
+        let to_read = (len - got).min(spare.len());
+        let rc = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), to_read) };
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading frame payload",
+            ));
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        got += rc as usize;
+        // SAFETY: `libc::read` initialized `rc` bytes starting at `buf.len()`.
+        unsafe {
+            buf.set_len(got);
+        }
+    }
+    Ok(())
+}
+
+fn write_all_vectored_blocking(
+    fd: RawFd,
+    slices: &mut [&[u8]],
+    max_chunk: usize,
+) -> io::Result<()> {
+    const WINDOW: usize = 64;
+    let mut idx = 0;
+    while idx < slices.len() {
+        if slices[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut io_bufs: [IoSlice<'_>; WINDOW] = [IoSlice::new(&[]); WINDOW];
+        let mut count = 0usize;
+        let mut budget = max_chunk;
+        for s in &slices[idx..] {
+            if count == WINDOW || budget == 0 {
+                break;
+            }
+            if s.is_empty() {
+                continue;
+            }
+            let take = s.len().min(budget);
+            io_bufs[count] = IoSlice::new(&s[..take]);
+            count += 1;
+            budget -= take;
+        }
+        let rc = unsafe {
+            libc::writev(
+                fd,
+                io_bufs.as_ptr().cast::<libc::iovec>(),
+                count as libc::c_int,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let n = rc as usize;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "writev returned 0 bytes on vsock stream",
+            ));
+        }
+        let mut remaining = n;
+        while idx < slices.len() && remaining > 0 {
+            let len = slices[idx].len();
+            if remaining >= len {
+                remaining -= len;
+                idx += 1;
+            } else {
+                slices[idx] = &slices[idx][remaining..];
+                remaining = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Blocking-thread pipelined data-plane engine for `AF_VSOCK` channels.
+///
+/// macOS `AppleVirtIOSocket` fails or drops `kqueue` `EVFILT_WRITE` wakeups when a non-blocking
+/// `write`/`writev` exceeds 64 KiB or hits `EAGAIN`. Using dedicated blocking reader/writer OS
+/// threads with 64 KiB-capped `writev` avoids `kqueue` entirely on the data plane while keeping
+/// full out-of-order pipelining across `WorkerPool` and batched response writes.
+async fn handle_vsock_data_connection(
+    owned_fd: OwnedFd,
+    role: ChannelRole,
+    peer: String,
+    state: Arc<AgentState>,
+) -> anyhow::Result<()> {
+    clear_nonblocking(owned_fd.as_raw_fd())?;
+    let fd = Arc::new(owned_fd);
+    let (tx, mut rx) = mpsc::channel::<Response>(MAX_INFLIGHT + 8);
+    let rt = tokio::runtime::Handle::current();
+
+    let wr_fd = Arc::clone(&fd);
+    let wr_peer = peer.clone();
+    let wr_handle = std::thread::Builder::new()
+        .name("amfs-vsock-wr".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut batch: Vec<Response> = Vec::with_capacity(WRITE_BATCH);
+            while let Some(first) = rx.blocking_recv() {
+                batch.push(first);
+                while batch.len() < WRITE_BATCH {
+                    match rx.try_recv() {
+                        Ok(r) => batch.push(r),
+                        Err(_) => break,
+                    }
+                }
+                let hdrs: Vec<[u8; HEADER_LEN]> =
+                    batch.iter().map(|r| r.hdr.to_bytes()).collect();
+                let res = {
+                    let mut slices: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
+                    for (r, h) in batch.iter().zip(hdrs.iter()) {
+                        slices.push(&h[..]);
+                        let b = r.body.as_slice();
+                        if !b.is_empty() {
+                            slices.push(b);
+                        }
+                    }
+                    write_all_vectored_blocking(
+                        wr_fd.as_raw_fd(),
+                        &mut slices,
+                        MAX_VSOCK_WRITE_CHUNK,
+                    )
+                };
+                batch.clear();
+                if let Err(e) = res {
+                    warn!("vsock response writer ({}) failed: {}", wr_peer, e);
+                    rx.close();
+                    unsafe {
+                        libc::shutdown(wr_fd.as_raw_fd(), libc::SHUT_RDWR);
+                    }
+                    return;
+                }
+            }
+            rx.close();
+            let _ = shutdown_write_fd(wr_fd.as_raw_fd());
+        })?;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
+    let rd_fd = Arc::clone(&fd);
+    std::thread::Builder::new()
+        .name("amfs-vsock-rd".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
+            let lanes = Arc::new(Lanes::default());
+            let pool = WorkerPool::global();
+            let mut res: anyhow::Result<()> = Ok(());
+
+            loop {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => match rt.block_on(Arc::clone(&permits).acquire_owned()) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            res = Err(anyhow::anyhow!("inflight semaphore closed"));
+                            break;
+                        }
+                    },
+                };
+
+                let mut hb = [0u8; HEADER_LEN];
+                match read_exact_blocking(rd_fd.as_raw_fd(), &mut hb) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!("vsock peer {} ({:?}) disconnected cleanly", peer, role);
+                        break;
+                    }
+                    Err(e) => {
+                        res = Err(e.into());
+                        break;
+                    }
+                }
+                let hdr = match FrameHeader::decode(&hb) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        res = Err(e.into());
+                        break;
+                    }
+                };
+                let mut payload = take_req_buf();
+                if let Err(e) =
+                    read_payload_blocking(rd_fd.as_raw_fd(), &mut payload, hdr.payload_len as usize)
+                {
+                    put_req_buf(payload);
+                    res = Err(e.into());
+                    break;
+                }
+                let op = hdr.opcode;
+                let id = hdr.request_id;
+
+                if tx.is_closed() {
+                    put_req_buf(payload);
+                    break;
+                }
+
+                if op.is_data() {
+                    let lane_ticket = lane_of(op, &payload).map(|(k, b)| lanes.enter(k, b));
+                    let st = Arc::clone(&state);
+                    let txc = tx.clone();
+                    let lanes_c = Arc::clone(&lanes);
+                    let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
+                    let lane_wait = lane_ticket
+                        .as_ref()
+                        .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier));
+                    let job = move || {
+                        let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            exec_data_op(&st, op, &payload)
+                        }))
+                        .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
+                        put_req_buf(payload);
+                        if let Some(t) = &lane_ticket {
+                            lanes_c.leave(t);
+                        }
+                        let resp = match op_res {
+                            Ok(body) => Response::ok(op, id, body, permit),
+                            Err(e) => Response::err(op, id, e, permit),
+                        };
+                        let _ = txc.blocking_send(resp);
+                    };
+                    if ready {
+                        pool.submit(job);
+                    } else if let Some((lane, ticket, barrier)) = lane_wait {
+                        rt.spawn(async move {
+                            lane.wait_ready(ticket, barrier).await;
+                            pool.submit(job);
+                        });
+                    }
+                } else if op == Opcode::Ping {
+                    put_req_buf(payload);
+                    let txc = tx.clone();
+                    let iface = state.iface.clone();
+                    rt.spawn(async move {
+                        let resp = collect_ping_response(&iface).await;
+                        let r = match encode_json(&resp) {
+                            Ok(body) => Response::ok(op, id, RespBody::Bytes(body), permit),
+                            Err(_) => Response::err(op, id, os_errno_to_linux(libc::EIO), permit),
+                        };
+                        let _ = txc.send(r).await;
+                    });
+                } else if op.is_control() {
+                    let quiesce = rt.block_on(
+                        Arc::clone(&permits).acquire_many_owned((MAX_INFLIGHT - 1) as u32),
+                    );
+                    let _quiesce = match quiesce {
+                        Ok(q) => q,
+                        Err(_) => {
+                            put_req_buf(payload);
+                            res = Err(anyhow::anyhow!("inflight semaphore closed"));
+                            break;
+                        }
+                    };
+                    let mut out = ChanOut {
+                        tx: &tx,
+                        permit: Some(permit),
+                    };
+                    let ctrl_res = rt.block_on(handle_control_frame(
+                        &mut out,
+                        role,
+                        hdr,
+                        &mut payload,
+                        &state,
+                    ));
+                    put_req_buf(payload);
+                    match ctrl_res {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                } else {
+                    put_req_buf(payload);
+                    let errno = darwin_to_linux_errno(darwin_errno::ENOSYS);
+                    if tx.blocking_send(Response::err(op, id, errno, permit)).is_err() {
+                        break;
+                    }
+                }
+            }
+
+            drop(tx);
+            if res.is_err() {
+                unsafe {
+                    libc::shutdown(rd_fd.as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
+            let _ = wr_handle.join();
+            let _ = done_tx.send(res);
+        })?;
+
+    done_rx
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("vsock reader thread terminated unexpectedly")))
+}
+
 /// Runs the authenticated request loop of a `Meta` / `Read` / `Write` channel: keeps reading
 /// frames while blocking syscalls run on the warm worker pool; responses complete out of order.
 async fn handle_data_connection(
@@ -1325,6 +1740,10 @@ async fn handle_data_connection(
     peer: String,
     state: Arc<AgentState>,
 ) -> anyhow::Result<()> {
+    if let AgentStream::Vsock(vsock) = stream {
+        let fd = vsock.into_owned_fd()?;
+        return handle_vsock_data_connection(fd, role, peer, state).await;
+    }
     let (mut rd, wr) = stream.into_split();
     let (tx, rx) = mpsc::channel::<Response>(MAX_INFLIGHT + 8);
     tokio::spawn(response_writer(wr, rx));
@@ -2878,29 +3297,69 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         }
         assert!(!got[&200].0.is_error());
 
-        // Read back full 512 KiB in one response (exercises large writev over AsyncVsockWriteHalf).
-        let rq = ReadReq {
-            vol_id,
-            fh,
-            offset: 0,
-            size: 32 * 16384,
-        }
-        .encode();
-        write_frame(
-            &mut wr,
-            &FrameHeader::request(Opcode::Read, 300, rq.len() as u32, 0),
-            &rq,
-        )
-        .await
-        .unwrap();
-        let (rh, rb) = read_frame(&mut rd).await.unwrap();
-        assert!(!rh.is_error());
-        assert_eq!(rb.len(), 32 * 16384);
-        for i in 0..32usize {
-            let expected = (i as u8).wrapping_add(1);
-            assert!(rb[i * 16384..(i + 1) * 16384].iter().all(|&b| b == expected));
+        // Exercise exact 64 KiB frame boundary sizes (65512 + 24 = 65536, 65513 + 24 = 65537)
+        // plus full 512 KiB read over the blocking 64 KiB-chunked vsock writer.
+        for (req_id, sz) in [(298u64, 65512u32), (299u64, 65513u32), (300u64, 32 * 16384)] {
+            let rq = ReadReq {
+                vol_id,
+                fh,
+                offset: 0,
+                size: sz,
+            }
+            .encode();
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Read, req_id, rq.len() as u32, 0),
+                &rq,
+            )
+            .await
+            .unwrap();
+            let (rh, rb) = read_frame(&mut rd).await.unwrap();
+            assert!(!rh.is_error());
+            assert_eq!(rh.request_id, req_id);
+            assert_eq!(rb.len(), sz as usize);
+            for (idx, &byte) in rb.iter().enumerate() {
+                let expected = ((idx / 16384) as u8).wrapping_add(1);
+                assert_eq!(byte, expected, "mismatch at offset {idx} for size {sz}");
+            }
         }
 
+        // Pipeline 16 x 512 KiB = 8 MiB concurrent G->H reads on the same vsock connection.
+        let reader = tokio::spawn(async move {
+            let mut got = HashMap::new();
+            while got.len() < 16 {
+                let (h, b) = read_frame(&mut rd).await.unwrap();
+                got.insert(h.request_id, (h, b.len()));
+            }
+            got
+        });
+        for i in 0..16u64 {
+            let rq = ReadReq {
+                vol_id,
+                fh,
+                offset: 0,
+                size: 32 * 16384,
+            }
+            .encode();
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Read, 400 + i, rq.len() as u32, 0),
+                &rq,
+            )
+            .await
+            .unwrap();
+        }
+        let got_reads = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("8 MiB pipelined vsock reads timed out")
+            .unwrap();
+        for i in 0..16u64 {
+            let (h, len) = &got_reads[&(400 + i)];
+            assert!(!h.is_error());
+            assert_eq!(*len, 32 * 16384);
+        }
+
+        drop(wr);
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
     }

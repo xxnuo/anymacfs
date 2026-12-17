@@ -368,6 +368,12 @@ fn shutdown_write_fd(fd: RawFd) -> io::Result<()> {
     Err(err)
 }
 
+impl Drop for AsyncVsockWriteHalf {
+    fn drop(&mut self) {
+        let _ = shutdown_write_fd(self.0.as_raw_fd());
+    }
+}
+
 impl AsyncRead for AsyncVsockReadHalf {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -748,6 +754,7 @@ async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
         }
     };
     trace!(reason = %msg, "multiplexed reader task exiting");
+    state.kill();
     state.fail_all(kind, &msg);
 }
 
