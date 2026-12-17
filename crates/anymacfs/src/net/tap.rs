@@ -3,7 +3,12 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 
+use std::sync::Arc;
+
 use tracing::{debug, info, warn};
+
+use super::netns::{register_route, unregister_route, NetnsParams, PrivateNetns};
+use super::vsock::VsockReservation;
 
 pub const DEFAULT_TAP_IFACE: &str = "tap0";
 pub const DEFAULT_HOST_IP: &str = "10.99.0.1";
@@ -14,6 +19,7 @@ pub const DEFAULT_PREFIX_LEN: u8 = 30;
 pub const DEFAULT_AGENT_PORT: u16 = 19999;
 
 const CAP_NET_ADMIN_BIT: u32 = 12;
+const CAP_SYS_ADMIN_BIT: u32 = 21;
 const NATIVE_TAP_SLOTS: u8 = 16;
 
 // Linux TUN/TAP & netdevice ioctl constants.
@@ -96,8 +102,38 @@ fn ipv4_to_sockaddr(ip: Ipv4Addr) -> libc::sockaddr {
     sa
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPref {
+    Auto,
+    Vsock,
+    Tap,
+    Slirp,
+}
+
+impl TransportPref {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vsock" | "virtio-vsock" => Self::Vsock,
+            "tap" | "vhost" | "vhost-net" | "tcp" => Self::Tap,
+            "slirp" | "user" => Self::Slirp,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("ANYMACFS_TRANSPORT")
+            .ok()
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetMode {
+    Vsock {
+        cid: u32,
+        port: u32,
+    },
     Tap {
         ifname: String,
         host_ip: String,
@@ -121,6 +157,7 @@ pub enum NetMode {
 impl NetMode {
     pub fn agent_addr(&self, port: u16) -> SocketAddr {
         match self {
+            Self::Vsock { .. } => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             Self::Tap { guest_ip, .. } => {
                 let ip: IpAddr = guest_ip
                     .parse()
@@ -138,31 +175,54 @@ impl NetMode {
         }
     }
 
+    pub fn vsock_endpoint(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Vsock { cid, port } => Some((*cid, *port)),
+            Self::Tap { .. } | Self::Slirp { .. } => None,
+        }
+    }
+
+    pub fn is_vsock(&self) -> bool {
+        matches!(self, Self::Vsock { .. })
+    }
+
     pub fn guest_ip(&self) -> &str {
         match self {
+            Self::Vsock { .. } => "",
             Self::Tap { guest_ip, .. } | Self::Slirp { guest_ip, .. } => guest_ip,
         }
     }
 
     pub fn netmask(&self) -> &str {
         match self {
+            Self::Vsock { .. } => "",
             Self::Tap { netmask, .. } | Self::Slirp { netmask, .. } => netmask,
         }
     }
 
     pub fn mtu(&self) -> u32 {
         match self {
+            Self::Vsock { .. } => 0,
             Self::Tap { mtu, .. } | Self::Slirp { mtu, .. } => *mtu,
         }
     }
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Vsock { .. } => "virtio-vsock",
             Self::Tap { vhost: true, .. } => "tap+vhost-net",
             Self::Tap { vhost: false, .. } => "tap",
             Self::Slirp { .. } => "slirp",
         }
     }
+}
+
+/// `ANYMACFS_NETNS=0` disables the private-netns data path (debugging escape hatch).
+fn netns_enabled() -> bool {
+    !matches!(
+        std::env::var("ANYMACFS_NETNS").ok().as_deref().map(str::trim),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
 }
 
 /// Probes whether `/dev/net/tun` is present and accessible for `O_RDWR`.
@@ -191,23 +251,38 @@ pub fn has_cap_net_admin() -> bool {
     parse_cap_eff_net_admin(&status)
 }
 
+/// Checks `CapEff` for `CAP_SYS_ADMIN` (bit 21), required to `unshare(CLONE_NEWNET)` without a userns.
+pub fn has_cap_sys_admin() -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    parse_cap_eff_bit(&status, CAP_SYS_ADMIN_BIT)
+}
+
 fn parse_cap_eff_net_admin(proc_status: &str) -> bool {
+    parse_cap_eff_bit(proc_status, CAP_NET_ADMIN_BIT)
+}
+
+fn parse_cap_eff_bit(proc_status: &str, bit: u32) -> bool {
     for line in proc_status.lines() {
         if let Some(rest) = line.strip_prefix("CapEff:") {
             let hex_str = rest.trim();
             if let Ok(mask) = u128::from_str_radix(hex_str, 16) {
-                return (mask & (1u128 << CAP_NET_ADMIN_BIT)) != 0;
+                return (mask & (1u128 << bit)) != 0;
             }
         }
     }
     false
 }
 
-/// Owns a container/host-private TAP interface (`tap0` or `amfs0..15`) and tears it down cleanly on drop.
+/// Owns the active VM transport resources (vsock CID reservation, private netns, or TAP interface)
+/// and tears them down cleanly on drop.
 #[derive(Debug)]
 pub struct TapHandle {
     pub mode: NetMode,
     created_tap: Option<String>,
+    netns: Option<Arc<PrivateNetns>>,
+    vsock: Option<VsockReservation>,
 }
 
 impl TapHandle {
@@ -254,6 +329,8 @@ impl TapHandle {
                         vhost,
                     },
                     created_tap: Some(ifname.to_string()),
+                    netns: None,
+                    vsock: None,
                 }
             }
             Err(reason) => {
@@ -267,14 +344,67 @@ impl TapHandle {
         }
     }
 
-    /// Environment-aware TAP setup:
-    /// - `container_mode == true`: uses `tap0` (`10.99.0.1/30`), cleaning up any stale `tap0` first.
-    /// - `container_mode == false` (native host): NEVER deletes or modifies `tap0`; scans `amfs0..15`
-    ///   with `10.99.{idx + 1}.0/30` avoiding existing interfaces and `/proc/net/route` collisions,
-    ///   falling back to QEMU SLIRP if unavailable or unprivileged.
+    /// Environment-aware transport setup (honors `ANYMACFS_TRANSPORT=vsock|tap|slirp|auto`):
+    /// 1. `virtio-vsock` (`vhost-vsock-pci`, zero TCP/IP stack, zero privilege) when `/dev/vhost-vsock`
+    ///    and `AF_VSOCK` are available.
+    /// 2. Container `tap0` (when `container_mode == true`), or private-netns/userns `tap0` -> host `amfs0..15`.
+    /// 3. QEMU `user` (SLIRP) as last-resort fallback.
     pub fn setup_for_env(container_mode: bool, requested_mtu: u32, agent_port: u16) -> Self {
+        Self::setup_for_env_with_cid(container_mode, requested_mtu, agent_port, None)
+    }
+
+    /// Like [`Self::setup_for_env`], preferring `preferred_cid` when allocating a `vhost-vsock` CID
+    /// (used by `FAST_BOOT` snapshot restore to keep the saved guest CID).
+    pub fn setup_for_env_with_cid(
+        container_mode: bool,
+        requested_mtu: u32,
+        agent_port: u16,
+        preferred_cid: Option<u32>,
+    ) -> Self {
+        let pref = TransportPref::from_env();
+        if pref == TransportPref::Slirp {
+            info!(
+                port = agent_port,
+                "ANYMACFS_TRANSPORT=slirp; using QEMU SLIRP transport"
+            );
+            return Self::slirp_fallback(agent_port, requested_mtu);
+        }
+
+        if matches!(pref, TransportPref::Auto | TransportPref::Vsock) {
+            match Self::setup_vsock(agent_port, preferred_cid) {
+                Ok(h) => return h,
+                Err(reason) => {
+                    if pref == TransportPref::Vsock {
+                        warn!(
+                            reason = %reason,
+                            "ANYMACFS_TRANSPORT=vsock requested but unavailable; falling back to TAP/SLIRP"
+                        );
+                    } else {
+                        info!(
+                            reason = %reason,
+                            "virtio-vsock unavailable; falling back to TAP/SLIRP transport"
+                        );
+                    }
+                }
+            }
+        }
+
         if container_mode {
             return Self::setup(DEFAULT_TAP_IFACE, requested_mtu, agent_port);
+        }
+
+        if netns_enabled() {
+            let privileged = has_cap_net_admin() && has_cap_sys_admin();
+            match Self::setup_private_netns(!privileged, requested_mtu) {
+                Ok(h) => return h,
+                Err(reason) => {
+                    if privileged {
+                        warn!(reason = %reason, "private network namespace unavailable; using host-netns TAP");
+                    } else {
+                        info!(reason = %reason, "unprivileged user+net namespace unavailable; using QEMU SLIRP");
+                    }
+                }
+            }
         }
 
         let has_tun = probe_tun_device();
@@ -329,6 +459,8 @@ impl TapHandle {
                         vhost,
                     },
                     created_tap: Some(slot.ifname),
+                    netns: None,
+                    vsock: None,
                 }
             }
             Err(reason) => {
@@ -340,6 +472,82 @@ impl TapHandle {
                 Self::slirp_fallback(agent_port, requested_mtu)
             }
         }
+    }
+
+    /// Creates `tap0` (`10.99.0.1/30`) inside a private network namespace (see `net::netns`).
+    /// `rootless` additionally unshares a user namespace so no privileges are needed.
+    pub fn setup_private_netns(rootless: bool, requested_mtu: u32) -> Result<Self, String> {
+        if !probe_tun_device() {
+            return Err("/dev/net/tun not accessible".into());
+        }
+        let host_ip: Ipv4Addr = DEFAULT_HOST_IP.parse().expect("valid DEFAULT_HOST_IP");
+        let netmask: Ipv4Addr = DEFAULT_NETMASK.parse().expect("valid DEFAULT_NETMASK");
+        let ns = PrivateNetns::create(
+            rootless,
+            NetnsParams {
+                ifname: DEFAULT_TAP_IFACE.to_string(),
+                host_ip,
+                netmask,
+                mtu: requested_mtu,
+            },
+        )?;
+        let guest_ip: Ipv4Addr = DEFAULT_GUEST_IP.parse().expect("valid DEFAULT_GUEST_IP");
+        register_route(IpAddr::V4(guest_ip), &ns);
+        info!(
+            rootless,
+            mtu = ns.tap.mtu,
+            multi_queue = ns.tap.multi_queue,
+            vhost = ns.tap.vhost,
+            "configured private-netns TAP interface (no host iptables/conntrack in path)"
+        );
+        Ok(Self {
+            mode: NetMode::Tap {
+                ifname: DEFAULT_TAP_IFACE.to_string(),
+                host_ip: DEFAULT_HOST_IP.to_string(),
+                guest_ip: DEFAULT_GUEST_IP.to_string(),
+                netmask: DEFAULT_NETMASK.to_string(),
+                prefix_len: DEFAULT_PREFIX_LEN,
+                mtu: ns.tap.mtu,
+                multi_queue: ns.tap.multi_queue,
+                vhost: ns.tap.vhost,
+            },
+            created_tap: None,
+            netns: Some(ns),
+            vsock: None,
+        })
+    }
+
+    /// Probes `AF_VSOCK` + `/dev/vhost-vsock` and reserves a free host-global CID.
+    pub fn setup_vsock(agent_port: u16, preferred_cid: Option<u32>) -> Result<Self, String> {
+        let res = VsockReservation::allocate(preferred_cid)?;
+        let cid = res.cid();
+        info!(
+            cid,
+            port = agent_port,
+            "configured zero-TCP virtio-vsock DMA transport"
+        );
+        Ok(Self {
+            mode: NetMode::Vsock {
+                cid,
+                port: u32::from(agent_port),
+            },
+            created_tap: None,
+            netns: None,
+            vsock: Some(res),
+        })
+    }
+
+    /// Releases the `/dev/vhost-vsock` CID reservation immediately before spawning QEMU so QEMU's
+    /// `vhost-vsock-pci` can claim the same CID without `EADDRINUSE`.
+    pub fn release_vsock_reservation(&mut self) {
+        if let Some(ref mut res) = self.vsock {
+            res.release();
+        }
+    }
+
+    /// Namespaces QEMU must join (None for host-netns/container/SLIRP modes).
+    pub fn netns_enter(&self) -> Option<super::netns::NetnsEnter> {
+        self.netns.as_ref().map(|n| n.enter_handle())
     }
 
     pub fn slirp_fallback(agent_port: u16, requested_mtu: u32) -> Self {
@@ -384,10 +592,16 @@ impl TapHandle {
                 mtu: requested_mtu.min(1500),
             },
             created_tap: None,
+            netns: None,
+            vsock: None,
         }
     }
 
     pub fn teardown(&mut self) {
+        self.vsock = None;
+        if let Some(ns) = self.netns.take() {
+            unregister_route(&ns);
+        }
         let Some(ifname) = self.created_tap.take() else {
             return;
         };
@@ -593,6 +807,133 @@ fn set_if_up_ioctl(sock_fd: libc::c_int, ifname: &str, up: bool) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Async-signal-safe, allocation-free TAP creation for use in the forked private-netns helper.
+/// Returns `Ok((effective_mtu, multi_queue, vhost_available))` or `Err((stage_code, raw_errno))`.
+pub(super) unsafe fn try_create_tap_raw(
+    ifname_buf: &[u8; libc::IFNAMSIZ],
+    host_ip: Ipv4Addr,
+    netmask: Ipv4Addr,
+    requested_mtu: u32,
+) -> Result<(u32, bool, bool), (u8, i32)> {
+    let raw_errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let make_ifr = || IfReq {
+        ifr_name: *ifname_buf,
+        ifr_ifru: IfReqUnion { raw: [0u8; 24] },
+    };
+
+    let tun_fd = libc::open(
+        b"/dev/net/tun\0".as_ptr().cast::<libc::c_char>(),
+        libc::O_RDWR | libc::O_CLOEXEC,
+    );
+    if tun_fd < 0 {
+        return Err((1, raw_errno()));
+    }
+
+    let mut ifr_mq = make_ifr();
+    ifr_mq.ifr_ifru.ifru_flags = IFF_TAP | IFF_NO_PI | IFF_MULTI_QUEUE;
+    let multi_queue = if libc::ioctl(tun_fd, TUNSETIFF, &mut ifr_mq) == 0 {
+        true
+    } else {
+        let mut ifr_sq = make_ifr();
+        ifr_sq.ifr_ifru.ifru_flags = IFF_TAP | IFF_NO_PI;
+        if libc::ioctl(tun_fd, TUNSETIFF, &mut ifr_sq) < 0 {
+            let e = raw_errno();
+            libc::close(tun_fd);
+            return Err((2, e));
+        }
+        false
+    };
+
+    if libc::ioctl(tun_fd, TUNSETPERSIST, 1 as libc::c_int) < 0 {
+        let e = raw_errno();
+        libc::close(tun_fd);
+        return Err((3, e));
+    }
+    libc::close(tun_fd);
+
+    let sock_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+    if sock_fd < 0 {
+        return Err((4, raw_errno()));
+    }
+
+    let mut ifr_addr = make_ifr();
+    ifr_addr.ifr_ifru.ifru_addr = ipv4_to_sockaddr(host_ip);
+    if libc::ioctl(sock_fd, SIOCSIFADDR, &mut ifr_addr) < 0 {
+        let e = raw_errno();
+        libc::close(sock_fd);
+        return Err((5, e));
+    }
+
+    let mut ifr_mask = make_ifr();
+    ifr_mask.ifr_ifru.ifru_addr = ipv4_to_sockaddr(netmask);
+    if libc::ioctl(sock_fd, SIOCSIFNETMASK, &mut ifr_mask) < 0 {
+        let e = raw_errno();
+        libc::close(sock_fd);
+        return Err((6, e));
+    }
+
+    let mut ifr_mtu = make_ifr();
+    ifr_mtu.ifr_ifru.ifru_mtu = requested_mtu as libc::c_int;
+    let mtu = if libc::ioctl(sock_fd, SIOCSIFMTU, &mut ifr_mtu) == 0 {
+        requested_mtu
+    } else if requested_mtu != 1500 {
+        let mut ifr_fb = make_ifr();
+        ifr_fb.ifr_ifru.ifru_mtu = 1500;
+        if libc::ioctl(sock_fd, SIOCSIFMTU, &mut ifr_fb) == 0 {
+            1500
+        } else {
+            let e = raw_errno();
+            libc::close(sock_fd);
+            return Err((7, e));
+        }
+    } else {
+        let e = raw_errno();
+        libc::close(sock_fd);
+        return Err((7, e));
+    };
+
+    let mut ifr_flags = make_ifr();
+    if libc::ioctl(sock_fd, SIOCGIFFLAGS, &mut ifr_flags) < 0 {
+        let e = raw_errno();
+        libc::close(sock_fd);
+        return Err((8, e));
+    }
+    ifr_flags.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+    if libc::ioctl(sock_fd, SIOCSIFFLAGS, &mut ifr_flags) < 0 {
+        let e = raw_errno();
+        libc::close(sock_fd);
+        return Err((9, e));
+    }
+
+    // Best-effort bring `lo` up inside the private netns so local binds/self-connects work.
+    let mut lo_name = [0u8; libc::IFNAMSIZ];
+    lo_name[0] = b'l';
+    lo_name[1] = b'o';
+    let mut ifr_lo = IfReq {
+        ifr_name: lo_name,
+        ifr_ifru: IfReqUnion { raw: [0u8; 24] },
+    };
+    if libc::ioctl(sock_fd, SIOCGIFFLAGS, &mut ifr_lo) == 0 {
+        ifr_lo.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        let _ = libc::ioctl(sock_fd, SIOCSIFFLAGS, &mut ifr_lo);
+    }
+
+    libc::close(sock_fd);
+
+    let vhost_fd = libc::open(
+        b"/dev/vhost-net\0".as_ptr().cast::<libc::c_char>(),
+        libc::O_RDWR | libc::O_CLOEXEC,
+    );
+    let vhost = if vhost_fd >= 0 {
+        libc::close(vhost_fd);
+        true
+    } else {
+        false
+    };
+
+    Ok((mtu, multi_queue, vhost))
 }
 
 fn try_create_tap(
@@ -868,5 +1209,18 @@ other\t0002630A\t00000000\t0001\t0\t0\t0\tFCFFFFFF\t0\t0\t0
         );
         assert_eq!(slirp.mode.label(), "slirp");
         assert_eq!(slirp.mode.mtu(), 1500);
+
+        let vsock = NetMode::Vsock {
+            cid: 100,
+            port: 19999,
+        };
+        assert_eq!(vsock.label(), "virtio-vsock");
+        assert_eq!(vsock.vsock_endpoint(), Some((100, 19999)));
+        assert!(vsock.is_vsock());
+        assert_eq!(vsock.mtu(), 0);
+        assert_eq!(TransportPref::parse("vsock"), TransportPref::Vsock);
+        assert_eq!(TransportPref::parse("TAP"), TransportPref::Tap);
+        assert_eq!(TransportPref::parse("slirp"), TransportPref::Slirp);
+        assert_eq!(TransportPref::parse("auto"), TransportPref::Auto);
     }
 }

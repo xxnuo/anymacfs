@@ -52,6 +52,15 @@ pub struct SnapshotMeta {
     pub net_multi_queue: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_version: Option<String>,
+    /// Fingerprint of the guest-visible device layout (virtio-net queue sizes, hotplug disk bus,
+    /// xhci/root-port topology). Snapshots written before this field existed deserialize to
+    /// `None` and are rebuilt automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_layout: Option<String>,
+    /// Guest `vhost-vsock-pci` CID baked into the snapshot (must match on restore so macOS
+    /// `AppleVirtIOSocket` and host kernel agree on the guest CID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_cid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +76,25 @@ pub struct SnapshotExpectation {
     pub recovery_bus: RecoveryBus,
     pub net_multi_queue: Option<bool>,
     pub qemu_version: Option<String>,
+    pub device_layout: Option<String>,
+    pub vsock_cid: Option<u32>,
+}
+
+/// Bump whenever any guest-visible QEMU device parameter that is part of the saved vmstate changes
+/// (virtio-net queues/vectors/features, xhci/PCIe topology, ...). Old snapshots then fail
+/// validation and are rebuilt by a cold boot.
+pub const DEVICE_LAYOUT_REV: u32 = 2;
+
+/// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
+pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
+    let net = match net_mode {
+        NetMode::Vsock { .. } => "vsock".to_string(),
+        NetMode::Tap {
+            multi_queue, vhost, ..
+        } => format!("tap(mq={},vhost={})", u8::from(*multi_queue), u8::from(*vhost)),
+        NetMode::Slirp { .. } => "slirp".to_string(),
+    };
+    format!("rev{DEVICE_LAYOUT_REV};net={net};hotplug={hotplug_tag}")
 }
 
 impl SnapshotExpectation {
@@ -80,6 +108,7 @@ impl SnapshotExpectation {
         agent_port: u16,
         recovery_bus: RecoveryBus,
         qemu_version: Option<String>,
+        hotplug_tag: &str,
     ) -> Self {
         Self {
             macos_version,
@@ -93,6 +122,8 @@ impl SnapshotExpectation {
             recovery_bus,
             net_multi_queue: net_multi_queue_flag(net_mode),
             qemu_version,
+            device_layout: Some(device_layout_tag(net_mode, hotplug_tag)),
+            vsock_cid: net_vsock_cid(net_mode),
         }
     }
 
@@ -110,6 +141,8 @@ impl SnapshotExpectation {
             created_at: format_utc_rfc3339(SystemTime::now()),
             net_multi_queue: self.net_multi_queue,
             qemu_version: self.qemu_version.clone(),
+            device_layout: self.device_layout.clone(),
+            vsock_cid: self.vsock_cid,
         }
     }
 }
@@ -148,6 +181,7 @@ pub struct SnapshotInfo {
 
 pub fn net_kind_str(mode: &NetMode) -> &'static str {
     match mode {
+        NetMode::Vsock { .. } => "vsock",
         NetMode::Tap { vhost: true, .. } => "tap+vhost",
         NetMode::Tap { vhost: false, .. } => "tap",
         NetMode::Slirp { .. } => "slirp",
@@ -157,8 +191,24 @@ pub fn net_kind_str(mode: &NetMode) -> &'static str {
 pub fn net_multi_queue_flag(mode: &NetMode) -> Option<bool> {
     match mode {
         NetMode::Tap { multi_queue, .. } => Some(*multi_queue),
-        NetMode::Slirp { .. } => None,
+        NetMode::Vsock { .. } | NetMode::Slirp { .. } => None,
     }
+}
+
+pub fn net_vsock_cid(mode: &NetMode) -> Option<u32> {
+    match mode {
+        NetMode::Vsock { cid, .. } => Some(*cid),
+        NetMode::Tap { .. } | NetMode::Slirp { .. } => None,
+    }
+}
+
+/// Best-effort reads the `vsock_cid` saved in an existing snapshot's `snapshot.meta.json` so
+/// `FAST_BOOT` restore can reserve the same CID before validating the snapshot.
+pub fn peek_snapshot_vsock_cid(dir: &Path) -> Option<u32> {
+    let paths = SnapshotPaths::from_dir(dir);
+    let bytes = fs::read(&paths.meta).ok()?;
+    let meta: SnapshotMeta = serde_json::from_slice(&bytes).ok()?;
+    meta.vsock_cid
 }
 
 pub fn snapshots_root(cache_dir: &Path) -> PathBuf {
@@ -264,6 +314,18 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
                 "net_multi_queue mismatch: snapshot={a}, expected={b}"
             ));
         }
+    }
+    if expected.device_layout.is_some() && meta.device_layout != expected.device_layout {
+        return Err(format!(
+            "device_layout mismatch: snapshot={:?}, expected={:?}",
+            meta.device_layout, expected.device_layout
+        ));
+    }
+    if expected.vsock_cid != meta.vsock_cid {
+        return Err(format!(
+            "vsock_cid mismatch: snapshot={:?}, expected={:?}",
+            meta.vsock_cid, expected.vsock_cid
+        ));
     }
     if let (Some(ref a), Some(ref b)) = (&meta.qemu_version, &expected.qemu_version) {
         if a != b {
@@ -599,6 +661,8 @@ mod tests {
             recovery_bus: RecoveryBus::VirtioBlk,
             net_multi_queue: Some(true),
             qemu_version: Some("QEMU emulator version 11.1.4".into()),
+            device_layout: Some("rev2;net=tap(mq=1,vhost=1);hotplug=test".into()),
+            vsock_cid: None,
         }
     }
 
@@ -801,5 +865,45 @@ mod tests {
         assert_eq!(format_utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
         let ts = UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600);
         assert_eq!(format_utc_rfc3339(ts), "2025-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn validate_rejects_legacy_or_mismatched_device_layout() {
+        let tmp = test_tmp_dir("device-layout");
+        let token = [0x42u8; 32];
+        let mut legacy = sample_expectation();
+        legacy.device_layout = None;
+        write_valid_snapshot(&tmp, &legacy, &token);
+
+        let expected = sample_expectation();
+        let err = validate_snapshot(&tmp, &expected).unwrap_err();
+        assert!(err.contains("device_layout"), "unexpected error: {err}");
+
+        let mut other = expected.clone();
+        other.device_layout = Some("rev2;net=tap(mq=1,vhost=1);hotplug=nvme-rp".into());
+        write_valid_snapshot(&tmp, &other, &token);
+        let err2 = validate_snapshot(&tmp, &expected).unwrap_err();
+        assert!(err2.contains("device_layout"), "unexpected error: {err2}");
+
+        write_valid_snapshot(&tmp, &expected, &token);
+        assert!(validate_snapshot(&tmp, &expected).is_ok());
+
+        // Vsock CID tracking & mismatch rejection + peek_snapshot_vsock_cid
+        let mut vsock_exp = expected.clone();
+        vsock_exp.net_kind = "vsock".into();
+        vsock_exp.mtu = 0;
+        vsock_exp.net_multi_queue = None;
+        vsock_exp.device_layout = Some("rev2;net=vsock;hotplug=qemu-xhci".into());
+        vsock_exp.vsock_cid = Some(100);
+        write_valid_snapshot(&tmp, &vsock_exp, &token);
+        assert_eq!(peek_snapshot_vsock_cid(&tmp), Some(100));
+        assert!(validate_snapshot(&tmp, &vsock_exp).is_ok());
+
+        let mut other_cid = vsock_exp.clone();
+        other_cid.vsock_cid = Some(101);
+        let err3 = validate_snapshot(&tmp, &other_cid).unwrap_err();
+        assert!(err3.contains("vsock_cid"), "unexpected error: {err3}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

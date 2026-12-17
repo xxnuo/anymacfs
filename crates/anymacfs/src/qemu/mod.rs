@@ -25,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::{is_container_env, RuntimeConfig};
 use crate::net::{AgentPool, NetMode, RpcError, TapHandle};
 use args::{
-    build_hotplug_blockdev_add, build_hotplug_device_add, build_qemu_args, detect_disk_format,
+    build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
     select_aio_and_cache, HostProbes, QemuArgsError, QemuLaunchSpec, TargetDiskSpec,
     HOTPLUG_BLOCKDEV_NODE,
@@ -33,9 +33,9 @@ use args::{
 use qmp::{QmpClient, QmpError};
 use snapshot::{
     build_restore_incoming_uri, build_save_migrate_uri, check_zstd_available, copy_file_atomic,
-    probe_qemu_version, read_snapshot_token, snapshot_dir, validate_snapshot,
-    write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError, SnapshotExpectation,
-    SnapshotPaths, VMSTATE_FILENAME,
+    peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, snapshot_dir,
+    validate_snapshot, write_snapshot_meta_atomic, write_snapshot_token_atomic, SnapshotError,
+    SnapshotExpectation, SnapshotPaths, VMSTATE_FILENAME,
 };
 
 #[allow(dead_code)]
@@ -122,7 +122,13 @@ impl QemuVm {
         let qemu_bin = cfg.resolve_qemu_bin();
         let qemu_ver = probe_qemu_version(&qemu_bin);
 
-        let tap = TapHandle::setup_for_env(is_container_env(), cfg.agent_mtu, cfg.agent_port);
+        let preferred_cid = peek_snapshot_vsock_cid(&snap_dir);
+        let tap = TapHandle::setup_for_env_with_cid(
+            is_container_env(),
+            cfg.agent_mtu,
+            cfg.agent_port,
+            preferred_cid,
+        );
         let expected = SnapshotExpectation::new(
             cfg.macos_version,
             norm_cores,
@@ -133,6 +139,7 @@ impl QemuVm {
             cfg.agent_port,
             cfg.recovery_bus,
             qemu_ver.clone(),
+            hotplug_tag(cfg),
         );
 
         match validate_snapshot(&snap_dir, &expected) {
@@ -400,6 +407,7 @@ impl QemuVm {
             serial_log: serial_log.clone(),
             net_mode: net_mode.clone(),
             target: target_spec,
+            hotplug_bus: args::HotplugBus::selected(),
             fast_boot,
             incoming_exec: incoming_exec.clone(),
             qemu_datadir,
@@ -419,13 +427,23 @@ impl QemuVm {
             .truncate(true)
             .open(&stderr_log)?;
 
-        let child = Command::new(&qemu_bin)
+        let netns_enter = guard.tap_netns_enter();
+        let mut qemu_cmd = Command::new(&qemu_bin);
+        qemu_cmd
             .args(&qemu_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        if let Some(enter) = netns_enter {
+            // SAFETY: `enter()` only issues raw setns(2) syscalls (async-signal-safe).
+            unsafe {
+                qemu_cmd.pre_exec(move || enter.enter());
+            }
+        }
+        // Release the /dev/vhost-vsock CID reservation right before QEMU claims the same CID.
+        guard.release_vsock_reservation();
+        let child = qemu_cmd.spawn()?;
 
         info!(
             pid = child.id().unwrap_or(0),
@@ -475,6 +493,11 @@ impl QemuVm {
 
     pub fn agent_addr(&self) -> SocketAddr {
         self.tap.mode.agent_addr(self.agent_port)
+    }
+
+    /// Returns `Some((cid, port))` when this VM uses `virtio-vsock` transport.
+    pub fn vsock_endpoint(&self) -> Option<(u32, u32)> {
+        self.tap.mode.vsock_endpoint()
     }
 
     pub fn net_mode(&self) -> &NetMode {
@@ -529,6 +552,7 @@ impl QemuVm {
         &mut self,
         ready_timeout: Duration,
     ) -> Result<(AgentPool, PingResponse), QemuError> {
+        let ready_timeout = scale_boot_timeout(ready_timeout);
         let addr = self.agent_addr();
         let token = self.token;
         let child_ref = &mut self.child;
@@ -750,6 +774,7 @@ async fn save_vm_snapshot(
         cfg.agent_port,
         cfg.recovery_bus,
         qemu_version,
+        hotplug_tag(cfg),
     )
     .to_meta();
     if let Err(e) = write_snapshot_meta_atomic(snap_dir, &meta) {
@@ -830,17 +855,20 @@ async fn hotplug_target_on_qmp(
 
     let blockdev_opts =
         build_hotplug_blockdev_add(&target_path, &format, cfg.read_only, aio, cache_direct, is_blk);
-    let device_opts = build_hotplug_device_add(sector_sizes.as_ref());
+    let bus = args::HotplugBus::selected();
+    let device_opts = build_hotplug_device_adds(bus, sector_sizes.as_ref());
 
     qmp.blockdev_add(blockdev_opts).await?;
-    if let Err(e) = qmp.device_add(device_opts).await {
-        let _ = qmp
-            .execute(
-                "blockdev-del",
-                Some(serde_json::json!({ "node-name": HOTPLUG_BLOCKDEV_NODE })),
-            )
-            .await;
-        return Err(QemuError::Qmp(e));
+    for dev in device_opts {
+        if let Err(e) = qmp.device_add(dev).await {
+            let _ = qmp
+                .execute(
+                    "blockdev-del",
+                    Some(serde_json::json!({ "node-name": HOTPLUG_BLOCKDEV_NODE })),
+                )
+                .await;
+            return Err(QemuError::Qmp(e));
+        }
     }
 
     info!(
@@ -849,7 +877,8 @@ async fn hotplug_target_on_qmp(
         read_only = cfg.read_only,
         aio = aio.as_str(),
         is_block_device = is_blk,
-        "hotplugged target disk onto xhci.0 via QMP"
+        bus = bus.tag(),
+        "hotplugged target disk via QMP"
     );
     Ok(())
 }
@@ -869,6 +898,16 @@ impl LaunchCleanupGuard {
 
     fn set_tap(&mut self, tap: TapHandle) {
         self.tap = Some(tap);
+    }
+
+    fn tap_netns_enter(&self) -> Option<crate::net::netns::NetnsEnter> {
+        self.tap.as_ref().and_then(|t| t.netns_enter())
+    }
+
+    fn release_vsock_reservation(&mut self) {
+        if let Some(ref mut tap) = self.tap {
+            tap.release_vsock_reservation();
+        }
     }
 
     fn tap_mode(&self) -> Option<&NetMode> {
@@ -913,8 +952,16 @@ fn stage_9p_dir(
     fs::set_permissions(&agent_dst, fs::Permissions::from_mode(0o755))?;
 
     let token_hex = Zeroizing::new(hex::encode(token));
+    let transport = if net_mode.is_vsock() { "vsock" } else { "tcp" };
+    let vsock_line = if net_mode.is_vsock() {
+        format!("ANYMACFS_LISTEN_VSOCK=\"{agent_port}\"\n")
+    } else {
+        String::new()
+    };
     let env_content = Zeroizing::new(format!(
-        "AGENT_IP=\"{}\"\n\
+        "TRANSPORT=\"{transport}\"\n\
+         {vsock_line}\
+         AGENT_IP=\"{}\"\n\
          AGENT_NETMASK=\"{}\"\n\
          AGENT_PORT=\"{agent_port}\"\n\
          AGENT_TOKEN=\"{}\"\n\
@@ -942,6 +989,20 @@ fn stage_9p_dir(
     fs::set_permissions(&env_dst, fs::Permissions::from_mode(0o600))?;
 
     Ok(())
+}
+
+/// `ANYMACFS_BOOT_TIMEOUT_SCALE=2.5` stretches agent-ready timeouts on overloaded hosts.
+fn scale_boot_timeout(base: Duration) -> Duration {
+    std::env::var("ANYMACFS_BOOT_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|f| f.is_finite() && *f > 0.0 && *f <= 100.0)
+        .map_or(base, |f| base.mul_f64(f))
+}
+
+/// Short tag of the hotplug disk topology (part of the snapshot `device_layout` fingerprint).
+fn hotplug_tag(_cfg: &RuntimeConfig) -> &'static str {
+    args::HotplugBus::selected().tag()
 }
 
 fn spawn_serial_tailer(serial_log: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<()> {
@@ -1020,6 +1081,7 @@ mod tests {
         .unwrap();
 
         let env_txt = fs::read_to_string(share.join("env.sh")).unwrap();
+        assert!(env_txt.contains("TRANSPORT=\"tcp\""));
         assert!(env_txt.contains("AGENT_IP=\"10.99.0.2\""));
         assert!(env_txt.contains("AGENT_PORT=\"19999\""));
         assert!(env_txt.contains(&format!("AGENT_TOKEN=\"{}\"", "ab".repeat(32))));
@@ -1031,6 +1093,26 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+
+        let vsock_mode = NetMode::Vsock {
+            cid: 100,
+            port: 19999,
+        };
+        stage_9p_dir(
+            &share,
+            &launch_src,
+            &agent_src,
+            &token,
+            &vsock_mode,
+            19999,
+            false,
+            true,
+        )
+        .unwrap();
+        let vsock_env = fs::read_to_string(share.join("env.sh")).unwrap();
+        assert!(vsock_env.contains("TRANSPORT=\"vsock\""));
+        assert!(vsock_env.contains("ANYMACFS_LISTEN_VSOCK=\"19999\""));
+        assert!(vsock_env.contains("STAGE_TO_RAM=\"1\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

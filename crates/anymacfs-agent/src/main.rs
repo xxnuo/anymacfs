@@ -4,6 +4,7 @@ mod fs_ops;
 mod server;
 
 use std::net::SocketAddr;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command as StdCommand;
@@ -29,6 +30,7 @@ const TARGET_NOFILE: u64 = 65536;
 
 struct AgentConfig {
     bind_addr: SocketAddr,
+    vsock_port: Option<u32>,
     token: Zeroizing<[u8; 32]>,
     iface: String,
     ip: String,
@@ -151,6 +153,7 @@ fn load_token(cli_token_file: Option<PathBuf>) -> anyhow::Result<Zeroizing<[u8; 
 
 fn parse_config() -> anyhow::Result<AgentConfig> {
     let mut cli_bind: Option<String> = None;
+    let mut cli_vsock_port: Option<u32> = None;
     let mut cli_token_file: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
@@ -159,6 +162,15 @@ fn parse_config() -> anyhow::Result<AgentConfig> {
             "--bind" => {
                 cli_bind = Some(args.next().context("--bind requires an address argument")?);
             }
+            "--vsock-port" => {
+                let raw = args
+                    .next()
+                    .context("--vsock-port requires a numeric port argument")?;
+                cli_vsock_port = Some(
+                    raw.parse::<u32>()
+                        .with_context(|| format!("invalid --vsock-port '{raw}'"))?,
+                );
+            }
             "--token-file" => {
                 cli_token_file = Some(PathBuf::from(
                     args.next().context("--token-file requires a path argument")?,
@@ -166,8 +178,8 @@ fn parse_config() -> anyhow::Result<AgentConfig> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "anymacfs-agent [--bind ADDR] [--token-file PATH]\n\
-                     Env: ANYMACFS_BIND, AGENT_TOKEN, ANYMACFS_TOKEN, AGENT_IFACE, AGENT_IP, AGENT_NETMASK, AGENT_MTU, STAGE_TO_RAM, DEBUG"
+                    "anymacfs-agent [--bind ADDR] [--vsock-port PORT] [--token-file PATH]\n\
+                     Env: ANYMACFS_LISTEN_VSOCK, ANYMACFS_BIND, AGENT_TOKEN, ANYMACFS_TOKEN, AGENT_IFACE, AGENT_IP, AGENT_NETMASK, AGENT_MTU, STAGE_TO_RAM, DEBUG"
                 );
                 std::process::exit(0);
             }
@@ -177,6 +189,16 @@ fn parse_config() -> anyhow::Result<AgentConfig> {
         }
     }
 
+    let vsock_port = match cli_vsock_port {
+        Some(p) => Some(p),
+        None => match env_nonempty("ANYMACFS_LISTEN_VSOCK") {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .with_context(|| format!("invalid ANYMACFS_LISTEN_VSOCK '{raw}'"))?,
+            ),
+            None => None,
+        },
+    };
     let bind_addr = resolve_bind_addr(cli_bind)?;
     let token = load_token(cli_token_file)?;
     let iface = env_nonempty("AGENT_IFACE").unwrap_or_else(|| DEFAULT_IFACE.to_string());
@@ -194,6 +216,7 @@ fn parse_config() -> anyhow::Result<AgentConfig> {
 
     Ok(AgentConfig {
         bind_addr,
+        vsock_port,
         token,
         iface,
         ip,
@@ -202,6 +225,26 @@ fn parse_config() -> anyhow::Result<AgentConfig> {
         stage_to_ram,
         debug,
     })
+}
+
+/// Darwin sysctls applied (in order) to let the agent TCP/vsock streams run at full speed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tcp_sysctl_plan() -> [(&'static str, i32); 12] {
+    [
+        ("kern.ipc.maxsockbuf", 33_554_432),
+        ("net.inet.tcp.sendspace", 8_388_608),
+        ("net.inet.tcp.recvspace", 8_388_608),
+        ("net.inet.tcp.autorcvbufmax", 16_777_216),
+        ("net.inet.tcp.autosndbufmax", 16_777_216),
+        ("net.inet.tcp.rfc1323", 1),
+        ("net.inet.tcp.delayed_ack", 0),
+        ("net.inet.tcp.sack", 1),
+        ("net.inet.tcp.slowstart_flightsize", 16),
+        ("net.inet.tcp.local_slowstart_flightsize", 16),
+        // AppleVirtIOSocket credit window is capped at 256 KiB; matching recvspace prevents H->G stalls.
+        ("net.vsock.recvspace", 262_144),
+        ("net.vsock.sendspace", 2_097_152),
+    ]
 }
 
 fn raise_nofile_limit() {
@@ -251,21 +294,29 @@ fn raise_nofile_limit() {
 fn configure_network_and_sysctls(cfg: &AgentConfig) {
     #[cfg(target_os = "macos")]
     {
-        // Configure interface IP/MTU only if not already set by launch.sh.
-        let need_ip_cfg = match StdCommand::new("/sbin/ifconfig").arg(&cfg.iface).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let (cur_mtu, cur_ip) = parse_ifconfig_output(&text);
-                let ip_matches = cur_ip.as_deref() == Some(cfg.ip.as_str());
-                let up = text.contains("<UP,") || text.contains(",UP,") || text.contains(",UP>");
-                if ip_matches && up {
-                    debug!("interface {} already configured (ip={}, mtu={})", cfg.iface, cfg.ip, cur_mtu);
-                    false
-                } else {
-                    true
+        // Configure interface IP/MTU only when using TCP (skip in vsock-only mode where no NIC exists).
+        let need_ip_cfg = if cfg.vsock_port.is_some() {
+            debug!("vsock transport active; skipping ifconfig on {}", cfg.iface);
+            false
+        } else {
+            match StdCommand::new("/sbin/ifconfig").arg(&cfg.iface).output() {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let (cur_mtu, cur_ip) = parse_ifconfig_output(&text);
+                    let ip_matches = cur_ip.as_deref() == Some(cfg.ip.as_str());
+                    let up = text.contains("<UP,") || text.contains(",UP,") || text.contains(",UP>");
+                    if ip_matches && up {
+                        debug!(
+                            "interface {} already configured (ip={}, mtu={})",
+                            cfg.iface, cfg.ip, cur_mtu
+                        );
+                        false
+                    } else {
+                        true
+                    }
                 }
+                _ => true,
             }
-            _ => true,
         };
 
         if need_ip_cfg {
@@ -303,22 +354,15 @@ fn configure_network_and_sysctls(cfg: &AgentConfig) {
             }
         }
 
-        // Ensure high-throughput TCP sysctls (kern.ipc.maxsockbuf MUST precede sendspace/recvspace).
-        let desired_sysctls: [(&str, i32); 5] = [
-            ("kern.ipc.maxsockbuf", 16_777_216),
-            ("net.inet.tcp.sendspace", 4_194_304),
-            ("net.inet.tcp.recvspace", 4_194_304),
-            ("net.inet.tcp.rfc1323", 1),
-            ("net.inet.tcp.delayed_ack", 0),
-        ];
-        for (key, target) in desired_sysctls {
+        // High-throughput TCP sysctls. Order matters: kern.ipc.maxsockbuf first, then the buffer
+        // sizes that are clamped by it. Failures are never fatal (debug-level only).
+        for (key, target) in tcp_sysctl_plan() {
             if sysctl_int(key) == Some(target as i64) {
                 continue;
             }
-            if let Err(e) = sysctl_set_i32(key, target) {
-                warn!("sysctl {}={} failed (continuing): {}", key, target, e);
-            } else {
-                debug!("applied sysctl {}={}", key, target);
+            match sysctl_set_i32(key, target) {
+                Ok(()) => debug!("applied sysctl {}={}", key, target),
+                Err(e) => debug!("sysctl {}={} failed (continuing): {}", key, target, e),
             }
         }
     }
@@ -328,6 +372,118 @@ fn configure_network_and_sysctls(cfg: &AgentConfig) {
         let _ = cfg;
         debug!("non-macOS build: skipping Darwin ifconfig/sysctl tuning");
     }
+}
+
+const AF_VSOCK: libc::c_int = 40;
+const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SockaddrVm {
+    svm_len: u8,
+    svm_family: u8,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_zero: [u8; 4],
+}
+
+#[cfg(not(target_os = "macos"))]
+#[repr(C)]
+struct SockaddrVm {
+    svm_family: u16,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+fn make_sockaddr_vm(cid: u32, port: u32) -> SockaddrVm {
+    #[cfg(target_os = "macos")]
+    {
+        SockaddrVm {
+            svm_len: std::mem::size_of::<SockaddrVm>() as u8,
+            svm_family: AF_VSOCK as u8,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+            svm_zero: [0; 4],
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SockaddrVm {
+            svm_family: AF_VSOCK as u16,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+            svm_flags: 0,
+            svm_zero: [0; 3],
+        }
+    }
+}
+
+/// Binds a non-blocking `AF_VSOCK` stream listener on `(VMADDR_CID_ANY, port)`.
+fn bind_vsock_listener(port: u32) -> anyhow::Result<OwnedFd> {
+    let raw = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        bail!(
+            "socket(AF_VSOCK, SOCK_STREAM) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: `raw` is a freshly created socket fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    unsafe {
+        let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(raw, libc::F_GETFL, 0);
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            bail!(
+                "fcntl(O_NONBLOCK) on AF_VSOCK listener failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let one: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let sa = make_sockaddr_vm(VMADDR_CID_ANY, port);
+    let rc = unsafe {
+        libc::bind(
+            raw,
+            (&sa as *const SockaddrVm).cast::<libc::sockaddr>(),
+            std::mem::size_of::<SockaddrVm>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        bail!(
+            "bind(AF_VSOCK, port={port}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if unsafe { libc::listen(raw, 128) } < 0 {
+        bail!(
+            "listen(AF_VSOCK, port={port}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok(fd)
+}
+
+/// Dispatches an already-bound `AF_VSOCK` listener fd into the agent server.
+/// INTEGRATOR: replace body with `crate::server::run_vsock_server(listener_fd, state).await`
+/// once `opt/rpc-engine` is merged.
+async fn dispatch_vsock_server(_listener_fd: OwnedFd, _state: Arc<AgentState>) -> anyhow::Result<()> {
+    bail!("server::run_vsock_server not yet wired (pending merge of opt/rpc-engine)")
 }
 
 fn main() -> anyhow::Result<()> {
@@ -343,9 +499,10 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     info!(
-        "anymacfs-agent v{} starting (bind={}, iface={}, stage_to_ram={})",
+        "anymacfs-agent v{} starting (bind={}, vsock_port={:?}, iface={}, stage_to_ram={})",
         env!("CARGO_PKG_VERSION"),
         cfg.bind_addr,
+        cfg.vsock_port,
         cfg.iface,
         cfg.stage_to_ram
     );
@@ -362,8 +519,15 @@ fn main() -> anyhow::Result<()> {
 
     let state = Arc::new(AgentState::new(cfg.token, cfg.iface));
     let bind_addr = cfg.bind_addr;
+    let vsock_port = cfg.vsock_port;
 
     runtime.block_on(async move {
+        if let Some(port) = vsock_port {
+            let listener_fd = bind_vsock_listener(port)
+                .with_context(|| format!("failed to bind AF_VSOCK listener on port {port}"))?;
+            info!("listening on AF_VSOCK port {}", port);
+            return dispatch_vsock_server(listener_fd, state).await;
+        }
         let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
@@ -374,6 +538,26 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sockaddr_vm_layout_is_16_bytes() {
+        assert_eq!(std::mem::size_of::<SockaddrVm>(), 16);
+        let sa = make_sockaddr_vm(VMADDR_CID_ANY, 19999);
+        assert_eq!(sa.svm_port, 19999);
+        assert_eq!(sa.svm_cid, VMADDR_CID_ANY);
+    }
+
+    #[test]
+    fn tcp_sysctl_plan_orders_maxsockbuf_first_and_fits_limits() {
+        let plan = tcp_sysctl_plan();
+        assert_eq!(plan[0].0, "kern.ipc.maxsockbuf");
+        let max = plan[0].1;
+        for (k, v) in plan.iter().skip(1) {
+            if k.ends_with("space") || k.ends_with("bufmax") {
+                assert!(*v <= max, "{k} exceeds maxsockbuf");
+            }
+        }
+    }
 
     #[test]
     fn decode_hex_and_raw_tokens() {

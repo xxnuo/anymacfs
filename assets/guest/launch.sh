@@ -45,6 +45,8 @@ while [ ! -f "$ENV_FILE" ] || [ ! -f "$AGENT_SRC" ]; do
 done
 
 # Default runtime configuration (overridden by /Volumes/anymacfs/env.sh).
+TRANSPORT="tcp"
+ANYMACFS_LISTEN_VSOCK=""
 AGENT_IP="10.99.0.2"
 AGENT_NETMASK="255.255.255.252"
 AGENT_PORT="19999"
@@ -64,47 +66,63 @@ if [ "$DEBUG" = "1" ] || [ "$DEBUG" = "true" ]; then
   fi
 fi
 
-# Wait up to 30s (150 * 0.2s) for virtio-net interface (en0/en1/en*).
-IFACE=""
-for _ in $(seq 1 150); do
-  for cand in en0 en1 $(/sbin/ifconfig -l 2>/dev/null || true); do
-    case "$cand" in
-      en[0-9]*)
-        if /sbin/ifconfig "$cand" >/dev/null 2>&1; then
-          IFACE="$cand"
-          break 2
-        fi
-        ;;
-    esac
+# Mandatory AppleVirtIOSocket credit-window fix: macOS defaults net.vsock.recvspace=524288
+# while the virtio-vsock credit window caps at 262144, causing >256 KiB H->G stalls unless
+# recvspace is set to 262144 BEFORE any vsock listener is bound.
+/usr/sbin/sysctl -w net.vsock.recvspace=262144 >/dev/null 2>&1 || true
+/usr/sbin/sysctl -w net.vsock.sendspace=2097152 >/dev/null 2>&1 || true
+
+ACTIVE_MTU="0"
+if [ "$TRANSPORT" = "vsock" ] || [ -n "$ANYMACFS_LISTEN_VSOCK" ]; then
+  TRANSPORT="vsock"
+  ANYMACFS_LISTEN_VSOCK="${ANYMACFS_LISTEN_VSOCK:-$AGENT_PORT}"
+  echo "[anymacfs-launch] transport=vsock port=$ANYMACFS_LISTEN_VSOCK (skipping en* network config)"
+else
+  # Wait up to 30s (150 * 0.2s) for virtio-net interface (en0/en1/en*).
+  IFACE=""
+  for _ in $(seq 1 150); do
+    for cand in en0 en1 $(/sbin/ifconfig -l 2>/dev/null || true); do
+      case "$cand" in
+        en[0-9]*)
+          if /sbin/ifconfig "$cand" >/dev/null 2>&1; then
+            IFACE="$cand"
+            break 2
+          fi
+          ;;
+      esac
+    done
+    sleep 0.2
   done
-  sleep 0.2
-done
 
-if [ -z "$IFACE" ]; then
-  echo "[anymacfs-launch] diagnostics: ifconfig -l => $(/sbin/ifconfig -l 2>&1 || true)"
-  /usr/sbin/ioreg -l 2>/dev/null | /usr/bin/grep -iE 'virtio|ethernet|net' | /usr/bin/head -n 40 || true
-  fail "no network interface (en*) found within 30s"
-fi
-
-echo "[anymacfs-launch] configuring $IFACE at $AGENT_IP/$AGENT_NETMASK"
-/sbin/ifconfig "$IFACE" "$AGENT_IP" netmask "$AGENT_NETMASK" up || \
-  fail "failed to configure $IFACE IP"
-
-ACTIVE_MTU="1500"
-for try_mtu in "$MTU" 4096 1500; do
-  if /sbin/ifconfig "$IFACE" mtu "$try_mtu" >/dev/null 2>&1; then
-    ACTIVE_MTU="$try_mtu"
-    break
+  if [ -z "$IFACE" ]; then
+    echo "[anymacfs-launch] diagnostics: ifconfig -l => $(/sbin/ifconfig -l 2>&1 || true)"
+    /usr/sbin/ioreg -l 2>/dev/null | /usr/bin/grep -iE 'virtio|ethernet|net' | /usr/bin/head -n 40 || true
+    fail "no network interface (en*) found within 30s"
   fi
-done
-echo "[anymacfs-launch] $IFACE MTU set to $ACTIVE_MTU (requested $MTU)"
 
-# Apply high-throughput TCP/socket sysctl tunings (maxsockbuf must precede sendspace/recvspace).
-/usr/sbin/sysctl -w kern.ipc.maxsockbuf=16777216 >/dev/null 2>&1 || true
-/usr/sbin/sysctl -w net.inet.tcp.sendspace=4194304 >/dev/null 2>&1 || true
-/usr/sbin/sysctl -w net.inet.tcp.recvspace=4194304 >/dev/null 2>&1 || true
-/usr/sbin/sysctl -w net.inet.tcp.rfc1323=1 >/dev/null 2>&1 || true
-/usr/sbin/sysctl -w net.inet.tcp.delayed_ack=0 >/dev/null 2>&1 || true
+  echo "[anymacfs-launch] configuring $IFACE at $AGENT_IP/$AGENT_NETMASK"
+  /sbin/ifconfig "$IFACE" "$AGENT_IP" netmask "$AGENT_NETMASK" up || \
+    fail "failed to configure $IFACE IP"
+
+  ACTIVE_MTU="1500"
+  for try_mtu in "$MTU" 4096 1500; do
+    if /sbin/ifconfig "$IFACE" mtu "$try_mtu" >/dev/null 2>&1; then
+      ACTIVE_MTU="$try_mtu"
+      break
+    fi
+  done
+  echo "[anymacfs-launch] $IFACE MTU set to $ACTIVE_MTU (requested $MTU)"
+
+  # Apply high-throughput TCP/socket sysctl tunings (maxsockbuf must precede sendspace/recvspace).
+  /usr/sbin/sysctl -w kern.ipc.maxsockbuf=33554432 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.sendspace=8388608 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.recvspace=8388608 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.autorcvbufmax=16777216 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.autosndbufmax=16777216 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.rfc1323=1 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.delayed_ack=0 >/dev/null 2>&1 || true
+  /usr/sbin/sysctl -w net.inet.tcp.sack=1 >/dev/null 2>&1 || true
+fi
 
 # Raise file descriptor soft limit when supported by Recovery kernel.
 ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
@@ -117,8 +135,10 @@ ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
 /bin/chmod 0755 "$AGENT_DST" || true
 
 # Export runtime variables for anymacfs-agent (never log AGENT_TOKEN).
-export AGENT_IP AGENT_NETMASK AGENT_PORT AGENT_TOKEN MTU ACTIVE_MTU DEBUG STAGE_TO_RAM
-export ANYMACFS_LISTEN_ADDR="${AGENT_IP}:${AGENT_PORT}"
+export TRANSPORT ANYMACFS_LISTEN_VSOCK AGENT_IP AGENT_NETMASK AGENT_PORT AGENT_TOKEN MTU ACTIVE_MTU DEBUG STAGE_TO_RAM
+if [ "$TRANSPORT" != "vsock" ]; then
+  export ANYMACFS_LISTEN_ADDR="${AGENT_IP}:${AGENT_PORT}"
+fi
 export ANYMACFS_TOKEN="$AGENT_TOKEN"
 export ANYMACFS_DEBUG="$DEBUG"
 

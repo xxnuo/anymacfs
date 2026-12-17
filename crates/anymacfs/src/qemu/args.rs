@@ -106,6 +106,7 @@ pub struct QemuLaunchSpec {
     pub serial_log: PathBuf,
     pub net_mode: NetMode,
     pub target: Option<TargetDiskSpec>,
+    pub hotplug_bus: HotplugBus,
     pub fast_boot: bool,
     pub incoming_exec: Option<String>,
     pub qemu_datadir: Option<PathBuf>,
@@ -539,6 +540,65 @@ pub fn find_ovmf_pair(assets_dir: &Path) -> Result<OvmfPair, QemuArgsError> {
     Err(QemuArgsError::OvmfNotFound { searched })
 }
 
+/// Bus the FAST_BOOT target disk is hot-plugged onto after snapshot restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotplugBus {
+    /// `usb-storage` (bulk-only transport) on `nec-usb-xhci` (`msi=off`).
+    UsbStorage,
+    /// `usb-storage` (bulk-only transport) on `qemu-xhci` (MSI-X enabled).
+    QemuXhci,
+    /// `usb-uas` + `scsi-hd` on xhci (UAS, multiple outstanding commands).
+    UsbUas,
+    /// `nvme` on a pre-created hot-pluggable `pcie-root-port`.
+    Nvme,
+    /// `virtio-blk-pci` on a pre-created hot-pluggable `pcie-root-port`.
+    VirtioBlk,
+}
+
+impl HotplugBus {
+    /// Default hotplug bus: `nec-usb-xhci` (`msi=off`) + `usb-storage`.
+    /// Live Sequoia 15.6.1 Recovery testing proved PCIe hotplug (`nvme`/`virtio-blk` on
+    /// `pcie-root-port` with ACPI hotplug on or off), `usb-uas`, and `virtio-blk` `block_resize`
+    /// are not enumerated by macOS; `qemu-xhci` (MSI-X) stalls `diskutil` after snapshot restore
+    /// and caps 1M seq at 536 MB/s vs 1297 MB/s on `nec-usb-xhci`.
+    pub const DEFAULT: Self = Self::UsbStorage;
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::UsbStorage => "usb-storage",
+            Self::QemuXhci => "qemu-xhci",
+            Self::UsbUas => "usb-uas",
+            Self::Nvme => "nvme-rp",
+            Self::VirtioBlk => "virtio-blk-rp",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "usb" | "usb-storage" | "bot" | "nec-xhci" => Some(Self::UsbStorage),
+            "qemu-xhci" | "xhci-msix" => Some(Self::QemuXhci),
+            "uas" | "usb-uas" => Some(Self::UsbUas),
+            "nvme" | "nvme-rp" => Some(Self::Nvme),
+            "virtio-blk" | "virtio-blk-rp" | "virtio" => Some(Self::VirtioBlk),
+            _ => None,
+        }
+    }
+
+    /// Effective bus: `ANYMACFS_HOTPLUG_BUS` override (experiments), else `DEFAULT`.
+    pub fn selected() -> Self {
+        std::env::var("ANYMACFS_HOTPLUG_BUS")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or(Self::DEFAULT)
+    }
+
+    pub const fn uses_xhci(self) -> bool {
+        matches!(self, Self::UsbStorage | Self::QemuXhci | Self::UsbUas)
+    }
+}
+
+pub const HOTPLUG_ROOT_PORT: &str = "hp_rp0";
+pub const HOTPLUG_IOTHREAD: &str = "io_hp0";
 pub const HOTPLUG_BLOCKDEV_NODE: &str = "target_blk";
 pub const HOTPLUG_USB_DEVICE_ID: &str = "target_usb";
 pub const HOTPLUG_USB_BUS: &str = "xhci.0";
@@ -562,6 +622,10 @@ pub fn build_hotplug_blockdev_add(
         "node-name": HOTPLUG_BLOCKDEV_NODE,
         "driver": format,
         "read-only": read_only,
+        "cache": {
+            "direct": cache_direct,
+            "no-flush": false
+        },
         "file": {
             "driver": file_driver,
             "filename": path.to_string_lossy(),
@@ -575,29 +639,104 @@ pub fn build_hotplug_blockdev_add(
     if !read_only {
         if let Some(map) = obj.as_object_mut() {
             map.insert("discard".to_string(), serde_json::json!("unmap"));
+            map.insert("detect-zeroes".to_string(), serde_json::json!("unmap"));
         }
     }
     obj
 }
 
 pub fn build_hotplug_device_add(sector_sizes: Option<&SectorSizes>) -> serde_json::Value {
-    let mut obj = serde_json::json!({
-        "driver": "usb-storage",
-        "id": HOTPLUG_USB_DEVICE_ID,
-        "bus": HOTPLUG_USB_BUS,
-        "drive": HOTPLUG_BLOCKDEV_NODE,
-        "removable": true
-    });
+    build_hotplug_device_adds(HotplugBus::UsbStorage, sector_sizes)
+        .into_iter()
+        .next()
+        .expect("usb-storage has one device")
+}
+
+/// QMP `device_add` argument objects (to be issued in order) that attach `HOTPLUG_BLOCKDEV_NODE`
+/// to the guest through `bus`.
+pub fn build_hotplug_device_adds(
+    bus: HotplugBus,
+    sector_sizes: Option<&SectorSizes>,
+) -> Vec<serde_json::Value> {
+    let mut sizes = serde_json::Map::new();
     if let Some(s) = sector_sizes {
-        if let Some(map) = obj.as_object_mut() {
-            map.insert("logical_block_size".to_string(), serde_json::json!(s.logical));
-            map.insert(
-                "physical_block_size".to_string(),
-                serde_json::json!(s.physical),
-            );
+        sizes.insert("logical_block_size".into(), serde_json::json!(s.logical));
+        sizes.insert("physical_block_size".into(), serde_json::json!(s.physical));
+    }
+    let with_sizes = |mut base: serde_json::Value| {
+        if let Some(map) = base.as_object_mut() {
+            for (k, v) in &sizes {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    };
+    match bus {
+        HotplugBus::UsbStorage | HotplugBus::QemuXhci => vec![with_sizes(serde_json::json!({
+            "driver": "usb-storage",
+            "id": HOTPLUG_USB_DEVICE_ID,
+            "bus": HOTPLUG_USB_BUS,
+            "drive": HOTPLUG_BLOCKDEV_NODE,
+            "removable": true
+        }))],
+        HotplugBus::UsbUas => vec![
+            serde_json::json!({
+                "driver": "usb-uas",
+                "id": HOTPLUG_USB_DEVICE_ID,
+                "bus": HOTPLUG_USB_BUS
+            }),
+            with_sizes(serde_json::json!({
+                "driver": "scsi-hd",
+                "id": "target_scsi",
+                "bus": format!("{HOTPLUG_USB_DEVICE_ID}.0"),
+                "drive": HOTPLUG_BLOCKDEV_NODE,
+                "rotation_rate": 1
+            })),
+        ],
+        HotplugBus::Nvme => vec![with_sizes(serde_json::json!({
+            "driver": "nvme",
+            "id": "target_nvme",
+            "bus": HOTPLUG_ROOT_PORT,
+            "drive": HOTPLUG_BLOCKDEV_NODE,
+            "serial": "ANYMACFS01"
+        }))],
+        HotplugBus::VirtioBlk => vec![with_sizes(serde_json::json!({
+            "driver": "virtio-blk-pci",
+            "id": "target_vblk",
+            "bus": HOTPLUG_ROOT_PORT,
+            "drive": HOTPLUG_BLOCKDEV_NODE,
+            "iothread": HOTPLUG_IOTHREAD,
+            "num-queues": 4,
+            "queue-size": 256
+        }))],
+    }
+}
+
+/// `-device`/`-object`/`-global` arguments that must exist at boot (and therefore in the saved
+/// vmstate) so the target disk can be hot-plugged after a snapshot restore.
+pub fn hotplug_boot_args(bus: HotplugBus) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    match bus {
+        HotplugBus::UsbStorage | HotplugBus::UsbUas => {
+            args.push("-device".into());
+            args.push("nec-usb-xhci,id=xhci".into());
+            args.push("-global".into());
+            args.push("nec-usb-xhci.msi=off".into());
+        }
+        HotplugBus::QemuXhci => {
+            args.push("-device".into());
+            args.push("qemu-xhci,id=xhci".into());
+        }
+        HotplugBus::Nvme | HotplugBus::VirtioBlk => {
+            args.push("-object".into());
+            args.push(format!("iothread,id={HOTPLUG_IOTHREAD}"));
+            args.push("-device".into());
+            args.push(format!(
+                "pcie-root-port,id={HOTPLUG_ROOT_PORT},bus=pcie.0,chassis=1,slot=1"
+            ));
         }
     }
-    obj
+    args
 }
 
 pub fn detect_disk_format(path: &Path) -> &'static str {
@@ -784,18 +923,20 @@ pub fn build_qemu_args(
                 })
                 .unwrap_or_default();
 
-            let effective_bus = target.bus.resolve_effective();
-            match effective_bus {
-                DiskBus::Nvme | DiskBus::Auto => {
-                    args.push("-device".into());
-                    args.push(format!("nvme,drive=target,serial=ANYMACFS01{block_props}"));
-                }
-                DiskBus::VirtioBlk => {
+            // Cold-boot `Auto` defaults to VirtioBlk (9 GB/s seq, 52.5k 4K IOPS on Sequoia vs NVMe 25.6k).
+            match target.bus {
+                DiskBus::Auto | DiskBus::VirtioBlk => {
                     args.push("-object".into());
                     args.push("iothread,id=io0".into());
                     args.push("-device".into());
                     args.push(format!(
                         "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
+                    ));
+                }
+                DiskBus::Nvme => {
+                    args.push("-device".into());
+                    args.push(format!(
+                        "nvme,drive=target,serial=ANYMACFS01,ioeventfd=on{block_props}"
                     ));
                 }
                 DiskBus::Sata => {
@@ -823,11 +964,11 @@ pub fn build_qemu_args(
         debug!("incoming snapshot restore mode: omitting CLI target disk (hotplugged via QMP)");
     }
 
-    if (spec.fast_boot || spec.incoming_exec.is_some()) && !xhci_attached {
-        args.push("-device".into());
-        args.push("nec-usb-xhci,id=xhci".into());
-        args.push("-global".into());
-        args.push("nec-usb-xhci.msi=off".into());
+    if spec.fast_boot || spec.incoming_exec.is_some() {
+        let bus = spec.hotplug_bus;
+        if !(bus.uses_xhci() && xhci_attached) {
+            args.extend(hotplug_boot_args(bus));
+        }
     }
 
     // virtio-9p share for launch.sh + env.sh + anymacfs-agent
@@ -839,8 +980,16 @@ pub fn build_qemu_args(
     args.push("-device".into());
     args.push("virtio-9p-pci,fsdev=fsdev0,mount_tag=anymacfs".into());
 
-    // Networking: TAP+vhost-net or SLIRP fallback
+    // Transport: zero-TCP virtio-vsock (primary), TAP+vhost-net, or SLIRP fallback
     match &spec.net_mode {
+        NetMode::Vsock { cid, .. } => {
+            // Suppress QEMU's default e1000e NIC (efi-e1000e.rom is absent from the minimal
+            // standalone runtime, and vsock-only mode wants zero TCP/IP NICs in the guest).
+            args.push("-nic".into());
+            args.push("none".into());
+            args.push("-device".into());
+            args.push(format!("vhost-vsock-pci,id=vsock0,guest-cid={cid}"));
+        }
         NetMode::Tap {
             ifname,
             multi_queue,
@@ -857,6 +1006,7 @@ pub fn build_qemu_args(
             args.push("-netdev".into());
             args.push(netdev);
 
+            // QEMU rejects tx_queue_size > 256 unless the backend is vhost-user (verified on 10.2.4).
             let (rx_q, tx_q) = if *vhost { (1024, 256) } else { (256, 256) };
             let mut dev = format!(
                 "virtio-net-pci,netdev=net0,mac={},csum=on,gso=on,guest_tso4=on,host_tso4=on,mrg_rxbuf=on,rx_queue_size={rx_q},tx_queue_size={tx_q}",
@@ -880,7 +1030,13 @@ pub fn build_qemu_args(
                 "user,id=net0,net=10.99.0.0/24,host=10.99.0.1,hostfwd=tcp:{host_ip}:{host_port}-{guest_ip}:{guest_port}"
             ));
             args.push("-device".into());
-            args.push(format!("virtio-net-pci,netdev=net0,mac={}", spec.mac_address));
+            // QEMU 10.2.4 `-netdev user` has no `mtu` knob (fixed 1500); enable virtio-net offload
+            // flags and a deeper RX ring (1024). tx_queue_size > 256 is rejected by QEMU for every
+            // backend except vhost-user.
+            args.push(format!(
+                "virtio-net-pci,netdev=net0,mac={},csum=on,gso=on,guest_tso4=on,host_tso4=on,mrg_rxbuf=on,rx_queue_size=1024,tx_queue_size=256",
+                spec.mac_address
+            ));
         }
     }
 
@@ -1065,6 +1221,7 @@ mod tests {
                     physical: 4096,
                 }),
             }),
+            hotplug_bus: HotplugBus::UsbStorage,
             fast_boot: false,
             incoming_exec: None,
             qemu_datadir: Some(dir.clone()),
@@ -1089,7 +1246,7 @@ mod tests {
         assert!(joined.contains("format=dmg,readonly=on"));
         assert!(args.iter().any(|a| a.starts_with("id=opencore,") && a.ends_with(",readonly=on")));
         assert!(joined.contains("readonly=on"));
-        assert!(joined.contains("nvme,drive=target,serial=ANYMACFS01,logical_block_size=512,physical_block_size=4096"));
+        assert!(joined.contains("nvme,drive=target,serial=ANYMACFS01,ioeventfd=on,logical_block_size=512,physical_block_size=4096"));
         assert!(joined.contains("mount_tag=anymacfs"));
         assert!(joined.contains("vhost=on,queues=4"));
         assert!(joined.contains("rx_queue_size=1024,tx_queue_size=256"));
@@ -1158,6 +1315,7 @@ mod tests {
                 mtu: 1500,
             },
             target: None,
+            hotplug_bus: HotplugBus::UsbStorage,
             fast_boot: true,
             incoming_exec: None,
             qemu_datadir: None,
@@ -1241,6 +1399,9 @@ mod tests {
         assert_eq!(qcow2_tmpfs["driver"], "qcow2");
         assert_eq!(qcow2_tmpfs["file"]["aio"], "threads");
         assert_eq!(qcow2_tmpfs["file"]["cache"]["direct"], false);
+        assert_eq!(qcow2_tmpfs["cache"]["direct"], false);
+        assert_eq!(qcow2_tmpfs["discard"], "unmap");
+        assert_eq!(qcow2_tmpfs["detect-zeroes"], "unmap");
 
         let dev_with_sizes = build_hotplug_device_add(Some(&SectorSizes {
             logical: 512,
@@ -1257,5 +1418,128 @@ mod tests {
         let dev_no_sizes = build_hotplug_device_add(None);
         assert!(dev_no_sizes.get("logical_block_size").is_none());
         assert!(dev_no_sizes.get("physical_block_size").is_none());
+    }
+
+    #[test]
+    fn hotplug_bus_parse_and_tags_are_stable() {
+        assert_eq!(HotplugBus::parse("UAS"), Some(HotplugBus::UsbUas));
+        assert_eq!(HotplugBus::parse("qemu-xhci"), Some(HotplugBus::QemuXhci));
+        assert_eq!(HotplugBus::parse("nvme"), Some(HotplugBus::Nvme));
+        assert_eq!(HotplugBus::parse("virtio-blk"), Some(HotplugBus::VirtioBlk));
+        assert_eq!(HotplugBus::parse("usb"), Some(HotplugBus::UsbStorage));
+        assert_eq!(HotplugBus::parse("floppy"), None);
+        let tags: std::collections::HashSet<_> = [
+            HotplugBus::UsbStorage,
+            HotplugBus::QemuXhci,
+            HotplugBus::UsbUas,
+            HotplugBus::Nvme,
+            HotplugBus::VirtioBlk,
+        ]
+        .into_iter()
+        .map(HotplugBus::tag)
+        .collect();
+        assert_eq!(tags.len(), 5);
+    }
+
+    #[test]
+    fn hotplug_device_adds_per_bus() {
+        let sizes = SectorSizes {
+            logical: 512,
+            physical: 4096,
+        };
+        let uas = build_hotplug_device_adds(HotplugBus::UsbUas, Some(&sizes));
+        assert_eq!(uas.len(), 2);
+        assert_eq!(uas[0]["driver"], "usb-uas");
+        assert_eq!(uas[0]["bus"], "xhci.0");
+        assert_eq!(uas[1]["driver"], "scsi-hd");
+        assert_eq!(uas[1]["bus"], "target_usb.0");
+        assert_eq!(uas[1]["logical_block_size"], 512);
+
+        let nvme = build_hotplug_device_adds(HotplugBus::Nvme, None);
+        assert_eq!(nvme.len(), 1);
+        assert_eq!(nvme[0]["driver"], "nvme");
+        assert_eq!(nvme[0]["bus"], HOTPLUG_ROOT_PORT);
+        assert!(nvme[0].get("logical_block_size").is_none());
+
+        let vblk = build_hotplug_device_adds(HotplugBus::VirtioBlk, None);
+        assert_eq!(vblk[0]["driver"], "virtio-blk-pci");
+        assert_eq!(vblk[0]["iothread"], HOTPLUG_IOTHREAD);
+    }
+
+    #[test]
+    fn hotplug_boot_args_create_required_topology() {
+        let usb = hotplug_boot_args(HotplugBus::UsbStorage).join(" ");
+        assert!(usb.contains("nec-usb-xhci,id=xhci"));
+        let qxhci = hotplug_boot_args(HotplugBus::QemuXhci).join(" ");
+        assert!(qxhci.contains("qemu-xhci,id=xhci"));
+        assert!(!qxhci.contains("msi=off"));
+        let nvme = hotplug_boot_args(HotplugBus::Nvme).join(" ");
+        assert!(nvme.contains("pcie-root-port,id=hp_rp0"));
+        assert!(nvme.contains("iothread,id=io_hp0"));
+        assert!(!nvme.contains("xhci"));
+    }
+
+    #[test]
+    fn build_qemu_args_vsock_omits_netdev_and_auto_disk_uses_virtio_blk() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-vsock")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let dmg = dir.join("BaseSystem.dmg");
+        let target_img = dir.join("target.img");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &dmg, &target_img] {
+            fs::write(f, b"dummy").unwrap();
+        }
+        let spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dmg,
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: Some(TargetDiskSpec {
+                path: target_img,
+                format: "raw".into(),
+                bus: DiskBus::Auto,
+                read_only: false,
+                sector_sizes: None,
+            }),
+            hotplug_bus: HotplugBus::QemuXhci,
+            fast_boot: false,
+            incoming_exec: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+        let args = build_qemu_args(&spec, &probes).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("-nic none"));
+        assert!(joined.contains("vhost-vsock-pci,id=vsock0,guest-cid=100"));
+        assert!(!joined.contains("-netdev"));
+        assert!(!joined.contains("virtio-net-pci"));
+        assert!(joined.contains("iothread,id=io0"));
+        assert!(joined.contains("virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

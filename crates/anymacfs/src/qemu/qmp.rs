@@ -214,6 +214,7 @@ impl QmpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tokio::net::UnixListener;
 
     #[tokio::test]
@@ -222,7 +223,12 @@ mod tests {
             .join("../../.tmp/test-qmp")
             .join(format!("{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("qmp.sock");
+        // Deep worktree paths exceed SUN_LEN (108); address the socket through an open dir fd.
+        let dir_fd = std::fs::File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!(
+            "/proc/self/fd/{}/qmp.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+        ));
         let _ = std::fs::remove_file(&sock);
 
         let listener = UnixListener::bind(&sock).unwrap();
