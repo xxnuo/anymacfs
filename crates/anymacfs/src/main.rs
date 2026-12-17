@@ -811,7 +811,8 @@ impl FuseHandleLike for FuseSessionAdapter {
 async fn start_fuse_adapter(
     ctx: lifecycle::MountFuseContext,
 ) -> Result<FuseSessionAdapter, LifecycleError> {
-    let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg);
+    let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg)
+        .with_fast_disk_bus(ctx.fast_disk_bus);
     let ctx_shutting_down = Arc::clone(&ctx.shutting_down);
     let handle = mount_and_serve(fuse_cfg, ctx.pool, &ctx.volumes)
         .await

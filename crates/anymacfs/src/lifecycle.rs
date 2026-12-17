@@ -237,6 +237,7 @@ pub struct MountFuseContext {
     pub target_disk: DiskInfo,
     pub volumes: Vec<MountedVolume>,
     pub shutting_down: Arc<AtomicBool>,
+    pub fast_disk_bus: bool,
 }
 
 /// Decoupled FUSE handle interface so `lifecycle.rs` coordinates cleanly with
@@ -480,6 +481,12 @@ pub fn select_target_disk(
         }
 
         let mut score: i64 = 0;
+
+        // Explicit FAST_BOOT virtio-blk-swap placeholder (`serial=ANYMACFS-TGT`) is always the target disk,
+        // even though its cached virtual size is 64 TiB rather than `expected_size_bytes`.
+        if disk.media_name.to_ascii_uppercase().contains("ANYMACFS-TGT") {
+            score += 20_000;
+        }
 
         // Exact or sector-aligned size match against host target is the strongest signal.
         if let Some(expected) = expected_size_bytes {
@@ -1203,6 +1210,11 @@ impl ShutdownCoordinator {
         guard.mtu = mtu;
     }
 
+    pub fn set_disk_bus(&self, bus: impl Into<String>) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.disk_bus = bus.into();
+    }
+
     pub fn set_mounted_volumes(&self, volumes: Vec<MountedVolumeStatus>) {
         let mut guard = self.status.write().expect("status lock poisoned");
         guard.volumes = volumes;
@@ -1698,6 +1710,7 @@ pub struct MountSession {
     ctrl_sock: Option<CtrlSockServer>,
     signal_task: Option<JoinHandle<()>>,
     stats_sync_task: Option<JoinHandle<()>>,
+    idle_ram_task: Option<JoinHandle<()>>,
     completed_report: Arc<Mutex<Option<UnmountReport>>>,
 }
 
@@ -1721,6 +1734,7 @@ impl MountSession {
             ctrl_sock: None,
             signal_task: None,
             stats_sync_task: None,
+            idle_ram_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -1756,6 +1770,9 @@ impl MountSession {
 
         // 1. Set shutting_down state & signal FUSE loop.
         if let Some(task) = self.stats_sync_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.idle_ram_task.take() {
             task.abort();
         }
         self.coordinator.set_phase(SessionPhase::Unmounting);
@@ -2092,6 +2109,7 @@ where
     };
     if let Some(ref vm) = vm_opt {
         coordinator.set_network_info(vm.net_mode().label(), vm.net_mode().mtu());
+        coordinator.set_disk_bus(vm.effective_target_bus().as_str());
     }
     if let Some(ref obs) = opts.observer {
         obs.on_status_changed(coordinator.snapshot_status());
@@ -2123,6 +2141,7 @@ where
                     Ok(mut new_vm) => {
                         coordinator
                             .set_network_info(new_vm.net_mode().label(), new_vm.net_mode().mtu());
+                        coordinator.set_disk_bus(new_vm.effective_target_bus().as_str());
                         if let Some(ref obs) = opts.observer {
                             obs.on_status_changed(coordinator.snapshot_status());
                         }
@@ -2162,6 +2181,7 @@ where
         ctrl_sock: Some(ctrl_sock),
         signal_task,
         stats_sync_task: None,
+        idle_ram_task: None,
         completed_report: Arc::new(Mutex::new(None)),
     };
 
@@ -2357,12 +2377,23 @@ where
     session.target_disk = Some(selection.disk.clone());
     session.volumes = mounted_volumes.clone();
 
+    let effective_bus = session
+        .vm
+        .as_ref()
+        .map(|vm| vm.effective_target_bus())
+        .unwrap_or_else(|| cfg.disk_bus.resolve_effective());
+    let fast_disk_bus = matches!(
+        effective_bus,
+        crate::config::DiskBus::VirtioBlk | crate::config::DiskBus::Nvme
+    );
+
     let fuse_ctx = MountFuseContext {
         cfg: cfg.clone(),
         pool: Arc::clone(&pool),
         target_disk: selection.disk.clone(),
         volumes: mounted_volumes.clone(),
         shutting_down: coordinator.shutting_down_flag(),
+        fast_disk_bus,
     };
 
     let handle = match start_fuse(fuse_ctx).await {
@@ -2377,8 +2408,9 @@ where
         }
     };
 
-    if let Some(reader) = handle.stats_reader() {
-        coordinator.set_stats_provider(reader);
+    let stats_reader = handle.stats_reader();
+    if let Some(ref reader) = stats_reader {
+        coordinator.set_stats_provider(Arc::clone(reader));
     }
     let routed = handle.routed_subpaths();
     let vol_statuses: Vec<MountedVolumeStatus> = mounted_volumes
@@ -2432,9 +2464,94 @@ where
     let boxed_handle: Box<dyn FuseHandleLike> = Box::new(handle);
     session.fuse_handle = Some(boxed_handle);
 
+    if let Some(qemu_pid) = session.vm.as_ref().and_then(|v| v.pid()) {
+        let coord_idle = Arc::clone(&coordinator);
+        let reader_idle = stats_reader.clone();
+        let pageout_enabled = crate::qemu::idle_pageout_enabled();
+        session.idle_ram_task = Some(tokio::spawn(async move {
+            const IDLE_POLL: Duration = Duration::from_secs(5);
+            const IDLE_COLD_SECS: Duration = Duration::from_secs(30);
+            const IDLE_PAGEOUT_SECS: Duration = Duration::from_secs(120);
+
+            let mut ticker = tokio::time::interval(IDLE_POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick so we measure real idle duration after mount.
+            ticker.tick().await;
+
+            let mut last_ops = reader_idle
+                .as_ref()
+                .map(|r| r().ops_total)
+                .unwrap_or(0);
+            let mut last_activity = Instant::now();
+            let mut cooled = false;
+            let mut paged_out = false;
+
+            loop {
+                ticker.tick().await;
+                if coord_idle.is_shutdown_requested() {
+                    break;
+                }
+                let cur_ops = reader_idle
+                    .as_ref()
+                    .map(|r| r().ops_total)
+                    .unwrap_or(last_ops);
+                if cur_ops != last_ops {
+                    last_ops = cur_ops;
+                    last_activity = Instant::now();
+                    cooled = false;
+                    paged_out = false;
+                    continue;
+                }
+                let idle_for = last_activity.elapsed();
+                if !cooled && idle_for >= IDLE_COLD_SECS {
+                    cooled = true;
+                    match tokio::task::spawn_blocking(move || {
+                        crate::qemu::advise_qemu_ram_vma(qemu_pid, false)
+                    })
+                    .await
+                    {
+                        Ok(Ok(bytes)) if bytes > 0 => {
+                            debug!(
+                                qemu_pid,
+                                advised_mib = bytes / (1024 * 1024),
+                                "FUSE 空闲 30s，已对 QEMU ram.bin 执行 MADV_COLD"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            debug!(qemu_pid, error = %e, "空闲 MADV_COLD 跳过");
+                        }
+                        _ => {}
+                    }
+                }
+                if pageout_enabled && !paged_out && idle_for >= IDLE_PAGEOUT_SECS {
+                    paged_out = true;
+                    match tokio::task::spawn_blocking(move || {
+                        crate::qemu::advise_qemu_ram_vma(qemu_pid, true)
+                    })
+                    .await
+                    {
+                        Ok(Ok(bytes)) if bytes > 0 => {
+                            debug!(
+                                qemu_pid,
+                                advised_mib = bytes / (1024 * 1024),
+                                "FUSE 空闲 120s，已对 QEMU ram.bin 执行 MADV_PAGEOUT"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            debug!(qemu_pid, error = %e, "空闲 MADV_PAGEOUT 跳过");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }));
+    }
+
     info!(
         target = %target_str,
         mount_point = %cfg.mount_point.display(),
+        effective_bus = %effective_bus,
+        fast_disk_bus,
         volumes = session.volumes.len(),
         "挂载完成，等待退出信号或 anymacfs unmount 指令"
     );
@@ -3089,6 +3206,7 @@ mod tests {
             ctrl_sock: None,
             signal_task: None,
             stats_sync_task: None,
+            idle_ram_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         };
 

@@ -626,10 +626,8 @@ impl QemuVm {
             cfg.disk_bus.resolve_effective()
         };
 
-        // NOTE(integrator-2): once `opt/raw-dmg` adds `RecoveryArtifacts::raw_path`, pass
-        // `recovery.raw_path.as_deref()` as the second argument here. Until then, sibling
-        // `BaseSystem.raw` alongside `recovery.dmg_path` is automatically detected.
-        let recovery_raw = resolve_recovery_raw_path(&recovery.dmg_path, None);
+        let recovery_raw =
+            resolve_recovery_raw_path(&recovery.dmg_path, recovery.raw_path.as_deref());
         if let Some(ref raw_path) = recovery_raw {
             info!(
                 raw = %raw_path.display(),
