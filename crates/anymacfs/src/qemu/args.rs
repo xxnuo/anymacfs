@@ -66,7 +66,7 @@ pub struct HostCpuInfo {
     pub flags: HashSet<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectorSizes {
     pub logical: u32,
     pub physical: u32,
@@ -1955,6 +1955,81 @@ mod tests {
         assert_eq!(HotplugBus::VirtioBlkSwap.to_disk_bus(), DiskBus::VirtioBlk);
         assert_eq!(HotplugBus::UsbStorage.to_disk_bus(), DiskBus::Usb);
         assert_eq!(HotplugBus::Nvme.to_disk_bus(), DiskBus::Nvme);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_boot_4kn_target_passes_4096_sector_sizes_on_virtio_blk_pci() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-4kn")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let raw_rec = dir.join("BaseSystem.raw");
+        let target_img = dir.join("target4kn.img");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &raw_rec, &target_img] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        let spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dir.join("BaseSystem.dmg"), // intentionally absent: BaseSystem.raw suffices
+            recovery_raw: Some(raw_rec),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: Some(TargetDiskSpec {
+                path: target_img,
+                format: "raw".into(),
+                bus: DiskBus::Auto,
+                read_only: false,
+                sector_sizes: Some(SectorSizes {
+                    logical: 4096,
+                    physical: 4096,
+                }),
+            }),
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: false,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        let args = build_qemu_args(&spec, &probes).unwrap();
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256,logical_block_size=4096,physical_block_size=4096"
+            ),
+            "unexpected 4Kn virtio-blk args: {joined}"
+        );
+        assert!(!joined.contains("driver=null-co"));
+        assert!(!joined.contains("id=vblk_target"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -22,6 +22,7 @@ pub const EFI_SYSTEM_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 
 const BLKSSZGET: libc::Ioctl = 0x1268;
+const BLKPBSZGET: libc::Ioctl = 0x127B;
 const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
 const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
 const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
@@ -141,9 +142,15 @@ pub struct DiscoveredDisk {
     pub kind: DiskKind,
     pub size_bytes: u64,
     pub sector_size: u32,
+    #[serde(default)]
+    pub physical_sector_size: u32,
+    #[serde(default)]
+    pub is_4kn: bool,
     pub model: Option<String>,
     pub vendor: Option<String>,
     pub removable: bool,
+    #[serde(default)]
+    pub usb_external: bool,
     pub read_only: bool,
     pub partition_table: PartitionTableKind,
     pub has_apple_fs: bool,
@@ -490,9 +497,11 @@ struct SysfsDiskInfo {
     dev_path: String,
     size_bytes: u64,
     sector_size: u32,
+    physical_sector_size: u32,
     model: Option<String>,
     vendor: Option<String>,
     removable: bool,
+    usb_external: bool,
     read_only: bool,
     partitions: Vec<SysfsPartitionInfo>,
 }
@@ -553,9 +562,12 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
                         kind,
                         size_bytes: if meta.is_file() { meta.len() } else { 0 },
                         sector_size: 512,
+                        physical_sector_size: 512,
+                        is_4kn: false,
                         model: None,
                         vendor: None,
                         removable: false,
+                        usb_external: false,
                         read_only: meta.permissions().readonly(),
                         partition_table: PartitionTableKind::Unknown,
                         has_apple_fs: false,
@@ -599,6 +611,11 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         let file = File::open(path)
             .with_context(|| format!("无法打开块设备 {}: 权限不足或设备忙", path.display()))?;
         let sector_size = query_block_sector_size(&file).unwrap_or(512);
+        let physical_sector_size = query_block_physical_sector_size(&file)
+            .unwrap_or(sector_size)
+            .max(sector_size);
+        let usb_external =
+            path_indicates_usb(&Path::new("/sys/class/block").join(&sys_name));
         let size_bytes = query_block_size_bytes(&file).unwrap_or(0);
         let reader = RawFileReader {
             file,
@@ -610,9 +627,12 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             kind: DiskKind::BlockDevice,
             size_bytes,
             sector_size,
+            physical_sector_size,
+            is_4kn: sector_size == 4096,
             model: None,
             vendor: None,
             removable: false,
+            usb_external,
             read_only: false,
             partition_table: PartitionTableKind::Unknown,
             has_apple_fs: false,
@@ -653,9 +673,12 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             kind: DiskKind::Qcow2Image,
             size_bytes: qcow2.header.virtual_size,
             sector_size: 512,
+            physical_sector_size: 512,
+            is_4kn: false,
             model: Some(format!("QCOW2 v{}", qcow2.header.version)),
             vendor: None,
             removable: false,
+            usb_external: false,
             read_only: meta.permissions().readonly(),
             partition_table: PartitionTableKind::Unknown,
             has_apple_fs: false,
@@ -697,9 +720,12 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         kind,
         size_bytes: file_len,
         sector_size: 512,
+        physical_sector_size: 512,
+        is_4kn: false,
         model: None,
         vendor: None,
         removable: false,
+        usb_external: false,
         read_only: meta.permissions().readonly(),
         partition_table: PartitionTableKind::Unknown,
         has_apple_fs: false,
@@ -781,6 +807,7 @@ fn read_sysfs_disk_entry(
     let size_bytes = size_sectors.saturating_mul(512);
     let removable = read_trimmed_file(&sys_dir.join("removable"))
         .is_some_and(|s| s == "1");
+    let usb_external = detect_usb_external(sys_dir, dev_name, removable);
     let read_only = read_trimmed_file(&sys_dir.join("ro"))
         .is_some_and(|s| s == "1");
     let model = read_trimmed_file(&sys_dir.join("device/model")).or_else(|| {
@@ -796,6 +823,11 @@ fn read_sysfs_disk_entry(
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&sz| sz == 512 || sz == 4096)
         .unwrap_or(512);
+    let physical_sector_size = read_trimmed_file(&sys_dir.join("queue/physical_block_size"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&sz| sz >= 512 && sz.is_power_of_two())
+        .unwrap_or(sector_size)
+        .max(sector_size);
 
     let mut partitions = Vec::new();
     if let Ok(read_dir) = fs::read_dir(sys_dir) {
@@ -840,9 +872,11 @@ fn read_sysfs_disk_entry(
         name: dev_name.to_string(),
         size_bytes,
         sector_size,
+        physical_sector_size,
         model,
         vendor,
         removable,
+        usb_external,
         read_only,
         partitions,
     }))
@@ -856,9 +890,12 @@ fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> Disco
         kind: DiskKind::BlockDevice,
         size_bytes: info.size_bytes,
         sector_size: info.sector_size,
+        physical_sector_size: info.physical_sector_size.max(info.sector_size),
+        is_4kn: info.sector_size == 4096,
         model: info.model.clone(),
         vendor: info.vendor.clone(),
         removable: info.removable,
+        usb_external: info.usb_external,
         read_only: info.read_only,
         partition_table: PartitionTableKind::Unknown,
         has_apple_fs: false,
@@ -872,6 +909,12 @@ fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> Disco
             if let Some(ssz) = query_block_sector_size(&file) {
                 disk.sector_size = ssz;
             }
+            if let Some(pbsz) = query_block_physical_sector_size(&file) {
+                disk.physical_sector_size = pbsz.max(disk.sector_size);
+            } else {
+                disk.physical_sector_size = disk.physical_sector_size.max(disk.sector_size);
+            }
+            disk.is_4kn = disk.sector_size == 4096;
             let reader = RawFileReader {
                 file,
                 size: disk.size_bytes,
@@ -1302,6 +1345,11 @@ fn probe_partition_filesystem(
 }
 
 fn finalize_disk_summary(disk: &mut DiscoveredDisk) {
+    if disk.physical_sector_size < disk.sector_size {
+        disk.physical_sector_size = disk.sector_size;
+    }
+    disk.is_4kn = disk.sector_size == 4096;
+
     disk.has_apple_fs = disk
         .partitions
         .iter()
@@ -1560,11 +1608,43 @@ fn read_trimmed_file(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn path_indicates_usb(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .ok()
+        .is_some_and(|p| p.to_string_lossy().contains("/usb"))
+}
+
+fn detect_usb_external(sys_dir: &Path, dev_name: &str, removable: bool) -> bool {
+    if removable {
+        return true;
+    }
+    if path_indicates_usb(sys_dir) {
+        return true;
+    }
+    if sys_dir.starts_with("/sys/block") {
+        let class_path = Path::new("/sys/class/block").join(dev_name);
+        if path_indicates_usb(&class_path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn query_block_sector_size(file: &File) -> Option<u32> {
     let mut ssz: libc::c_int = 0;
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET, &mut ssz) };
     if rc == 0 && (ssz == 512 || ssz == 4096) {
         Some(ssz as u32)
+    } else {
+        None
+    }
+}
+
+fn query_block_physical_sector_size(file: &File) -> Option<u32> {
+    let mut pbsz: libc::c_uint = 0;
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKPBSZGET, &mut pbsz) };
+    if rc == 0 && pbsz >= 512 && pbsz.is_power_of_two() {
+        Some(pbsz)
     } else {
         None
     }
@@ -2158,6 +2238,117 @@ mod tests {
             .find(|d| d.path == good_img.to_string_lossy())
             .expect("healthy image must still be discovered");
         assert!(good_entry.has_apple_fs);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_synthetic_4kn_gpt_with_apfs_container_header() {
+        let dir = make_temp_dir("gpt4kn_apfs");
+        let img_path = dir.join("disk4kn_apfs.raw");
+
+        // 4Kn GPT: LBA 1 at byte 4096, partition entries at LBA 2 (byte 8192),
+        // EFI at LBA 6..=9, APFS container at LBA 10..=60.
+        let mut img = build_gpt_image(
+            4096,
+            64,
+            &[
+                (6, 9, EFI_SYSTEM_TYPE_GUID, "EFI System Partition"),
+                (10, 60, APFS_CONTAINER_TYPE_GUID, "Apple_APFS_4Kn"),
+            ],
+        );
+        // Confirm LBA 1 signature is at byte 4096 and NOT at byte 512.
+        assert_ne!(&img[512..520], GPT_SIGNATURE);
+        assert_eq!(&img[4096..4104], GPT_SIGNATURE);
+
+        let uuid = [
+            0x10, 0x20, 0x30, 0x40, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x01,
+        ];
+        write_nxsb(&mut img[10 * 4096..], 4096, 51, uuid);
+        fs::write(&img_path, &img).unwrap();
+
+        let disk = inspect_disk_path(&img_path).unwrap();
+        assert_eq!(disk.sector_size, 4096);
+        assert_eq!(disk.physical_sector_size, 4096);
+        assert!(disk.is_4kn);
+        assert!(!disk.usb_external);
+        assert_eq!(disk.partition_table, PartitionTableKind::Gpt);
+        assert!(disk.has_apple_fs);
+        assert_eq!(disk.partitions.len(), 2);
+
+        let apfs = &disk.partitions[1];
+        assert_eq!(apfs.fs_kind, AppleFsKind::Apfs);
+        assert_eq!(apfs.name.as_deref(), Some("Apple_APFS_4Kn"));
+        assert_eq!(apfs.start_lba, 10);
+        assert_eq!(apfs.end_lba, 60);
+        assert_eq!(apfs.start_offset_bytes, 10 * 4096);
+        assert_eq!(apfs.size_bytes, 51 * 4096);
+        assert_eq!(apfs.magic_detected.as_deref(), Some("NXSB"));
+        let info = apfs.apfs_info.as_ref().unwrap();
+        assert_eq!(info.block_size, 4096);
+        assert_eq!(info.block_count, 51);
+        assert_eq!(
+            info.uuid.as_deref(),
+            Some("10203040-5566-7788-99AA-BBCCDDEEFF01")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_usb_external_enclosure_and_512e_vs_4kn_sysfs_geometry() {
+        let dir = make_temp_dir("sysfs_usb_4kn");
+        let sys_block = dir.join("sys_block");
+        let dev_dir = dir.join("dev");
+        fs::create_dir_all(&sys_block).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // Simulate ASM246X USB4 NVMe enclosure where kernel sets removable=0,
+        // canonical sysfs target lives under .../usb2/2-3/.../block/sdb, and drive is 512e (512/4096).
+        let usb_real_target = dir.join("devices/pci0000:00/usb2/2-3/block/sdb");
+        fs::create_dir_all(usb_real_target.join("device")).unwrap();
+        fs::create_dir_all(usb_real_target.join("queue")).unwrap();
+        fs::write(usb_real_target.join("size"), "204800\n").unwrap();
+        fs::write(usb_real_target.join("removable"), "0\n").unwrap();
+        fs::write(usb_real_target.join("ro"), "0\n").unwrap();
+        fs::write(usb_real_target.join("device/model"), "ASM246X\n").unwrap();
+        fs::write(usb_real_target.join("queue/logical_block_size"), "512\n").unwrap();
+        fs::write(usb_real_target.join("queue/physical_block_size"), "4096\n").unwrap();
+        let usb_canonical = fs::canonicalize(&usb_real_target).unwrap();
+        std::os::unix::fs::symlink(&usb_canonical, sys_block.join("sdb")).unwrap();
+        let img512 = build_gpt_image(512, 128, &[(64, 120, APFS_CONTAINER_TYPE_GUID, "UsbAPFS")]);
+        fs::write(dev_dir.join("sdb"), &img512).unwrap();
+
+        // Simulate native 4Kn internal NVMe (4096/4096, removable=0, non-USB path).
+        let nvme4k = sys_block.join("nvme1n1");
+        fs::create_dir_all(nvme4k.join("queue")).unwrap();
+        fs::write(nvme4k.join("size"), "512\n").unwrap();
+        fs::write(nvme4k.join("removable"), "0\n").unwrap();
+        fs::write(nvme4k.join("ro"), "0\n").unwrap();
+        fs::write(nvme4k.join("queue/logical_block_size"), "4096\n").unwrap();
+        fs::write(nvme4k.join("queue/physical_block_size"), "4096\n").unwrap();
+        let mut img4k =
+            build_gpt_image(4096, 64, &[(10, 60, APFS_CONTAINER_TYPE_GUID, "Nvme4KnAPFS")]);
+        write_nxsb(&mut img4k[10 * 4096..], 4096, 51, [0x77; 16]);
+        fs::write(dev_dir.join("nvme1n1"), &img4k).unwrap();
+
+        let disks = scan_sysfs_disks(&sys_block, &dev_dir).unwrap();
+        let usb = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(!usb.removable);
+        assert!(usb.usb_external, "USB enclosure must set usb_external=true even when removable=0");
+        assert_eq!(usb.sector_size, 512);
+        assert_eq!(usb.physical_sector_size, 4096);
+        assert!(!usb.is_4kn);
+
+        let d4k = disks.iter().find(|d| d.name == "nvme1n1").unwrap();
+        assert!(!d4k.removable);
+        assert!(!d4k.usb_external);
+        assert_eq!(d4k.sector_size, 4096);
+        assert_eq!(d4k.physical_sector_size, 4096);
+        assert!(d4k.is_4kn);
+        assert!(d4k.has_apple_fs);
+        assert_eq!(d4k.partitions[0].magic_detected.as_deref(), Some("NXSB"));
 
         let _ = fs::remove_dir_all(&dir);
     }

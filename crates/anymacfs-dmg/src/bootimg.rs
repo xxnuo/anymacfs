@@ -231,8 +231,10 @@ pub fn load_or_create_identity(
     validate_identity(&identity)?;
 
     fs::create_dir_all(cache_dir)?;
+    crate::try_set_nocow(cache_dir);
     let tmp_dir = cache_dir.join(".tmp");
     fs::create_dir_all(&tmp_dir)?;
+    crate::try_set_nocow(&tmp_dir);
     let tmp_file = tmp_dir.join(format!("identity-{}.json.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(&identity)?;
     fs::write(&tmp_file, json)?;
@@ -1026,11 +1028,15 @@ pub fn ensure_boot_img(opts: &BootImgOptions) -> Result<BootImgArtifacts> {
         "building 256 MiB OpenCore GPT/FAT32 boot.img"
     );
 
+    fs::create_dir_all(&opts.cache_dir)?;
+    crate::try_set_nocow(&opts.cache_dir);
     let tmp_root = opts.cache_dir.join(".tmp");
     fs::create_dir_all(&tmp_root)?;
+    crate::try_set_nocow(&tmp_root);
     let nonce: u64 = rand::random();
     let work_dir = tmp_root.join(format!("boot-{}-{nonce:016x}", std::process::id()));
     fs::create_dir_all(&work_dir)?;
+    crate::try_set_nocow(&work_dir);
     let _guard = TempDirGuard(work_dir.clone());
 
     let work_efi = work_dir.join("EFI");

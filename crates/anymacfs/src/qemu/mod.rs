@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use anymacfs_dmg::bootimg::BootImgArtifacts;
 use anymacfs_dmg::RecoveryArtifacts;
-use anymacfs_proto::control::PingResponse;
+use anymacfs_proto::control::{decode_json, PingResponse, PrepareSnapshotResponse};
+use anymacfs_proto::Opcode;
 use rand::RngCore;
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -25,12 +26,13 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{is_container_env, DiskBus, RuntimeConfig};
+use crate::disk::try_set_nocow;
 use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
     probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache, HostProbes,
-    HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, TargetDiskSpec,
+    HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes, TargetDiskSpec,
     FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
 };
 use qmp::{QmpClient, QmpError};
@@ -38,10 +40,10 @@ use snapshot::{
     build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
     check_zstd_available, copy_file_atomic, copy_staged_ram_to_readonly,
     finalize_ram_file_readonly, net_vsock_cid, peek_snapshot_vsock_cid, probe_dir_avail_bytes,
-    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir, validate_snapshot,
-    validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic, write_snapshot_token_atomic,
-    SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths, RAM_FILENAME,
-    VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
+    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir, snapshots_root,
+    validate_snapshot, validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
+    write_snapshot_token_atomic, SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths,
+    RAM_FILENAME, VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
 
 #[allow(dead_code)]
@@ -109,12 +111,15 @@ impl QemuVm {
         boot_img: &BootImgArtifacts,
     ) -> Result<Self, QemuError> {
         let hotplug_bus = effective_hotplug_bus(cfg);
+        let bypass_4kn = cfg.target.as_deref().is_some_and(|t| {
+            should_bypass_fast_boot_for_sector_sizes(probe_block_sector_sizes(Path::new(t)))
+        });
         Self::launch_internal(
             cfg,
             recovery,
             boot_img,
             false,
-            cfg.fast_boot,
+            cfg.fast_boot && !bypass_4kn,
             hotplug_bus,
             None,
             None,
@@ -128,6 +133,9 @@ impl QemuVm {
     ///   `share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`), swapping the
     ///   pre-attached 64 TiB `null-co` `virtio-blk-pci` (`serial=ANYMACFS-TGT`) directly to the
     ///   real target `-drive id=target` at launch time.
+    /// - Native 4Kn (`logical_block_size == 4096`) physical block devices transparently bypass
+    ///   512B snapshot restore/save and cold-boot directly with `logical_block_size=4096,physical_block_size=4096`
+    ///   on `virtio-blk-pci`.
     /// - Safe fallbacks: `ANYMACFS_SNAPSHOT_MODE=zstd` (streaming `vmstate.zst`) and
     ///   `ANYMACFS_HOTPLUG_BUS=usb` (`nec-usb-xhci` + `usb-storage` QMP hotplug).
     pub async fn launch_fast_boot(
@@ -135,6 +143,19 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<(Self, bool), QemuError> {
+        if let Some(ref target_str) = cfg.target {
+            let sector_sizes = probe_block_sector_sizes(Path::new(target_str));
+            if should_bypass_fast_boot_for_sector_sizes(sector_sizes) {
+                info!(
+                    target = %target_str,
+                    sector_sizes = ?sector_sizes,
+                    "检测到原生 4Kn (4096B 逻辑扇区) 块设备，自动跳过 512B 快照切换直通扇区冷启动"
+                );
+                let vm = Self::launch_cold_boot_and_wait(cfg, recovery, boot_img).await?;
+                return Ok((vm, false));
+            }
+        }
+
         let snap_mode = SnapshotMode::selected();
         if snap_mode == SnapshotMode::Zstd {
             check_zstd_available()?;
@@ -142,6 +163,10 @@ impl QemuVm {
         let hotplug_bus = effective_hotplug_bus(cfg);
 
         let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
+        let snaps_root = snapshots_root(&cfg.cache_dir);
+        if fs::create_dir_all(&snaps_root).is_ok() {
+            try_set_nocow(&snaps_root);
+        }
         let snap_dir = snapshot_dir(&cfg.cache_dir, cfg.macos_version, norm_cores, cfg.ram_mib);
         let qemu_bin = cfg.resolve_qemu_bin();
         let qemu_ver = probe_qemu_version(&qemu_bin);
@@ -275,36 +300,11 @@ impl QemuVm {
         // (no en0 wait), the agent answers Ping ~20s before diskarbitrationd finishes starting;
         // waiting for a non-empty `OP_LIST_DISKS` here bakes a warm diskarbitrationd into the
         // snapshot and eliminates the post-restore hotplug stall.
-        let da_start = std::time::Instant::now();
-        let da_deadline = da_start + Duration::from_secs(60);
-        loop {
-            let remaining = da_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                warn!("timed out (60s) warming guest diskarbitrationd before FAST_BOOT snapshot; proceeding");
-                break;
-            }
-            match tokio::time::timeout(remaining, pool.list_disks()).await {
-                Ok(Ok(resp)) if !resp.disks.is_empty() => {
-                    info!(
-                        disks = resp.disks.len(),
-                        elapsed_ms = da_start.elapsed().as_millis() as u64,
-                        "guest diskarbitrationd warmed before FAST_BOOT snapshot"
-                    );
-                    break;
-                }
-                Ok(Ok(_)) => {
-                    debug!("guest diskarbitrationd returned 0 disks during warmup; retrying");
-                }
-                Ok(Err(e)) => {
-                    debug!(error = %e, "OP_LIST_DISKS warmup failed; retrying");
-                }
-                Err(_) => {
-                    warn!("OP_LIST_DISKS warmup timed out before FAST_BOOT snapshot; proceeding");
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        warm_diskarbitrationd(&pool).await;
+
+        // Best-effort guest cache purge (`sync()` + `/usr/sbin/purge`) right before QMP `stop`
+        // so `ram.bin` sparse dump excludes clean UBC cache pages.
+        prepare_guest_snapshot_best_effort(&pool).await;
 
         // Close probe connections before freezing VM RAM so the snapshot contains zero stale client sockets.
         drop(pool);
@@ -424,6 +424,65 @@ impl QemuVm {
         }
     }
 
+    /// Cold-boots the VM directly with the target attached (no snapshot save/restore) and waits
+    /// until `anymacfs-agent` and `diskarbitrationd` are ready, so callers expecting the
+    /// `launch_fast_boot` contract can connect immediately with a short timeout.
+    async fn launch_cold_boot_and_wait(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+    ) -> Result<Self, QemuError> {
+        let hotplug_bus = HotplugBus::selected();
+        let mut vm = Self::launch_internal(
+            cfg,
+            recovery,
+            boot_img,
+            false,
+            false,
+            hotplug_bus,
+            None,
+            None,
+        )
+        .await?;
+
+        let first_wait = vm.wait_for_agent(Duration::from_secs(110)).await;
+        let pool_res = match first_wait {
+            Ok(ok) => Ok(ok),
+            Err(QemuError::AgentRpc(RpcError::Timeout(reason))) => {
+                warn!(
+                    reason = %reason,
+                    "native 4Kn cold-boot agent wait timed out (110s); retrying once"
+                );
+                vm.shutdown(None).await;
+                vm = Self::launch_internal(
+                    cfg,
+                    recovery,
+                    boot_img,
+                    false,
+                    false,
+                    hotplug_bus,
+                    None,
+                    None,
+                )
+                .await?;
+                vm.wait_for_agent(Duration::from_secs(150)).await
+            }
+            Err(e) => Err(e),
+        };
+
+        let (pool, _ping) = match pool_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                vm.shutdown(None).await;
+                return Err(e);
+            }
+        };
+
+        warm_diskarbitrationd(&pool).await;
+        drop(pool);
+        Ok(vm)
+    }
+
     /// Hotplugs `cfg.target` via QMP when using a QMP-hotplug bus (e.g. `usb-storage`).
     /// Idempotent / no-op when `VirtioBlkSwap` already attached the target at restore time.
     pub async fn hotplug_target(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
@@ -528,9 +587,12 @@ impl QemuVm {
 
         let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let instance_id = format!("vm-{}-{seq}", std::process::id());
+        fs::create_dir_all(&cfg.run_dir)?;
+        try_set_nocow(&cfg.run_dir);
         let run_dir = cfg.run_dir.join(&instance_id);
         let share_9p_dir = run_dir.join("9p");
         fs::create_dir_all(&share_9p_dir)?;
+        try_set_nocow(&run_dir);
         let mut guard = LaunchCleanupGuard::new(run_dir.clone());
 
         let run_ovmf_vars = run_dir.join("OVMF_VARS.fd");
@@ -1133,6 +1195,7 @@ async fn save_vm_snapshot_zstd(
     hotplug_bus: HotplugBus,
 ) -> Result<(), QemuError> {
     fs::create_dir_all(snap_dir)?;
+    set_dir_nocow(snap_dir);
     let paths = SnapshotPaths::from_dir(snap_dir);
 
     // Ensure no stale vmstate.zst remains valid if we fail mid-save.
@@ -1290,6 +1353,80 @@ async fn hotplug_target_on_qmp(
         "hotplugged target disk via QMP"
     );
     Ok(())
+}
+
+/// Returns `true` when `FAST_BOOT` snapshot save/restore must be bypassed in favor of a
+/// direct cold boot with passthrough sector geometry.
+///
+/// Only native 4Kn (`logical == 4096`) block devices require bypass, because `VirtioBlkSwap`
+/// snapshots bake a 512B logical sector size on `vblk_target`. Regular image files (`None`),
+/// 512n (`512/512`), and 512e (`512/4096`) drives keep full `FAST_BOOT` active.
+pub fn should_bypass_fast_boot_for_sector_sizes(sector_sizes: Option<SectorSizes>) -> bool {
+    matches!(sector_sizes, Some(SectorSizes { logical: 4096, .. }))
+}
+
+async fn warm_diskarbitrationd(pool: &AgentPool) {
+    let da_start = std::time::Instant::now();
+    let da_deadline = da_start + Duration::from_secs(60);
+    loop {
+        let remaining = da_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            warn!("timed out (60s) warming guest diskarbitrationd; proceeding");
+            break;
+        }
+        match tokio::time::timeout(remaining, pool.list_disks()).await {
+            Ok(Ok(resp)) if !resp.disks.is_empty() => {
+                info!(
+                    disks = resp.disks.len(),
+                    elapsed_ms = da_start.elapsed().as_millis() as u64,
+                    "guest diskarbitrationd warmed"
+                );
+                break;
+            }
+            Ok(Ok(_)) => {
+                debug!("guest diskarbitrationd returned 0 disks during warmup; retrying");
+            }
+            Ok(Err(e)) => {
+                debug!(error = %e, "OP_LIST_DISKS warmup failed; retrying");
+            }
+            Err(_) => {
+                warn!("OP_LIST_DISKS warmup timed out; proceeding");
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn prepare_guest_snapshot_best_effort(pool: &AgentPool) {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        pool.ctrl().call(Opcode::PrepareSnapshot, 0, &[]),
+    )
+    .await
+    {
+        Ok(Ok((_, payload))) => {
+            let parsed = if payload.is_empty() {
+                None
+            } else {
+                decode_json::<PrepareSnapshotResponse>(&payload).ok()
+            };
+            info!(
+                synced = parsed.as_ref().map(|r| r.synced),
+                note = parsed.as_ref().and_then(|r| r.note.as_deref()),
+                "guest PrepareSnapshot completed before FAST_BOOT snapshot save"
+            );
+        }
+        Ok(Err(RpcError::RemoteErrno { errno, .. })) if errno == libc::ENOSYS => {
+            debug!("guest agent does not support OP_PREPARE_SNAPSHOT (ENOSYS); continuing");
+        }
+        Ok(Err(e)) => {
+            debug!(error = %e, "guest OP_PREPARE_SNAPSHOT failed (best-effort ignored)");
+        }
+        Err(_) => {
+            debug!("guest OP_PREPARE_SNAPSHOT timed out after 2s (best-effort ignored)");
+        }
+    }
 }
 
 /// Resolves the effective FAST_BOOT hotplug bus, automatically falling back from `VirtioBlkSwap`
@@ -1974,5 +2111,32 @@ mod tests {
         drop(fb);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_bypass_fast_boot_only_for_native_4kn_logical_sectors() {
+        // Image files (None) keep full FAST_BOOT active.
+        assert!(!should_bypass_fast_boot_for_sector_sizes(None));
+        // 512n (512/512) physical block devices keep full FAST_BOOT active.
+        assert!(!should_bypass_fast_boot_for_sector_sizes(Some(
+            SectorSizes {
+                logical: 512,
+                physical: 512,
+            }
+        )));
+        // 512e (512/4096) drives (e.g. modern NVMe/SATA/USB4 enclosures) keep full FAST_BOOT active.
+        assert!(!should_bypass_fast_boot_for_sector_sizes(Some(
+            SectorSizes {
+                logical: 512,
+                physical: 4096,
+            }
+        )));
+        // Native 4Kn (4096/4096) drives MUST bypass 512B snapshot restore for passthrough cold boot.
+        assert!(should_bypass_fast_boot_for_sector_sizes(Some(
+            SectorSizes {
+                logical: 4096,
+                physical: 4096,
+            }
+        )));
     }
 }

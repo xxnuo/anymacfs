@@ -109,8 +109,57 @@ pub struct RecoveryArtifacts {
     pub meta: udif::PatchMeta,
 }
 
-pub use recovery::{ensure_recovery_raw, RawCacheMeta, RAW_CACHE_VERSION};
+pub use recovery::{
+    ensure_recovery_raw, prune_redundant_recovery_dmg, RawCacheMeta, RawReadySidecar,
+    RAW_CACHE_VERSION, RAW_OK_FILENAME,
+};
 pub use udif::{extract_dmg_to_sparse_raw, RawExtractionMeta};
+
+/// Best-effort sets `FS_NOCOW_FL` (`chattr +C`, `0x0080_0000`) on `path` (typically a newly
+/// created directory or empty file) via `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` so subsequent
+/// large disk/cache/snapshot files avoid copy-on-write fragmentation and write amplification
+/// on btrfs. Silently ignored on non-btrfs filesystems or non-Linux platforms.
+pub fn try_set_nocow(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_int, c_long};
+        use std::fs::File;
+        use std::os::fd::AsRawFd;
+
+        #[cfg(target_env = "musl")]
+        type IoctlReq = c_int;
+        #[cfg(not(target_env = "musl"))]
+        type IoctlReq = std::ffi::c_ulong;
+
+        extern "C" {
+            fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+        }
+
+        // Linux UAPI <linux/fs.h>:
+        // FS_IOC_GETFLAGS = _IOR('f', 1, long), FS_IOC_SETFLAGS = _IOW('f', 2, long)
+        const LONG_SIZE: u32 = std::mem::size_of::<c_long>() as u32;
+        const FS_IOC_GETFLAGS: IoctlReq =
+            ((2u32 << 30) | (LONG_SIZE << 16) | ((b'f' as u32) << 8) | 1u32) as IoctlReq;
+        const FS_IOC_SETFLAGS: IoctlReq =
+            ((1u32 << 30) | (LONG_SIZE << 16) | ((b'f' as u32) << 8) | 2u32) as IoctlReq;
+        const FS_NOCOW_FL: c_long = 0x0080_0000;
+
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let mut flags: c_long = 0;
+        let rc = unsafe { ioctl(fd, FS_IOC_GETFLAGS, &mut flags as *mut c_long) };
+        if rc == 0 && (flags & FS_NOCOW_FL) == 0 {
+            flags |= FS_NOCOW_FL;
+            let _ = unsafe { ioctl(fd, FS_IOC_SETFLAGS, &flags as *const c_long) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+    }
+}
 
 /// Ensures a verified, patched Recovery `BaseSystem.dmg` exists under `<cache_dir>/<version>/`.
 ///

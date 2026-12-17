@@ -1,3 +1,5 @@
+use std::path::Path;
+
 #[allow(dead_code)]
 pub mod lock;
 #[allow(dead_code)]
@@ -14,3 +16,33 @@ pub use scan::{
     DiscoveredDisk, DiscoveredPartition, DiskKind, HfsProbe, PartitionTableKind,
     APFS_CONTAINER_TYPE_GUID, CORESTORAGE_TYPE_GUID, EFI_SYSTEM_TYPE_GUID, HFS_PLUS_TYPE_GUID,
 };
+
+/// Best-effort sets `FS_NOCOW_FL` (`0x0080_0000`, `chattr +C`) on `path` via
+/// `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`. Silently ignored on non-btrfs filesystems.
+pub fn try_set_nocow(path: &Path) {
+    anymacfs_dmg::try_set_nocow(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn try_set_nocow_is_safe_best_effort_on_dirs_files_and_missing_paths() {
+        let dir = PathBuf::from(".tmp").join(format!("anymacfs-test-nocow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        try_set_nocow(&dir);
+
+        let file = dir.join("probe.bin");
+        fs::write(&file, b"").unwrap();
+        try_set_nocow(&file);
+
+        // Missing path must be a silent no-op.
+        try_set_nocow(&dir.join("does-not-exist"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

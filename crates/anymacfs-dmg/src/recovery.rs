@@ -11,6 +11,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tracing::{debug, info, warn};
 
@@ -22,8 +23,30 @@ use crate::udif::{
 use crate::{DmgError, MacOsVersion, RecoveryArtifacts, Result};
 
 pub const RAW_CACHE_VERSION: u32 = 1;
+pub const RAW_OK_FILENAME: &str = "BaseSystem.raw.ok";
 
 static RAW_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_raw_ok_patch_version() -> u32 {
+    crate::udif::PATCH_VERSION
+}
+
+/// Atomic readiness sidecar (`BaseSystem.raw.ok`) proving `BaseSystem.raw` was extracted from a
+/// verified & patched Recovery DMG, enabling offline short-circuit reuse even after the redundant
+/// compressed `BaseSystem.dmg` and `.chunklist` are pruned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawReadySidecar {
+    pub macos_version: MacOsVersion,
+    pub raw_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunklist_sha256: Option<String>,
+    #[serde(default = "default_raw_ok_patch_version")]
+    pub patch_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawCacheMeta {
@@ -573,9 +596,11 @@ impl TempWorkDir {
     async fn create(cache_dir: &Path) -> Result<Self> {
         let tmp_root = cache_dir.join(".tmp");
         tokio::fs::create_dir_all(&tmp_root).await?;
+        crate::try_set_nocow(&tmp_root);
         let nonce: u64 = rand::random();
         let dir = tmp_root.join(format!("recovery-{}-{nonce:016x}", std::process::id()));
         tokio::fs::create_dir_all(&dir).await?;
+        crate::try_set_nocow(&dir);
         Ok(Self(dir))
     }
 
@@ -619,6 +644,155 @@ fn file_mtime_parts(meta: &std::fs::Metadata) -> (Option<u64>, Option<u32>) {
         Some(dur) => (Some(dur.as_secs()), Some(dur.subsec_nanos())),
         None => (None, None),
     }
+}
+
+fn env_flag_truthy(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn keep_dmg_enabled() -> bool {
+    std::env::var("ANYMACFS_KEEP_DMG")
+        .ok()
+        .is_some_and(|v| env_flag_truthy(&v))
+}
+
+fn force_dmg_recovery_format() -> bool {
+    std::env::var("ANYMACFS_RECOVERY_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("dmg"))
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn write_raw_ok_sidecar_atomic(
+    tmp_root: &Path,
+    version_dir: &Path,
+    sidecar: &RawReadySidecar,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(tmp_root)?;
+    crate::try_set_nocow(tmp_root);
+    std::fs::create_dir_all(version_dir)?;
+    crate::try_set_nocow(version_dir);
+
+    let pid = std::process::id();
+    let seq = RAW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_root.join(format!("{RAW_OK_FILENAME}.tmp.{pid}-{seq}"));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut bytes = serde_json::to_vec_pretty(sidecar)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bytes.push(b'\n');
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+
+    std::fs::rename(&tmp_path, version_dir.join(RAW_OK_FILENAME))?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Validates `<version_dir>/BaseSystem.raw` against `<version_dir>/BaseSystem.raw.ok`.
+/// Returns `Some((raw_path, sidecar))` iff `BaseSystem.raw` exists with exact `raw_len` matching
+/// the sidecar, `macos_version` matches `version`, and `patch_version` matches current code.
+pub fn validate_raw_ready_sidecar(
+    version_dir: &Path,
+    version: MacOsVersion,
+) -> Option<(PathBuf, RawReadySidecar)> {
+    let raw_path = version_dir.join("BaseSystem.raw");
+    let ok_path = version_dir.join(RAW_OK_FILENAME);
+
+    let raw_meta = std::fs::metadata(&raw_path).ok()?;
+    if !raw_meta.is_file() || raw_meta.len() == 0 {
+        return None;
+    }
+
+    let ok_bytes = std::fs::read(&ok_path).ok()?;
+    let sidecar: RawReadySidecar = serde_json::from_slice(&ok_bytes).ok()?;
+
+    if sidecar.macos_version != version
+        || sidecar.raw_len == 0
+        || sidecar.raw_len != raw_meta.len()
+        || sidecar.patch_version != crate::udif::PATCH_VERSION
+    {
+        return None;
+    }
+
+    Some((raw_path, sidecar))
+}
+
+fn prune_redundant_recovery_dmg_inner(
+    cache_dir: &Path,
+    version: MacOsVersion,
+    keep_dmg: bool,
+) -> u64 {
+    if keep_dmg || force_dmg_recovery_format() {
+        debug!(
+            version = %version,
+            keep_dmg,
+            "skipping redundant Recovery DMG prune (ANYMACFS_KEEP_DMG or DMG format requested)"
+        );
+        return 0;
+    }
+
+    let version_dir = cache_dir.join(version.as_str());
+    if validate_raw_ready_sidecar(&version_dir, version).is_none() {
+        debug!(
+            version = %version,
+            dir = %version_dir.display(),
+            "skipping redundant Recovery DMG prune (BaseSystem.raw + valid BaseSystem.raw.ok not ready)"
+        );
+        return 0;
+    }
+
+    let mut freed: u64 = 0;
+    for filename in ["BaseSystem.dmg", "BaseSystem.chunklist"] {
+        let p = version_dir.join(filename);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_file() {
+                let len = meta.len();
+                match std::fs::remove_file(&p) {
+                    Ok(()) => {
+                        freed = freed.saturating_add(len);
+                    }
+                    Err(e) => {
+                        warn!(path = %p.display(), error = %e, "failed pruning redundant recovery artifact");
+                    }
+                }
+            }
+        }
+    }
+
+    if freed > 0 {
+        info!(
+            version = %version,
+            freed_mib = freed / (1024 * 1024),
+            freed_bytes = freed,
+            "pruned redundant BaseSystem.dmg and BaseSystem.chunklist after verified BaseSystem.raw"
+        );
+    }
+    freed
+}
+
+/// Removes redundant `BaseSystem.dmg` and `BaseSystem.chunklist` (~750-850 MiB) once
+/// `BaseSystem.raw` and a valid `BaseSystem.raw.ok` sidecar exist.
+///
+/// Returns total bytes freed, or `0` if `ANYMACFS_KEEP_DMG=1`, `ANYMACFS_RECOVERY_FORMAT=dmg`,
+/// or `BaseSystem.raw` + valid `BaseSystem.raw.ok` are missing.
+pub fn prune_redundant_recovery_dmg(cache_dir: &Path, version: MacOsVersion) -> u64 {
+    prune_redundant_recovery_dmg_inner(cache_dir, version, keep_dmg_enabled())
 }
 
 /// Lazily ensures `<cache_dir>/<version>/BaseSystem.raw` exists and matches the cached
@@ -672,6 +846,28 @@ pub async fn ensure_recovery_raw(
                     && cached.raw_size == cached.extraction.apparent_bytes
                     && raw_len > 0
                 {
+                    if validate_raw_ready_sidecar(&version_dir, version).is_none() {
+                        let tmp_root = cache_dir.join(".tmp");
+                        let chunklist_sha256 =
+                            compute_file_sha256_hex(&version_dir.join("BaseSystem.chunklist"));
+                        let sidecar = RawReadySidecar {
+                            macos_version: version,
+                            raw_len,
+                            chunklist_sha256,
+                            patch_version: patch_meta.patch_version,
+                            board_id: Some(patch_meta.board_id.clone()),
+                            source_sha256: Some(patch_meta.source_sha256.clone()),
+                        };
+                        if let Err(e) =
+                            write_raw_ok_sidecar_atomic(&tmp_root, &version_dir, &sidecar)
+                        {
+                            warn!(
+                                version = %version,
+                                error = %e,
+                                "failed writing BaseSystem.raw.ok sidecar on cache reuse"
+                            );
+                        }
+                    }
                     info!(
                         version = %version,
                         path = %raw_path.display(),
@@ -699,6 +895,7 @@ pub async fn ensure_recovery_raw(
         );
         return None;
     }
+    crate::try_set_nocow(&tmp_root);
 
     let pid = std::process::id();
     let seq = RAW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -765,6 +962,7 @@ pub async fn ensure_recovery_raw(
         warn!(version = %version, error = %e, "failed ensuring version dir for BaseSystem.raw; falling back to DMG");
         return None;
     }
+    crate::try_set_nocow(&version_dir);
     if let Err(e) = tokio::fs::rename(tmp_raw.path(), &raw_path).await {
         warn!(version = %version, error = %e, "failed atomically renaming BaseSystem.raw; falling back to DMG");
         return None;
@@ -776,6 +974,23 @@ pub async fn ensure_recovery_raw(
         return None;
     }
     tmp_meta.disarm();
+
+    let chunklist_sha256 = compute_file_sha256_hex(&version_dir.join("BaseSystem.chunklist"));
+    let sidecar = RawReadySidecar {
+        macos_version: version,
+        raw_len: cache_meta.raw_size,
+        chunklist_sha256,
+        patch_version: patch_meta.patch_version,
+        board_id: Some(patch_meta.board_id.clone()),
+        source_sha256: Some(patch_meta.source_sha256.clone()),
+    };
+    if let Err(e) = write_raw_ok_sidecar_atomic(&tmp_root, &version_dir, &sidecar) {
+        warn!(
+            version = %version,
+            error = %e,
+            "failed writing atomic BaseSystem.raw.ok sidecar"
+        );
+    }
 
     info!(
         version = %version,
@@ -796,6 +1011,42 @@ pub async fn ensure_recovery_dmg(
     let dmg_path = version_dir.join("BaseSystem.dmg");
     let chunklist_path = version_dir.join("BaseSystem.chunklist");
     let meta_path = version_dir.join(".patch-meta.json");
+
+    // Offline slimmed-cache fast path: when BaseSystem.raw matches a valid BaseSystem.raw.ok
+    // sidecar, return immediately without requiring BaseSystem.dmg or contacting Apple.
+    if !(force_dmg_recovery_format() && dmg_path.is_file()) {
+        if let Some((raw_path, sidecar)) = validate_raw_ready_sidecar(&version_dir, version) {
+            let meta = tokio::fs::read(&meta_path)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<PatchMeta>(&b).ok())
+                .unwrap_or_else(|| PatchMeta {
+                    patch_version: sidecar.patch_version,
+                    board_id: sidecar
+                        .board_id
+                        .clone()
+                        .unwrap_or_else(|| version.board_ids()[0].to_string()),
+                    source_sha256: sidecar.source_sha256.clone().unwrap_or_default(),
+                    dmg_size: 0,
+                    patched_chunks: Vec::new(),
+                });
+            info!(
+                version = %version,
+                path = %raw_path.display(),
+                apparent_mb = sidecar.raw_len / (1024 * 1024),
+                dmg_present = dmg_path.is_file(),
+                "reusing verified BaseSystem.raw via BaseSystem.raw.ok sidecar"
+            );
+            return Ok(RecoveryArtifacts {
+                version,
+                dmg_path,
+                raw_path: Some(raw_path),
+                chunklist_path,
+                meta_path,
+                meta,
+            });
+        }
+    }
 
     // Fast path: reuse verified, patched cached DMG if `.patch-meta.json` matches.
     if dmg_path.is_file() && meta_path.is_file() {
@@ -939,6 +1190,7 @@ pub async fn ensure_recovery_dmg(
     tokio::fs::write(&tmp_meta, &meta_json).await?;
 
     tokio::fs::create_dir_all(&version_dir).await?;
+    crate::try_set_nocow(&version_dir);
     tokio::fs::rename(&tmp_cnk, &chunklist_path).await?;
     tokio::fs::rename(&tmp_dmg, &dmg_path).await?;
     tokio::fs::rename(&tmp_meta, &meta_path).await?;
@@ -1384,6 +1636,109 @@ CT: ~expires=1700000000~hmac=cafebabe~chunklist\n";
             tmp_entries.next_entry().await.unwrap().is_none(),
             "no leftover temp files on fallback"
         );
+
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_cache_slimming_prunes_dmg_and_short_circuits_offline() {
+        let cache_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-raw-cache-slim")
+            .join(format!("{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+        let version_dir = cache_dir.join("sequoia");
+        tokio::fs::create_dir_all(&version_dir).await.unwrap();
+
+        let dmg_path = version_dir.join("BaseSystem.dmg");
+        let chunklist_path = version_dir.join("BaseSystem.chunklist");
+        let dmg_bytes = build_minimal_udif_for_recovery_tests(crate::udif::UDZO, true);
+        let chunklist_bytes = b"CNKL-synthetic-chunklist-payload".to_vec();
+        tokio::fs::write(&dmg_path, &dmg_bytes).await.unwrap();
+        tokio::fs::write(&chunklist_path, &chunklist_bytes)
+            .await
+            .unwrap();
+
+        let meta = patch_recovery_dmg(&dmg_path, "Mac-937A206F2EE63C01", "sha-slim").unwrap();
+        let meta_path = version_dir.join(".patch-meta.json");
+        tokio::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap())
+            .await
+            .unwrap();
+
+        // Pruning BEFORE BaseSystem.raw + BaseSystem.raw.ok exist must be a no-op.
+        assert_eq!(
+            prune_redundant_recovery_dmg_inner(&cache_dir, MacOsVersion::Sequoia, false),
+            0
+        );
+        assert!(dmg_path.is_file());
+        assert!(chunklist_path.is_file());
+
+        // First call extracts BaseSystem.raw and writes BaseSystem.raw.ok sidecar.
+        let artifacts1 = ensure_recovery_dmg(&cache_dir, MacOsVersion::Sequoia)
+            .await
+            .expect("initial cached DMG extraction succeeds");
+        let raw_path = artifacts1.raw_path.expect("BaseSystem.raw must exist");
+        let ok_path = version_dir.join(RAW_OK_FILENAME);
+        assert!(ok_path.is_file());
+
+        let sidecar: RawReadySidecar =
+            serde_json::from_slice(&tokio::fs::read(&ok_path).await.unwrap()).unwrap();
+        assert_eq!(sidecar.macos_version, MacOsVersion::Sequoia);
+        assert_eq!(sidecar.raw_len, 72 * 512);
+        assert_eq!(
+            sidecar.chunklist_sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(&chunklist_bytes)).as_str())
+        );
+
+        // When keep_dmg=true (ANYMACFS_KEEP_DMG=1), pruning must be a no-op.
+        assert_eq!(
+            prune_redundant_recovery_dmg_inner(&cache_dir, MacOsVersion::Sequoia, true),
+            0
+        );
+        assert!(dmg_path.is_file());
+        assert!(chunklist_path.is_file());
+        assert!(env_flag_truthy("1"));
+        assert!(env_flag_truthy("true"));
+        assert!(!env_flag_truthy("0"));
+
+        // Pruning with keep_dmg=false removes BaseSystem.dmg + BaseSystem.chunklist and returns bytes freed.
+        let expected_freed =
+            tokio::fs::metadata(&dmg_path).await.unwrap().len() + chunklist_bytes.len() as u64;
+        let freed = prune_redundant_recovery_dmg_inner(&cache_dir, MacOsVersion::Sequoia, false);
+        assert_eq!(freed, expected_freed);
+        assert!(!dmg_path.exists());
+        assert!(!chunklist_path.exists());
+        assert!(raw_path.is_file());
+        assert!(ok_path.is_file());
+
+        // Idempotent second prune returns 0.
+        assert_eq!(
+            prune_redundant_recovery_dmg_inner(&cache_dir, MacOsVersion::Sequoia, false),
+            0
+        );
+
+        // ensure_recovery_dmg must now short-circuit completely offline WITHOUT BaseSystem.dmg!
+        let artifacts2 = ensure_recovery_dmg(&cache_dir, MacOsVersion::Sequoia)
+            .await
+            .expect("offline short-circuit after DMG prune must succeed");
+        assert_eq!(artifacts2.raw_path.as_deref(), Some(raw_path.as_path()));
+        assert!(!artifacts2.dmg_path.exists());
+
+        // Even if .patch-meta.json is removed too, minimal BaseSystem.raw + BaseSystem.raw.ok suffices.
+        tokio::fs::remove_file(&meta_path).await.unwrap();
+        let artifacts3 = ensure_recovery_dmg(&cache_dir, MacOsVersion::Sequoia)
+            .await
+            .expect("offline short-circuit without .patch-meta.json must succeed");
+        assert_eq!(artifacts3.raw_path.as_deref(), Some(raw_path.as_path()));
+
+        // Corrupted/mismatched raw_len invalidates sidecar cleanly.
+        let f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&raw_path)
+            .await
+            .unwrap();
+        f.set_len(128).await.unwrap();
+        drop(f);
+        assert!(validate_raw_ready_sidecar(&version_dir, MacOsVersion::Sequoia).is_none());
 
         let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }

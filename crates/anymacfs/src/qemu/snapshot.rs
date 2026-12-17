@@ -1,7 +1,6 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -134,7 +133,7 @@ pub struct SnapshotExpectation {
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
 /// guest warmup state changes. Old snapshots then fail validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 5;
+pub const DEVICE_LAYOUT_REV: u32 = 6;
 
 /// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
 pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
@@ -639,6 +638,7 @@ pub fn read_snapshot_token(path: &Path) -> Result<Zeroizing<[u8; 32]>, SnapshotE
 
 pub fn write_snapshot_token_atomic(dir: &Path, token: &[u8; 32]) -> Result<(), SnapshotError> {
     fs::create_dir_all(dir)?;
+    set_dir_nocow(dir);
     let tmp_path = dir.join(format!("{TOKEN_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
 
@@ -658,6 +658,7 @@ pub fn write_snapshot_token_atomic(dir: &Path, token: &[u8; 32]) -> Result<(), S
 
 pub fn write_snapshot_meta_atomic(dir: &Path, meta: &SnapshotMeta) -> Result<(), SnapshotError> {
     fs::create_dir_all(dir)?;
+    set_dir_nocow(dir);
     let tmp_path = dir.join(format!("{META_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
 
@@ -740,21 +741,7 @@ pub fn build_file_migrate_uri(vmstate_bin_path: &Path) -> String {
 /// Best-effort sets `FS_NOCOW_FL` (`chattr +C`) on `dir` so newly created `ram.bin` avoids
 /// multi-GiB copy-on-write write amplification on btrfs. Silently ignored on other filesystems.
 pub fn set_dir_nocow(dir: &Path) {
-    // Linux UAPI <linux/fs.h>: FS_IOC_GETFLAGS = _IOR('f', 1, long), FS_IOC_SETFLAGS = _IOW('f', 2, long)
-    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
-    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
-    const FS_NOCOW_FL: libc::c_long = 0x0080_0000;
-
-    let Ok(dir_file) = File::open(dir) else {
-        return;
-    };
-    let fd = dir_file.as_raw_fd();
-    let mut flags: libc::c_long = 0;
-    let rc = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) };
-    if rc == 0 && (flags & FS_NOCOW_FL) == 0 {
-        flags |= FS_NOCOW_FL;
-        let _ = unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &flags) };
-    }
+    crate::disk::try_set_nocow(dir);
 }
 
 /// Verifies `tmp_ram` size, flushes it to disk, locks permissions to `0444`, and atomically
