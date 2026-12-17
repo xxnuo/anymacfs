@@ -1,15 +1,26 @@
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{alloc, dealloc, Layout};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::io::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anymacfs_proto::fs::DirEntryPlus;
 
 pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const BUFFER_ALIGN: usize = 4096; // 4 KiB page alignment
+/// Minimum single read/write payload size counted as bulk streaming I/O (64 KiB).
+pub const BULK_IO_MIN_OP_BYTES: usize = 64 * 1024;
+/// Cumulative bulk read+write bytes on one handle before enabling macOS `F_NOCACHE` (2 MiB).
+pub const STREAMING_NOCACHE_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Per-step wait budget for out-of-order pipelined sequential writes on one handle.
+const WRITE_REORDER_STEP_WAIT: Duration = Duration::from_millis(2);
+/// Maximum total wait budget across chained sequential writes on one handle.
+const WRITE_REORDER_MAX_WAIT: Duration = Duration::from_millis(6);
+/// Maximum forward offset window (8 MiB) treated as part of the active sequential stream.
+const WRITE_REORDER_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 pub const SHARD_COUNT: usize = 64;
 pub const LRU_SLOTS_PER_SHARD: usize = 16; // 64 * 16 = 1024 total slots
 /// High-bit tag applied to directory handles (`dh`) so file handles (`fh`) and
@@ -54,6 +65,129 @@ fn shard_index_path(vol_id: u32, rel_path: &str) -> usize {
     (h as usize) & (SHARD_COUNT - 1)
 }
 
+#[inline]
+fn guest_nocache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ANYMACFS_GUEST_NOCACHE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Lightweight per-handle offset-ordering gate for concurrent pipelined bulk writes.
+///
+/// When the host pipelines `QD=3` sequential 1 MiB writes over `vsock`, worker threads may
+/// dequeue offset `N+1` slightly ahead of offset `N`. Waiting up to 2 ms for `expected_write_off`
+/// to advance avoids out-of-order APFS vnode write-lock contention while keeping random writes
+/// and small writes completely unblocked.
+pub struct WriteOrderGate {
+    expected_write_off: Mutex<Option<u64>>,
+    cv: Condvar,
+}
+
+impl WriteOrderGate {
+    pub fn new() -> Self {
+        Self {
+            expected_write_off: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Waits briefly if `offset` lies just ahead of the currently expected sequential write offset.
+    pub fn begin(&self, offset: u64) {
+        let mut expected = self
+            .expected_write_off
+            .lock()
+            .expect("write order gate lock poisoned");
+        match *expected {
+            None => {
+                *expected = Some(offset);
+                return;
+            }
+            Some(exp) if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES => {
+                return;
+            }
+            Some(_) => {}
+        }
+
+        let overall_deadline = Instant::now() + WRITE_REORDER_MAX_WAIT;
+        let mut step_deadline = Instant::now() + WRITE_REORDER_STEP_WAIT;
+        let mut last_exp = *expected;
+
+        loop {
+            let Some(exp) = *expected else {
+                *expected = Some(offset);
+                return;
+            };
+            if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES {
+                return;
+            }
+            if last_exp != Some(exp) {
+                last_exp = Some(exp);
+                step_deadline = (Instant::now() + WRITE_REORDER_STEP_WAIT).min(overall_deadline);
+            }
+            let now = Instant::now();
+            let target_deadline = step_deadline.min(overall_deadline);
+            if now >= target_deadline {
+                return;
+            }
+            let remaining = target_deadline.saturating_duration_since(now);
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(expected, remaining)
+                .expect("write order gate lock poisoned");
+            expected = guard;
+            if timeout.timed_out() {
+                if *expected == last_exp {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Advances `expected_write_off` after `pwrite_loop` completes and wakes waiting writers.
+    pub fn finish(&self, offset: u64, written: usize) {
+        let next = offset.saturating_add(written as u64);
+        let mut expected = self
+            .expected_write_off
+            .lock()
+            .expect("write order gate lock poisoned");
+        let should_update = match *expected {
+            None => true,
+            Some(exp) => {
+                exp == offset
+                    || next > exp
+                    || exp.saturating_sub(offset) > WRITE_REORDER_WINDOW_BYTES
+            }
+        };
+        if should_update {
+            *expected = Some(next);
+        }
+        drop(expected);
+        self.cv.notify_all();
+    }
+
+    /// Releases any waiting writers if a bulk write fails before completing.
+    pub fn abort(&self, offset: u64) {
+        let mut expected = self
+            .expected_write_off
+            .lock()
+            .expect("write order gate lock poisoned");
+        if *expected == Some(offset) {
+            *expected = None;
+        }
+        drop(expected);
+        self.cv.notify_all();
+    }
+}
+
+impl Default for WriteOrderGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Pinned active open file descriptor. Never evicted by LRU while open, preserving
 /// unlinked-while-open POSIX semantics until `OP_RELEASE` or `OP_UNMOUNT_ALL`.
 pub struct OpenFile {
@@ -64,6 +198,9 @@ pub struct OpenFile {
     pub dirty: AtomicBool,
     pub writable: bool,
     pub read_only: bool,
+    pub bulk_io_bytes: AtomicU64,
+    pub nocache_set: AtomicBool,
+    pub write_gate: WriteOrderGate,
 }
 
 impl OpenFile {
@@ -75,6 +212,9 @@ impl OpenFile {
             dirty: AtomicBool::new(false),
             writable,
             read_only,
+            bulk_io_bytes: AtomicU64::new(0),
+            nocache_set: AtomicBool::new(false),
+            write_gate: WriteOrderGate::new(),
         }
     }
 
@@ -86,6 +226,38 @@ impl OpenFile {
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Tracks cumulative `>= 64 KiB` read/write bytes on this handle and activates macOS
+    /// `F_NOCACHE` once streaming I/O reaches 2 MiB (unless `ANYMACFS_GUEST_NOCACHE=0`).
+    #[inline]
+    pub fn record_bulk_io(&self, bytes: usize) {
+        if bytes < BULK_IO_MIN_OP_BYTES {
+            return;
+        }
+        if self.nocache_set.load(Ordering::Relaxed) {
+            return;
+        }
+        let prev = self
+            .bulk_io_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let total = prev.saturating_add(bytes as u64);
+        if total >= STREAMING_NOCACHE_THRESHOLD
+            && guest_nocache_enabled()
+            && !self.nocache_set.swap(true, Ordering::AcqRel)
+        {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_NOCACHE, 1);
+            }
+        }
+    }
+
+    /// Resets streaming cache heuristics after replacing the underlying FD via `dup2`.
+    #[inline]
+    pub fn reset_streaming_state(&self) {
+        self.bulk_io_bytes.store(0, Ordering::Release);
+        self.nocache_set.store(false, Ordering::Release);
     }
 
     /// Flushes dirty file data (and metadata if `full == true`) to disk.
@@ -475,7 +647,9 @@ impl Default for OpenDirTable {
     }
 }
 
-/// Page-aligned 1 MiB buffer backed by `std::alloc::alloc_zeroed`.
+/// Page-aligned 1 MiB buffer backed by uninitialized `std::alloc::alloc` to avoid
+/// 1 MiB zero-fill overhead on fresh allocations. Callers only expose byte ranges
+/// explicitly populated by I/O syscalls (e.g. `&buf[..n]` from `pread_loop`).
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     layout: Layout,
@@ -488,7 +662,7 @@ impl AlignedBuf {
     pub fn new() -> Self {
         let layout = Layout::from_size_align(BUFFER_SIZE, BUFFER_ALIGN)
             .expect("invalid aligned buffer layout");
-        let raw = unsafe { alloc_zeroed(layout) };
+        let raw = unsafe { alloc(layout) };
         let ptr = NonNull::new(raw).expect("failed to allocate 1 MiB aligned buffer");
         Self { ptr, layout }
     }
@@ -933,6 +1107,63 @@ mod tests {
         for dh in dhs {
             pool.open_dirs.remove(1, dh).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_order_gate_orders_pipelined_sequential_writes() {
+        let gate = Arc::new(WriteOrderGate::new());
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        // Start write at offset 0 so expected_write_off = Some(0).
+        gate.begin(0);
+
+        let g1 = Arc::clone(&gate);
+        let o1 = Arc::clone(&order);
+        let t1 = std::thread::spawn(move || {
+            g1.begin(1024 * 1024);
+            o1.lock().unwrap().push(1024 * 1024);
+            g1.finish(1024 * 1024, 1024 * 1024);
+        });
+
+        // Give t1 a brief moment to park on the condvar, then finish offset 0.
+        std::thread::sleep(Duration::from_micros(300));
+        order.lock().unwrap().push(0);
+        gate.finish(0, 1024 * 1024);
+
+        t1.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![0, 1024 * 1024]);
+    }
+
+    #[test]
+    fn open_file_bulk_io_threshold_triggers_nocache_at_2mib() {
+        let dir = crate_test_dir("fd_pool_nocache");
+        let path = dir.join("stream.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let raw_fd = File::open(&path).unwrap().into_raw_fd();
+        let file = OpenFile::new(1, 1, raw_fd, false, true);
+
+        // Small ops (< 64 KiB) never contribute to bulk streaming counter
+        for _ in 0..100 {
+            file.record_bulk_io(4096);
+        }
+        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 0);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // 1.5 MiB (< 2 MiB) keeps file cached
+        file.record_bulk_io(1024 * 1024);
+        file.record_bulk_io(512 * 1024);
+        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 1536 * 1024);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // Reaching 2 MiB sets nocache_set once
+        file.record_bulk_io(512 * 1024);
+        assert!(file.nocache_set.load(Ordering::Relaxed));
+
+        file.reset_streaming_state();
+        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 0);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

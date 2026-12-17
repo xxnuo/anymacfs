@@ -12,15 +12,15 @@ use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use anymacfs_proto::control::{
-    decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, FsckCheckRequest,
-    MountVolumesRequest, PingResponse, ShellExit, ShellPtyOpen, ShellResize, UnmountAllRequest,
-    UnlockVolumeRequest,
+    decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, CreateSnapshotRequest,
+    FsckCheckRequest, ListSnapshotsRequest, MountSnapshotRequest, MountVolumesRequest,
+    PingResponse, ShellExit, ShellPtyOpen, ShellResize, UnmountAllRequest, UnlockVolumeRequest,
 };
 use anymacfs_proto::fs::{
-    darwin_to_linux_errno, FallocateReq, FlushReq, FsyncReq, GetattrReq, GetxattrReq, LinkReq,
-    ListxattrReq, LookupReq, MkdirReq, MknodReq, OpenReq, OpendirResp, PathTarget, ReadReq,
-    ReaddirPlusReq, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq,
-    StatfsReq, SymlinkReq, WriteHeader,
+    darwin_to_linux_errno, CopyFileRangeReq, FallocateReq, FlushReq, FsyncReq, GetattrReq,
+    GetxattrReq, LinkReq, ListxattrReq, LookupReq, MkdirReq, MknodReq, OpenReq, OpendirResp,
+    PathTarget, ReadReq, ReaddirPlusReq, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq,
+    SetattrReq, SetxattrReq, StatfsReq, SymlinkReq, WriteHeader,
 };
 use anymacfs_proto::{
     read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame, FrameHeader,
@@ -957,6 +957,61 @@ async fn handle_control_frame(
                 Err(e) => send_error_disk(stream, hdr, e).await?,
             }
         }
+        Opcode::ListSnapshots => {
+            let req: ListSnapshotsRequest = match decode_json(payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("invalid OP_LIST_SNAPSHOTS JSON: {}", e);
+                    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL).await?;
+                    return Ok(false);
+                }
+            };
+            match diskutil::list_snapshots(&req).await {
+                Ok(resp) => {
+                    send_json_ok(stream, Opcode::ListSnapshots, hdr.request_id, &resp).await?
+                }
+                Err(e) => send_error_disk(stream, hdr, e).await?,
+            }
+        }
+        Opcode::CreateSnapshot => {
+            let req: CreateSnapshotRequest = match decode_json(payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("invalid OP_CREATE_SNAPSHOT JSON: {}", e);
+                    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL).await?;
+                    return Ok(false);
+                }
+            };
+            let fs = Arc::clone(&state.fs);
+            let _ = tokio::task::spawn_blocking(move || fs.pool.sync_all_dirty()).await;
+            match diskutil::create_snapshot(&state.mounts, &req).await {
+                Ok(resp) => {
+                    send_json_ok(stream, Opcode::CreateSnapshot, hdr.request_id, &resp).await?
+                }
+                Err(e) => send_error_disk(stream, hdr, e).await?,
+            }
+        }
+        Opcode::MountSnapshot => {
+            let req: MountSnapshotRequest = match decode_json(payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("invalid OP_MOUNT_SNAPSHOT JSON: {}", e);
+                    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL).await?;
+                    return Ok(false);
+                }
+            };
+            match diskutil::mount_snapshot(&state.mounts, &req).await {
+                Ok(resp) => {
+                    state.fs.sync_volumes(&state.mounts);
+                    send_json_ok(stream, Opcode::MountSnapshot, hdr.request_id, &resp).await?
+                }
+                Err(e) => send_error_disk(stream, hdr, e).await?,
+            }
+        }
+        Opcode::PrepareSnapshot => {
+            let resp = diskutil::prepare_snapshot().await;
+            send_json_ok(stream, Opcode::PrepareSnapshot, hdr.request_id, &resp).await?;
+        }
         Opcode::ShellPty | Opcode::ShellResize | Opcode::ShellExit => {
             dispatch_shell_pty(stream, hdr, payload).await?;
         }
@@ -1130,11 +1185,20 @@ pub(crate) fn exec_data_op(
             let req = dec!(FallocateReq);
             unit!(st.fs.fallocate(&req))
         }
+        Opcode::CopyFileRange => {
+            let req = dec!(CopyFileRangeReq);
+            bytes!(st.fs.copy_file_range(&st.mounts, &req))
+        }
         Opcode::Opendir => {
+            const OPENDIR_INITIAL_MAX_BYTES: usize = 256 * 1024;
             let req = dec!(PathTarget);
             st.fs
-                .opendir(&st.mounts, &req)
-                .map(|dh| RespBody::Bytes(OpendirResp { dh }.encode().to_vec()))
+                .opendir_with_initial(&st.mounts, &req, OPENDIR_INITIAL_MAX_BYTES)
+                .and_then(|(dh, initial)| {
+                    OpendirResp::encode_with_initial(dh, &initial)
+                        .map(RespBody::Bytes)
+                        .map_err(|_| eio)
+                })
         }
         Opcode::Readdirplus => {
             let req = dec!(ReaddirPlusReq);
@@ -1390,6 +1454,9 @@ fn lane_of(op: Opcode, payload: &[u8]) -> Option<((u32, u64), bool)> {
         Opcode::Flush => FlushReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
         Opcode::Fsync => FsyncReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
         Opcode::Fallocate => FallocateReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        Opcode::CopyFileRange => CopyFileRangeReq::decode(payload)
+            .ok()
+            .map(|r| ((r.dst_vol_id, r.dst_fh), true)),
         Opcode::Release => ReleaseReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
         _ => None,
     }
@@ -3423,5 +3490,103 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         assert_eq!(&got[24..24 + 65536], &body1[..]);
         assert_eq!(&got[24 + 65536..48 + 65536], &hdr2);
         assert_eq!(&got[48 + 65536..], &body2[..]);
+    }
+
+    #[test]
+    fn copy_file_range_lane_barrier_and_opendir_initial_exec_data_op() {
+        let cfr = CopyFileRangeReq {
+            src_vol_id: 1,
+            src_fh: 10,
+            src_off: 0,
+            dst_vol_id: 1,
+            dst_fh: 22,
+            dst_off: 0,
+            len: 4096,
+            flags: 0,
+            src_rel_path: "a".into(),
+            dst_rel_path: "b".into(),
+        };
+        let encoded = cfr.encode().unwrap();
+        assert_eq!(lane_of(Opcode::CopyFileRange, &encoded), Some(((1, 22), true)));
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("srv_opendir_init_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(root.join("d/one.txt"), b"1").unwrap();
+        std::fs::write(root.join("d/two.txt"), b"22").unwrap();
+
+        let state = AgentState::new(Zeroizing::new([0u8; 32]), "en0".into());
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk99".into(),
+            container_dev: None,
+            dev_id: "disk99s1".into(),
+            name: "SrvTest".into(),
+            uuid: "u".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+            disk_ejectable: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        let req_bytes = PathTarget::new(vol_id, "d").encode().unwrap();
+        let body = exec_data_op(&state, Opcode::Opendir, &req_bytes).unwrap();
+        let (dh, initial) = OpendirResp::decode_ext(body.as_slice()).unwrap();
+        let batch = initial.expect("Opendir must piggyback initial ReaddirPlusResp");
+        assert!(batch.eof);
+        assert_eq!(batch.entries.len(), 2);
+
+        let rel_bytes = ReleasedirReq { vol_id, dh }.encode();
+        exec_data_op(&state, Opcode::Releasedir, &rel_bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn prepare_snapshot_control_rpc_roundtrip() {
+        let token = Zeroizing::new([0x42u8; 32]);
+        let state = Arc::new(AgentState::new(token.clone(), "en0".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = run_server(listener, srv_state).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let auth_payload = AuthRequest {
+            token: *token,
+            role: ChannelRole::Ctrl,
+        }
+        .encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Auth, 1, auth_payload.len() as u32, 0),
+            &auth_payload,
+        )
+        .await
+        .unwrap();
+        let (ah, _) = read_frame(&mut client).await.unwrap();
+        assert!(!ah.is_error());
+
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::PrepareSnapshot, 2, 0, 0),
+            &[],
+        )
+        .await
+        .unwrap();
+        let (ph, pb) = read_frame(&mut client).await.unwrap();
+        assert!(!ph.is_error());
+        assert_eq!(ph.opcode, Opcode::PrepareSnapshot);
+        let resp: anymacfs_proto::control::PrepareSnapshotResponse = decode_json(&pb).unwrap();
+        assert!(resp.synced);
+
+        drop(client);
+        srv.abort();
     }
 }

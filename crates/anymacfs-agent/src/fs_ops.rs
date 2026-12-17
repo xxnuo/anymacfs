@@ -3,19 +3,21 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 
 use anymacfs_proto::fs::{
-    proto_to_darwin_rename_flags, proto_to_darwin_xattr_flags, DirEntryPlus, FallocateReq,
-    FileKind, FlushReq, FsyncReq, GetattrReq, GetxattrReq, GetxattrResp, LinkReq, ListxattrReq,
-    ListxattrResp, LookupReq, MkdirReq, MknodReq, NodeTarget, OpenReq, OpenResp, PathTarget,
-    ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReadlinkResp, ReleaseReq, ReleasedirReq,
-    RemovexattrReq, RenameReq, SetattrReq, SetxattrReq, StatAttr, StatFsInfo, StatfsReq,
-    SymlinkReq, WriteHeader, WriteResp, PROTO_FALLOC_DEFAULT, PROTO_FALLOC_KEEP_SIZE,
-    PROTO_O_ACCMODE, PROTO_O_APPEND, PROTO_O_CREAT, PROTO_O_RDONLY, PROTO_O_TRUNC, PROTO_O_WRONLY,
-    SETATTR_ATIME, SETATTR_ATIME_NOW, SETATTR_GID, SETATTR_MODE, SETATTR_MTIME,
-    SETATTR_MTIME_NOW, SETATTR_SIZE, SETATTR_UID,
+    proto_to_darwin_rename_flags, proto_to_darwin_xattr_flags, CopyFileRangeReq,
+    CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, FlushReq, FsyncReq, GetattrReq,
+    GetxattrReq, GetxattrResp, LinkReq, ListxattrReq, ListxattrResp, LookupReq, MkdirReq,
+    MknodReq, NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
+    ReaddirPlusResp, ReadlinkResp, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq,
+    SetattrReq, SetxattrReq, StatAttr, StatFsInfo, StatfsReq, SymlinkReq, WriteHeader, WriteResp,
+    PROTO_FALLOC_DEFAULT, PROTO_FALLOC_KEEP_SIZE, PROTO_O_ACCMODE, PROTO_O_APPEND, PROTO_O_CREAT,
+    PROTO_O_RDONLY, PROTO_O_TRUNC, PROTO_O_WRONLY, SETATTR_ATIME, SETATTR_ATIME_NOW, SETATTR_GID,
+    SETATTR_MODE, SETATTR_MTIME, SETATTR_MTIME_NOW, SETATTR_SIZE, SETATTR_UID,
 };
 #[cfg(target_os = "macos")]
 use anymacfs_proto::fs::{SETATTR_CRTIME, SETATTR_FLAGS};
@@ -31,7 +33,15 @@ use anymacfs_proto::fs::{
 use anymacfs_proto::MAX_PAYLOAD_LEN;
 
 use crate::diskutil::MountRegistry;
-use crate::fd_pool::{last_os_errno_linux, os_errno_to_linux, FdPool, PooledBuf, BUFFER_SIZE};
+use crate::fd_pool::{
+    last_os_errno_linux, os_errno_to_linux, FdPool, PooledBuf, BUFFER_SIZE, BULK_IO_MIN_OP_BYTES,
+};
+
+const COPY_FILE_RANGE_FALLBACK_MAX: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const GETATTRLISTBULK_BUF_BYTES: usize = 128 * 1024;
+#[cfg(target_os = "macos")]
+static CLONE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct VolumeRoot {
@@ -488,10 +498,12 @@ impl FsState {
         if req_size <= BUFFER_SIZE {
             let mut buf = self.pool.buf_pool.acquire();
             let n = pread_loop(file.fd, &mut buf[..req_size], req.offset)?;
+            file.record_bulk_io(n);
             Ok(ReadData::Pooled { buf, len: n })
         } else {
             let mut vec_buf = vec![0u8; req_size];
             let n = pread_loop(file.fd, &mut vec_buf, req.offset)?;
+            file.record_bulk_io(n);
             vec_buf.truncate(n);
             Ok(ReadData::Heap(vec_buf))
         }
@@ -509,7 +521,23 @@ impl FsState {
             return Err(os_errno_to_linux(libc::EINVAL));
         }
 
-        let written = pwrite_loop(file.fd, data, hdr.offset)?;
+        let is_bulk = data.len() >= BULK_IO_MIN_OP_BYTES;
+        let written = if is_bulk {
+            file.record_bulk_io(data.len());
+            file.write_gate.begin(hdr.offset);
+            match pwrite_loop(file.fd, data, hdr.offset) {
+                Ok(n) => {
+                    file.write_gate.finish(hdr.offset, n);
+                    n
+                }
+                Err(e) => {
+                    file.write_gate.abort(hdr.offset);
+                    return Err(e);
+                }
+            }
+        } else {
+            pwrite_loop(file.fd, data, hdr.offset)?
+        };
         if written > 0 {
             file.mark_dirty();
         }
@@ -626,86 +654,313 @@ impl FsState {
         }
     }
 
+    pub fn copy_file_range(
+        &self,
+        registry: &MountRegistry,
+        req: &CopyFileRangeReq,
+    ) -> Result<CopyFileRangeResp, i32> {
+        if req.src_vol_id != req.dst_vol_id {
+            return Err(os_errno_to_linux(libc::EXDEV));
+        }
+        let src_file = self.pool.active_fds.get(req.src_vol_id, req.src_fh)?;
+        let dst_file = self.pool.active_fds.get(req.dst_vol_id, req.dst_fh)?;
+        if dst_file.read_only {
+            return Err(os_errno_to_linux(libc::EROFS));
+        }
+        if !dst_file.writable {
+            return Err(os_errno_to_linux(libc::EBADF));
+        }
+        if req.src_off > i64::MAX as u64 || req.dst_off > i64::MAX as u64 {
+            return Err(os_errno_to_linux(libc::EINVAL));
+        }
+        if req.len == 0 {
+            return Ok(CopyFileRangeResp {
+                copied: 0,
+                cloned: false,
+                dst_attr: fstat_fd(dst_file.fd)?,
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if req.src_off == 0
+                && req.dst_off == 0
+                && !req.src_rel_path.is_empty()
+                && !req.dst_rel_path.is_empty()
+                && src_file.fd != dst_file.fd
+            {
+                if let Some(resp) =
+                    self.try_clonefile_whole(registry, req, &src_file, &dst_file)?
+                {
+                    return Ok(resp);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = registry;
+
+        let max_len = req.len.min(COPY_FILE_RANGE_FALLBACK_MAX);
+        if req
+            .src_off
+            .checked_add(max_len)
+            .map_or(true, |end| end > i64::MAX as u64)
+            || req
+                .dst_off
+                .checked_add(max_len)
+                .map_or(true, |end| end > i64::MAX as u64)
+        {
+            return Err(os_errno_to_linux(libc::EFBIG));
+        }
+
+        let mut buf = self.pool.buf_pool.acquire();
+        let mut copied: u64 = 0;
+        while copied < max_len {
+            let chunk = ((max_len - copied) as usize).min(BUFFER_SIZE);
+            let n = pread_loop(src_file.fd, &mut buf[..chunk], req.src_off + copied)?;
+            if n == 0 {
+                break;
+            }
+            src_file.record_bulk_io(n);
+            dst_file.record_bulk_io(n);
+            let w = pwrite_loop(dst_file.fd, &buf[..n], req.dst_off + copied)?;
+            copied += w as u64;
+            if w < n {
+                break;
+            }
+        }
+        if copied > 0 {
+            dst_file.mark_dirty();
+        }
+        let dst_attr = fstat_fd(dst_file.fd)?;
+        Ok(CopyFileRangeResp {
+            copied,
+            cloned: false,
+            dst_attr,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_clonefile_whole(
+        &self,
+        registry: &MountRegistry,
+        req: &CopyFileRangeReq,
+        src_file: &crate::fd_pool::OpenFile,
+        dst_file: &crate::fd_pool::OpenFile,
+    ) -> Result<Option<CopyFileRangeResp>, i32> {
+        let vol = self.resolve_volume(registry, req.dst_vol_id)?;
+        if vol.read_only {
+            return Err(os_errno_to_linux(libc::EROFS));
+        }
+        let Ok(src_norm) = normalize_nonempty_rel_path(&req.src_rel_path) else {
+            return Ok(None);
+        };
+        let Ok(dst_norm) = normalize_nonempty_rel_path(&req.dst_rel_path) else {
+            return Ok(None);
+        };
+        if src_norm == dst_norm {
+            return Ok(None);
+        }
+
+        let src_attr = fstat_fd(src_file.fd)?;
+        let dst_attr = fstat_fd(dst_file.fd)?;
+        if dst_attr.size != 0
+            || req.len < src_attr.size
+            || src_attr.size == 0
+            || dst_attr.nlink > 1
+            || FileKind::from_mode(src_attr.mode) != Some(FileKind::Regular)
+            || FileKind::from_mode(dst_attr.mode) != Some(FileKind::Regular)
+        {
+            return Ok(None);
+        }
+
+        let src_c = resolve_host_cstr(&vol.path, &src_norm)?;
+        let dst_c = resolve_host_cstr(&vol.path, &dst_norm)?;
+
+        // Confirm paths still match the open descriptors before clonefile + atomic rename.
+        let Ok(src_path_attr) = lstat_cstr(&src_c) else {
+            return Ok(None);
+        };
+        let Ok(dst_path_attr) = lstat_cstr(&dst_c) else {
+            return Ok(None);
+        };
+        if src_path_attr.ino != src_attr.ino || dst_path_attr.ino != dst_attr.ino {
+            return Ok(None);
+        }
+
+        if src_file.is_dirty() {
+            let _ = src_file.sync_fd(false);
+        }
+
+        let dst_full = vol.path.join(&dst_norm);
+        let parent = dst_full.parent().unwrap_or(&vol.path);
+        let seq = CLONE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".anymacfs_clone_{}_{}", std::process::id(), seq));
+        let tmp_c = CString::new(tmp_path.as_os_str().as_bytes())
+            .map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+
+        let clone_rc = unsafe { libc::clonefile(src_c.as_ptr(), tmp_c.as_ptr(), 0) };
+        if clone_rc != 0 {
+            unsafe {
+                let _ = libc::unlink(tmp_c.as_ptr());
+            }
+            return Ok(None);
+        }
+
+        // Preserve destination file mode on the cloned file before atomic swap.
+        let _ = unsafe { libc::chmod(tmp_c.as_ptr(), (dst_attr.mode & 0o7777) as libc::mode_t) };
+
+        let rename_rc = unsafe { libc::rename(tmp_c.as_ptr(), dst_c.as_ptr()) };
+        if rename_rc != 0 {
+            unsafe {
+                let _ = libc::unlink(tmp_c.as_ptr());
+            }
+            return Ok(None);
+        }
+
+        let new_fd = unsafe { libc::open(dst_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if new_fd < 0 {
+            return Err(last_os_errno_linux());
+        }
+        let dup_rc = unsafe { libc::dup2(new_fd, dst_file.fd) };
+        unsafe {
+            libc::close(new_fd);
+        }
+        if dup_rc < 0 {
+            return Err(last_os_errno_linux());
+        }
+
+        dst_file.reset_streaming_state();
+        dst_file.mark_dirty();
+        self.pool.lru_pool.invalidate_path(req.dst_vol_id, &dst_norm);
+        let final_attr = fstat_fd(dst_file.fd)?;
+        Ok(Some(CopyFileRangeResp {
+            copied: src_attr.size,
+            cloned: true,
+            dst_attr: final_attr,
+        }))
+    }
+
     // ========================================================================
     // Directory Opcodes (0x40..=0x42)
     // ========================================================================
 
+    #[allow(dead_code)]
     pub fn opendir(&self, registry: &MountRegistry, req: &PathTarget) -> Result<u64, i32> {
+        let entries = self.enumerate_dir(registry, req)?;
+        Ok(self.pool.open_dirs.insert(req.vol_id, entries))
+    }
+
+    /// Opens a directory, snapshots its entries (using macOS `getattrlistbulk(2)` when available),
+    /// and packs the first batch of `ReaddirPlusResp` entries up to `max_initial_bytes` so
+    /// small/medium directories complete with zero follow-up `OP_READDIRPLUS` RPCs.
+    pub fn opendir_with_initial(
+        &self,
+        registry: &MountRegistry,
+        req: &PathTarget,
+        max_initial_bytes: usize,
+    ) -> Result<(u64, ReaddirPlusResp), i32> {
+        let entries = self.enumerate_dir(registry, req)?;
+        let budget = max_initial_bytes
+            .min((MAX_PAYLOAD_LEN as usize).saturating_sub(OpendirResp::ENCODED_LEN));
+        let mut used = ReaddirPlusResp::HEADER_OVERHEAD;
+        let mut initial_entries = Vec::new();
+        for entry in &entries {
+            let entry_len = entry.encoded_len();
+            if used.saturating_add(entry_len) > budget {
+                break;
+            }
+            used += entry_len;
+            initial_entries.push(entry.clone());
+        }
+        let eof = initial_entries.len() >= entries.len();
+        let dh = self.pool.open_dirs.insert(req.vol_id, entries);
+        Ok((
+            dh,
+            ReaddirPlusResp {
+                entries: initial_entries,
+                eof,
+            },
+        ))
+    }
+
+    fn enumerate_dir(
+        &self,
+        registry: &MountRegistry,
+        req: &PathTarget,
+    ) -> Result<Vec<DirEntryPlus>, i32> {
         let vol = self.resolve_volume(registry, req.vol_id)?;
         let norm = normalize_rel_path(&req.rel_path)?;
         let c_path = resolve_host_cstr(&vol.path, &norm)?;
 
-        let dir_ptr = unsafe { libc::opendir(c_path.as_ptr()) };
-        if dir_ptr.is_null() {
-            return Err(last_os_errno_linux());
-        }
-
-        struct DirGuard(*mut libc::DIR);
-        impl Drop for DirGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::closedir(self.0);
+        #[cfg(target_os = "macos")]
+        {
+            match self.enumerate_dir_getattrlistbulk(&c_path) {
+                Ok(entries) => return Ok(entries),
+                Err(_) => {
+                    // Fall back cleanly to portable readdir + fstatat on ENOTSUP or error.
                 }
             }
         }
-        let _dir_guard = DirGuard(dir_ptr);
 
-        let dir_fd = unsafe { libc::dirfd(dir_ptr) };
+        enumerate_dir_readdir(&c_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn enumerate_dir_getattrlistbulk(&self, c_path: &CStr) -> Result<Vec<DirEntryPlus>, i32> {
+        let dir_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
         if dir_fd < 0 {
             return Err(last_os_errno_linux());
         }
-
-        let mut entries = Vec::new();
-        loop {
-            reset_errno();
-            let ent = unsafe { libc::readdir(dir_ptr) };
-            if ent.is_null() {
-                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if raw != 0 {
-                    return Err(os_errno_to_linux(raw));
+        struct FdGuard(RawFd);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
                 }
-                break;
             }
+        }
+        let _guard = FdGuard(dir_fd);
 
-            let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-            let name_bytes = name_c.to_bytes();
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
-            }
-            let Ok(name) = std::str::from_utf8(name_bytes) else {
-                continue;
-            };
+        let mut alist: libc::attrlist = unsafe { std::mem::zeroed() };
+        alist.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        alist.commonattr = DARWIN_BULK_COMMONATTR;
+        alist.fileattr = DARWIN_BULK_FILEATTR;
 
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::fstatat(
+        let mut pooled = self.pool.buf_pool.acquire();
+        let buf = &mut pooled[..GETATTRLISTBULK_BUF_BYTES];
+        let mut entries = Vec::new();
+
+        loop {
+            let count = unsafe {
+                libc::getattrlistbulk(
                     dir_fd,
-                    name_c.as_ptr(),
-                    &mut st,
-                    libc::AT_SYMLINK_NOFOLLOW,
+                    (&mut alist as *mut libc::attrlist).cast(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::FSOPT_PACK_INVAL_ATTRS as u64,
                 )
             };
-            if rc != 0 {
-                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if raw == libc::ENOENT {
+            if count == 0 {
+                break;
+            }
+            if count < 0 {
+                let raw = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if raw == libc::EINTR {
                     continue;
                 }
                 return Err(os_errno_to_linux(raw));
             }
-
-            let attr = stat_to_attr(&st);
-            let kind = FileKind::from_mode(attr.mode).unwrap_or(FileKind::Regular);
-            let off = (entries.len() + 1) as u64;
-            entries.push(DirEntryPlus {
-                ino: attr.ino,
-                off,
-                kind,
-                name: name.to_owned(),
-                attr,
-            });
+            parse_getattrlistbulk_batch(buf, count as usize, &mut entries)?;
         }
 
-        Ok(self.pool.open_dirs.insert(req.vol_id, entries))
+        Ok(entries)
     }
 
     pub fn readdirplus(&self, req: &ReaddirPlusReq) -> Result<ReaddirPlusResp, i32> {
@@ -1086,6 +1341,388 @@ impl Default for FsState {
 // ============================================================================
 // Pure utility helpers
 // ============================================================================
+
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_NAME: u32 = 0x0000_0001;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_DEVID: u32 = 0x0000_0002;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_CRTIME: u32 = 0x0000_0200;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_OWNERID: u32 = 0x0000_8000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_GRPID: u32 = 0x0001_0000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_FLAGS: u32 = 0x0004_0000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_FILEID: u32 = 0x0200_0000;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_TOTALSIZE: u32 = 0x0000_0002;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_IOBLOCKSIZE: u32 = 0x0000_0008;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_DEVTYPE: u32 = 0x0000_0020;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+
+#[cfg(target_os = "macos")]
+const DARWIN_BULK_COMMONATTR: u32 = DARWIN_ATTR_CMN_RETURNED_ATTRS
+    | DARWIN_ATTR_CMN_NAME
+    | DARWIN_ATTR_CMN_DEVID
+    | DARWIN_ATTR_CMN_OBJTYPE
+    | DARWIN_ATTR_CMN_CRTIME
+    | DARWIN_ATTR_CMN_MODTIME
+    | DARWIN_ATTR_CMN_CHGTIME
+    | DARWIN_ATTR_CMN_ACCTIME
+    | DARWIN_ATTR_CMN_OWNERID
+    | DARWIN_ATTR_CMN_GRPID
+    | DARWIN_ATTR_CMN_ACCESSMASK
+    | DARWIN_ATTR_CMN_FLAGS
+    | DARWIN_ATTR_CMN_FILEID;
+
+#[cfg(target_os = "macos")]
+const DARWIN_BULK_FILEATTR: u32 = DARWIN_ATTR_FILE_LINKCOUNT
+    | DARWIN_ATTR_FILE_TOTALSIZE
+    | DARWIN_ATTR_FILE_ALLOCSIZE
+    | DARWIN_ATTR_FILE_IOBLOCKSIZE
+    | DARWIN_ATTR_FILE_DEVTYPE
+    | DARWIN_ATTR_FILE_DATALENGTH;
+
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VREG: u32 = 1;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VDIR: u32 = 2;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VBLK: u32 = 3;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VCHR: u32 = 4;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VLNK: u32 = 5;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VSOCK: u32 = 6;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VFIFO: u32 = 7;
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn darwin_vtype_to_s_ifmt(vtype: u32) -> u32 {
+    match vtype {
+        DARWIN_VREG => 0o100000,
+        DARWIN_VDIR => 0o040000,
+        DARWIN_VBLK => 0o060000,
+        DARWIN_VCHR => 0o020000,
+        DARWIN_VLNK => 0o120000,
+        DARWIN_VSOCK => 0o140000,
+        DARWIN_VFIFO => 0o010000,
+        _ => 0,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn read_u32_ne(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn read_i32_ne(buf: &[u8], off: usize) -> i32 {
+    i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn read_u64_ne(buf: &[u8], off: usize) -> u64 {
+    u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn read_i64_ne(buf: &[u8], off: usize) -> i64 {
+    i64::from_ne_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+/// Parses one `getattrlistbulk(2)` batch packed with `FSOPT_PACK_INVAL_ATTRS` into `DirEntryPlus`
+/// entries using strict 4-byte Darwin packing without unaligned struct casts.
+#[cfg(any(target_os = "macos", test))]
+fn parse_getattrlistbulk_batch(
+    buf: &[u8],
+    count: usize,
+    entries: &mut Vec<DirEntryPlus>,
+) -> Result<(), i32> {
+    const COMMON_END: usize = 128;
+    const FILE_END: usize = 164;
+    let mut pos = 0usize;
+
+    for _ in 0..count {
+        if pos + 4 > buf.len() {
+            return Err(os_errno_to_linux(libc::EINVAL));
+        }
+        let entry_len = read_u32_ne(buf, pos) as usize;
+        if entry_len < COMMON_END || pos.saturating_add(entry_len) > buf.len() {
+            return Err(os_errno_to_linux(libc::EINVAL));
+        }
+        let entry = &buf[pos..pos + entry_len];
+        pos += entry_len;
+
+        let ret_cmn = read_u32_ne(entry, 4);
+        let ret_file = read_u32_ne(entry, 16);
+
+        if (ret_cmn & DARWIN_ATTR_CMN_NAME) == 0 {
+            continue;
+        }
+        let name_off = read_i32_ne(entry, 24);
+        let name_len = read_u32_ne(entry, 28) as usize;
+        let name_start_i = 24isize.checked_add(name_off as isize).unwrap_or(-1);
+        if name_start_i < 0 {
+            return Err(os_errno_to_linux(libc::EINVAL));
+        }
+        let name_start = name_start_i as usize;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end > entry.len() {
+            return Err(os_errno_to_linux(libc::EINVAL));
+        }
+        let raw_name = &entry[name_start..name_end];
+        let nul_pos = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_name.len());
+        let name_bytes = &raw_name[..nul_pos];
+        if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            continue;
+        };
+
+        let _devid = read_i32_ne(entry, 32);
+        let objtype = if (ret_cmn & DARWIN_ATTR_CMN_OBJTYPE) != 0 {
+            read_u32_ne(entry, 36)
+        } else {
+            0
+        };
+        let (crtime_sec, crtime_nsec) = if (ret_cmn & DARWIN_ATTR_CMN_CRTIME) != 0 {
+            (read_i64_ne(entry, 40), read_i64_ne(entry, 48).max(0) as u32)
+        } else {
+            (0, 0)
+        };
+        let (mtime_sec, mtime_nsec) = if (ret_cmn & DARWIN_ATTR_CMN_MODTIME) != 0 {
+            (read_i64_ne(entry, 56), read_i64_ne(entry, 64).max(0) as u32)
+        } else {
+            (0, 0)
+        };
+        let (ctime_sec, ctime_nsec) = if (ret_cmn & DARWIN_ATTR_CMN_CHGTIME) != 0 {
+            (read_i64_ne(entry, 72), read_i64_ne(entry, 80).max(0) as u32)
+        } else {
+            (0, 0)
+        };
+        let (atime_sec, atime_nsec) = if (ret_cmn & DARWIN_ATTR_CMN_ACCTIME) != 0 {
+            (read_i64_ne(entry, 88), read_i64_ne(entry, 96).max(0) as u32)
+        } else {
+            (0, 0)
+        };
+        let uid = if (ret_cmn & DARWIN_ATTR_CMN_OWNERID) != 0 {
+            read_u32_ne(entry, 104)
+        } else {
+            0
+        };
+        let gid = if (ret_cmn & DARWIN_ATTR_CMN_GRPID) != 0 {
+            read_u32_ne(entry, 108)
+        } else {
+            0
+        };
+        let accessmask = if (ret_cmn & DARWIN_ATTR_CMN_ACCESSMASK) != 0 {
+            read_u32_ne(entry, 112)
+        } else {
+            0
+        };
+        let flags = if (ret_cmn & DARWIN_ATTR_CMN_FLAGS) != 0 {
+            read_u32_ne(entry, 116)
+        } else {
+            0
+        };
+        let ino = if (ret_cmn & DARWIN_ATTR_CMN_FILEID) != 0 {
+            read_u64_ne(entry, 120)
+        } else {
+            0
+        };
+
+        let type_bits = darwin_vtype_to_s_ifmt(objtype);
+        let mode = if type_bits != 0 {
+            type_bits | (accessmask & 0o7777)
+        } else {
+            accessmask
+        };
+
+        let (size, blocks, nlink, blksize, rdev) = if objtype == DARWIN_VDIR {
+            // Use nlink=1 for bulk directory entries so Linux tools like GNU find do not
+            // assume leaf-directory optimization when exact subdir counts are omitted.
+            (0u64, 0u64, 1u32, 4096u32, 0u32)
+        } else {
+            if entry.len() < FILE_END {
+                return Err(os_errno_to_linux(libc::EINVAL));
+            }
+            let file_linkcount = read_u32_ne(entry, 128);
+            let totalsize = read_i64_ne(entry, 132);
+            let allocsize = read_i64_ne(entry, 140);
+            let ioblocksize = read_u32_ne(entry, 148);
+            let devtype = read_u32_ne(entry, 152);
+            let datalength = read_i64_ne(entry, 156);
+
+            let nlink = if (ret_file & DARWIN_ATTR_FILE_LINKCOUNT) != 0 && file_linkcount > 0 {
+                file_linkcount
+            } else {
+                1
+            };
+            let size = if (ret_file & DARWIN_ATTR_FILE_DATALENGTH) != 0 {
+                datalength.max(0) as u64
+            } else if (ret_file & DARWIN_ATTR_FILE_TOTALSIZE) != 0 {
+                totalsize.max(0) as u64
+            } else {
+                0
+            };
+            let blocks = if (ret_file & DARWIN_ATTR_FILE_ALLOCSIZE) != 0 {
+                (allocsize.max(0) as u64) / 512
+            } else {
+                0
+            };
+            let blksize = if (ret_file & DARWIN_ATTR_FILE_IOBLOCKSIZE) != 0 && ioblocksize > 0 {
+                ioblocksize
+            } else {
+                4096
+            };
+            let rdev = if (ret_file & DARWIN_ATTR_FILE_DEVTYPE) != 0 {
+                devtype
+            } else {
+                0
+            };
+            (size, blocks, nlink, blksize, rdev)
+        };
+
+        let attr = StatAttr {
+            ino,
+            size,
+            blocks,
+            atime_sec,
+            atime_nsec,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
+            crtime_sec,
+            crtime_nsec,
+            mode,
+            nlink,
+            uid,
+            gid,
+            rdev,
+            blksize,
+            flags,
+        };
+        let kind = FileKind::from_mode(attr.mode).unwrap_or(FileKind::Regular);
+        let off = (entries.len() + 1) as u64;
+        entries.push(DirEntryPlus {
+            ino: attr.ino,
+            off,
+            kind,
+            name: name.to_owned(),
+            attr,
+        });
+    }
+
+    Ok(())
+}
+
+fn enumerate_dir_readdir(c_path: &CStr) -> Result<Vec<DirEntryPlus>, i32> {
+    let dir_ptr = unsafe { libc::opendir(c_path.as_ptr()) };
+    if dir_ptr.is_null() {
+        return Err(last_os_errno_linux());
+    }
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _dir_guard = DirGuard(dir_ptr);
+
+    let dir_fd = unsafe { libc::dirfd(dir_ptr) };
+    if dir_fd < 0 {
+        return Err(last_os_errno_linux());
+    }
+
+    let mut entries = Vec::new();
+    loop {
+        reset_errno();
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if raw != 0 {
+                return Err(os_errno_to_linux(raw));
+            }
+            break;
+        }
+
+        let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_c.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            continue;
+        };
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                name_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if raw == libc::ENOENT {
+                continue;
+            }
+            return Err(os_errno_to_linux(raw));
+        }
+
+        let attr = stat_to_attr(&st);
+        let kind = FileKind::from_mode(attr.mode).unwrap_or(FileKind::Regular);
+        let off = (entries.len() + 1) as u64;
+        entries.push(DirEntryPlus {
+            ino: attr.ino,
+            off,
+            kind,
+            name: name.to_owned(),
+            attr,
+        });
+    }
+
+    Ok(entries)
+}
 
 /// Normalizes a client-supplied relative path and rejects `..` traversal escaping the volume root.
 pub fn normalize_rel_path(rel_path: &str) -> Result<String, i32> {
@@ -1975,5 +2612,289 @@ mod tests {
             normalize_rel_path("\0"),
             Err(os_errno_to_linux(libc::EINVAL))
         );
+    }
+
+    #[test]
+    fn opendir_with_initial_packs_full_small_dir_and_paginates_large_dir() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_opendir_init", false);
+        std::fs::create_dir_all(root.join("small")).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("small/f_{i}.txt")), b"abc").unwrap();
+        }
+
+        // Small directory fits completely in 256 KiB -> eof == true, 0 ReaddirPlus RPCs needed
+        let (dh, initial) = fs
+            .opendir_with_initial(&reg, &PathTarget::new(vol_id, "small"), 256 * 1024)
+            .unwrap();
+        assert!(initial.eof);
+        assert_eq!(initial.entries.len(), 10);
+        fs.releasedir(&ReleasedirReq { vol_id, dh }).unwrap();
+
+        // Tiny budget forces partial first batch with eof == false, followed by readdirplus
+        let (dh2, initial2) = fs
+            .opendir_with_initial(&reg, &PathTarget::new(vol_id, "small"), 400)
+            .unwrap();
+        assert!(!initial2.eof);
+        assert!(!initial2.entries.is_empty());
+        assert!(initial2.entries.len() < 10);
+
+        let mut all = initial2.entries;
+        let mut off = all.last().unwrap().off;
+        loop {
+            let page = fs
+                .readdirplus(&ReaddirPlusReq {
+                    vol_id,
+                    dh: dh2,
+                    offset: off,
+                    max_bytes: 4096,
+                })
+                .unwrap();
+            if let Some(last) = page.entries.last() {
+                off = last.off;
+            }
+            all.extend(page.entries);
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(all.len(), 10);
+        fs.releasedir(&ReleasedirReq { vol_id, dh: dh2 }).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_file_range_full_partial_and_errors() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_cfr", false);
+        let payload: Vec<u8> = (0..(1500 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("src.bin"), &payload).unwrap();
+
+        let src_open = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    rel_path: "src.bin".into(),
+                    flags: PROTO_O_RDONLY,
+                    mode: 0,
+                },
+            )
+            .unwrap();
+        let dst_open = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    rel_path: "dst.bin".into(),
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT | PROTO_O_TRUNC,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+
+        // Cross-volume returns EXDEV
+        assert_eq!(
+            fs.copy_file_range(
+                &reg,
+                &CopyFileRangeReq {
+                    src_vol_id: vol_id,
+                    src_fh: src_open.fh,
+                    src_off: 0,
+                    dst_vol_id: vol_id + 1,
+                    dst_fh: dst_open.fh,
+                    dst_off: 0,
+                    len: 1024,
+                    flags: 0,
+                    src_rel_path: "src.bin".into(),
+                    dst_rel_path: "dst.bin".into(),
+                },
+            )
+            .err(),
+            Some(os_errno_to_linux(libc::EXDEV))
+        );
+
+        // Full copy
+        let resp = fs
+            .copy_file_range(
+                &reg,
+                &CopyFileRangeReq {
+                    src_vol_id: vol_id,
+                    src_fh: src_open.fh,
+                    src_off: 0,
+                    dst_vol_id: vol_id,
+                    dst_fh: dst_open.fh,
+                    dst_off: 0,
+                    len: payload.len() as u64,
+                    flags: 0,
+                    src_rel_path: "src.bin".into(),
+                    dst_rel_path: "dst.bin".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.copied, payload.len() as u64);
+        assert_eq!(resp.dst_attr.size, payload.len() as u64);
+        assert_eq!(std::fs::read(root.join("dst.bin")).unwrap(), payload);
+
+        // Unaligned partial range copy into a second destination
+        let dst2_open = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    rel_path: "dst_partial.bin".into(),
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT | PROTO_O_TRUNC,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+        let part = fs
+            .copy_file_range(
+                &reg,
+                &CopyFileRangeReq {
+                    src_vol_id: vol_id,
+                    src_fh: src_open.fh,
+                    src_off: 12345,
+                    dst_vol_id: vol_id,
+                    dst_fh: dst2_open.fh,
+                    dst_off: 100,
+                    len: 120_000,
+                    flags: 0,
+                    src_rel_path: "src.bin".into(),
+                    dst_rel_path: "dst_partial.bin".into(),
+                },
+            )
+            .unwrap();
+        assert!(!part.cloned);
+        assert_eq!(part.copied, 120_000);
+        let dst2_bytes = std::fs::read(root.join("dst_partial.bin")).unwrap();
+        assert_eq!(dst2_bytes.len(), 120_100);
+        assert_eq!(&dst2_bytes[..100], &[0u8; 100]);
+        assert_eq!(&dst2_bytes[100..], &payload[12345..12345 + 120_000]);
+
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: src_open.fh,
+            flags: 0,
+        })
+        .unwrap();
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: dst_open.fh,
+            flags: 0,
+        })
+        .unwrap();
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: dst2_open.fh,
+            flags: 0,
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_getattrlistbulk_batch_decodes_file_and_dir_entries() {
+        fn build_entry(
+            name: &str,
+            objtype: u32,
+            ino: u64,
+            mode_perms: u32,
+            flags: u32,
+            size: i64,
+            alloc: i64,
+            nlink: u32,
+        ) -> Vec<u8> {
+            let is_dir = objtype == DARWIN_VDIR;
+            let fixed_len = if is_dir { 128usize } else { 164usize };
+            let name_bytes = name.as_bytes();
+            let name_with_nul = name_bytes.len() + 1;
+            let padded_name = (name_with_nul + 3) & !3;
+            let total_len = fixed_len + padded_name;
+            let mut e = vec![0u8; total_len];
+
+            let ret_cmn = DARWIN_ATTR_CMN_RETURNED_ATTRS
+                | DARWIN_ATTR_CMN_NAME
+                | DARWIN_ATTR_CMN_DEVID
+                | DARWIN_ATTR_CMN_OBJTYPE
+                | DARWIN_ATTR_CMN_CRTIME
+                | DARWIN_ATTR_CMN_MODTIME
+                | DARWIN_ATTR_CMN_CHGTIME
+                | DARWIN_ATTR_CMN_ACCTIME
+                | DARWIN_ATTR_CMN_OWNERID
+                | DARWIN_ATTR_CMN_GRPID
+                | DARWIN_ATTR_CMN_ACCESSMASK
+                | DARWIN_ATTR_CMN_FLAGS
+                | DARWIN_ATTR_CMN_FILEID;
+            let ret_file = if is_dir {
+                0
+            } else {
+                DARWIN_ATTR_FILE_LINKCOUNT
+                    | DARWIN_ATTR_FILE_TOTALSIZE
+                    | DARWIN_ATTR_FILE_ALLOCSIZE
+                    | DARWIN_ATTR_FILE_IOBLOCKSIZE
+                    | DARWIN_ATTR_FILE_DEVTYPE
+                    | DARWIN_ATTR_FILE_DATALENGTH
+            };
+
+            e[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
+            e[4..8].copy_from_slice(&ret_cmn.to_ne_bytes());
+            e[16..20].copy_from_slice(&ret_file.to_ne_bytes());
+            // attrreference_t at offset 24 -> points to fixed_len
+            e[24..28].copy_from_slice(&((fixed_len - 24) as i32).to_ne_bytes());
+            e[28..32].copy_from_slice(&(name_with_nul as u32).to_ne_bytes());
+            e[32..36].copy_from_slice(&1i32.to_ne_bytes()); // devid
+            e[36..40].copy_from_slice(&objtype.to_ne_bytes());
+            e[40..48].copy_from_slice(&1_700_000_001i64.to_ne_bytes()); // crtime sec
+            e[48..56].copy_from_slice(&111i64.to_ne_bytes()); // crtime nsec
+            e[56..64].copy_from_slice(&1_700_000_002i64.to_ne_bytes()); // mtime sec
+            e[64..72].copy_from_slice(&222i64.to_ne_bytes()); // mtime nsec
+            e[72..80].copy_from_slice(&1_700_000_003i64.to_ne_bytes()); // ctime sec
+            e[80..88].copy_from_slice(&333i64.to_ne_bytes()); // ctime nsec
+            e[88..96].copy_from_slice(&1_700_000_004i64.to_ne_bytes()); // atime sec
+            e[96..104].copy_from_slice(&444i64.to_ne_bytes()); // atime nsec
+            e[104..108].copy_from_slice(&501u32.to_ne_bytes()); // uid
+            e[108..112].copy_from_slice(&20u32.to_ne_bytes()); // gid
+            e[112..116].copy_from_slice(&mode_perms.to_ne_bytes());
+            e[116..120].copy_from_slice(&flags.to_ne_bytes());
+            e[120..128].copy_from_slice(&ino.to_ne_bytes());
+
+            if !is_dir {
+                e[128..132].copy_from_slice(&nlink.to_ne_bytes());
+                e[132..140].copy_from_slice(&(size + 16).to_ne_bytes()); // totalsize (with rsrc)
+                e[140..148].copy_from_slice(&alloc.to_ne_bytes());
+                e[148..152].copy_from_slice(&4096u32.to_ne_bytes());
+                e[152..156].copy_from_slice(&0u32.to_ne_bytes());
+                e[156..164].copy_from_slice(&size.to_ne_bytes()); // datalength == st_size
+            }
+            e[fixed_len..fixed_len + name_bytes.len()].copy_from_slice(name_bytes);
+            e
+        }
+
+        let mut batch = Vec::new();
+        batch.extend(build_entry("hello.txt", DARWIN_VREG, 1001, 0o644, 0x20, 8192, 8192, 2));
+        batch.extend(build_entry("subdir", DARWIN_VDIR, 1002, 0o755, 0, 0, 0, 1));
+
+        let mut out = Vec::new();
+        parse_getattrlistbulk_batch(&batch, 2, &mut out).unwrap();
+        assert_eq!(out.len(), 2);
+
+        assert_eq!(out[0].name, "hello.txt");
+        assert_eq!(out[0].kind, FileKind::Regular);
+        assert_eq!(out[0].ino, 1001);
+        assert_eq!(out[0].attr.mode, 0o100644);
+        assert_eq!(out[0].attr.size, 8192);
+        assert_eq!(out[0].attr.blocks, 16);
+        assert_eq!(out[0].attr.nlink, 2);
+        assert_eq!(out[0].attr.uid, 501);
+        assert_eq!(out[0].attr.gid, 20);
+        assert_eq!(out[0].attr.flags, 0x20);
+        assert_eq!(out[0].attr.crtime_sec, 1_700_000_001);
+        assert_eq!(out[0].attr.mtime_sec, 1_700_000_002);
+
+        assert_eq!(out[1].name, "subdir");
+        assert_eq!(out[1].kind, FileKind::Directory);
+        assert_eq!(out[1].ino, 1002);
+        assert_eq!(out[1].attr.mode, 0o040755);
+        assert_eq!(out[1].attr.nlink, 1);
     }
 }
