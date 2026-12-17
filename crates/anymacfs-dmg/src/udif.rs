@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::Instant;
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
@@ -13,8 +15,16 @@ use crate::{DmgError, Result};
 
 pub const PATCH_VERSION: u32 = 2;
 
+pub const UDIF_ZERO: u32 = 0x0000_0000;
 pub const UDRW: u32 = 0x0000_0001;
+pub const UDIF_IGNORE: u32 = 0x0000_0002;
+pub const UDIF_ADC: u32 = 0x8000_0004;
 pub const UDZO: u32 = 0x8000_0005;
+pub const UDIF_BZ2: u32 = 0x8000_0006;
+pub const UDIF_LZFSE: u32 = 0x8000_0007;
+pub const UDIF_LZMA: u32 = 0x8000_0008;
+pub const UDIF_COMMENT: u32 = 0x7FFF_FFFE;
+pub const UDIF_LAST: u32 = 0xFFFF_FFFF;
 
 pub const KOLY_SIZE: u64 = 512;
 pub const KOLY_MAGIC: &[u8; 4] = b"koly";
@@ -23,6 +33,8 @@ pub const MISH_HEADER_SIZE: usize = 204;
 pub const MISH_RUN_SIZE: usize = 40;
 pub const MAX_DMG_XML_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_DMG_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_RAW_IMAGE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+const SPARSE_BLOCK_SIZE: usize = 4096;
 
 pub const SCRIPT_ORIGINAL: &[u8] = b"#\n# launchd passes the \"boot mode\" to us, if one is set for this boot\n#\n# in certain boot modes, we tell diskarbitrationd not to automatically\n# mount any other volumes. This has to happen here, before launchd\n# starts all the daemons, so we can be sure it is set before diskarbitrationd\n# starts up.\n";
 
@@ -52,6 +64,19 @@ pub struct KolyTrailer {
     pub data_fork_offset: u64,
     pub xml_offset: u64,
     pub xml_length: u64,
+    pub sector_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawExtractionMeta {
+    pub total_sectors: u64,
+    pub apparent_bytes: u64,
+    pub written_bytes: u64,
+    pub sparse_skipped_bytes: u64,
+    pub raw_runs: u64,
+    pub zlib_runs: u64,
+    pub skipped_runs: u64,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +246,7 @@ pub fn verify_koly_trailer(file: &mut File) -> Result<KolyTrailer> {
     let data_fork_offset = be64(&koly, 24);
     let xml_offset = be64(&koly, 216);
     let xml_length = be64(&koly, 224);
+    let sector_count = be64(&koly, 492);
 
     if xml_length == 0 {
         return Err(DmgError::Udif("UDIF XML plist length is zero".into()));
@@ -244,6 +270,7 @@ pub fn verify_koly_trailer(file: &mut File) -> Result<KolyTrailer> {
         data_fork_offset,
         xml_offset,
         xml_length,
+        sector_count,
     })
 }
 
@@ -691,6 +718,670 @@ pub fn verify_cached_patched_dmg(path: &Path, meta: &PatchMeta) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExtractWorkRun {
+    blkx_index: usize,
+    run_index: usize,
+    run_type: u32,
+    physical_offset: u64,
+    compressed_length: usize,
+    out_offset: u64,
+    expected_len: usize,
+}
+
+#[inline]
+fn is_all_zero(slice: &[u8]) -> bool {
+    let chunks = slice.chunks_exact(16);
+    let rem = chunks.remainder();
+    for c in chunks {
+        if u128::from_ne_bytes(c.try_into().unwrap()) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
+}
+
+fn decode_zlib_into(
+    decompressor: &mut Decompress,
+    compressed: &[u8],
+    out: &mut Vec<u8>,
+    expected: usize,
+    blkx_index: usize,
+    run_index: usize,
+) -> Result<()> {
+    decompressor.reset(true);
+    out.clear();
+    if out.capacity() < expected {
+        out.reserve(expected - out.len());
+    }
+
+    let mut in_pos = 0usize;
+    loop {
+        let before_in = decompressor.total_in();
+        let before_out = decompressor.total_out();
+        let status = decompressor
+            .decompress_vec(
+                &compressed[in_pos..],
+                out,
+                FlushDecompress::Sync,
+            )
+            .map_err(|e| {
+                DmgError::Udif(format!(
+                    "zlib decompress error on DMG chunk {blkx_index}/{run_index}: {e}"
+                ))
+            })?;
+        let consumed = (decompressor.total_in() - before_in) as usize;
+        let produced = (decompressor.total_out() - before_out) as usize;
+        in_pos += consumed;
+
+        if out.len() > expected {
+            return Err(DmgError::Udif(format!(
+                "DMG chunk {blkx_index}/{run_index} expands beyond expected {expected} bytes"
+            )));
+        }
+
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {
+                if out.len() == out.capacity() {
+                    if out.len() < expected {
+                        out.reserve(expected - out.len());
+                    } else {
+                        out.reserve(1);
+                    }
+                    continue;
+                }
+                if consumed == 0 && produced == 0 {
+                    return Err(DmgError::Udif(format!(
+                        "DMG chunk {blkx_index}/{run_index} truncated or stalled zlib stream ({} / {expected} bytes)",
+                        out.len()
+                    )));
+                }
+            }
+        }
+    }
+
+    if out.len() != expected {
+        return Err(DmgError::Udif(format!(
+            "DMG chunk {blkx_index}/{run_index} expands to {} bytes, expected {expected}",
+            out.len()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Writes `data` at `out_offset` into a freshly truncated sparse file, skipping aligned
+/// all-zero blocks so the host filesystem preserves sparse holes.
+/// Returns `(written_bytes, sparse_skipped_bytes)`.
+fn write_sparse_chunks<F>(out_offset: u64, data: &[u8], mut write_at: F) -> Result<(u64, u64)>
+where
+    F: FnMut(u64, &[u8]) -> std::io::Result<()>,
+{
+    if data.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut written = 0u64;
+    let mut skipped = 0u64;
+
+    let mut pos = 0usize;
+    let mut span_start: Option<usize> = None;
+
+    let flush_span = |start: usize,
+                      end: usize,
+                      written: &mut u64,
+                      write_at: &mut F|
+     -> Result<()> {
+        if end > start {
+            write_at(out_offset + start as u64, &data[start..end])?;
+            *written += (end - start) as u64;
+        }
+        Ok(())
+    };
+
+    while pos < data.len() {
+        let abs_off = out_offset + pos as u64;
+        let rem_to_align = SPARSE_BLOCK_SIZE - (abs_off as usize % SPARSE_BLOCK_SIZE);
+        let step = rem_to_align.min(data.len() - pos);
+        let block = &data[pos..pos + step];
+
+        if is_all_zero(block) {
+            if let Some(start) = span_start.take() {
+                flush_span(start, pos, &mut written, &mut write_at)?;
+            }
+            skipped += step as u64;
+        } else if span_start.is_none() {
+            span_start = Some(pos);
+        }
+
+        pos += step;
+    }
+
+    if let Some(start) = span_start {
+        flush_span(start, data.len(), &mut written, &mut write_at)?;
+    }
+
+    Ok((written, skipped))
+}
+
+fn runs_are_disjoint(runs: &[ExtractWorkRun]) -> bool {
+    if runs.len() <= 1 {
+        return true;
+    }
+    let mut spans: Vec<(u64, u64)> = runs
+        .iter()
+        .map(|r| (r.out_offset, r.out_offset + r.expected_len as u64))
+        .collect();
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streams a UDIF DMG (`koly` + XML `blkx` Mish tables) into a sparse raw disk image.
+///
+/// - `UDRW` (`0x00000001`): copies raw bytes at exact output sector offset.
+/// - `UDZO` (`0x80000005`): decompresses zlib chunks via `flate2` (multi-threaded on Unix when runs are disjoint).
+/// - `UDIF_ZERO` (`0x00000000`), `UDIF_IGNORE` (`0x00000002`), `UDIF_COMMENT` (`0x7FFFFFFE`),
+///   `UDIF_LAST` (`0xFFFFFFFF`): skipped without writing zeroes so the output stays sparse.
+/// - Any unsupported compression run type (e.g. `UDIF_BZ2`, `UDIF_ADC`, `UDIF_LZFSE`, `UDIF_LZMA`)
+///   returns `Err(DmgError::UnsupportedCompression(run_type))` before creating the output file,
+///   allowing callers to log a warning and safely fall back to mounting the compressed DMG.
+pub fn extract_dmg_to_sparse_raw(
+    dmg_path: &Path,
+    raw_out_path: &Path,
+) -> Result<RawExtractionMeta> {
+    let started = Instant::now();
+    let mut in_file = File::open(dmg_path)?;
+    let trailer = verify_koly_trailer(&mut in_file)?;
+
+    let xml_len_usize = usize::try_from(trailer.xml_length)
+        .map_err(|_| DmgError::Udif("xml_length exceeds usize".into()))?;
+    in_file.seek(SeekFrom::Start(trailer.xml_offset))?;
+    let mut xml_bytes = vec![0u8; xml_len_usize];
+    in_file.read_exact(&mut xml_bytes)?;
+
+    let plist_val = plist::Value::from_reader_xml(Cursor::new(&xml_bytes))?;
+    let blkx_array = plist_val
+        .as_dictionary()
+        .and_then(|d| d.get("resource-fork"))
+        .and_then(|v| v.as_dictionary())
+        .and_then(|d| d.get("blkx"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| DmgError::Udif("UDIF plist missing resource-fork.blkx array".into()))?;
+
+    let mut work_runs: Vec<ExtractWorkRun> = Vec::new();
+    let mut max_end_sector: u64 = 0;
+    let mut raw_runs: u64 = 0;
+    let mut zlib_runs: u64 = 0;
+    let mut skipped_runs: u64 = 0;
+    let mut hole_skipped_bytes: u64 = 0;
+    let mut valid_mish_count: usize = 0;
+
+    for (blkx_index, blkx) in blkx_array.iter().enumerate() {
+        let Some(mish) = blkx
+            .as_dictionary()
+            .and_then(|d| d.get("Data"))
+            .and_then(|v| v.as_data())
+        else {
+            continue;
+        };
+
+        if mish.len() < MISH_HEADER_SIZE || &mish[0..4] != MISH_MAGIC {
+            continue;
+        }
+        valid_mish_count += 1;
+
+        let first_sector = be64(mish, 8);
+        let mish_data_offset = be64(mish, 24);
+        let run_count = (mish.len() - MISH_HEADER_SIZE) / MISH_RUN_SIZE;
+
+        for run_index in 0..run_count {
+            let entry = MISH_HEADER_SIZE + run_index * MISH_RUN_SIZE;
+            let run_type = be32(mish, entry);
+
+            match run_type {
+                UDIF_COMMENT | UDIF_LAST => {
+                    skipped_runs += 1;
+                    continue;
+                }
+                UDIF_ZERO | UDIF_IGNORE => {
+                    let rel_sector = be64(mish, entry + 8);
+                    let sectors = be64(mish, entry + 16);
+                    let end_sector = first_sector
+                        .checked_add(rel_sector)
+                        .and_then(|s| s.checked_add(sectors))
+                        .ok_or_else(|| {
+                            DmgError::Udif(format!(
+                                "DMG chunk {blkx_index}/{run_index} sector addition overflow"
+                            ))
+                        })?;
+                    let skip_bytes = sectors.checked_mul(512).ok_or_else(|| {
+                        DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} zero/ignore byte count overflow"
+                        ))
+                    })?;
+                    max_end_sector = max_end_sector.max(end_sector);
+                    skipped_runs += 1;
+                    hole_skipped_bytes = hole_skipped_bytes.saturating_add(skip_bytes);
+                    continue;
+                }
+                UDRW | UDZO => {
+                    let rel_sector = be64(mish, entry + 8);
+                    let sectors = be64(mish, entry + 16);
+                    let compressed_offset = be64(mish, entry + 24);
+                    let compressed_length = be64(mish, entry + 32);
+
+                    let start_sector = first_sector.checked_add(rel_sector).ok_or_else(|| {
+                        DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} sector addition overflow"
+                        ))
+                    })?;
+                    let end_sector = start_sector.checked_add(sectors).ok_or_else(|| {
+                        DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} end sector overflow"
+                        ))
+                    })?;
+                    max_end_sector = max_end_sector.max(end_sector);
+
+                    if sectors == 0 {
+                        skipped_runs += 1;
+                        continue;
+                    }
+
+                    if compressed_length > MAX_DMG_CHUNK_BYTES {
+                        return Err(DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} compressed_length ({compressed_length} bytes) exceeds limit ({MAX_DMG_CHUNK_BYTES} bytes)"
+                        )));
+                    }
+
+                    let physical_offset = trailer
+                        .data_fork_offset
+                        .checked_add(mish_data_offset)
+                        .and_then(|v| v.checked_add(compressed_offset))
+                        .ok_or_else(|| {
+                            DmgError::Udif(format!(
+                                "DMG chunk {blkx_index}/{run_index} physical_offset overflow"
+                            ))
+                        })?;
+                    let physical_end =
+                        physical_offset
+                            .checked_add(compressed_length)
+                            .ok_or_else(|| {
+                                DmgError::Udif(format!(
+                                    "DMG chunk {blkx_index}/{run_index} physical end overflow"
+                                ))
+                            })?;
+                    if physical_end > trailer.file_size {
+                        return Err(DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} ({physical_offset}..{physical_end}) extends past file size ({})",
+                            trailer.file_size
+                        )));
+                    }
+
+                    let expected_u64 = sectors.checked_mul(512).ok_or_else(|| {
+                        DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} sector byte count overflow"
+                        ))
+                    })?;
+                    if expected_u64 > MAX_DMG_CHUNK_BYTES {
+                        return Err(DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} uncompressed size ({expected_u64} bytes) exceeds limit ({MAX_DMG_CHUNK_BYTES} bytes)"
+                        )));
+                    }
+                    if run_type == UDRW && compressed_length != expected_u64 {
+                        return Err(DmgError::Udif(format!(
+                            "DMG raw chunk {blkx_index}/{run_index} length ({compressed_length}) != expected ({expected_u64})"
+                        )));
+                    }
+
+                    let out_offset = start_sector.checked_mul(512).ok_or_else(|| {
+                        DmgError::Udif(format!(
+                            "DMG chunk {blkx_index}/{run_index} output offset overflow"
+                        ))
+                    })?;
+                    let comp_len_usize = usize::try_from(compressed_length)
+                        .map_err(|_| DmgError::Udif("compressed_length exceeds usize".into()))?;
+                    let expected_len = usize::try_from(expected_u64)
+                        .map_err(|_| DmgError::Udif("expected sector bytes exceeds usize".into()))?;
+
+                    if run_type == UDRW {
+                        raw_runs += 1;
+                    } else {
+                        zlib_runs += 1;
+                    }
+
+                    work_runs.push(ExtractWorkRun {
+                        blkx_index,
+                        run_index,
+                        run_type,
+                        physical_offset,
+                        compressed_length: comp_len_usize,
+                        out_offset,
+                        expected_len,
+                    });
+                }
+                other => {
+                    return Err(DmgError::UnsupportedCompression(other));
+                }
+            }
+        }
+    }
+
+    if valid_mish_count == 0 {
+        return Err(DmgError::Udif("UDIF plist contains no valid mish tables".into()));
+    }
+
+    let total_sectors = max_end_sector.max(trailer.sector_count);
+    if total_sectors == 0 {
+        return Err(DmgError::Udif("UDIF DMG contains zero sectors".into()));
+    }
+    let apparent_bytes = total_sectors
+        .checked_mul(512)
+        .ok_or_else(|| DmgError::Udif("UDIF total raw size overflow".into()))?;
+    if apparent_bytes > MAX_RAW_IMAGE_BYTES {
+        return Err(DmgError::Udif(format!(
+            "UDIF total raw size ({apparent_bytes} bytes) exceeds limit ({MAX_RAW_IMAGE_BYTES} bytes)"
+        )));
+    }
+
+    let disjoint = runs_are_disjoint(&work_runs);
+    if disjoint {
+        work_runs.sort_unstable_by_key(|r| r.out_offset);
+    }
+
+    let mut out_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(raw_out_path)?;
+
+    let extract_res: Result<(u64, u64)> = (|| {
+        #[cfg(unix)]
+        if disjoint && work_runs.len() > 1 {
+            use std::os::unix::fs::FileExt;
+
+            struct DispatchState {
+                next_dispatch: usize,
+                next_write: usize,
+                failed: bool,
+            }
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(work_runs.len());
+            let window = workers * 2;
+            let total_runs = work_runs.len();
+
+            let dispatch = (
+                Mutex::new(DispatchState {
+                    next_dispatch: 0,
+                    next_write: 0,
+                    failed: false,
+                }),
+                Condvar::new(),
+            );
+            let first_err: Mutex<Option<DmgError>> = Mutex::new(None);
+            let (done_tx, done_rx) = mpsc::channel::<(usize, Vec<u8>)>();
+            let free_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::with_capacity(window));
+
+            let in_ref = &in_file;
+            let runs_ref = &work_runs;
+            let dispatch_ref = &dispatch;
+            let first_err_ref = &first_err;
+            let free_pool_ref = &free_pool;
+
+            let mut written_total = 0u64;
+            let mut zero_skipped_total = 0u64;
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let tx = done_tx.clone();
+                    s.spawn(move || {
+                        let mut comp_buf: Vec<u8> = Vec::new();
+                        let mut decompressor = Decompress::new(true);
+
+                        loop {
+                            let idx = {
+                                let (lock, cvar) = dispatch_ref;
+                                let mut st = lock.lock().unwrap();
+                                while !st.failed
+                                    && st.next_dispatch < total_runs
+                                    && st.next_dispatch >= st.next_write + window
+                                {
+                                    st = cvar.wait(st).unwrap();
+                                }
+                                if st.failed || st.next_dispatch >= total_runs {
+                                    break;
+                                }
+                                let idx = st.next_dispatch;
+                                st.next_dispatch += 1;
+                                idx
+                            };
+
+                            let run = runs_ref[idx];
+                            let mut out_buf = free_pool_ref
+                                .lock()
+                                .unwrap()
+                                .pop()
+                                .unwrap_or_default();
+
+                            let step_res: Result<()> = (|| {
+                                if run.run_type == UDRW {
+                                    out_buf.resize(run.compressed_length, 0);
+                                    in_ref.read_exact_at(&mut out_buf, run.physical_offset)?;
+                                } else {
+                                    comp_buf.resize(run.compressed_length, 0);
+                                    in_ref.read_exact_at(&mut comp_buf, run.physical_offset)?;
+                                    decode_zlib_into(
+                                        &mut decompressor,
+                                        &comp_buf,
+                                        &mut out_buf,
+                                        run.expected_len,
+                                        run.blkx_index,
+                                        run.run_index,
+                                    )?;
+                                }
+                                Ok(())
+                            })();
+
+                            match step_res {
+                                Ok(()) => {
+                                    if tx.send((idx, out_buf)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    {
+                                        let mut guard = first_err_ref.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(e);
+                                        }
+                                    }
+                                    let (lock, cvar) = dispatch_ref;
+                                    lock.lock().unwrap().failed = true;
+                                    cvar.notify_all();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                drop(done_tx);
+
+                // Ordered sequential writer on the calling thread: writes strictly ascending
+                // offsets so host NVMe/btrfs allocates contiguous extents with zero lock contention.
+                let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+                let mut next_write = 0usize;
+                let mut cur_pos = 0u64;
+
+                while next_write < total_runs {
+                    let Ok((idx, buf)) = done_rx.recv() else {
+                        break;
+                    };
+                    pending.insert(idx, buf);
+
+                    while let Some(buf) = pending.remove(&next_write) {
+                        let run = runs_ref[next_write];
+                        let write_res =
+                            write_sparse_chunks(run.out_offset, &buf, |off, slice| {
+                                if cur_pos != off {
+                                    out_file.seek(SeekFrom::Start(off))?;
+                                    cur_pos = off;
+                                }
+                                out_file.write_all(slice)?;
+                                cur_pos += slice.len() as u64;
+                                Ok(())
+                            });
+
+                        {
+                            let mut pool = free_pool_ref.lock().unwrap();
+                            if pool.len() < window {
+                                pool.push(buf);
+                            }
+                        }
+
+                        match write_res {
+                            Ok((w, sk)) => {
+                                written_total += w;
+                                zero_skipped_total += sk;
+                            }
+                            Err(e) => {
+                                {
+                                    let mut guard = first_err_ref.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                }
+                                let (lock, cvar) = dispatch_ref;
+                                lock.lock().unwrap().failed = true;
+                                cvar.notify_all();
+                                break;
+                            }
+                        }
+
+                        next_write += 1;
+                        let (lock, cvar) = dispatch_ref;
+                        lock.lock().unwrap().next_write = next_write;
+                        cvar.notify_all();
+                    }
+
+                    if dispatch_ref.0.lock().unwrap().failed {
+                        break;
+                    }
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+
+            return Ok((written_total, zero_skipped_total));
+        }
+
+        // Sequential streaming fallback (single run, overlapping runs, or non-Unix platforms)
+        let mut comp_buf: Vec<u8> = Vec::new();
+        let mut dec_buf: Vec<u8> = Vec::new();
+        let mut decompressor = Decompress::new(true);
+        let mut written = 0u64;
+        let mut zero_skipped = 0u64;
+        let mut cur_pos = 0u64;
+
+        for run in &work_runs {
+            comp_buf.resize(run.compressed_length, 0);
+            in_file.seek(SeekFrom::Start(run.physical_offset))?;
+            in_file.read_exact(&mut comp_buf)?;
+
+            let payload: &[u8] = if run.run_type == UDRW {
+                &comp_buf
+            } else {
+                decode_zlib_into(
+                    &mut decompressor,
+                    &comp_buf,
+                    &mut dec_buf,
+                    run.expected_len,
+                    run.blkx_index,
+                    run.run_index,
+                )?;
+                &dec_buf
+            };
+
+            if disjoint {
+                let (w, sk) = write_sparse_chunks(run.out_offset, payload, |off, slice| {
+                    if cur_pos != off {
+                        out_file.seek(SeekFrom::Start(off))?;
+                        cur_pos = off;
+                    }
+                    out_file.write_all(slice)?;
+                    cur_pos += slice.len() as u64;
+                    Ok(())
+                })?;
+                written += w;
+                zero_skipped += sk;
+            } else {
+                if cur_pos != run.out_offset {
+                    out_file.seek(SeekFrom::Start(run.out_offset))?;
+                    cur_pos = run.out_offset;
+                }
+                out_file.write_all(payload)?;
+                cur_pos += payload.len() as u64;
+                written += payload.len() as u64;
+            }
+        }
+
+        Ok((written, zero_skipped))
+    })();
+
+    let (written_bytes, data_zero_skipped) = match extract_res {
+        Ok(counts) => counts,
+        Err(e) => {
+            drop(out_file);
+            let _ = std::fs::remove_file(raw_out_path);
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = out_file.set_len(apparent_bytes).and_then(|()| out_file.flush()) {
+        drop(out_file);
+        let _ = std::fs::remove_file(raw_out_path);
+        return Err(e.into());
+    }
+    drop(out_file);
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let sparse_skipped_bytes = hole_skipped_bytes.saturating_add(data_zero_skipped);
+
+    info!(
+        dmg = %dmg_path.display(),
+        raw = %raw_out_path.display(),
+        apparent_mb = apparent_bytes / (1024 * 1024),
+        written_mb = written_bytes / (1024 * 1024),
+        sparse_skipped_mb = sparse_skipped_bytes / (1024 * 1024),
+        raw_runs,
+        zlib_runs,
+        skipped_runs,
+        elapsed_ms,
+        "extracted UDIF DMG to sparse raw image"
+    );
+
+    Ok(RawExtractionMeta {
+        total_sectors,
+        apparent_bytes,
+        written_bytes,
+        sparse_skipped_bytes,
+        raw_runs,
+        zlib_runs,
+        skipped_runs,
+        elapsed_ms,
+    })
 }
 
 #[cfg(test)]
@@ -1166,6 +1857,216 @@ mod tests {
         image2.extend_from_slice(&koly2);
         std::fs::write(&huge_sec, image2).unwrap();
         assert!(patch_recovery_dmg(&huge_sec, "Mac-TEST", "sha").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_custom_udif_dmg(
+        runs: &[(u32, u64, u64, Vec<u8>)],
+        koly_sector_count: u64,
+    ) -> Vec<u8> {
+        let mut image = Vec::new();
+        let mut mish = vec![0u8; MISH_HEADER_SIZE + runs.len() * MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(MISH_MAGIC);
+        mish[8..16].copy_from_slice(&0u64.to_be_bytes()); // first_sector
+        mish[24..32].copy_from_slice(&0u64.to_be_bytes()); // mish_data_offset
+
+        for (i, (run_type, sector, sectors, stored)) in runs.iter().enumerate() {
+            let off = image.len() as u64;
+            let len = stored.len() as u64;
+            image.extend_from_slice(stored);
+
+            let r = MISH_HEADER_SIZE + i * MISH_RUN_SIZE;
+            mish[r..r + 4].copy_from_slice(&run_type.to_be_bytes());
+            mish[r + 8..r + 16].copy_from_slice(&sector.to_be_bytes());
+            mish[r + 16..r + 24].copy_from_slice(&sectors.to_be_bytes());
+            mish[r + 24..r + 32].copy_from_slice(&off.to_be_bytes());
+            mish[r + 32..r + 40].copy_from_slice(&len.to_be_bytes());
+        }
+
+        let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>resource-fork</key>
+  <dict>
+    <key>blkx</key>
+    <array>
+      <dict>
+        <key>Data</key>
+        <data>{mish_b64}</data>
+      </dict>
+    </array>
+  </dict>
+</dict>
+</plist>"#
+        );
+
+        let xml_offset = image.len() as u64;
+        let xml_bytes = xml.as_bytes();
+        let xml_length = xml_bytes.len() as u64;
+        image.extend_from_slice(xml_bytes);
+
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(KOLY_MAGIC);
+        koly[24..32].copy_from_slice(&0u64.to_be_bytes());
+        koly[216..224].copy_from_slice(&xml_offset.to_be_bytes());
+        koly[224..232].copy_from_slice(&xml_length.to_be_bytes());
+        koly[492..500].copy_from_slice(&koly_sector_count.to_be_bytes());
+        image.extend_from_slice(&koly);
+        image
+    }
+
+    #[test]
+    fn extract_sparse_raw_mixed_runs_zero_holes_and_trailing_padding() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-extract-mixed")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dmg_path = dir.join("mixed.dmg");
+        let raw_path = dir.join("mixed.raw");
+
+        // Run 0: UDRW at sector 0, 8 sectors (4 KiB)
+        let raw_chunk: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+
+        // Run 2: UDZO at sector 264, 32 sectors (16 KiB): 4 KiB data + 8 KiB zeroes + 4 KiB data
+        let mut zlib_plain = vec![0u8; 16 * 1024];
+        for (i, b) in zlib_plain[0..4096].iter_mut().enumerate() {
+            *b = ((i * 5 + 1) % 253) as u8;
+        }
+        for (i, b) in zlib_plain[12 * 1024..16 * 1024].iter_mut().enumerate() {
+            *b = ((i * 11 + 3) % 241) as u8;
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&zlib_plain).unwrap();
+        let mut zlib_stored = enc.finish().unwrap();
+        // Append trailing zero padding (simulating in-place patched UDZO slot)
+        zlib_stored.extend_from_slice(&[0u8; 64]);
+
+        // Run 5: UDZO at sector 808, 8 sectors (4 KiB)
+        let tail_plain: Vec<u8> = (0..4096usize).map(|i| ((i * 17 + 9) % 239) as u8).collect();
+        let mut enc_tail = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_tail.write_all(&tail_plain).unwrap();
+        let tail_stored = enc_tail.finish().unwrap();
+
+        let runs = vec![
+            (UDRW, 0, 8, raw_chunk.clone()),
+            (UDIF_ZERO, 8, 256, Vec::new()),
+            (UDZO, 264, 32, zlib_stored),
+            (UDIF_IGNORE, 296, 512, Vec::new()),
+            (UDIF_COMMENT, 0, 0, Vec::new()),
+            (UDZO, 808, 8, tail_stored),
+            (UDIF_LAST, 0, 0, Vec::new()),
+        ];
+
+        // koly_sector_count = 832 (trailing 16 sectors = 8 KiB implicit sparse zeroes)
+        let dmg = build_custom_udif_dmg(&runs, 832);
+        std::fs::write(&dmg_path, &dmg).unwrap();
+
+        let meta = extract_dmg_to_sparse_raw(&dmg_path, &raw_path)
+            .expect("sparse raw extraction succeeds");
+        assert_eq!(meta.total_sectors, 832);
+        assert_eq!(meta.apparent_bytes, 832 * 512);
+        assert_eq!(meta.raw_runs, 1);
+        assert_eq!(meta.zlib_runs, 2);
+        assert_eq!(meta.skipped_runs, 4);
+        assert_eq!(meta.written_bytes, 16 * 1024); // 4K raw + 8K non-zero zlib + 4K tail
+        assert_eq!(
+            meta.sparse_skipped_bytes,
+            (256 + 512) * 512 + 8 * 1024
+        );
+
+        // Verify byte-for-byte output
+        let mut expected = vec![0u8; 832 * 512];
+        expected[0..4096].copy_from_slice(&raw_chunk);
+        expected[264 * 512..264 * 512 + 16 * 1024].copy_from_slice(&zlib_plain);
+        expected[808 * 512..808 * 512 + 4096].copy_from_slice(&tail_plain);
+
+        let actual = std::fs::read(&raw_path).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let st = std::fs::metadata(&raw_path).unwrap();
+            let allocated = st.blocks() * 512;
+            assert!(
+                allocated < meta.apparent_bytes,
+                "expected sparse allocation ({allocated}) < apparent ({})",
+                meta.apparent_bytes
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_sparse_raw_unsupported_compression_returns_typed_err_cleanly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-extract-unsup")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for &unsupported_type in &[UDIF_BZ2, UDIF_LZFSE, UDIF_ADC, UDIF_LZMA] {
+            let dmg_path = dir.join(format!("unsup_{unsupported_type:x}.dmg"));
+            let raw_path = dir.join(format!("unsup_{unsupported_type:x}.raw"));
+            let runs = vec![
+                (unsupported_type, 0, 8, vec![0x42, 0x5a, 0x68, 0x39]),
+                (UDIF_LAST, 0, 0, Vec::new()),
+            ];
+            let dmg = build_custom_udif_dmg(&runs, 8);
+            std::fs::write(&dmg_path, &dmg).unwrap();
+
+            let err = extract_dmg_to_sparse_raw(&dmg_path, &raw_path)
+                .expect_err("unsupported compression must return error");
+            assert!(
+                matches!(err, DmgError::UnsupportedCompression(t) if t == unsupported_type),
+                "expected UnsupportedCompression({unsupported_type:#x}), got {err:?}"
+            );
+            assert!(
+                !raw_path.exists(),
+                "raw output file should not be created on unsupported chunk"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_sparse_raw_patched_dmg_preserves_patched_bytes_and_cleans_corrupt_zlib() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-udif-extract-patched")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dmg_path = dir.join("BaseSystem.dmg");
+        let raw_path = dir.join("BaseSystem.raw");
+
+        let dmg = build_synthetic_dmg(true, false);
+        std::fs::write(&dmg_path, &dmg).unwrap();
+
+        patch_recovery_dmg(&dmg_path, "Mac-937A206F2EE63C01", "sha-test").unwrap();
+        let meta = extract_dmg_to_sparse_raw(&dmg_path, &raw_path).unwrap();
+        assert_eq!(meta.apparent_bytes, 8192);
+
+        let raw_bytes = std::fs::read(&raw_path).unwrap();
+        assert!(!find_all(&raw_bytes, SCRIPT_BOOTSTRAP).is_empty());
+        assert!(!find_all(&raw_bytes, RECOVERY_REPLACEMENT).is_empty());
+        assert!(find_all(&raw_bytes, SCRIPT_ORIGINAL).is_empty());
+        assert!(find_all(&raw_bytes, RECOVERY_ORIGINAL).is_empty());
+
+        // Corrupt zlib chunk -> must return Err and clean up output file
+        let corrupt_dmg = dir.join("corrupt.dmg");
+        let corrupt_raw = dir.join("corrupt.raw");
+        let bad_runs = vec![
+            (UDZO, 0, 8, vec![0x78, 0x9c, 0xff, 0xff, 0x00, 0x01]),
+            (UDIF_LAST, 0, 0, Vec::new()),
+        ];
+        std::fs::write(&corrupt_dmg, build_custom_udif_dmg(&bad_runs, 8)).unwrap();
+        assert!(extract_dmg_to_sparse_raw(&corrupt_dmg, &corrupt_raw).is_err());
+        assert!(!corrupt_raw.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

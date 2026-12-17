@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use rand::Rng;
 use reqwest::header::{
@@ -14,8 +15,27 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tracing::{debug, info, warn};
 
 use crate::chunklist::verify_dmg_with_chunklist;
-use crate::udif::{patch_recovery_dmg, verify_cached_patched_dmg, PatchMeta};
+use crate::udif::{
+    extract_dmg_to_sparse_raw, patch_recovery_dmg, verify_cached_patched_dmg, PatchMeta,
+    RawExtractionMeta,
+};
 use crate::{DmgError, MacOsVersion, RecoveryArtifacts, Result};
+
+pub const RAW_CACHE_VERSION: u32 = 1;
+
+static RAW_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawCacheMeta {
+    pub raw_cache_version: u32,
+    pub patch_version: u32,
+    pub source_sha256: String,
+    pub dmg_size: u64,
+    pub dmg_mtime_secs: Option<u64>,
+    pub dmg_mtime_nanos: Option<u32>,
+    pub raw_size: u64,
+    pub extraction: RawExtractionMeta,
+}
 
 pub const RECOVERY_USER_AGENT: &str = "InternetRecovery/1.0";
 pub const OSRECOVERY_HOST: &str = "osrecovery.apple.com";
@@ -570,6 +590,204 @@ impl Drop for TempWorkDir {
     }
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("TempFileGuard path taken")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn file_mtime_parts(meta: &std::fs::Metadata) -> (Option<u64>, Option<u32>) {
+    match meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+        Some(dur) => (Some(dur.as_secs()), Some(dur.subsec_nanos())),
+        None => (None, None),
+    }
+}
+
+/// Lazily ensures `<cache_dir>/<version>/BaseSystem.raw` exists and matches the cached
+/// patched `BaseSystem.dmg` + `PatchMeta`.
+///
+/// Extracts into `<cache_dir>/.tmp/BaseSystem.raw.<pid>...` and atomically renames into
+/// `<cache_dir>/<version>/BaseSystem.raw` with a companion `.raw-meta.json`.
+/// On unsupported compression or extraction/I/O error, logs a warning and returns `None`
+/// so callers safely fall back to mounting `BaseSystem.dmg`.
+pub async fn ensure_recovery_raw(
+    cache_dir: &Path,
+    version: MacOsVersion,
+    dmg_path: &Path,
+    patch_meta: &PatchMeta,
+) -> Option<PathBuf> {
+    let version_dir = cache_dir.join(version.as_str());
+    let raw_path = version_dir.join("BaseSystem.raw");
+    let raw_meta_path = version_dir.join(".raw-meta.json");
+
+    let dmg_fs_meta = match tokio::fs::metadata(dmg_path).await {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(
+                version = %version,
+                path = %dmg_path.display(),
+                error = %e,
+                "failed stating BaseSystem.dmg for raw cache; falling back to compressed DMG"
+            );
+            return None;
+        }
+    };
+    let dmg_size = dmg_fs_meta.len();
+    let (dmg_mtime_secs, dmg_mtime_nanos) = file_mtime_parts(&dmg_fs_meta);
+
+    // Fast path: reuse existing sparse BaseSystem.raw if `.raw-meta.json` matches DMG & patch meta.
+    if raw_path.is_file() && raw_meta_path.is_file() {
+        if let (Ok(raw_fs_meta), Ok(meta_bytes)) = (
+            tokio::fs::metadata(&raw_path).await,
+            tokio::fs::read(&raw_meta_path).await,
+        ) {
+            if let Ok(cached) = serde_json::from_slice::<RawCacheMeta>(&meta_bytes) {
+                let raw_len = raw_fs_meta.len();
+                if cached.raw_cache_version == RAW_CACHE_VERSION
+                    && cached.patch_version == patch_meta.patch_version
+                    && cached.source_sha256 == patch_meta.source_sha256
+                    && cached.dmg_size == dmg_size
+                    && cached.dmg_size == patch_meta.dmg_size
+                    && cached.dmg_mtime_secs == dmg_mtime_secs
+                    && cached.dmg_mtime_nanos == dmg_mtime_nanos
+                    && cached.raw_size == raw_len
+                    && cached.raw_size == cached.extraction.apparent_bytes
+                    && raw_len > 0
+                {
+                    info!(
+                        version = %version,
+                        path = %raw_path.display(),
+                        apparent_mb = raw_len / (1024 * 1024),
+                        "reusing cached sparse BaseSystem.raw"
+                    );
+                    return Some(raw_path);
+                }
+            }
+        }
+        debug!(
+            version = %version,
+            path = %raw_path.display(),
+            "cached BaseSystem.raw stale or invalid; re-extracting"
+        );
+    }
+
+    let tmp_root = cache_dir.join(".tmp");
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_root).await {
+        warn!(
+            version = %version,
+            dir = %tmp_root.display(),
+            error = %e,
+            "failed creating temp dir for BaseSystem.raw; falling back to compressed DMG"
+        );
+        return None;
+    }
+
+    let pid = std::process::id();
+    let seq = RAW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let suffix = if seq == 0 {
+        format!("{pid}")
+    } else {
+        format!("{pid}-{seq}")
+    };
+    let mut tmp_raw = TempFileGuard::new(tmp_root.join(format!("BaseSystem.raw.{suffix}")));
+    let mut tmp_meta = TempFileGuard::new(tmp_root.join(format!("BaseSystem.raw-meta.{suffix}.json")));
+
+    let dmg_clone = dmg_path.to_path_buf();
+    let tmp_raw_clone = tmp_raw.path().to_path_buf();
+
+    let extraction = match tokio::task::spawn_blocking(move || {
+        extract_dmg_to_sparse_raw(&dmg_clone, &tmp_raw_clone)
+    })
+    .await
+    {
+        Ok(Ok(meta)) => meta,
+        Ok(Err(e)) => {
+            warn!(
+                version = %version,
+                path = %dmg_path.display(),
+                error = %e,
+                "failed extracting BaseSystem.raw; falling back to compressed BaseSystem.dmg"
+            );
+            return None;
+        }
+        Err(e) => {
+            warn!(
+                version = %version,
+                error = %e,
+                "BaseSystem.raw extraction task panicked; falling back to compressed BaseSystem.dmg"
+            );
+            return None;
+        }
+    };
+
+    let cache_meta = RawCacheMeta {
+        raw_cache_version: RAW_CACHE_VERSION,
+        patch_version: patch_meta.patch_version,
+        source_sha256: patch_meta.source_sha256.clone(),
+        dmg_size,
+        dmg_mtime_secs,
+        dmg_mtime_nanos,
+        raw_size: extraction.apparent_bytes,
+        extraction,
+    };
+
+    let meta_json = match serde_json::to_vec_pretty(&cache_meta) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(version = %version, error = %e, "failed serializing .raw-meta.json; falling back to DMG");
+            return None;
+        }
+    };
+
+    if let Err(e) = tokio::fs::write(tmp_meta.path(), &meta_json).await {
+        warn!(version = %version, error = %e, "failed writing temp .raw-meta.json; falling back to DMG");
+        return None;
+    }
+    if let Err(e) = tokio::fs::create_dir_all(&version_dir).await {
+        warn!(version = %version, error = %e, "failed ensuring version dir for BaseSystem.raw; falling back to DMG");
+        return None;
+    }
+    if let Err(e) = tokio::fs::rename(tmp_raw.path(), &raw_path).await {
+        warn!(version = %version, error = %e, "failed atomically renaming BaseSystem.raw; falling back to DMG");
+        return None;
+    }
+    tmp_raw.disarm();
+
+    if let Err(e) = tokio::fs::rename(tmp_meta.path(), &raw_meta_path).await {
+        warn!(version = %version, error = %e, "failed atomically renaming .raw-meta.json; falling back to DMG");
+        return None;
+    }
+    tmp_meta.disarm();
+
+    info!(
+        version = %version,
+        path = %raw_path.display(),
+        apparent_mb = cache_meta.raw_size / (1024 * 1024),
+        elapsed_ms = cache_meta.extraction.elapsed_ms,
+        "cached sparse Recovery BaseSystem.raw"
+    );
+
+    Some(raw_path)
+}
+
 pub async fn ensure_recovery_dmg(
     cache_dir: &Path,
     version: MacOsVersion,
@@ -597,9 +815,12 @@ pub async fn ensure_recovery_dmg(
                                 path = %dmg_path.display(),
                                 "reusing cached patched Recovery DMG"
                             );
+                            let raw_path =
+                                ensure_recovery_raw(cache_dir, version, &dmg_path, &meta).await;
                             return Ok(RecoveryArtifacts {
                                 version,
                                 dmg_path,
+                                raw_path,
                                 chunklist_path,
                                 meta_path,
                                 meta,
@@ -728,9 +949,12 @@ pub async fn ensure_recovery_dmg(
         "Recovery DMG verified, patched, and cached"
     );
 
+    let raw_path = ensure_recovery_raw(cache_dir, version, &dmg_path, &meta).await;
+
     Ok(RecoveryArtifacts {
         version,
         dmg_path,
+        raw_path,
         chunklist_path,
         meta_path,
         meta,
@@ -965,5 +1189,202 @@ CT: ~expires=1700000000~hmac=cafebabe~chunklist\n";
 
         srv.await.unwrap();
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn build_minimal_udif_for_recovery_tests(
+        run_type: u32,
+        include_patch_targets: bool,
+    ) -> Vec<u8> {
+        use base64::Engine;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut payload = vec![0u8; 4096];
+        if include_patch_targets {
+            let prefix = b"#!/bin/sh\n";
+            payload[..prefix.len()].copy_from_slice(prefix);
+            let s_off = prefix.len();
+            payload[s_off..s_off + crate::udif::SCRIPT_ORIGINAL.len()]
+                .copy_from_slice(crate::udif::SCRIPT_ORIGINAL);
+            let r_off = 2048;
+            payload[r_off..r_off + crate::udif::RECOVERY_ORIGINAL.len()]
+                .copy_from_slice(crate::udif::RECOVERY_ORIGINAL);
+        } else {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = ((i * 7 + 3) % 251) as u8;
+            }
+        }
+
+        let stored = if run_type == crate::udif::UDZO {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(&payload).unwrap();
+            enc.finish().unwrap()
+        } else if run_type == crate::udif::UDRW {
+            payload
+        } else {
+            vec![0x42, 0x5a, 0x68, 0x39]
+        };
+
+        let stored_len = stored.len() as u64;
+        let mut image = stored;
+
+        // 3 runs: data (8 sectors), IGNORE hole (64 sectors), LAST
+        let mut mish = vec![0u8; crate::udif::MISH_HEADER_SIZE + 3 * crate::udif::MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(crate::udif::MISH_MAGIC);
+
+        let r0 = crate::udif::MISH_HEADER_SIZE;
+        mish[r0..r0 + 4].copy_from_slice(&run_type.to_be_bytes());
+        mish[r0 + 8..r0 + 16].copy_from_slice(&0u64.to_be_bytes());
+        mish[r0 + 16..r0 + 24].copy_from_slice(&8u64.to_be_bytes());
+        mish[r0 + 24..r0 + 32].copy_from_slice(&0u64.to_be_bytes());
+        mish[r0 + 32..r0 + 40].copy_from_slice(&stored_len.to_be_bytes());
+
+        let r1 = r0 + crate::udif::MISH_RUN_SIZE;
+        mish[r1..r1 + 4].copy_from_slice(&crate::udif::UDIF_IGNORE.to_be_bytes());
+        mish[r1 + 8..r1 + 16].copy_from_slice(&8u64.to_be_bytes());
+        mish[r1 + 16..r1 + 24].copy_from_slice(&64u64.to_be_bytes());
+
+        let r2 = r1 + crate::udif::MISH_RUN_SIZE;
+        mish[r2..r2 + 4].copy_from_slice(&crate::udif::UDIF_LAST.to_be_bytes());
+
+        let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>resource-fork</key><dict><key>blkx</key><array>
+<dict><key>Data</key><data>{mish_b64}</data></dict>
+</array></dict></dict></plist>"#
+        );
+
+        let xml_offset = image.len() as u64;
+        let xml_bytes = xml.as_bytes();
+        image.extend_from_slice(xml_bytes);
+
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(crate::udif::KOLY_MAGIC);
+        koly[216..224].copy_from_slice(&xml_offset.to_be_bytes());
+        koly[224..232].copy_from_slice(&(xml_bytes.len() as u64).to_be_bytes());
+        koly[492..500].copy_from_slice(&72u64.to_be_bytes());
+        image.extend_from_slice(&koly);
+        image
+    }
+
+    #[tokio::test]
+    async fn ensure_recovery_raw_atomic_reuse_and_invalidation() {
+        let cache_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-raw-cache-reuse")
+            .join(format!("{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+        let version_dir = cache_dir.join("sequoia");
+        tokio::fs::create_dir_all(&version_dir).await.unwrap();
+
+        let dmg_path = version_dir.join("BaseSystem.dmg");
+        let dmg_bytes = build_minimal_udif_for_recovery_tests(crate::udif::UDZO, true);
+        tokio::fs::write(&dmg_path, &dmg_bytes).await.unwrap();
+
+        let mut meta = patch_recovery_dmg(&dmg_path, "Mac-937A206F2EE63C01", "sha-v1").unwrap();
+        let meta_path = version_dir.join(".patch-meta.json");
+        tokio::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap())
+            .await
+            .unwrap();
+
+        // 1. Lazy build via cached ensure_recovery_dmg fast path (zero network)
+        let artifacts1 = ensure_recovery_dmg(&cache_dir, MacOsVersion::Sequoia)
+            .await
+            .expect("cached DMG fast path succeeds");
+        let raw_path = artifacts1.raw_path.expect("BaseSystem.raw should be built");
+        assert_eq!(raw_path, version_dir.join("BaseSystem.raw"));
+        assert!(raw_path.is_file());
+        assert!(version_dir.join(".raw-meta.json").is_file());
+        assert_eq!(tokio::fs::metadata(&raw_path).await.unwrap().len(), 72 * 512);
+
+        // No leftover temp files in .tmp
+        let mut tmp_entries = tokio::fs::read_dir(cache_dir.join(".tmp")).await.unwrap();
+        assert!(
+            tmp_entries.next_entry().await.unwrap().is_none(),
+            ".tmp should be empty after atomic rename"
+        );
+
+        #[cfg(unix)]
+        let ino1 = {
+            use std::os::unix::fs::MetadataExt;
+            tokio::fs::metadata(&raw_path).await.unwrap().ino()
+        };
+
+        // 2. Second call must reuse cached BaseSystem.raw without re-extracting
+        let artifacts2 = ensure_recovery_dmg(&cache_dir, MacOsVersion::Sequoia)
+            .await
+            .expect("second cached DMG call succeeds");
+        assert_eq!(artifacts2.raw_path.as_deref(), Some(raw_path.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino2 = tokio::fs::metadata(&raw_path).await.unwrap().ino();
+            assert_eq!(ino1, ino2, "cached BaseSystem.raw should be reused in-place");
+        }
+
+        // 3. Mutating patch_meta.source_sha256 invalidates raw cache and triggers atomic rebuild
+        meta.source_sha256 = "sha-v2".into();
+        let rebuilt = ensure_recovery_raw(&cache_dir, MacOsVersion::Sequoia, &dmg_path, &meta)
+            .await
+            .expect("raw cache rebuild succeeds");
+        assert_eq!(rebuilt, raw_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino3 = tokio::fs::metadata(&raw_path).await.unwrap().ino();
+            assert_ne!(ino1, ino3, "rebuilt BaseSystem.raw should be atomically replaced");
+        }
+
+        // 4. Truncated BaseSystem.raw is detected and rebuilt cleanly
+        let f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&raw_path)
+            .await
+            .unwrap();
+        f.set_len(128).await.unwrap();
+        drop(f);
+        let repaired = ensure_recovery_raw(&cache_dir, MacOsVersion::Sequoia, &dmg_path, &meta)
+            .await
+            .expect("truncated raw should be repaired");
+        assert_eq!(tokio::fs::metadata(&repaired).await.unwrap().len(), 72 * 512);
+
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    }
+
+    #[tokio::test]
+    async fn ensure_recovery_raw_unsupported_chunk_falls_back_to_none() {
+        let cache_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-raw-fallback")
+            .join(format!("{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+        let version_dir = cache_dir.join("sequoia");
+        tokio::fs::create_dir_all(&version_dir).await.unwrap();
+
+        let dmg_path = version_dir.join("BaseSystem.dmg");
+        let dmg_bytes = build_minimal_udif_for_recovery_tests(crate::udif::UDIF_BZ2, false);
+        tokio::fs::write(&dmg_path, &dmg_bytes).await.unwrap();
+
+        let meta = PatchMeta {
+            patch_version: crate::udif::PATCH_VERSION,
+            board_id: "Mac-937A206F2EE63C01".into(),
+            source_sha256: "bz2-sha".into(),
+            dmg_size: dmg_bytes.len() as u64,
+            patched_chunks: Vec::new(),
+        };
+
+        let res = ensure_recovery_raw(&cache_dir, MacOsVersion::Sequoia, &dmg_path, &meta).await;
+        assert!(res.is_none(), "unsupported BZ2 chunk must cleanly fall back to None");
+        assert!(!version_dir.join("BaseSystem.raw").exists());
+        assert!(!version_dir.join(".raw-meta.json").exists());
+
+        let mut tmp_entries = tokio::fs::read_dir(cache_dir.join(".tmp")).await.unwrap();
+        assert!(
+            tmp_entries.next_entry().await.unwrap().is_none(),
+            "no leftover temp files on fallback"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }
 }

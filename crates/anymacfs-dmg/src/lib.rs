@@ -41,6 +41,9 @@ pub enum DmgError {
     #[error("UDIF DMG error: {0}")]
     Udif(String),
 
+    #[error("Unsupported UDIF compression type: {0:#010x}")]
+    UnsupportedCompression(u32),
+
     #[error("Boot image error: {0}")]
     BootImg(String),
 }
@@ -100,10 +103,14 @@ impl FromStr for MacOsVersion {
 pub struct RecoveryArtifacts {
     pub version: MacOsVersion,
     pub dmg_path: PathBuf,
+    pub raw_path: Option<PathBuf>,
     pub chunklist_path: PathBuf,
     pub meta_path: PathBuf,
     pub meta: udif::PatchMeta,
 }
+
+pub use recovery::{ensure_recovery_raw, RawCacheMeta, RAW_CACHE_VERSION};
+pub use udif::{extract_dmg_to_sparse_raw, RawExtractionMeta};
 
 /// Ensures a verified, patched Recovery `BaseSystem.dmg` exists under `<cache_dir>/<version>/`.
 ///
