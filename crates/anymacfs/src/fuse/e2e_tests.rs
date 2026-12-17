@@ -65,6 +65,7 @@ async fn mount(tag: &str, seed: impl FnOnce(&MockAgent)) -> Option<Mounted> {
         puid: unsafe { libc::geteuid() },
         pgid: unsafe { libc::getegid() },
         worker_count: 8,
+        fast_disk_bus: false,
     };
     match mount_and_serve(cfg, Arc::new(pool), &[volume()]).await {
         Ok(handle) => Some(Mounted {
@@ -474,5 +475,83 @@ async fn huge_directory_listing_is_batched_and_complete() {
     })
     .await;
     assert_eq!(m.agent.count(Opcode::Lookup), 0);
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequential_read_prefetch_reduces_rpcs_and_invalidates_on_write_and_truncate() {
+    use std::io::{Seek, SeekFrom};
+
+    let data = pattern(4 * 1024 * 1024 + 17 * 1024, 0x3D);
+    let data_seed = data.clone();
+    let Some(m) = mount("prefetch", move |a| {
+        a.seed("stream.bin", &data_seed);
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        let uring_enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
+            .map(|v| v.trim().eq_ignore_ascii_case("y") || v.trim() == "1")
+            .unwrap_or(false);
+        if uring_enabled && std::env::var("ANYMACFS_FUSE_IO_URING").ok().as_deref() != Some("0") {
+            assert!(
+                m.handle.as_ref().unwrap().io_uring_active,
+                "root mount with enable_uring=Y must activate FUSE over io_uring"
+            );
+        }
+    }
+
+    // 1. Sequential read of 4 MiB + 17 KiB: in non-root mode Linux kernel chops buffered reads
+    // into ~33 x 128 KiB FUSE_READs; user-space 1 MiB prefetch coalesces them into <= 8 RPCs.
+    m.agent.reset_counts();
+    let mp2 = mp.clone();
+    let got = blocking(move || {
+        let mut buf = Vec::new();
+        fs::File::open(mp2.join("stream.bin"))
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        buf
+    })
+    .await;
+    assert_eq!(got.len(), data.len());
+    assert!(got == data, "prefetched sequential read content mismatch");
+    let read_rpcs = m.agent.count(Opcode::Read);
+    eprintln!(
+        "sequential 4MiB+17KiB read: read_rpcs={read_rpcs} io_uring={}",
+        m.handle.as_ref().unwrap().io_uring_active
+    );
+    assert!(
+        read_rpcs <= 8,
+        "1 MiB sequential read prefetch must coalesce 128 KiB kernel reads into <= 8 RPCs (got {read_rpcs})"
+    );
+
+    // 2. Write + truncate invalidation on the real FUSE mount.
+    let mp2 = mp.clone();
+    let expected_prefix = data[..256 * 1024].to_vec();
+    blocking(move || {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mp2.join("stream.bin"))
+            .unwrap();
+        f.seek(SeekFrom::Start(256 * 1024)).unwrap();
+        let patch = vec![0xC7u8; 32 * 1024];
+        f.write_all(&patch).unwrap();
+        f.set_len(288 * 1024).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let after = fs::read(mp2.join("stream.bin")).unwrap();
+        assert_eq!(after.len(), 288 * 1024);
+        assert_eq!(&after[..256 * 1024], &expected_prefix[..]);
+        assert_eq!(&after[256 * 1024..], &patch[..]);
+    })
+    .await;
+
     m.finish().await;
 }

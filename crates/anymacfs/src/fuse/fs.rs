@@ -20,8 +20,8 @@ use anymacfs_proto::Opcode;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::fuse::cache::{
-    join_rel_path, ATTR_TTL, ENTRY_TTL, FUSE_ROOT_ID, InodeTable, MetadataCache, NodeIdentity,
-    NEGATIVE_TTL,
+    join_rel_path, ATTR_TTL, ENTRY_TTL, FUSE_ROOT_ID, HandleReadPrefetch, InodeTable,
+    MetadataCache, NodeIdentity, NEGATIVE_TTL, PrefetchLookup,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, MountedVolumeRoute,
@@ -123,9 +123,11 @@ pub const FATTR_CTIME: u32 = 1 << 10;
 // Size limits
 /// Minimum `max_write` (always granted: the kernel default `fs.fuse.max_pages_limit` is 256 pages).
 pub const FUSE_MAX_WRITE: u32 = 1024 * 1024; // 1 MiB
-/// `max_readahead` we ask for (2 MiB keeps sequential readahead pipelined without flooding
-/// macOS's QD=1 USB BOT target disk with out-of-order readahead storms).
+/// `max_readahead` we ask for on single-queue USB BOT disks (2 MiB keeps sequential readahead
+/// pipelined without flooding macOS's QD=1 USB BOT target disk with out-of-order readahead storms).
 pub const FUSE_MAX_READAHEAD: u32 = 2 * 1024 * 1024; // 2 MiB
+/// `max_readahead` we ask for on multi-queue `virtio-blk` / `nvme` target disks (4 MiB).
+pub const FUSE_MAX_READAHEAD_FAST: u32 = 4 * 1024 * 1024; // 4 MiB
 /// Threshold above which `FUSE_READ` / `FUSE_WRITE` requests share the FIFO bulk semaphores so
 /// sequential streams (including 128 KiB non-root kernel readahead chunks and 1 MiB root/writeback
 /// chunks) stay ordered and pipelined without thrashing QD=1 disks, while 4K random I/O and
@@ -133,6 +135,9 @@ pub const FUSE_MAX_READAHEAD: u32 = 2 * 1024 * 1024; // 2 MiB
 const BULK_IO_THRESHOLD: usize = 64 * 1024;
 const DEFAULT_BULK_READ_QD: usize = 1;
 const DEFAULT_BULK_WRITE_QD: usize = 1;
+const FAST_BUS_BULK_READ_QD: usize = 8;
+const FAST_BUS_BULK_WRITE_QD: usize = 4;
+const INODE_EPOCH_BUCKETS: usize = 256;
 pub const FUSE_MAX_PAGES_VAL: u16 = 256; // 256 * 4 KiB = 1 MiB
 /// Largest request size (in pages) we are willing to negotiate when the host raised
 /// `/proc/sys/fs/fuse/max_pages_limit` (4 MiB).
@@ -580,23 +585,34 @@ pub enum FuseReply {
 /// Per-open-file state (`fh`).
 struct OpenFile {
     vol_id: u32,
-    #[allow(dead_code)]
     ino: u64,
+    /// `true` if opened with `O_DIRECT` (never use or populate host-RAM sequential read prefetch).
+    direct_io: bool,
     /// Sticky errno of a failed `WRITE` on this handle, surfaced (once) by `FLUSH`/`FSYNC`.
     write_err: AtomicI32,
     /// Write-behind time updates (`SETATTR` mtime via this handle) still in flight.
     attr_pending: AtomicUsize,
     attr_notify: Notify,
+    /// Per-handle host-RAM sequential read prefetch buffer (coalesces non-root 128 KiB kernel
+    /// `FUSE_READ`s into 1 MiB guest RPCs).
+    prefetch: HandleReadPrefetch,
 }
 
 impl OpenFile {
-    fn new(vol_id: u32, ino: u64) -> Arc<Self> {
+    fn new(
+        vol_id: u32,
+        ino: u64,
+        direct_io: bool,
+        active_prefetch_buffers: Arc<AtomicUsize>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             vol_id,
             ino,
+            direct_io,
             write_err: AtomicI32::new(0),
             attr_pending: AtomicUsize::new(0),
             attr_notify: Notify::new(),
+            prefetch: HandleReadPrefetch::new(active_prefetch_buffers),
         })
     }
 
@@ -695,6 +711,13 @@ pub struct AnymacFs {
     /// Offset-ordered concurrency limit for bulk (`>= 64 KiB`) writes (prevents APFS vnode
     /// write-lock pileup and extent fragmentation without throttling 4K random writes).
     bulk_write_gate: Arc<OrderedBulkGate>,
+    /// Enables per-handle host-RAM sequential read prefetch (opt-out via `ANYMACFS_FUSE_PREFETCH=0`).
+    read_prefetch_enabled: bool,
+    /// Active count of allocated per-handle prefetch buffers across this mount.
+    active_prefetch_buffers: Arc<AtomicUsize>,
+    /// Lock-free per-inode-bucket mutation epochs bumped on every `WRITE`, `SETATTR(SIZE)`,
+    /// `FALLOCATE`, and `OPEN(O_TRUNC)` so an in-flight prefetch RPC can never commit stale bytes.
+    inode_mutation_epochs: Box<[AtomicU64; INODE_EPOCH_BUCKETS]>,
 }
 
 impl AnymacFs {
@@ -706,6 +729,20 @@ impl AnymacFs {
         shutting_down: Arc<AtomicBool>,
     ) -> Result<Self, FuseError> {
         let inodes = InodeTable::new(volumes)?;
+        let default_read_qd = if config.fast_disk_bus {
+            FAST_BUS_BULK_READ_QD
+        } else {
+            DEFAULT_BULK_READ_QD
+        };
+        let default_write_qd = if config.fast_disk_bus {
+            FAST_BUS_BULK_WRITE_QD
+        } else {
+            DEFAULT_BULK_WRITE_QD
+        };
+        let bulk_read_gate =
+            OrderedBulkGate::new(bulk_io_qd("ANYMACFS_BULK_READ_QD", default_read_qd));
+        let bulk_write_gate =
+            OrderedBulkGate::new(bulk_io_qd("ANYMACFS_BULK_WRITE_QD", default_write_qd));
         Ok(Self {
             pool,
             config,
@@ -720,15 +757,41 @@ impl AnymacFs {
             closes: Arc::new(CloseTracker::new()),
             max_write: AtomicU32::new(FUSE_MAX_WRITE),
             linux_sys_xattr_written: AtomicBool::new(false),
-            bulk_read_gate: OrderedBulkGate::new(bulk_io_qd(
-                "ANYMACFS_BULK_READ_QD",
-                DEFAULT_BULK_READ_QD,
-            )),
-            bulk_write_gate: OrderedBulkGate::new(bulk_io_qd(
-                "ANYMACFS_BULK_WRITE_QD",
-                DEFAULT_BULK_WRITE_QD,
-            )),
+            bulk_read_gate,
+            bulk_write_gate,
+            read_prefetch_enabled: read_prefetch_enabled_from_env(),
+            active_prefetch_buffers: Arc::new(AtomicUsize::new(0)),
+            inode_mutation_epochs: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
         })
+    }
+
+    #[inline]
+    fn inode_mutation_epoch(&self, ino: u64) -> u64 {
+        self.inode_mutation_epochs[(ino as usize) & (INODE_EPOCH_BUCKETS - 1)]
+            .load(Ordering::Acquire)
+    }
+
+    /// Bumps `ino`'s mutation epoch and immediately invalidates the sequential read prefetch
+    /// buffer of every open handle referencing `ino`.
+    fn invalidate_read_prefetch(&self, ino: u64) {
+        self.inode_mutation_epochs[(ino as usize) & (INODE_EPOCH_BUCKETS - 1)]
+            .fetch_add(1, Ordering::AcqRel);
+        let handles: Vec<Arc<OpenFile>> = {
+            let open = self.open_files.lock().unwrap();
+            open.values()
+                .filter(|f| f.ino == ino)
+                .cloned()
+                .collect()
+        };
+        for f in handles {
+            f.prefetch.invalidate();
+        }
+    }
+
+    /// Returns `(bulk_read_qd, bulk_write_qd)` configured for this mount.
+    #[cfg(test)]
+    pub(crate) fn bulk_gate_limits(&self) -> (usize, usize) {
+        (self.bulk_read_gate.limit, self.bulk_write_gate.limit)
     }
 
     /// Negotiated `max_write` in bytes (valid after `FUSE_INIT`).
@@ -829,7 +892,12 @@ impl AnymacFs {
         // Explicitly keep FUSE_NO_OPEN_SUPPORT / FUSE_NO_OPENDIR_SUPPORT false so we track fh/dh.
         let flags = (init_in.flags & wanted) & !(FUSE_NO_OPEN_SUPPORT | FUSE_NO_OPENDIR_SUPPORT);
         // The kernel can only lower this value; it is capped by the bdi `read_ahead_kb`.
-        let max_readahead = init_in.max_readahead.min(FUSE_MAX_READAHEAD);
+        let target_readahead = if self.config.fast_disk_bus {
+            FUSE_MAX_READAHEAD_FAST
+        } else {
+            FUSE_MAX_READAHEAD
+        };
+        let max_readahead = init_in.max_readahead.min(target_readahead);
 
         // Request size: honour a raised kernel limit (up to 4 MiB), never go below 1 MiB.
         let pages = if (flags & FUSE_MAX_PAGES) != 0 {
@@ -1453,8 +1521,18 @@ impl AnymacFs {
         .encode()
         .map_err(|_| libc::EINVAL)?;
 
-        self.call_rpc(self.pool.meta_conn(), Opcode::Setattr, 0, &req, rpc_scratch)
-            .await?;
+        let size_change = (sa_in.valid & FATTR_SIZE) != 0;
+        if size_change {
+            self.invalidate_read_prefetch(ino);
+        }
+
+        let rpc_res = self
+            .call_rpc(self.pool.meta_conn(), Opcode::Setattr, 0, &req, rpc_scratch)
+            .await;
+        if size_change {
+            self.invalidate_read_prefetch(ino);
+        }
+        rpc_res?;
         let attr = StatAttr::decode(rpc_scratch).map_err(|_| libc::EIO)?;
 
         {
@@ -1803,23 +1881,39 @@ impl AnymacFs {
         .encode()
         .map_err(|_| libc::EINVAL)?;
 
-        self.call_rpc(self.pool.meta_conn(), Opcode::Open, 0, &req, rpc_scratch)
-            .await?;
+        let is_trunc = (proto_flags & PROTO_O_TRUNC) != 0;
+        if is_trunc {
+            self.invalidate_read_prefetch(ino);
+        }
+
+        let rpc_res = self
+            .call_rpc(self.pool.meta_conn(), Opcode::Open, 0, &req, rpc_scratch)
+            .await;
+        if is_trunc {
+            self.invalidate_read_prefetch(ino);
+        }
+        rpc_res?;
         let resp = OpenResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
+        let direct_io = (open_in.flags as i32 & libc::O_DIRECT) != 0;
         self.open_files.lock().unwrap().insert(
             resp.fh,
-            OpenFile::new(vol_id, ino),
+            OpenFile::new(
+                vol_id,
+                ino,
+                direct_io,
+                Arc::clone(&self.active_prefetch_buffers),
+            ),
         );
 
-        if (proto_flags & PROTO_O_TRUNC) != 0 {
+        if is_trunc {
             let mut cache = self.cache.write().unwrap();
             cache.invalidate_inode(ino);
             cache.insert_attr(ino, resp.attr, Instant::now());
         }
 
-        let out_flags = if (open_in.flags as i32 & libc::O_DIRECT) != 0 {
+        let out_flags = if direct_io {
             FOPEN_DIRECT_IO
-        } else if (proto_flags & PROTO_O_TRUNC) != 0 {
+        } else if is_trunc {
             0
         } else {
             // Exclusive mount: retain clean page cache across re-opens of unchanged files.
@@ -1868,16 +1962,25 @@ impl AnymacFs {
                 .write()
                 .unwrap()
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
+        let direct_io = (create_in.flags as i32 & libc::O_DIRECT) != 0;
+        if (proto_flags & PROTO_O_TRUNC) != 0 {
+            self.invalidate_read_prefetch(child_ino);
+        }
         self.open_files.lock().unwrap().insert(
             resp.fh,
-            OpenFile::new(vol_id, child_ino),
+            OpenFile::new(
+                vol_id,
+                child_ino,
+                direct_io,
+                Arc::clone(&self.active_prefetch_buffers),
+            ),
         );
         {
             let mut cache = self.cache.write().unwrap();
             cache.record_created(parent_ino, name, child_ino, resp.attr, Instant::now());
         }
 
-        let out_flags = if (create_in.flags as i32 & libc::O_DIRECT) != 0 {
+        let out_flags = if direct_io {
             FOPEN_DIRECT_IO
         } else {
             FOPEN_KEEP_CACHE
@@ -1904,6 +2007,98 @@ impl AnymacFs {
         let rd_in = read_pod::<FuseReadIn>(body)?;
         let vol_id = self.resolve_vol_id(ino)?;
         let size = rd_in.size as usize;
+
+        let read_direct = (rd_in.flags as i32 & libc::O_DIRECT) != 0;
+        let open_file = if self.read_prefetch_enabled && !read_direct {
+            self.open_files
+                .lock()
+                .unwrap()
+                .get(&rd_in.fh)
+                .filter(|f| !f.direct_io)
+                .cloned()
+        } else {
+            None
+        };
+
+        if let Some(file) = open_file {
+            let known_size = self.cache.read().unwrap().peek_attr_any(ino).map(|a| a.size);
+            loop {
+                // Register waiter before locking `prefetch` so no inflight completion can be missed.
+                let notified = file.prefetch.inflight_notify().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match file
+                    .prefetch
+                    .lookup_or_plan(rd_in.offset, size, known_size, resp_buf)
+                {
+                    PrefetchLookup::Hit => {
+                        self.counters.inc_cache_hits();
+                        self.counters.add_read_bytes(resp_buf.len() as u64);
+                        return Ok(());
+                    }
+                    PrefetchLookup::WaitInflight => {
+                        notified.await;
+                        continue;
+                    }
+                    PrefetchLookup::FetchPrefetch {
+                        offset: fetch_off,
+                        len: fetch_len,
+                    } => {
+                        struct PrefetchAbortGuard<'a> {
+                            file: &'a OpenFile,
+                            armed: bool,
+                        }
+                        impl Drop for PrefetchAbortGuard<'_> {
+                            fn drop(&mut self) {
+                                if self.armed {
+                                    self.file.prefetch.abort_prefetch();
+                                }
+                            }
+                        }
+                        let mut abort_guard = PrefetchAbortGuard {
+                            file: &file,
+                            armed: true,
+                        };
+                        let epoch_before = self.inode_mutation_epoch(ino);
+                        let _bulk_permit = self
+                            .bulk_read_gate
+                            .acquire(fetch_off, fetch_len as u64)
+                            .await;
+                        let req = ReadReq {
+                            vol_id,
+                            fh: rd_in.fh,
+                            offset: fetch_off,
+                            size: fetch_len as u32,
+                        }
+                        .encode();
+                        let mut prefetch_buf = Vec::with_capacity(fetch_len);
+                        self.call_rpc(
+                            self.pool.read_conn_for_size(fetch_len),
+                            Opcode::Read,
+                            0,
+                            &req,
+                            &mut prefetch_buf,
+                        )
+                        .await?;
+                        let take = prefetch_buf.len().min(size);
+                        resp_buf.clear();
+                        resp_buf.extend_from_slice(&prefetch_buf[..take]);
+                        let epoch_matched = self.inode_mutation_epoch(ino) == epoch_before;
+                        abort_guard.armed = false;
+                        file.prefetch.complete_prefetch(
+                            fetch_off,
+                            fetch_len,
+                            prefetch_buf,
+                            epoch_matched,
+                        );
+                        self.counters.add_read_bytes(resp_buf.len() as u64);
+                        return Ok(());
+                    }
+                    PrefetchLookup::PassThrough => break,
+                }
+            }
+        }
 
         // Order and bound concurrent bulk (>= 64 KiB) reads by offset so sequential streams
         // stay monotonic on APFS/USB BOT; 4K random reads stay completely unthrottled.
@@ -1949,6 +2144,9 @@ impl AnymacFs {
         }
         let data = &body[data_off..data_off + write_len];
         let vol_id = self.resolve_vol_id(ino)?;
+        // Immediately invalidate any host-RAM read prefetch buffers for this inode before and
+        // after the write RPC so concurrent or subsequent reads never observe stale bytes.
+        self.invalidate_read_prefetch(ino);
 
         // Order and bound concurrent bulk (>= 64 KiB) writes by offset so sequential writes
         // append contiguously on APFS without sparse-hole splits; 4K random writes stay unthrottled.
@@ -1985,6 +2183,7 @@ impl AnymacFs {
                 .map_err(|_| libc::EIO),
             Err(e) => Err(e),
         };
+        self.invalidate_read_prefetch(ino);
         let written = match outcome {
             Ok(w) => w,
             Err(e) => {
@@ -2042,6 +2241,9 @@ impl AnymacFs {
         let Some(file) = self.open_files.lock().unwrap().remove(&rel_in.fh) else {
             return Ok(());
         };
+        // Free any per-handle sequential read prefetch buffer immediately rather than waiting for
+        // the asynchronous guest RELEASE task to drop `file`.
+        file.prefetch.invalidate();
         let req = ReleaseReq {
             vol_id: file.vol_id,
             fh: rel_in.fh,
@@ -2104,6 +2306,7 @@ impl AnymacFs {
             _ => return Err(libc::EOPNOTSUPP),
         };
         let (vol_id, _) = self.resolve_volume_path(ino)?;
+        self.invalidate_read_prefetch(ino);
         let req = FallocateReq {
             vol_id,
             fh: fa_in.fh,
@@ -2112,8 +2315,11 @@ impl AnymacFs {
             len: fa_in.length,
         }
         .encode();
-        self.call_rpc(self.pool.write_conn(), Opcode::Fallocate, 0, &req, rpc_scratch)
-            .await?;
+        let rpc_res = self
+            .call_rpc(self.pool.write_conn(), Opcode::Fallocate, 0, &req, rpc_scratch)
+            .await;
+        self.invalidate_read_prefetch(ino);
+        rpc_res?;
         self.cache.write().unwrap().invalidate_inode(ino);
         Ok(())
     }
@@ -3094,6 +3300,16 @@ fn bulk_io_qd(env_key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Host-RAM sequential read prefetch cache (`ANYMACFS_FUSE_PREFETCH=0` disables it).
+fn read_prefetch_enabled_from_env() -> bool {
+    !matches!(
+        std::env::var("ANYMACFS_FUSE_PREFETCH")
+            .as_deref()
+            .map(str::trim),
+        Ok("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    )
+}
+
 /// Bytes requested from the guest per directory batch (the agent caps it at 16 MiB).
 /// 1 MiB holds ~7,000 entries, so a 5,000-file directory is fetched in a single RPC.
 const DIR_PREFETCH_BYTES: u32 = 1024 * 1024;
@@ -3539,6 +3755,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -3615,6 +3832,7 @@ mod tests {
                 puid: 0,
                 pgid: 0,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -3702,6 +3920,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -3750,6 +3969,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -3935,6 +4155,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[v1, v2],
             Arc::new(FuseCounters::new()),
@@ -4000,6 +4221,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -4096,6 +4318,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -4110,7 +4333,12 @@ mod tests {
         // Insert a colliding numeric handle id into both open_files and open_dirs.
         fs.open_files.lock().unwrap().insert(
             777,
-            OpenFile::new(1, FUSE_ROOT_ID),
+            OpenFile::new(
+                1,
+                FUSE_ROOT_ID,
+                false,
+                Arc::clone(&fs.active_prefetch_buffers),
+            ),
         );
         fs.open_dirs.lock().unwrap().insert(
             777,
@@ -4211,6 +4439,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 2,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -4222,7 +4451,12 @@ mod tests {
         let mut scratch = Vec::new();
 
         // Inject a handle with a deferred write error; first FLUSH returns it, second returns Ok.
-        let fh_entry = OpenFile::new(1, FUSE_ROOT_ID);
+        let fh_entry = OpenFile::new(
+            1,
+            FUSE_ROOT_ID,
+            false,
+            Arc::clone(&fs.active_prefetch_buffers),
+        );
         fh_entry.write_err.store(libc::ENOSPC, Ordering::Release);
         fs.open_files.lock().unwrap().insert(999, fh_entry);
 
@@ -4287,6 +4521,7 @@ mod tests {
                 puid: 1000,
                 pgid: 1000,
                 worker_count: 0,
+                fast_disk_bus: false,
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -4369,5 +4604,249 @@ mod tests {
         // Gate remains reusable after cancellation and drain.
         let _again = gate.acquire(1024 * 1024, 128 * 1024).await;
         assert_eq!(gate.state.lock().unwrap().inflight, 1);
+    }
+
+    #[tokio::test]
+    async fn bus_aware_bulk_gate_and_readahead_distinguish_fast_and_usb_bot() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let pool = Arc::new(pool);
+
+        // USB BOT fallback (`fast_disk_bus = false`): QD=1 ordered gate, 2 MiB readahead.
+        let usb_fs = AnymacFs::new(
+            Arc::clone(&pool),
+            FuseMountConfig::default(),
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(usb_fs.bulk_gate_limits(), (1, 1));
+        let mut init_in = FuseInitIn::default();
+        init_in.major = FUSE_KERNEL_VERSION;
+        init_in.minor = FUSE_KERNEL_MINOR_VERSION;
+        init_in.max_readahead = 8 * 1024 * 1024;
+        init_in.flags = FUSE_ASYNC_READ | FUSE_MAX_PAGES | FUSE_WRITEBACK_CACHE;
+        let (usb_out, usb_caps) = usb_fs.negotiate_init_with_limit(&init_in, 256).unwrap();
+        assert_eq!(usb_out.max_readahead, FUSE_MAX_READAHEAD);
+        assert_eq!(usb_caps.max_readahead, 2 * 1024 * 1024);
+
+        // Multi-queue fast bus (`virtio-blk`/`nvme`): QD=8 read / QD=4 write, 4 MiB readahead.
+        let fast_cfg = FuseMountConfig::default().with_fast_disk_bus(true);
+        let fast_fs = AnymacFs::new(
+            pool,
+            fast_cfg,
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(fast_fs.bulk_gate_limits(), (8, 4));
+        let (fast_out, fast_caps) = fast_fs.negotiate_init_with_limit(&init_in, 256).unwrap();
+        assert_eq!(fast_out.max_readahead, FUSE_MAX_READAHEAD_FAST);
+        assert_eq!(fast_caps.max_readahead, 4 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn read_prefetch_hits_eof_invalidates_on_write_truncate_fallocate_and_skips_odirect() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let orig: Vec<u8> = (0..(2 * 1024 * 1024 + 32 * 1024))
+            .map(|i| ((i / 4096) ^ (i & 0xff)) as u8)
+            .collect();
+        agent.seed("seq.bin", &orig);
+
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let counters = Arc::new(FuseCounters::new());
+        let fs = AnymacFs::new(
+            Arc::new(pool),
+            FuseMountConfig::default(),
+            &[test_volume()],
+            Arc::clone(&counters),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+
+        // Lookup seq.bin to populate inode + cached file size.
+        let reply = fs
+            .dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"seq.bin\0", &mut resp, &mut scratch)
+            .await;
+        assert!(matches!(reply, FuseReply::Ok));
+        let ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // Open buffered handle.
+        let open_in = FuseOpenIn {
+            flags: libc::O_RDWR as u32,
+            open_flags: 0,
+        };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_OPEN, ino, 2), as_bytes(&open_in), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        // Read 17 consecutive 128 KiB chunks (2 MiB + 32 KiB) sequentially.
+        // Without prefetch: 17 Opcode::Read RPCs. With 1 MiB prefetch: 1 (0..128K) + 1 (128K..1152K)
+        // + 1 (1152K..2080K) = 3 Opcode::Read RPCs!
+        agent.reset_counts();
+        let mut collected = Vec::new();
+        let mut off = 0u64;
+        for seq in 0..18u64 {
+            let rd = FuseReadIn {
+                fh,
+                offset: off,
+                size: 128 * 1024,
+                ..Default::default()
+            };
+            assert!(matches!(
+                fs.dispatch(&make_hdr(FUSE_READ, ino, 10 + seq), as_bytes(&rd), &mut resp, &mut scratch)
+                    .await,
+                FuseReply::Ok
+            ));
+            if resp.is_empty() {
+                break;
+            }
+            collected.extend_from_slice(&resp);
+            off += resp.len() as u64;
+        }
+        assert_eq!(collected, orig);
+        assert_eq!(
+            agent.count(Opcode::Read),
+            3,
+            "17 sequential 128 KiB reads + EOF probe must coalesce into 3 guest Read RPCs"
+        );
+        assert!(counters.snapshot().cache_hits >= 14);
+
+        // Re-arm prefetch at [128K..1152K], then overwrite at 256K -> must invalidate immediately.
+        let rd0 = FuseReadIn { fh, offset: 0, size: 128 * 1024, ..Default::default() };
+        let rd1 = FuseReadIn { fh, offset: 128 * 1024, size: 128 * 1024, ..Default::default() };
+        assert!(matches!(fs.dispatch(&make_hdr(FUSE_READ, ino, 40), as_bytes(&rd0), &mut resp, &mut scratch).await, FuseReply::Ok));
+        assert!(matches!(fs.dispatch(&make_hdr(FUSE_READ, ino, 41), as_bytes(&rd1), &mut resp, &mut scratch).await, FuseReply::Ok));
+
+        let patch = vec![0xEEu8; 4096];
+        let mut wr_body = Vec::with_capacity(size_of::<FuseWriteIn>() + patch.len());
+        push_pod(
+            &mut wr_body,
+            &FuseWriteIn {
+                fh,
+                offset: 256 * 1024,
+                size: patch.len() as u32,
+                ..Default::default()
+            },
+        );
+        wr_body.extend_from_slice(&patch);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_WRITE, ino, 42), &wr_body, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let rd_patch = FuseReadIn { fh, offset: 256 * 1024, size: 4096, ..Default::default() };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_READ, ino, 43), as_bytes(&rd_patch), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp, patch, "write must invalidate read prefetch buffer");
+
+        // Re-arm prefetch, then truncate via FUSE_SETATTR(FATTR_SIZE) -> must invalidate!
+        assert!(matches!(fs.dispatch(&make_hdr(FUSE_READ, ino, 50), as_bytes(&rd0), &mut resp, &mut scratch).await, FuseReply::Ok));
+        assert!(matches!(fs.dispatch(&make_hdr(FUSE_READ, ino, 51), as_bytes(&rd1), &mut resp, &mut scratch).await, FuseReply::Ok));
+        let sa = FuseSetattrIn {
+            valid: FATTR_SIZE | FATTR_FH,
+            fh,
+            size: 192 * 1024,
+            ..Default::default()
+        };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_SETATTR, ino, 52), as_bytes(&sa), &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let rd_post_trunc = FuseReadIn { fh, offset: 128 * 1024, size: 128 * 1024, ..Default::default() };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_READ, ino, 53), as_bytes(&rd_post_trunc), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.len(), 64 * 1024, "truncate must invalidate cached prefetch tail");
+
+        // Re-arm prefetch, then grow via FUSE_FALLOCATE -> must invalidate!
+        let fa = FuseFallocateIn {
+            fh,
+            offset: 192 * 1024,
+            length: 256 * 1024,
+            mode: 0,
+            padding: 0,
+        };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_FALLOCATE, ino, 60), as_bytes(&fa), &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let rd_post_falloc = FuseReadIn { fh, offset: 192 * 1024, size: 64 * 1024, ..Default::default() };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_READ, ino, 61), as_bytes(&rd_post_falloc), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp, vec![0u8; 64 * 1024], "fallocate must invalidate prefetch EOF");
+
+        // Release frees the prefetch slot immediately.
+        let rel = FuseReleaseIn { fh, ..Default::default() };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RELEASE, ino, 70), as_bytes(&rel), &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        assert_eq!(fs.active_prefetch_buffers.load(Ordering::Relaxed), 0);
+
+        // O_DIRECT handle must NEVER prefetch.
+        let direct_open = FuseOpenIn {
+            flags: (libc::O_RDONLY | libc::O_DIRECT) as u32,
+            open_flags: 0,
+        };
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_OPEN, ino, 80), as_bytes(&direct_open), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let dfh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+        agent.reset_counts();
+        for i in 0..3u64 {
+            let rd = FuseReadIn {
+                fh: dfh,
+                offset: i * 128 * 1024,
+                size: 128 * 1024,
+                ..Default::default()
+            };
+            assert!(matches!(
+                fs.dispatch(&make_hdr(FUSE_READ, ino, 81 + i), as_bytes(&rd), &mut resp, &mut scratch)
+                    .await,
+                FuseReply::Ok
+            ));
+        }
+        assert_eq!(agent.count(Opcode::Read), 3, "O_DIRECT reads must never use prefetch");
+        assert_eq!(fs.active_prefetch_buffers.load(Ordering::Relaxed), 0);
     }
 }

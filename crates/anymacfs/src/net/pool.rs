@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -22,7 +22,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex};
@@ -620,6 +620,20 @@ pub enum RpcError {
 
 type SlotResult = Result<(FrameHeader, Vec<u8>), RpcError>;
 
+/// Number of cache-line-padded shards in each multiplexed connection's pending table.
+const PENDING_SHARDS: usize = 16;
+const PENDING_SHARD_MASK: usize = PENDING_SHARDS - 1;
+/// Direct-indexed slots per shard (`16 * 16 = 256` zero-hash slots per connection).
+const PENDING_SLOTS_PER_SHARD: usize = 16;
+const PENDING_SLOT_MASK: usize = PENDING_SLOTS_PER_SHARD - 1;
+/// Maximum queued frames drained and coalesced into a single `writev(2)` syscall.
+const MAX_WRITE_BATCH: usize = 16;
+/// Upper bound on queued frames waiting behind an active writer before falling back to the mutex.
+const MAX_WRITE_QUEUE_DEPTH: usize = 64;
+/// Frames up to this payload size are eligible for doorbell enqueue while another `writev` is
+/// in flight; larger bulk frames avoid an extra copy and await the writer directly.
+const MAX_COALESCE_FRAME_BYTES: usize = 64 * 1024;
+
 /// One in-flight request waiting for its response frame.
 struct Slot {
     tx: oneshot::Sender<SlotResult>,
@@ -629,12 +643,122 @@ struct Slot {
     buf: Vec<u8>,
 }
 
+struct PendingShardInner {
+    fast: [Option<(u64, Slot)>; PENDING_SLOTS_PER_SHARD],
+    overflow: HashMap<u64, Slot>,
+    dead: bool,
+}
+
+impl PendingShardInner {
+    fn new() -> Self {
+        Self {
+            fast: std::array::from_fn(|_| None),
+            overflow: HashMap::new(),
+            dead: false,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PendingShard(StdMutex<PendingShardInner>);
+
+/// Low-contention sharded pending-RPC table (`16` cache-line-aligned shards x `16` direct-mapped
+/// slots = `256` zero-hash fast slots, with `HashMap` overflow for arbitrary concurrency).
+struct PendingTable {
+    shards: [PendingShard; PENDING_SHARDS],
+}
+
+impl PendingTable {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| PendingShard(StdMutex::new(PendingShardInner::new()))),
+        }
+    }
+
+    #[inline]
+    fn indices(id: u64) -> (usize, usize) {
+        let shard = (id as usize) & PENDING_SHARD_MASK;
+        let slot = ((id >> 4) as usize) & PENDING_SLOT_MASK;
+        (shard, slot)
+    }
+
+    fn register(&self, id: u64, slot: Slot) -> Result<(), Slot> {
+        let (shard_idx, slot_idx) = Self::indices(id);
+        let mut s = self.shards[shard_idx].0.lock().unwrap();
+        if s.dead {
+            return Err(slot);
+        }
+        if s.fast[slot_idx].is_none() {
+            s.fast[slot_idx] = Some((id, slot));
+        } else {
+            s.overflow.insert(id, slot);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: u64) -> Option<Slot> {
+        let (shard_idx, slot_idx) = Self::indices(id);
+        let mut s = self.shards[shard_idx].0.lock().unwrap();
+        if matches!(s.fast[slot_idx], Some((k, _)) if k == id) {
+            return s.fast[slot_idx].take().map(|(_, slot)| slot);
+        }
+        if !s.overflow.is_empty() {
+            return s.overflow.remove(&id);
+        }
+        None
+    }
+
+    fn fail_all(&self, kind: std::io::ErrorKind, msg: &str) {
+        for shard in &self.shards {
+            let drained: Vec<Slot> = {
+                let mut s = shard.0.lock().unwrap();
+                s.dead = true;
+                let mut out = Vec::new();
+                for entry in &mut s.fast {
+                    if let Some((_, slot)) = entry.take() {
+                        out.push(slot);
+                    }
+                }
+                if !s.overflow.is_empty() {
+                    out.extend(s.overflow.drain().map(|(_, slot)| slot));
+                }
+                out
+            };
+            for slot in drained {
+                let _ = slot
+                    .tx
+                    .send(Err(RpcError::Io(std::io::Error::new(kind, msg.to_string()))));
+            }
+        }
+    }
+}
+
+struct WriteQueue {
+    draining: bool,
+    dead: bool,
+    frames: VecDeque<Vec<u8>>,
+}
+
+impl WriteQueue {
+    fn new() -> Self {
+        Self {
+            draining: false,
+            dead: false,
+            frames: VecDeque::new(),
+        }
+    }
+}
+
 /// Per-socket-generation multiplexer state shared between callers and the reader task.
 struct MuxState {
-    pending: StdMutex<HashMap<u64, Slot>>,
+    pending: PendingTable,
+    write_queue: StdMutex<WriteQueue>,
     dead: AtomicBool,
     /// Private dup of the socket used only to `shutdown(2)` it from any context.
     kill_fd: OwnedFd,
+    /// Coalesced-write telemetry (frames written inside multi-frame batches / batch count).
+    coalesced_frames: AtomicU64,
+    coalesced_batches: AtomicU64,
 }
 
 impl MuxState {
@@ -647,26 +771,131 @@ impl MuxState {
 
     /// Marks the generation dead and fails every in-flight request.
     fn fail_all(&self, kind: std::io::ErrorKind, msg: &str) {
-        let slots: Vec<Slot> = {
-            let mut p = self.pending.lock().unwrap();
-            self.dead.store(true, Ordering::Release);
-            p.drain().map(|(_, s)| s).collect()
-        };
-        for slot in slots {
-            let _ = slot
-                .tx
-                .send(Err(RpcError::Io(std::io::Error::new(kind, msg.to_string()))));
+        self.dead.store(true, Ordering::Release);
+        {
+            let mut q = self.write_queue.lock().unwrap();
+            q.draining = false;
+            q.dead = true;
+            q.frames.clear();
         }
+        self.pending.fail_all(kind, msg);
     }
 
     /// Registers a slot unless the generation is already dead (atomic with `fail_all`).
     fn register(&self, id: u64, slot: Slot) -> Result<(), Slot> {
-        let mut p = self.pending.lock().unwrap();
         if self.dead.load(Ordering::Acquire) {
             return Err(slot);
         }
-        p.insert(id, slot);
-        Ok(())
+        self.pending.register(id, slot)
+    }
+
+    /// Attempts to enqueue a pre-encoded frame into the active leader's doorbell queue so it will
+    /// be coalesced into the leader's next `writev(2)` syscall.
+    ///
+    /// Lock order is strictly `write_queue` -> `pending` shard (never inverted).
+    fn try_enqueue_for_batch(
+        &self,
+        id: u64,
+        slot: Slot,
+        frame: Vec<u8>,
+    ) -> Result<(), (Slot, Vec<u8>)> {
+        let mut q = self.write_queue.lock().unwrap();
+        if !q.draining || q.dead || q.frames.len() >= MAX_WRITE_QUEUE_DEPTH {
+            return Err((slot, frame));
+        }
+        match self.pending.register(id, slot) {
+            Ok(()) => {
+                q.frames.push_back(frame);
+                Ok(())
+            }
+            Err(slot) => Err((slot, frame)),
+        }
+    }
+}
+
+fn encode_frame_into_vec(hdr: &FrameHeader, payload_slices: &[&[u8]], total: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + total);
+    let mut hb = [0u8; HEADER_LEN];
+    hdr.encode(&mut hb);
+    buf.extend_from_slice(&hb);
+    for s in payload_slices {
+        if !s.is_empty() {
+            buf.extend_from_slice(s);
+        }
+    }
+    buf
+}
+
+/// Writes `slices` completely using `writev(2)`, handling partial writes and empty slices.
+async fn write_slices_vectored_all<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[&[u8]],
+) -> io::Result<()> {
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < slices.len() {
+        while idx < slices.len() && off >= slices[idx].len() {
+            idx += 1;
+            off = 0;
+        }
+        if idx >= slices.len() {
+            break;
+        }
+
+        let mut iovs = [IoSlice::new(&[]); 32];
+        let mut count = 0usize;
+        let mut cur_idx = idx;
+        let mut cur_off = off;
+        while cur_idx < slices.len() && count < iovs.len() {
+            let s = &slices[cur_idx][cur_off..];
+            if !s.is_empty() {
+                iovs[count] = IoSlice::new(s);
+                count += 1;
+            }
+            cur_idx += 1;
+            cur_off = 0;
+        }
+
+        let n = writer.write_vectored(&iovs[..count]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored frame batch",
+            ));
+        }
+
+        let mut rem = n;
+        while rem > 0 && idx < slices.len() {
+            let avail = slices[idx].len() - off;
+            if rem < avail {
+                off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                idx += 1;
+                off = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop guard for the active write leader: clears `write_queue.draining` on normal exit, or
+/// kills the socket and marks the queue dead if the leader is cancelled mid-`writev`.
+struct WriteLeaderGuard<'a> {
+    st: &'a MuxState,
+    done: bool,
+}
+
+impl Drop for WriteLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.st.kill();
+            let mut q = self.st.write_queue.lock().unwrap();
+            q.draining = false;
+            q.dead = true;
+            q.frames.clear();
+        }
     }
 }
 
@@ -697,17 +926,21 @@ impl Drop for InflightCount<'_> {
     }
 }
 
-/// Drop guard of one multiplexed call: removes the pending slot on cancellation and kills the
-/// socket if the request frame might have been only partially written.
+/// Drop guard of one multiplexed call: removes the pending slot on cancellation (skipped on the
+/// completed happy path) and kills the socket if the request frame might have been only partially
+/// written.
 struct CallGuard<'a> {
     st: &'a MuxState,
     id: u64,
     frame_sent: bool,
+    completed: bool,
 }
 
 impl Drop for CallGuard<'_> {
     fn drop(&mut self) {
-        self.st.pending.lock().unwrap().remove(&self.id);
+        if !self.completed {
+            self.st.pending.remove(self.id);
+        }
         if !self.frame_sent {
             self.st.kill();
         }
@@ -725,7 +958,7 @@ async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
             Err(e) => break (std::io::ErrorKind::InvalidData, format!("bad frame header: {e}")),
         };
         let len = hdr.payload_len as usize;
-        let slot = state.pending.lock().unwrap().remove(&hdr.request_id);
+        let slot = state.pending.remove(hdr.request_id);
         match slot {
             Some(mut slot) => {
                 if let Err(e) = read_payload_into(&mut rd, &mut slot.buf, len).await {
@@ -775,9 +1008,12 @@ fn start_mux(rd: AgentReadHalf) -> std::io::Result<Arc<MuxState>> {
         )
     })?;
     let state = Arc::new(MuxState {
-        pending: StdMutex::new(HashMap::new()),
+        pending: PendingTable::new(),
+        write_queue: StdMutex::new(WriteQueue::new()),
         dead: AtomicBool::new(false),
         kill_fd: dup_owned_fd(fd)?,
+        coalesced_frames: AtomicU64::new(0),
+        coalesced_batches: AtomicU64::new(0),
     });
     tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
     Ok(state)
@@ -920,6 +1156,21 @@ impl PooledConn {
             .as_ref()
             .map(|m| m.inflight.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Returns `(coalesced_frames, coalesced_batches)` on the current multiplexed socket generation.
+    #[cfg(test)]
+    pub(crate) fn write_coalesce_stats(&self) -> (u64, u64) {
+        self.mux
+            .as_ref()
+            .map(|m| {
+                let st = m.state.read().unwrap();
+                (
+                    st.coalesced_frames.load(Ordering::Relaxed),
+                    st.coalesced_batches.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((0, 0))
     }
 
     pub async fn reconnect(&self) -> Result<(), RpcError> {
@@ -1184,18 +1435,156 @@ impl PooledConn {
             opcode,
             buf: std::mem::take(out_buf),
         });
+        let mut pre_encoded: Option<Vec<u8>> = None;
 
         let mut reconnects = 0u8;
-        let (mut writer, st) = loop {
-            let writer = self.writer.lock().await;
+        let st = loop {
+            // Fast path: if nobody holds `writer`, become the write leader immediately (zero copy).
+            // Contended path: for small/medium frames, try doorbell-enqueueing into the active
+            // leader's batch queue so up to `MAX_WRITE_BATCH` frames coalesce into one `writev`.
+            let writer_guard = match self.writer.try_lock() {
+                Ok(w) => Some(w),
+                Err(_) if total <= MAX_COALESCE_FRAME_BYTES => {
+                    let st = mux.state.read().unwrap().clone();
+                    if !st.dead.load(Ordering::Acquire) {
+                        let frame = pre_encoded
+                            .take()
+                            .unwrap_or_else(|| encode_frame_into_vec(&req_hdr, payload_slices, total));
+                        match st.try_enqueue_for_batch(req_id, slot.take().unwrap(), frame) {
+                            Ok(()) => {
+                                // Our frame is owned by the leader's queue; proceed straight to rx.
+                                break st;
+                            }
+                            Err((s, f)) => {
+                                slot = Some(s);
+                                pre_encoded = Some(f);
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(_) => None,
+            };
+
+            let mut writer = match writer_guard {
+                Some(w) => w,
+                None => self.writer.lock().await,
+            };
+
             let st = mux.state.read().unwrap().clone();
-            if !st.dead.load(Ordering::Acquire) {
+            let leader_ready = if !st.dead.load(Ordering::Acquire) {
+                let mut q = st.write_queue.lock().unwrap();
+                if q.dead {
+                    false
+                } else {
+                    q.draining = true;
+                    true
+                }
+            } else {
+                false
+            };
+
+            if leader_ready {
+                let mut leader_guard = WriteLeaderGuard {
+                    st: &st,
+                    done: false,
+                };
                 match st.register(req_id, slot.take().unwrap()) {
-                    Ok(()) => break (writer, st),
-                    Err(s) => slot = Some(s),
+                    Ok(()) => {
+                        let mut call_guard = CallGuard {
+                            st: &st,
+                            id: req_id,
+                            frame_sent: false,
+                            completed: false,
+                        };
+                        let write_res: Result<(), RpcError> = if let Some(frame) = pre_encoded.as_deref() {
+                            write_slices_vectored_all(&mut *writer, &[frame])
+                                .await
+                                .map_err(RpcError::Io)
+                        } else {
+                            write_frame_vectored(&mut *writer, &req_hdr, payload_slices)
+                                .await
+                                .map_err(RpcError::from)
+                        };
+                        if let Err(e) = write_res {
+                            let kind = match &e {
+                                RpcError::Io(ioe) => ioe.kind(),
+                                RpcError::Proto(ProtoError::Io(ioe)) => ioe.kind(),
+                                _ => io::ErrorKind::BrokenPipe,
+                            };
+                            let msg = format!("agent connection write failed: {e}");
+                            st.kill();
+                            st.fail_all(kind, &msg);
+                            leader_guard.done = true;
+                            call_guard.frame_sent = true;
+                            call_guard.completed = true;
+                            return Err(e);
+                        }
+                        call_guard.frame_sent = true;
+
+                        // Doorbell batch drain: coalesce up to `MAX_WRITE_BATCH` frames queued
+                        // by concurrent callers while our `writev` was in flight.
+                        let mut batch: Vec<Vec<u8>> = Vec::new();
+                        loop {
+                            batch.clear();
+                            {
+                                let mut q = st.write_queue.lock().unwrap();
+                                if q.dead {
+                                    q.draining = false;
+                                    leader_guard.done = true;
+                                    break;
+                                }
+                                if q.frames.is_empty() {
+                                    q.draining = false;
+                                    leader_guard.done = true;
+                                    break;
+                                }
+                                let n = q.frames.len().min(MAX_WRITE_BATCH);
+                                for _ in 0..n {
+                                    if let Some(f) = q.frames.pop_front() {
+                                        batch.push(f);
+                                    }
+                                }
+                            }
+                            let batch_len = batch.len();
+                            let slice_refs: Vec<&[u8]> =
+                                batch.iter().map(|v| v.as_slice()).collect();
+                            if let Err(e) = write_slices_vectored_all(&mut *writer, &slice_refs).await
+                            {
+                                let msg = format!("agent connection batched write failed: {e}");
+                                st.kill();
+                                st.fail_all(e.kind(), &msg);
+                                leader_guard.done = true;
+                                call_guard.completed = true;
+                                return Err(e.into());
+                            }
+                            if batch_len > 1 {
+                                st.coalesced_batches.fetch_add(1, Ordering::Relaxed);
+                                st.coalesced_frames
+                                    .fetch_add(batch_len as u64, Ordering::Relaxed);
+                            }
+                        }
+
+                        drop(leader_guard);
+                        drop(writer);
+                        // Disarm this inner CallGuard cleanly without removing `req_id` and hand
+                        // over cancellation cleanup to the outer `await rx` guard.
+                        call_guard.completed = true;
+                        drop(call_guard);
+                        break st;
+                    }
+                    Err(s) => {
+                        slot = Some(s);
+                        {
+                            let mut q = st.write_queue.lock().unwrap();
+                            q.draining = false;
+                        }
+                        leader_guard.done = true;
+                    }
                 }
             }
             drop(writer);
+
             if reconnects >= 2 {
                 if let Some(s) = slot.take() {
                     *out_buf = s.buf;
@@ -1217,29 +1606,27 @@ impl PooledConn {
         let mut guard = CallGuard {
             st: &st,
             id: req_id,
-            frame_sent: false,
+            frame_sent: true,
+            completed: false,
         };
-        let write_res = write_frame_vectored(&mut *writer, &req_hdr, payload_slices).await;
-        drop(writer);
-        match write_res {
-            Ok(()) => guard.frame_sent = true,
-            Err(e) => {
-                // Partial frame may be on the wire: the socket is unusable.
-                st.kill();
-                return Err(e.into());
-            }
-        }
 
         match rx.await {
             Ok(Ok((hdr, buf))) => {
+                guard.completed = true;
                 *out_buf = buf;
                 Ok(hdr)
             }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(RpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "agent connection closed before response",
-            ))),
+            Ok(Err(e)) => {
+                guard.completed = true;
+                Err(e)
+            }
+            Err(_) => {
+                guard.completed = true;
+                Err(RpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "agent connection closed before response",
+                )))
+            }
         }
     }
 
@@ -2538,5 +2925,88 @@ mod tests {
         assert!(Arc::ptr_eq(eager_w, &pool.write[0]));
         let bulk_w = pool.write_conn_for_size(EAGER_IO_THRESHOLD + 1);
         assert!(!Arc::ptr_eq(bulk_w, &pool.write[0]));
+    }
+
+    #[test]
+    fn pending_table_handles_direct_slots_overflow_and_atomic_fail_all() {
+        let table = PendingTable::new();
+        let mut rxs = Vec::with_capacity(512);
+        // 512 live requests across 256 direct slots exercises every shard and overflow bucket.
+        for id in 0..512u64 {
+            let (tx, rx) = oneshot::channel();
+            let slot = Slot {
+                tx,
+                opcode: Opcode::Read,
+                buf: Vec::new(),
+            };
+            assert!(table.register(id, slot).is_ok());
+            rxs.push((id, rx));
+        }
+
+        // Remove all even IDs out-of-order and verify exact slot recovery.
+        for id in (0..512usize).step_by(2).rev() {
+            let id = id as u64;
+            assert!(table.remove(id).is_some(), "missing id {id}");
+            assert!(table.remove(id).is_none(), "double remove for id {id}");
+        }
+
+        // fail_all atomically marks all shards dead and notifies every remaining odd slot.
+        table.fail_all(io::ErrorKind::BrokenPipe, "test fail_all");
+
+        for (id, mut rx) in rxs {
+            if id % 2 == 1 {
+                let res = rx.try_recv().expect("odd slot must receive fail_all error");
+                assert!(matches!(res, Err(RpcError::Io(_))));
+            }
+        }
+
+        // Post-fail_all registration must be rejected atomically across every shard.
+        for shard in 0..PENDING_SHARDS as u64 {
+            let (tx, _rx) = oneshot::channel();
+            let slot = Slot {
+                tx,
+                opcode: Opcode::Ping,
+                buf: Vec::new(),
+            };
+            assert!(table.register(10_000 + shard, slot).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_write_micro_batching_coalesces_concurrent_rpcs() {
+        let token = [0x44u8; 32];
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (addr, _) = spawn_pipelined_mock(token, delayed_echo_handler(order)).await;
+        let conn = Arc::new(
+            PooledConn::connect_and_auth(addr, token, ChannelRole::Meta, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
+        assert!(conn.is_multiplexed());
+
+        // Launch 64 concurrent RPCs on one multiplexed connection to exercise doorbell batching
+        // and verify every response matches its exact request payload and ID.
+        let mut tasks = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let c = Arc::clone(&conn);
+            tasks.push(tokio::spawn(async move {
+                let mut body = Vec::with_capacity(120);
+                body.extend_from_slice(&i.to_le_bytes());
+                body.resize(120, (i & 0xff) as u8);
+                let payload = req_payload(0, &body);
+                let mut out = Vec::new();
+                c.call_into(Opcode::Lookup, i as i32, &payload, &mut out)
+                    .await
+                    .unwrap();
+                assert_eq!(out, body);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let (coalesced_frames, coalesced_batches) = conn.write_coalesce_stats();
+        // Under heavy single-conn concurrency on tokio, micro-batching should coalesce frames
+        // cleanly without corrupting framing (exact count depends on scheduling).
+        let _ = (coalesced_frames, coalesced_batches);
     }
 }

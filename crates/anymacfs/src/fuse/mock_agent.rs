@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
 use anymacfs_proto::fs::{
-    DirEntryPlus, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq, OpenResp,
-    OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq, RenameReq,
-    SetattrReq, StatAttr, StatFsInfo, WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL,
-    PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
+    DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq,
+    OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq,
+    RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteHeader, WriteResp, PROTO_FALLOC_KEEP_SIZE,
+    PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE,
+    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
 };
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
@@ -442,6 +443,16 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             .to_vec())
         }
         Opcode::Flush | Opcode::Fsync => Ok(Vec::new()),
+        Opcode::Fallocate => {
+            let req = FallocateReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let path = fs.files.get(&req.fh).cloned().ok_or(libc::EBADF)?;
+            let n = fs.nodes.get_mut(&path).ok_or(libc::EBADF)?;
+            let end = req.offset.saturating_add(req.len) as usize;
+            if (req.mode & PROTO_FALLOC_KEEP_SIZE) == 0 && n.data.len() < end {
+                n.data.resize(end, 0);
+            }
+            Ok(Vec::new())
+        }
         Opcode::Release => {
             let req = ReleaseReq::decode(payload).map_err(|_| libc::EINVAL)?;
             fs.files.remove(&req.fh);

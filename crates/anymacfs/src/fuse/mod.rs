@@ -32,6 +32,25 @@ pub struct FuseMountConfig {
     pub pgid: u32,
     /// Number of concurrent `/dev/fuse` reader/worker tasks (`0` = auto).
     pub worker_count: usize,
+    /// `true` when the guest target disk uses a multi-queue bus (`virtio-blk` or `nvme`),
+    /// raising bulk I/O queue depths (`READ_QD=8`, `WRITE_QD=4`), `FUSE_MAX_READAHEAD` (`4 MiB`),
+    /// and default bdi `read_ahead_kb=4096` when writable. `false` preserves `QD=1` ordered bulk
+    /// I/O and `2 MiB` readahead for single-queue USB BOT disks.
+    pub fast_disk_bus: bool,
+}
+
+impl Default for FuseMountConfig {
+    fn default() -> Self {
+        Self {
+            mount_point: PathBuf::new(),
+            read_only: false,
+            ignore_permissions: false,
+            puid: 0,
+            pgid: 0,
+            worker_count: 0,
+            fast_disk_bus: false,
+        }
+    }
 }
 
 impl FuseMountConfig {
@@ -46,7 +65,13 @@ impl FuseMountConfig {
             puid: cfg.puid,
             pgid: cfg.pgid,
             worker_count: workers,
+            fast_disk_bus: false,
         }
+    }
+
+    pub fn with_fast_disk_bus(mut self, fast_disk_bus: bool) -> Self {
+        self.fast_disk_bus = fast_disk_bus;
+        self
     }
 
     pub fn effective_workers(&self) -> usize {

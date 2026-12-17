@@ -308,6 +308,7 @@ pub struct FuseSessionHandle {
     shutting_down: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
     workers: Vec<JoinHandle<()>>,
+    uring_thread: Option<std::thread::JoinHandle<()>>,
     _master_fd: Option<Arc<AsyncFd<FuseDevFd>>>,
     unmounted: bool,
     fs: Arc<AnymacFs>,
@@ -464,6 +465,16 @@ impl FuseSessionHandle {
             for ah in abort_handles {
                 ah.abort();
             }
+        }
+
+        if let Some(th) = self.uring_thread.take() {
+            let _ = tokio::time::timeout(
+                drain_deadline,
+                tokio::task::spawn_blocking(move || {
+                    let _ = th.join();
+                }),
+            )
+            .await;
         }
 
         self.drain_pending().await;
@@ -699,7 +710,7 @@ pub async fn mount_and_serve(
             reason: format!("stale-mount heal task panicked: {e}"),
         })??;
 
-    maybe_force_enable_kernel_uring();
+    maybe_enable_kernel_uring();
 
     let counters = Arc::new(FuseCounters::new());
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -759,95 +770,183 @@ pub async fn mount_and_serve(
         let fuse_raw = fuse_fd.as_raw_fd();
         let bufpool = uring_plan.bufpool;
         let uring_max_write = fs.max_write();
-        match tokio::task::spawn_blocking(move || setup_fuse_io_uring_queues(fuse_raw, bufpool, uring_max_write))
-            .await
-        {
-            Ok(Ok(queues)) => {
-                set_nonblocking(fuse_fd.as_raw_fd())?;
-                let master_async = Arc::new(
-                    unsafe {
-                        AsyncFd::register_with_interest(
-                            FuseDevFd { fd: fuse_fd },
-                            Interest::READABLE,
-                        )
-                    }
-                    .map_err(|e| FuseError::Io(e.into()))?,
-                );
+        let main_rt = tokio::runtime::Handle::current();
+        let fs_uring = Arc::clone(&fs);
+        let stop_uring = stop_rx.clone();
+        let active_uring = Arc::clone(&active_tasks);
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<Result<(usize, usize, bool), std::io::Error>>();
 
+        // Run all io_uring setup, REGISTER, and COMMIT_AND_FETCH operations on one dedicated OS
+        // thread that never touches the FUSE mountpoint and never exits until unmount. Linux
+        // binds io_uring task_work to the submitting OS thread: running setup on Tokio's
+        // spawn_blocking pool would self-deadlock if that pool thread later accessed the mount
+        // (e.g. `tune_bdi` or caller blocking I/O) and would cancel idle queues on pool shrink.
+        let thread_spawn = std::thread::Builder::new()
+            .name("anymacfs-uring".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let queues = match setup_fuse_io_uring_queues(fuse_raw, bufpool, uring_max_write) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
                 let queue_count = queues.len();
                 let queue_depth = queues.first().map(|q| q.queue_depth()).unwrap_or(0);
                 let active_bufpool = queues.first().map(|q| q.use_bufpool()).unwrap_or(false);
-                let mut workers = Vec::with_capacity(queue_count + 1);
 
-                // Keep one /dev/fuse reader task for FUSE_FORGET / FUSE_BATCH_FORGET / FUSE_INTERRUPT,
-                // which Linux FUSE over io_uring still routes through /dev/fuse.
-                let dev_async = Arc::clone(&master_async);
-                let fs_dev = Arc::clone(&fs);
-                let ctxs_dev = Arc::clone(&ctxs);
-                let inflight_dev = Arc::clone(&inflight);
-                let active_dev = Arc::clone(&active_tasks);
-                let stop_dev = stop_rx.clone();
-                workers.push(tokio::spawn(async move {
-                    fuse_worker_loop(0, dev_async, fs_dev, stop_dev, ctxs_dev, inflight_dev, active_dev).await;
-                }));
-
-                for queue in queues {
-                    let (ring_fd, state) = queue.into_async_parts();
-                    let ring_async = unsafe {
-                        AsyncFd::register_with_interest(ring_fd, Interest::READABLE)
+                rt.block_on(async move {
+                    let mut registered = Vec::with_capacity(queue_count);
+                    for queue in queues {
+                        let (ring_fd, state) = queue.into_async_parts();
+                        match unsafe { AsyncFd::register_with_interest(ring_fd, Interest::READABLE) }
+                        {
+                            Ok(ring_async) => registered.push((ring_async, state)),
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e.into()));
+                                return;
+                            }
+                        }
                     }
-                    .map_err(|e| FuseError::Io(e.into()))?;
-                    let fs_q = Arc::clone(&fs);
-                    let stop_q = stop_rx.clone();
-                    workers.push(tokio::spawn(async move {
-                        fuse_uring_queue_loop(ring_async, state, fs_q, stop_q).await;
-                    }));
-                }
 
-                capabilities.io_uring_active = true;
-                info!(
-                    mount_point = %cfg.mount_point.display(),
-                    read_only = cfg.read_only,
-                    ignore_permissions = cfg.ignore_permissions,
-                    writeback_cache = capabilities.writeback_cache,
-                    proto = %format!("{}.{}", capabilities.proto_major, capabilities.proto_minor),
-                    io_uring_active = true,
-                    queues = queue_count,
-                    queue_depth,
-                    bufpool = active_bufpool,
-                    volumes = routed_volumes.len(),
-                    "FUSE3 filesystem mounted via FUSE over io_uring (sqe128) data plane"
-                );
+                    if ready_tx
+                        .send(Ok((queue_count, queue_depth, active_bufpool)))
+                        .is_err()
+                    {
+                        return;
+                    }
 
-                let mp_tune = cfg.mount_point.clone();
-                tokio::task::spawn_blocking(move || tune_bdi(&mp_tune));
-                return Ok(FuseSessionHandle {
-                    mount_point: cfg.mount_point,
-                    io_uring_active: true,
-                    capabilities,
-                    routed_volumes,
-                    counters,
-                    shutting_down,
-                    stop_tx,
-                    workers,
-                    _master_fd: Some(master_async),
-                    unmounted: false,
-                    fs: Arc::clone(&fs),
-                    active_tasks: Arc::clone(&active_tasks),
+                    let local = tokio::task::LocalSet::new();
+                    for (ring_async, state) in registered {
+                        let main_rt_q = main_rt.clone();
+                        let fs_q = Arc::clone(&fs_uring);
+                        let stop_q = stop_uring.clone();
+                        let active_q = Arc::clone(&active_uring);
+                        local.spawn_local(async move {
+                            fuse_uring_queue_loop(
+                                main_rt_q,
+                                ring_async,
+                                state,
+                                fs_q,
+                                stop_q,
+                                active_q,
+                            )
+                            .await;
+                        });
+                    }
+                    local.await;
                 });
-            }
-            Ok(Err(err)) => {
+            });
+
+        match thread_spawn {
+            Ok(uring_thread) => match ready_rx.await {
+                Ok(Ok((queue_count, queue_depth, active_bufpool))) => {
+                    set_nonblocking(fuse_fd.as_raw_fd())?;
+                    let master_async = Arc::new(
+                        unsafe {
+                            AsyncFd::register_with_interest(
+                                FuseDevFd { fd: fuse_fd },
+                                Interest::READABLE,
+                            )
+                        }
+                        .map_err(|e| FuseError::Io(e.into()))?,
+                    );
+
+                    // Keep one /dev/fuse reader task for FUSE_FORGET / FUSE_BATCH_FORGET /
+                    // FUSE_INTERRUPT, which Linux FUSE over io_uring still routes via /dev/fuse.
+                    let dev_async = Arc::clone(&master_async);
+                    let fs_dev = Arc::clone(&fs);
+                    let ctxs_dev = Arc::clone(&ctxs);
+                    let inflight_dev = Arc::clone(&inflight);
+                    let active_dev = Arc::clone(&active_tasks);
+                    let stop_dev = stop_rx.clone();
+                    let workers = vec![tokio::spawn(async move {
+                        fuse_worker_loop(
+                            0,
+                            dev_async,
+                            fs_dev,
+                            stop_dev,
+                            ctxs_dev,
+                            inflight_dev,
+                            active_dev,
+                        )
+                        .await;
+                    })];
+
+                    capabilities.io_uring_active = true;
+                    info!(
+                        mount_point = %cfg.mount_point.display(),
+                        read_only = cfg.read_only,
+                        ignore_permissions = cfg.ignore_permissions,
+                        writeback_cache = capabilities.writeback_cache,
+                        proto = %format!("{}.{}", capabilities.proto_major, capabilities.proto_minor),
+                        io_uring_active = true,
+                        queues = queue_count,
+                        queue_depth,
+                        bufpool = active_bufpool,
+                        fast_disk_bus = cfg.fast_disk_bus,
+                        volumes = routed_volumes.len(),
+                        "FUSE3 filesystem mounted via FUSE over io_uring (sqe128) data plane"
+                    );
+
+                    let mp_tune = cfg.mount_point.clone();
+                    let fast_bus = cfg.fast_disk_bus;
+                    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune, fast_bus));
+                    return Ok(FuseSessionHandle {
+                        mount_point: cfg.mount_point,
+                        io_uring_active: true,
+                        capabilities,
+                        routed_volumes,
+                        counters,
+                        shutting_down,
+                        stop_tx,
+                        workers,
+                        uring_thread: Some(uring_thread),
+                        _master_fd: Some(master_async),
+                        unmounted: false,
+                        fs: Arc::clone(&fs),
+                        active_tasks: Arc::clone(&active_tasks),
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = uring_thread.join();
+                    })
+                    .await;
+                    warn!(
+                        mount_point = %cfg.mount_point.display(),
+                        error = %err,
+                        "FUSE over io_uring registration failed; falling back to standard /dev/fuse workers"
+                    );
+                }
+                Err(_) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = uring_thread.join();
+                    })
+                    .await;
+                    warn!(
+                        mount_point = %cfg.mount_point.display(),
+                        "FUSE over io_uring setup thread exited unexpectedly; falling back to standard /dev/fuse workers"
+                    );
+                }
+            },
+            Err(err) => {
                 warn!(
                     mount_point = %cfg.mount_point.display(),
                     error = %err,
-                    "FUSE over io_uring registration failed; falling back to standard /dev/fuse workers"
-                );
-            }
-            Err(join_err) => {
-                warn!(
-                    mount_point = %cfg.mount_point.display(),
-                    error = %join_err,
-                    "FUSE over io_uring setup task panicked; falling back to standard /dev/fuse workers"
+                    "failed to spawn FUSE over io_uring thread; falling back to standard /dev/fuse workers"
                 );
             }
         }
@@ -914,7 +1013,8 @@ pub async fn mount_and_serve(
     );
 
     let mp_tune = cfg.mount_point.clone();
-    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune));
+    let fast_bus = cfg.fast_disk_bus;
+    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune, fast_bus));
     Ok(FuseSessionHandle {
         mount_point: cfg.mount_point,
         io_uring_active: false,
@@ -924,6 +1024,7 @@ pub async fn mount_and_serve(
         shutting_down,
         stop_tx,
         workers,
+        uring_thread: None,
         _master_fd: Some(master_async),
         unmounted: false,
         fs,
@@ -1265,43 +1366,59 @@ fn log_uring_unavailable(init_in: &FuseInitIn) {
         Ok(v) if v.trim().eq_ignore_ascii_case("n") || v.trim() == "0" => info!(
             "FUSE over io_uring inactive: kernel module parameter fuse.enable_uring=N \
              (enable with `echo Y > {KERNEL_FUSE_URING_PARAM}` as root or `options fuse enable_uring=1`; \
-             set ANYMACFS_FUSE_IO_URING=force to let a root process do it); using /dev/fuse workers"
+             root mounts enable it automatically unless ANYMACFS_FUSE_IO_URING=0); using /dev/fuse workers"
         ),
         Ok(_) => info!("FUSE over io_uring not offered by this kernel; using /dev/fuse workers"),
         Err(_) => info!("kernel has no FUSE over io_uring support; using /dev/fuse workers"),
     }
 }
 
-/// `ANYMACFS_FUSE_IO_URING=force` with euid 0: flips `fuse.enable_uring` before mounting so the
-/// kernel offers `FUSE_OVER_IO_URING` in `FUSE_INIT`. Never done implicitly, never fatal.
-fn maybe_force_enable_kernel_uring() {
-    let forced = std::env::var("ANYMACFS_FUSE_IO_URING")
-        .map(|v| v.trim().eq_ignore_ascii_case("force"))
-        .unwrap_or(false);
-    if !forced || unsafe { libc::geteuid() } != 0 {
+fn should_auto_enable_kernel_uring(euid: u32, env_val: Option<&str>) -> bool {
+    euid == 0 && !env_val.is_some_and(parse_fuse_io_uring_disabled)
+}
+
+/// When running as root (`euid == 0`) and `ANYMACFS_FUSE_IO_URING` is not disabled (`0`/`false`),
+/// automatically flips `/sys/module/fuse/parameters/enable_uring` from `N` to `Y\n` before
+/// `mount(2)` so the kernel offers `FUSE_OVER_IO_URING` in `FUSE_INIT`. Never fatal.
+fn maybe_enable_kernel_uring() {
+    let env_val = std::env::var("ANYMACFS_FUSE_IO_URING").ok();
+    if !should_auto_enable_kernel_uring(unsafe { libc::geteuid() }, env_val.as_deref()) {
         return;
     }
     match fs::read_to_string(KERNEL_FUSE_URING_PARAM) {
         Ok(v) if v.trim().eq_ignore_ascii_case("y") || v.trim() == "1" => {}
-        Ok(_) => match fs::write(KERNEL_FUSE_URING_PARAM, "Y") {
-            Ok(()) => info!("enabled kernel fuse.enable_uring (ANYMACFS_FUSE_IO_URING=force)"),
+        Ok(_) => match fs::write(KERNEL_FUSE_URING_PARAM, "Y\n") {
+            Ok(()) => info!("enabled kernel fuse.enable_uring=Y for root FUSE over io_uring"),
             Err(e) => debug!(error = %e, "could not enable fuse.enable_uring"),
         },
         Err(_) => {}
     }
 }
 
-/// Optional bdi `read_ahead_kb` override (`ANYMACFS_BDI_RA_KB`, needs root).
-/// By default we keep the kernel's FUSE default `read_ahead_kb` (matching baseline) because
-/// inflating it to 8 MiB floods macOS's QD=1 USB BOT target disk.
-fn tune_bdi(mount_point: &Path) {
-    let Ok(ra_kb) = std::env::var("ANYMACFS_BDI_RA_KB") else {
+fn resolve_bdi_ra_kb(env_val: Option<&str>, fast_disk_bus: bool) -> Option<String> {
+    if let Some(v) = env_val {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if fast_disk_bus {
+        Some("4096".to_string())
+    } else {
+        None
+    }
+}
+
+/// Tunes bdi `read_ahead_kb` when writable (typically root mode):
+/// - `ANYMACFS_BDI_RA_KB` always overrides explicitly.
+/// - When `fast_disk_bus == true` (`virtio-blk` / `nvme`), raises `read_ahead_kb` to `4096` (4 MiB).
+/// - When `fast_disk_bus == false` (single-queue USB BOT), keeps the kernel default so we never
+///   flood macOS's QD=1 USB BOT target disk.
+fn tune_bdi(mount_point: &Path, fast_disk_bus: bool) {
+    let env_val = std::env::var("ANYMACFS_BDI_RA_KB").ok();
+    let Some(ra_kb) = resolve_bdi_ra_kb(env_val.as_deref(), fast_disk_bus) else {
         return;
     };
-    let ra_kb = ra_kb.trim();
-    if ra_kb.is_empty() {
-        return;
-    }
     use std::os::unix::fs::MetadataExt;
     let Ok(md) = fs::metadata(mount_point) else {
         return;
@@ -1310,8 +1427,10 @@ fn tune_bdi(mount_point: &Path) {
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     let base = format!("/sys/class/bdi/{major}:{minor}");
-    if let Err(e) = fs::write(format!("{base}/read_ahead_kb"), ra_kb) {
-        debug!(knob = "read_ahead_kb", error = %e, "bdi tuning not applied");
+    if let Err(e) = fs::write(format!("{base}/read_ahead_kb"), &ra_kb) {
+        debug!(knob = "read_ahead_kb", value = %ra_kb, error = %e, "bdi tuning not applied");
+    } else {
+        debug!(knob = "read_ahead_kb", value = %ra_kb, bdi = %format!("{major}:{minor}"), "applied bdi tuning");
     }
 }
 
@@ -2375,37 +2494,43 @@ fn setup_fuse_io_uring_queues(
             ]);
         }
 
-        let mut state = IoUringQueueState {
-            ring,
-            _headers_mem: headers_mem,
-            payload_mem,
-            iovecs: iovecs.into_boxed_slice(),
-            entries,
-            entry_bufs,
-            qid: qid as u16,
-            queue_depth,
-            chunk_sz,
-            use_bufpool,
-            bufpool_buf_index,
-            fixed_file,
-            fuse_raw_fd,
+        // Wrap `(ring_fd, state)` immediately so every early-return error path closes `ring_fd`
+        // BEFORE `state` unmaps rings, header pages, or registered payload buffers.
+        let mut queue = IoUringQueue {
+            ring_fd,
+            state: IoUringQueueState {
+                ring,
+                _headers_mem: headers_mem,
+                payload_mem,
+                iovecs: iovecs.into_boxed_slice(),
+                entries,
+                entry_bufs,
+                qid: qid as u16,
+                queue_depth,
+                chunk_sz,
+                use_bufpool,
+                bufpool_buf_index,
+                fixed_file,
+                fuse_raw_fd,
+            },
         };
 
         if use_bufpool {
-            let add_q = state.submit_setup_cmd(
-                ring_fd.as_raw_fd(),
+            let ring_raw = queue.ring_fd.as_raw_fd();
+            let add_q = queue.state.submit_setup_cmd(
+                ring_raw,
                 FUSE_IO_URING_CMD_ADD_QUEUE,
                 false,
                 None,
             );
             let add_bp = add_q.and_then(|()| {
                 let bp = FuseUringCmdReqBufpool {
-                    uaddr: state.payload_mem.ptr as u64,
-                    len: state.payload_mem.len as u32,
+                    uaddr: queue.state.payload_mem.ptr as u64,
+                    len: queue.state.payload_mem.len as u32,
                     reserved: 0,
                 };
-                state.submit_setup_cmd(
-                    ring_fd.as_raw_fd(),
+                queue.state.submit_setup_cmd(
+                    ring_raw,
                     FUSE_IO_URING_CMD_ADD_BUFPOOL,
                     true,
                     Some(bp),
@@ -2418,42 +2543,45 @@ fn setup_fuse_io_uring_queues(
                     "FUSE over io_uring bufpool setup unavailable; falling back to per-entry buffers"
                 );
                 use_bufpool = false;
-                state.use_bufpool = false;
-                state.bufpool_buf_index = None;
+                queue.state.use_bufpool = false;
+                queue.state.bufpool_buf_index = None;
             }
         }
 
         if !use_bufpool {
             for idx in 0..queue_depth {
-                state.iovecs[idx][1] = UringIovec {
-                    iov_base: state.entries[idx].payload_ptr as usize,
+                queue.state.iovecs[idx][1] = UringIovec {
+                    iov_base: queue.state.entries[idx].payload_ptr as usize,
                     iov_len: chunk_sz,
                 };
             }
         }
 
         for idx in 0..queue_depth {
-            if let Err(err) = state.queue_register_entry(idx) {
+            if let Err(err) = queue.state.queue_register_entry(idx) {
+                queues.push(queue);
                 clear_kernel_uring_on_partial_failure(&mut queues);
                 return Err(err);
             }
         }
 
-        if let Err(err) = state.ring.submit(ring_fd.as_raw_fd(), 0) {
+        let ring_raw = queue.ring_fd.as_raw_fd();
+        if let Err(err) = queue.state.ring.submit(ring_raw, 0) {
+            queues.push(queue);
             clear_kernel_uring_on_partial_failure(&mut queues);
             return Err(err);
         }
 
         // Peek CQ without consuming in case a valid FUSE request already arrived.
-        if let Some(cqe) = state.ring.peek_cqe() {
+        if let Some(cqe) = queue.state.ring.peek_cqe() {
             if cqe.res < 0 {
-                queues.push(IoUringQueue { ring_fd, state });
+                queues.push(queue);
                 clear_kernel_uring_on_partial_failure(&mut queues);
                 return Err(std::io::Error::from_raw_os_error(-cqe.res));
             }
         }
 
-        queues.push(IoUringQueue { ring_fd, state });
+        queues.push(queue);
     }
 
     Ok(queues)
@@ -2506,8 +2634,31 @@ fn fuse_op_in_len(opcode: u32) -> usize {
     }
 }
 
+/// Copies the contiguous `AnymacFs::dispatch` `body` directly into `dst` (reusable per-entry
+/// buffer), avoiding an extra temporary allocation and memcpy on every `FUSE_WRITE`.
+fn write_uring_request_body_into(
+    hdr: &FuseInHeader,
+    op_in: &[u8; FUSE_URING_OP_IN_OUT_SZ],
+    op_payload: &[u8],
+    dst: &mut Vec<u8>,
+) {
+    let op_len = fuse_op_in_len(hdr.opcode).min(FUSE_URING_OP_IN_OUT_SZ);
+    let ext_skip = (hdr.total_extlen as usize).min(op_payload.len());
+    let payload = &op_payload[ext_skip..];
+
+    dst.clear();
+    dst.reserve(op_len + payload.len());
+    if op_len > 0 {
+        dst.extend_from_slice(&op_in[..op_len]);
+    }
+    if !payload.is_empty() {
+        dst.extend_from_slice(payload);
+    }
+}
+
 /// Assembles the contiguous `AnymacFs::dispatch` `body` slice from a `fuse_uring_req_header`'s
 /// `op_in` and the inbound `op_payload` buffer (stripping any FUSE request extensions).
+#[cfg(test)]
 fn assemble_uring_request_body<'a>(
     hdr: &FuseInHeader,
     op_in: &'a [u8; FUSE_URING_OP_IN_OUT_SZ],
@@ -2567,6 +2718,7 @@ fn write_uring_reply_into_entry(
             size_of::<FuseOutHeader>(),
         );
     }
+    rrh.ring_ent_in_out.flags = 0;
     rrh.ring_ent_in_out.payload_sz = payload_sz as u32;
 }
 
@@ -2579,34 +2731,91 @@ struct UringDispatchDone {
 }
 
 async fn dispatch_uring_entry(
+    main_rt: tokio::runtime::Handle,
     fs: Arc<AnymacFs>,
+    active_tasks: Arc<ActiveTasks>,
     ent_idx: usize,
     hdr: FuseInHeader,
     commit_id: u64,
     mut bufs: EntryBuffers,
 ) -> UringDispatchDone {
-    let reply = fs
-        .dispatch(&hdr, &bufs.body_buf, &mut bufs.resp_buf, &mut bufs.rpc_scratch)
-        .await;
-    UringDispatchDone {
-        ent_idx,
-        unique: hdr.unique,
-        commit_id,
-        reply,
-        bufs,
+    let unique = hdr.unique;
+    match main_rt
+        .spawn(async move {
+            let _task_guard = active_tasks.enter();
+            let reply = fs
+                .dispatch(&hdr, &bufs.body_buf, &mut bufs.resp_buf, &mut bufs.rpc_scratch)
+                .await;
+            UringDispatchDone {
+                ent_idx,
+                unique,
+                commit_id,
+                reply,
+                bufs,
+            }
+        })
+        .await
+    {
+        Ok(done) => done,
+        Err(_) => UringDispatchDone {
+            ent_idx,
+            unique,
+            commit_id,
+            reply: FuseReply::Errno(libc::EIO),
+            bufs: EntryBuffers::with_capacity(4096),
+        },
     }
 }
 
+async fn drain_uring_inflight<F>(
+    q: &mut AsyncIoUringQueue,
+    in_flight: &mut FuturesUnordered<F>,
+    ring_raw: RawFd,
+    commit_replies: bool,
+) where
+    F: std::future::Future<Output = UringDispatchDone>,
+{
+    if in_flight.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(done) = in_flight.next().await {
+            let ent_idx = done.ent_idx;
+            if commit_replies {
+                let rrh_mut = unsafe { &mut *q.state.entries[ent_idx].header_ptr };
+                let payload_dst = q.state.payload_slice_mut(ent_idx);
+                write_uring_reply_into_entry(
+                    rrh_mut,
+                    payload_dst,
+                    done.unique,
+                    done.reply,
+                    &done.bufs.resp_buf,
+                );
+                let _ = q.state.queue_commit_and_fetch(ent_idx, done.commit_id);
+            }
+            q.state.entry_bufs[ent_idx] = Some(done.bufs);
+        }
+        if commit_replies {
+            let _ = q.state.ring.submit(ring_raw, 0);
+        }
+    })
+    .await;
+}
+
 async fn fuse_uring_queue_loop(
+    main_rt: tokio::runtime::Handle,
     ring_async: AsyncFd<OwnedFd>,
     state: IoUringQueueState,
     fs: Arc<AnymacFs>,
     mut stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ActiveTasks>,
 ) {
     let mut q = AsyncIoUringQueue { ring_async, state };
     let mut in_flight = FuturesUnordered::new();
 
     loop {
+        let ring_raw = q.ring_async.get_ref().as_raw_fd();
+
         while let Some(cqe) = q.state.ring.pop_cqe() {
             let ent_idx = cqe.user_data as usize;
             if cqe.res != 0 {
@@ -2624,17 +2833,24 @@ async fn fuse_uring_queue_loop(
                             };
                             if let Err(err) = res {
                                 warn!(qid = q.state.qid, error = %err, "failed to resubmit io_uring FUSE SQE");
+                                drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                                 return;
                             }
                         }
                         continue;
                     }
-                    libc::ENOTCONN | libc::ECONNABORTED | libc::ENODEV | libc::EBADF => {
+                    libc::ENOTCONN
+                    | libc::ECONNABORTED
+                    | libc::ENODEV
+                    | libc::EBADF
+                    | libc::ECANCELED => {
                         debug!(qid = q.state.qid, res = cqe.res, "FUSE io_uring queue disconnected; exiting");
+                        drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                         return;
                     }
                     errno => {
                         warn!(qid = q.state.qid, errno, "FUSE io_uring CQE error; exiting queue loop");
+                        drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                         return;
                     }
                 }
@@ -2647,12 +2863,14 @@ async fn fuse_uring_queue_loop(
             let rrh = unsafe { &*q.state.entries[ent_idx].header_ptr };
             let Ok(hdr) = read_pod::<FuseInHeader>(&rrh.in_out) else {
                 warn!(qid = q.state.qid, ent_idx, "invalid FuseInHeader in io_uring entry");
+                drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                 return;
             };
             let ent_in_out = rrh.ring_ent_in_out;
             let commit_id = ent_in_out.commit_id;
             if commit_id == 0 {
                 warn!(qid = q.state.qid, ent_idx, "received commit_id=0 from kernel");
+                drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                 return;
             }
             if q.state.use_bufpool {
@@ -2661,18 +2879,18 @@ async fn fuse_uring_queue_loop(
 
             let Some(mut bufs) = q.state.entry_bufs[ent_idx].take() else {
                 warn!(qid = q.state.qid, ent_idx, "duplicate CQE for busy io_uring entry");
+                drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                 return;
             };
 
             let op_in = &rrh.op_in;
             match q.state.payload_slice(ent_idx, ent_in_out.payload_sz as usize) {
                 Ok(payload) => {
-                    let mut tmp = Vec::new();
-                    let body = assemble_uring_request_body(&hdr, op_in, payload, &mut tmp);
-                    bufs.body_buf.clear();
-                    bufs.body_buf.extend_from_slice(body);
+                    write_uring_request_body_into(&hdr, op_in, payload, &mut bufs.body_buf);
                     in_flight.push(dispatch_uring_entry(
+                        main_rt.clone(),
                         Arc::clone(&fs),
+                        Arc::clone(&active_tasks),
                         ent_idx,
                         hdr,
                         commit_id,
@@ -2692,48 +2910,47 @@ async fn fuse_uring_queue_loop(
                     q.state.entry_bufs[ent_idx] = Some(bufs);
                     if let Err(err) = q.state.queue_commit_and_fetch(ent_idx, commit_id) {
                         warn!(qid = q.state.qid, error = %err, "failed to queue COMMIT_AND_FETCH");
+                        drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                         return;
                     }
                 }
             }
         }
 
-        let ring_raw = q.ring_async.get_ref().as_raw_fd();
         if let Err(err) = q.state.ring.submit(ring_raw, 0) {
             match err.raw_os_error() {
-                Some(libc::ENOTCONN) | Some(libc::ECONNABORTED) | Some(libc::ENODEV) | Some(libc::EBADF) => {
+                Some(libc::ENOTCONN)
+                | Some(libc::ECONNABORTED)
+                | Some(libc::ENODEV)
+                | Some(libc::EBADF)
+                | Some(libc::ECANCELED) => {
+                    drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                     return;
                 }
                 _ => {
                     warn!(qid = q.state.qid, error = %err, "io_uring_enter submit failed; exiting");
+                    drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                     return;
                 }
             }
+        }
+
+        // Re-check CQ immediately after `io_uring_enter`: if submitting COMMIT_AND_FETCH posted an
+        // inline CQE synchronously, process it now without risking an epoll roundtrip or missed edge.
+        if q.state.ring.peek_cqe().is_some() {
+            continue;
+        }
+
+        if *stop_rx.borrow() {
+            drain_uring_inflight(&mut q, &mut in_flight, ring_raw, true).await;
+            return;
         }
 
         tokio::select! {
             biased;
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
-                    // Drain in-flight RPC futures before exiting so we never cancel mid-frame
-                    // while holding a PooledConn rpc_lock/TCP stream.
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        while let Some(done) = in_flight.next().await {
-                            let ent_idx = done.ent_idx;
-                            let rrh_mut = unsafe { &mut *q.state.entries[ent_idx].header_ptr };
-                            let payload_dst = q.state.payload_slice_mut(ent_idx);
-                            write_uring_reply_into_entry(
-                                rrh_mut,
-                                payload_dst,
-                                done.unique,
-                                done.reply,
-                                &done.bufs.resp_buf,
-                            );
-                            q.state.entry_bufs[ent_idx] = Some(done.bufs);
-                            let _ = q.state.queue_commit_and_fetch(ent_idx, done.commit_id);
-                        }
-                        let _ = q.state.ring.submit(ring_raw, 0);
-                    }).await;
+                    drain_uring_inflight(&mut q, &mut in_flight, ring_raw, true).await;
                     return;
                 }
             }
@@ -2751,6 +2968,7 @@ async fn fuse_uring_queue_loop(
                 q.state.entry_bufs[ent_idx] = Some(done.bufs);
                 if let Err(err) = q.state.queue_commit_and_fetch(ent_idx, done.commit_id) {
                     warn!(qid = q.state.qid, error = %err, "failed to queue COMMIT_AND_FETCH");
+                    drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                     return;
                 }
             }
@@ -2761,6 +2979,7 @@ async fn fuse_uring_queue_loop(
                     }
                     Err(e) => {
                         debug!(qid = q.state.qid, error = %e, "io_uring AsyncFd readable failed; exiting");
+                        drain_uring_inflight(&mut q, &mut in_flight, ring_raw, false).await;
                         return;
                     }
                 }
@@ -2868,6 +3087,28 @@ mod tests {
         assert!(!parse_fuse_io_uring_disabled("auto"));
         assert!(!parse_fuse_io_uring_disabled("1"));
         assert!(!parse_fuse_io_uring_disabled("true"));
+    }
+
+    #[test]
+    fn auto_enable_kernel_uring_and_bus_aware_bdi_tuning_policy() {
+        // Root enables fuse.enable_uring by default unless explicitly disabled.
+        assert!(should_auto_enable_kernel_uring(0, None));
+        assert!(should_auto_enable_kernel_uring(0, Some("auto")));
+        assert!(should_auto_enable_kernel_uring(0, Some("force")));
+        assert!(!should_auto_enable_kernel_uring(0, Some("0")));
+        assert!(!should_auto_enable_kernel_uring(0, Some("false")));
+        assert!(!should_auto_enable_kernel_uring(0, Some("off")));
+        // Non-root never attempts to write sysfs.
+        assert!(!should_auto_enable_kernel_uring(1000, None));
+        assert!(!should_auto_enable_kernel_uring(1000, Some("force")));
+
+        // Bus-aware bdi read_ahead_kb: USB BOT preserves kernel default, fast bus sets 4096 KiB,
+        // explicit ANYMACFS_BDI_RA_KB overrides both.
+        assert_eq!(resolve_bdi_ra_kb(None, false), None);
+        assert_eq!(resolve_bdi_ra_kb(Some("  "), false), None);
+        assert_eq!(resolve_bdi_ra_kb(None, true), Some("4096".to_string()));
+        assert_eq!(resolve_bdi_ra_kb(Some("2048"), false), Some("2048".to_string()));
+        assert_eq!(resolve_bdi_ra_kb(Some("1024"), true), Some("1024".to_string()));
     }
 
     #[test]
@@ -3061,6 +3302,7 @@ mod tests {
             puid: 1000,
             pgid: 1000,
             worker_count: 2,
+            fast_disk_bus: false,
         };
 
         let mut seen_opts: Vec<Vec<String>> = Vec::new();

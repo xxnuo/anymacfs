@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::StatAttr;
+use tokio::sync::Notify;
 
 use crate::fuse::{FuseError, MountedVolumeRoute};
 
@@ -1105,6 +1108,267 @@ impl MetadataCache {
     }
 }
 
+// ============================================================================
+// Per-Open-Handle Sequential Read Prefetch Cache
+// ============================================================================
+
+/// Default host-RAM prefetch window (`1 MiB`) fetched in one RPC once a sequential read stream
+/// is detected (coalesces eight non-root `128 KiB` kernel `FUSE_READ` requests into one RPC).
+pub const READ_PREFETCH_WINDOW: usize = 1024 * 1024;
+/// Minimum read chunk size (`64 KiB`) that participates in sequential stream detection.
+pub const READ_PREFETCH_MIN_CHUNK: usize = 64 * 1024;
+/// Consecutive contiguous `>= 64 KiB` reads on the same handle required to arm prefetching.
+pub const READ_PREFETCH_SEQ_THRESHOLD: u32 = 2;
+/// Hard cap on concurrently allocated per-handle prefetch buffers (`64 * 1 MiB = 64 MiB`).
+const MAX_ACTIVE_PREFETCH_BUFFERS: usize = 64;
+
+/// Decision returned by [`HandleReadPrefetch::lookup_or_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefetchLookup {
+    /// Served directly from host RAM (`resp_buf` is already populated).
+    Hit,
+    /// Another concurrent read on this handle is already fetching a window covering `offset`;
+    /// caller should await [`HandleReadPrefetch::inflight_notify`] and re-check.
+    WaitInflight,
+    /// Sequential miss: caller should fetch `[offset .. offset + len)` in one RPC and call
+    /// [`HandleReadPrefetch::complete_prefetch`] (or [`HandleReadPrefetch::abort_prefetch`] on error).
+    FetchPrefetch { offset: u64, len: usize },
+    /// Non-sequential, oversized (`>= 1 MiB`), or cap-limited read: issue a normal RPC directly.
+    PassThrough,
+}
+
+struct HandlePrefetchInner {
+    buf_start: u64,
+    buf: Vec<u8>,
+    eof: bool,
+    last_end: Option<u64>,
+    seq_reads: u32,
+    inflight: Option<(u64, u64)>,
+    holds_global_slot: bool,
+}
+
+/// Per-open-handle sequential read prefetch buffer with single-flight coalescing.
+pub struct HandleReadPrefetch {
+    inner: Mutex<HandlePrefetchInner>,
+    inflight_done: Notify,
+    global_active: Arc<AtomicUsize>,
+}
+
+impl HandleReadPrefetch {
+    pub fn new(global_active: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner: Mutex::new(HandlePrefetchInner {
+                buf_start: 0,
+                buf: Vec::new(),
+                eof: false,
+                last_end: None,
+                seq_reads: 0,
+                inflight: None,
+                holds_global_slot: false,
+            }),
+            inflight_done: Notify::new(),
+            global_active,
+        }
+    }
+
+    pub fn inflight_notify(&self) -> &Notify {
+        &self.inflight_done
+    }
+
+    fn release_slot_locked(&self, inner: &mut HandlePrefetchInner) {
+        if inner.holds_global_slot {
+            inner.holds_global_slot = false;
+            self.global_active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn try_acquire_slot_locked(&self, inner: &mut HandlePrefetchInner) -> bool {
+        if inner.holds_global_slot {
+            return true;
+        }
+        let mut cur = self.global_active.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_ACTIVE_PREFETCH_BUFFERS {
+                return false;
+            }
+            match self.global_active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    inner.holds_global_slot = true;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Checks whether `(offset, size)` can be served immediately from RAM, should wait on an
+    /// in-flight prefetch, should trigger a new `1 MiB` prefetch RPC, or should pass through.
+    pub fn lookup_or_plan(
+        &self,
+        offset: u64,
+        size: usize,
+        known_file_size: Option<u64>,
+        resp_buf: &mut Vec<u8>,
+    ) -> PrefetchLookup {
+        let mut inner = self.inner.lock().unwrap();
+
+        // 1. Fast path: check cached buffer (including short-read EOF).
+        if !inner.buf.is_empty() || inner.eof {
+            let buf_end = inner.buf_start.saturating_add(inner.buf.len() as u64);
+            if offset >= inner.buf_start && offset < buf_end {
+                let rel = (offset - inner.buf_start) as usize;
+                let avail = inner.buf.len() - rel;
+                if avail >= size || inner.eof {
+                    let take = avail.min(size);
+                    resp_buf.clear();
+                    resp_buf.extend_from_slice(&inner.buf[rel..rel + take]);
+                    if size >= READ_PREFETCH_MIN_CHUNK {
+                        let end = offset.saturating_add(take as u64);
+                        inner.last_end = Some(inner.last_end.map_or(end, |prev| prev.max(end)));
+                        inner.seq_reads = inner
+                            .seq_reads
+                            .saturating_add(1)
+                            .max(READ_PREFETCH_SEQ_THRESHOLD);
+                    }
+                    return PrefetchLookup::Hit;
+                }
+            } else if inner.eof && offset == buf_end {
+                resp_buf.clear();
+                return PrefetchLookup::Hit;
+            }
+        }
+
+        // 2. Single-flight coalescing: wait if another worker on this handle is already fetching
+        // a window covering `offset`.
+        if let Some((inf_start, inf_end)) = inner.inflight {
+            if offset >= inf_start && offset < inf_end {
+                return PrefetchLookup::WaitInflight;
+            }
+        }
+
+        // 3. Cache miss: update sequential stream detector.
+        if size < READ_PREFETCH_MIN_CHUNK {
+            inner.seq_reads = 0;
+            inner.last_end = None;
+            return PrefetchLookup::PassThrough;
+        }
+
+        if size >= READ_PREFETCH_WINDOW {
+            // Kernel already issues >= 1 MiB reads (e.g. root mode with 4 MiB readahead).
+            inner.last_end = Some(offset.saturating_add(size as u64));
+            return PrefetchLookup::PassThrough;
+        }
+
+        if inner.last_end == Some(offset) {
+            inner.seq_reads = inner.seq_reads.saturating_add(1);
+        } else {
+            inner.seq_reads = 1;
+        }
+        inner.last_end = Some(offset.saturating_add(size as u64));
+
+        if inner.seq_reads < READ_PREFETCH_SEQ_THRESHOLD || inner.inflight.is_some() {
+            return PrefetchLookup::PassThrough;
+        }
+
+        // Clamp prefetch window to known file size + 4 KiB (never smaller than caller's `size`,
+        // never larger than `READ_PREFETCH_WINDOW`). The +4 KiB margin lets the guest return a
+        // short read at the real EOF so the final tail chunk also hits the prefetch buffer.
+        let mut fetch_len = READ_PREFETCH_WINDOW;
+        if let Some(file_size) = known_file_size {
+            if offset < file_size {
+                let rem_plus_margin = (file_size - offset).saturating_add(4096);
+                if rem_plus_margin < fetch_len as u64 {
+                    fetch_len = (rem_plus_margin as usize).max(size);
+                }
+            } else {
+                // At or past known EOF: let guest answer directly without over-fetching.
+                return PrefetchLookup::PassThrough;
+            }
+        }
+
+        if fetch_len <= size {
+            return PrefetchLookup::PassThrough;
+        }
+
+        if !self.try_acquire_slot_locked(&mut inner) {
+            return PrefetchLookup::PassThrough;
+        }
+
+        inner.inflight = Some((offset, offset.saturating_add(fetch_len as u64)));
+        PrefetchLookup::FetchPrefetch {
+            offset,
+            len: fetch_len,
+        }
+    }
+
+    /// Commits a finished prefetch RPC into host RAM (or discards it if `epoch_matched == false`)
+    /// and wakes any concurrent readers waiting on this window.
+    pub fn complete_prefetch(
+        &self,
+        fetch_offset: u64,
+        requested_len: usize,
+        data: Vec<u8>,
+        epoch_matched: bool,
+    ) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.inflight = None;
+            if epoch_matched {
+                let hit_eof = data.len() < requested_len;
+                inner.buf_start = fetch_offset;
+                inner.buf = data;
+                inner.eof = hit_eof;
+                if inner.buf.is_empty() && !inner.eof {
+                    self.release_slot_locked(&mut inner);
+                }
+            } else {
+                inner.buf = Vec::new();
+                inner.buf_start = 0;
+                inner.eof = false;
+                self.release_slot_locked(&mut inner);
+            }
+        }
+        self.inflight_done.notify_waiters();
+    }
+
+    /// Clears in-flight state after a failed or cancelled prefetch RPC and wakes waiters.
+    pub fn abort_prefetch(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.inflight = None;
+            if inner.buf.is_empty() && !inner.eof {
+                self.release_slot_locked(&mut inner);
+            }
+        }
+        self.inflight_done.notify_waiters();
+    }
+
+    /// Immediately invalidates and frees any cached bytes for this handle.
+    pub fn invalidate(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.buf = Vec::new();
+        inner.buf_start = 0;
+        inner.eof = false;
+        inner.last_end = None;
+        inner.seq_reads = 0;
+        if inner.inflight.is_none() {
+            self.release_slot_locked(&mut inner);
+        }
+    }
+}
+
+impl Drop for HandleReadPrefetch {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        self.release_slot_locked(&mut inner);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,5 +1760,88 @@ mod tests {
         c.record_created(7, "late.txt", 8, file_attr(1), expired);
         assert!(!c.dir_lacks(7, "other.txt", expired));
         assert!(!c.is_dir_complete(7, expired));
+    }
+
+    #[test]
+    fn handle_read_prefetch_arms_hits_clamps_eof_and_invalidates() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let pf = HandleReadPrefetch::new(Arc::clone(&active));
+        let mut resp = Vec::new();
+        let file_size = 300 * 1024u64; // 300 KiB
+
+        // Small 4K random read never arms prefetch.
+        assert_eq!(
+            pf.lookup_or_plan(0, 4096, Some(file_size), &mut resp),
+            PrefetchLookup::PassThrough
+        );
+        // Oversized >= 1 MiB read passes through without extra copy.
+        assert_eq!(
+            pf.lookup_or_plan(0, READ_PREFETCH_WINDOW, Some(4 * 1024 * 1024), &mut resp),
+            PrefetchLookup::PassThrough
+        );
+
+        // First 128 KiB chunk starts sequential streak (seq_reads = 1 -> pass through).
+        assert_eq!(
+            pf.lookup_or_plan(0, 128 * 1024, Some(file_size), &mut resp),
+            PrefetchLookup::PassThrough
+        );
+        // Second contiguous 128 KiB chunk arms prefetch clamped to remaining + 4 KiB margin.
+        let plan = pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size), &mut resp);
+        assert_eq!(
+            plan,
+            PrefetchLookup::FetchPrefetch {
+                offset: 128 * 1024,
+                len: (300 - 128 + 4) * 1024,
+            }
+        );
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+
+        // Concurrent read inside in-flight range waits rather than duplicating RPC.
+        assert_eq!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size), &mut resp),
+            PrefetchLookup::WaitInflight
+        );
+
+        // Guest returns short read (172 KiB < 176 KiB -> EOF recorded).
+        let fetched: Vec<u8> = (0..(172 * 1024)).map(|i| (i & 0xff) as u8).collect();
+        pf.complete_prefetch(128 * 1024, (300 - 128 + 4) * 1024, fetched.clone(), true);
+
+        // Third chunk (256..384 KiB) hits RAM and cleanly returns exact 44 KiB tail.
+        assert_eq!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size), &mut resp),
+            PrefetchLookup::Hit
+        );
+        assert_eq!(resp.len(), 44 * 1024);
+        assert_eq!(resp, &fetched[128 * 1024..]);
+
+        // Exact EOF probe at 300 KiB returns 0 bytes from RAM.
+        assert_eq!(
+            pf.lookup_or_plan(file_size, 128 * 1024, Some(file_size), &mut resp),
+            PrefetchLookup::Hit
+        );
+        assert!(resp.is_empty());
+
+        // Invalidation clears buffer and releases global active slot.
+        pf.invalidate();
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size), &mut resp),
+            PrefetchLookup::PassThrough
+        );
+
+        // Epoch mismatch during in-flight prefetch discards potentially stale bytes.
+        assert_eq!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+            PrefetchLookup::FetchPrefetch {
+                offset: 256 * 1024,
+                len: READ_PREFETCH_WINDOW,
+            }
+        );
+        pf.complete_prefetch(256 * 1024, READ_PREFETCH_WINDOW, vec![0xAB; READ_PREFETCH_WINDOW], false);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+            PrefetchLookup::PassThrough
+        );
     }
 }
