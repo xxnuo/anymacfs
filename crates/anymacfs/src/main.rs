@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::{ensure_recovery_dmg, MacOsVersion};
-use anymacfs_proto::control::{ChannelRole, UnlockVolumeRequest, UnlockVolumeResponse};
+use anymacfs_proto::control::{
+    ChannelRole, CreateSnapshotRequest, CreateSnapshotResponse, ListSnapshotsRequest,
+    ListSnapshotsResponse, UnlockVolumeRequest, UnlockVolumeResponse,
+};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -283,6 +286,14 @@ impl LiveWebController {
                 Some(trimmed)
             };
         }
+        if let Some(snap) = params.snapshot.take() {
+            let trimmed = snap.trim().to_string();
+            cfg.snapshot = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
         if let Some(kf) = params.key_file.take() {
             cfg.key_file = Some(kf);
         }
@@ -480,6 +491,12 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         .mount_command
         .unwrap_or_else(|| format!("anymacfs mount {} /mnt/apfs", d.path));
 
+    // Default to sector_size / removable until integrator wires vm-r3's DiscoveredDisk fields.
+    let logical_sector_size = d.sector_size;
+    let physical_sector_size = d.sector_size;
+    let is_4kn = logical_sector_size >= 4096;
+    let usb_external = d.removable;
+
     HostDiskInfo {
         path: d.path,
         kind,
@@ -489,6 +506,10 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         read_only: d.read_only,
         mounted_on_host,
         has_apple_fs: d.has_apple_fs,
+        is_4kn,
+        usb_external,
+        logical_sector_size,
+        physical_sector_size,
         partitions,
         recommended_mount_cmd,
     }
@@ -682,6 +703,81 @@ impl MountController for LiveWebController {
                 .map_err(|e| WebControllerError::ServiceUnavailable(format!(
                     "打开 Guest Recovery 终端通道失败: {e}"
                 )))
+        })
+    }
+
+    fn list_snapshots(
+        &self,
+        dev_id: String,
+    ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>> {
+        Box::pin(async move {
+            let pool = self
+                .pool
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| {
+                    WebControllerError::ServiceUnavailable(
+                        "macOS Recovery 虚拟机未运行，无法查询 APFS 快照".to_string(),
+                    )
+                })?;
+
+            let req = ListSnapshotsRequest { dev_id };
+            pool.list_snapshots(&req).await.map_err(|e| match e {
+                RpcError::RemoteErrno { errno, message, .. }
+                    if matches!(errno, libc::EINVAL | libc::ENOENT | libc::ENOTSUP) =>
+                {
+                    WebControllerError::BadRequest(
+                        message.unwrap_or_else(|| format!("查询快照失败 (errno={errno})")),
+                    )
+                }
+                other => WebControllerError::Internal(format!("查询 APFS 快照失败: {other}")),
+            })
+        })
+    }
+
+    fn create_snapshot(
+        &self,
+        dev_id: String,
+        snapshot_name: String,
+    ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
+        Box::pin(async move {
+            let pool = self
+                .pool
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| {
+                    WebControllerError::ServiceUnavailable(
+                        "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
+                    )
+                })?;
+
+            // Best-effort flush guest UBC before snapping.
+            let _ = pool.sync_all().await;
+
+            let req = CreateSnapshotRequest {
+                dev_id,
+                snapshot_name,
+            };
+            pool.create_snapshot(&req).await.map_err(|e| match e {
+                RpcError::RemoteErrno { errno, message, .. } if errno == libc::EEXIST => {
+                    WebControllerError::Conflict(
+                        message.unwrap_or_else(|| "同名 APFS 快照已存在".to_string()),
+                    )
+                }
+                RpcError::RemoteErrno { errno, message, .. }
+                    if matches!(
+                        errno,
+                        libc::EINVAL | libc::ENOENT | libc::EROFS | libc::ENOTSUP
+                    ) =>
+                {
+                    WebControllerError::BadRequest(
+                        message.unwrap_or_else(|| format!("创建快照失败 (errno={errno})")),
+                    )
+                }
+                other => WebControllerError::Internal(format!("创建 APFS 快照失败: {other}")),
+            })
         })
     }
 }
@@ -924,6 +1020,9 @@ async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
         "  虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
         st.macos_version, st.disk_bus, st.network_mode, st.mtu, st.fast_boot
     );
+    if let Some(ref snap) = st.active_snapshot {
+        println!("  当前快照: {snap} (只读)");
+    }
     if let Some(ref err) = st.error {
         println!("  最近错误: {err}");
     }

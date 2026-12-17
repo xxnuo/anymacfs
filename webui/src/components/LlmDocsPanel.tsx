@@ -95,7 +95,19 @@ export const LlmDocsPanel: React.FC = () => {
         cmd: `curl -sS -H "Authorization: Bearer $WEB_TOKEN" "${baseOrigin}/api/v1/usage" | jq .`,
       },
       {
-        title: '5. 安全弹出并卸载 VM (POST /api/v1/unmount)',
+        title: '5. 查询与创建 APFS 本地快照 (GET /api/v1/snapshots, POST /api/v1/snapshots/create)',
+        cmd: `curl -sS -H "Authorization: Bearer $WEB_TOKEN" "${baseOrigin}/api/v1/snapshots?device=disk2s1" | jq .\ncurl -sS -X POST "${baseOrigin}/api/v1/snapshots/create" \\\n  -H "Authorization: Bearer $WEB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"device":"disk2s1","snapshot_name":"r3_snap_1"}'`,
+      },
+      {
+        title: '6. 只读挂载 APFS 快照或切回实时卷 (POST /api/v1/snapshots/mount)',
+        cmd: `# 只读挂载快照\ncurl -sS -X POST "${baseOrigin}/api/v1/snapshots/mount" \\\n  -H "Authorization: Bearer $WEB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"device":"disk2s1","snapshot_name":"r3_snap_1"}'\n# 切回实时读写卷 (snapshot_name 置空)\ncurl -sS -X POST "${baseOrigin}/api/v1/snapshots/mount" \\\n  -H "Authorization: Bearer $WEB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"device":"disk2s1","snapshot_name":null}'`,
+      },
+      {
+        title: '7. 空闲自动休眠设置与热唤醒 (POST /api/v1/settings/idle, POST /api/v1/wake)',
+        cmd: `curl -sS -X POST "${baseOrigin}/api/v1/settings/idle" \\\n  -H "Authorization: Bearer $WEB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"idle_timeout_secs":300}'\ncurl -sS -X POST -H "Authorization: Bearer $WEB_TOKEN" "${baseOrigin}/api/v1/wake"`,
+      },
+      {
+        title: '8. 安全弹出并卸载 VM (POST /api/v1/unmount)',
         cmd: `curl -sS -X POST "${baseOrigin}/api/v1/unmount" \\\n  -H "Authorization: Bearer $WEB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"force":false}'`,
       },
     ],

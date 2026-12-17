@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::ensure_recovery_dmg;
 use anymacfs_proto::control::{
-    ApfsContainerInfo, DiskInfo, ListDisksResponse, MountVolumesRequest, MountedVolume,
-    UnlockVolumeRequest, UnmountAllRequest, UnmountAllResponse, VolumeInfo,
+    ApfsContainerInfo, DiskInfo, ListDisksResponse, MountSnapshotRequest, MountVolumesRequest,
+    MountedVolume, UnlockVolumeRequest, UnmountAllRequest, UnmountAllResponse, VolumeInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -157,6 +157,8 @@ pub struct CtrlStatusResponse {
     pub network_mode: String,
     pub mtu: u32,
     pub fast_boot: bool,
+    #[serde(default)]
+    pub active_snapshot: Option<String>,
     pub volumes: Vec<MountedVolumeStatus>,
     pub stats: IoStatsSnapshot,
     #[serde(default)]
@@ -931,6 +933,71 @@ pub async fn mount_target_volumes(
     Ok(resp.volumes)
 }
 
+/// Locates the target APFS volume `dev_id` from a selected disk (honoring optional
+/// `VOLUME` name / UUID / dev_id filter, and skipping macOS system roles by default).
+pub fn select_target_apfs_volume_dev_id(
+    selection: &TargetDiskSelection,
+    volume_filter: Option<&str>,
+) -> Result<String, LifecycleError> {
+    let filter = volume_filter.map(str::trim).filter(|s| !s.is_empty());
+    for cont in &selection.containers {
+        for vol in &cont.volumes {
+            let matched = match filter {
+                Some(f) => volume_matches_filter(vol, f),
+                None => !is_system_apfs_role(&vol.role),
+            };
+            if matched {
+                return Ok(vol.dev_id.clone());
+            }
+        }
+    }
+
+    if let Some(f) = filter {
+        return Err(LifecycleError::VolumeFilterNoMatch {
+            disk_id: selection.disk.dev_id.clone(),
+            filter: f.to_string(),
+        });
+    }
+    Err(LifecycleError::NoMountedVolumes {
+        disk_id: selection.disk.dev_id.clone(),
+    })
+}
+
+/// Calls `OP_MOUNT_SNAPSHOT` on `AgentPool` to mount a specific APFS local snapshot read-only.
+pub async fn mount_target_snapshot(
+    pool: &AgentPool,
+    selection: &TargetDiskSelection,
+    snapshot_name: &str,
+    cfg: &RuntimeConfig,
+) -> Result<Vec<MountedVolume>, LifecycleError> {
+    let dev_id = select_target_apfs_volume_dev_id(selection, cfg.volume.as_deref())?;
+    info!(
+        dev_id = %dev_id,
+        snapshot = %snapshot_name,
+        "以只读方式挂载 APFS 本地快照"
+    );
+    let req = MountSnapshotRequest {
+        dev_id,
+        snapshot_name: snapshot_name.to_string(),
+        ignore_permissions: cfg.ignore_permissions,
+    };
+
+    let resp = pool.mount_snapshot(&req).await.map_err(|e| match e {
+        RpcError::RemoteErrno { errno, .. } if errno == libc::ENOTSUP => {
+            LifecycleError::CoreStorageUnsupported
+        }
+        other => LifecycleError::Rpc(other),
+    })?;
+
+    if resp.volumes.is_empty() {
+        return Err(LifecycleError::NoMountedVolumes {
+            disk_id: selection.disk.dev_id.clone(),
+        });
+    }
+
+    Ok(resp.volumes)
+}
+
 // ============================================================================
 // 4. Linux FUSE Unmount Helper (`umount2` -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`)
 // ============================================================================
@@ -1108,7 +1175,7 @@ impl ShutdownCoordinator {
             pid: std::process::id(),
             target: cfg.target.clone(),
             mount_point: cfg.mount_point.clone(),
-            read_only: cfg.read_only,
+            read_only: cfg.read_only || cfg.snapshot.is_some(),
             ignore_permissions: cfg.ignore_permissions,
             puid: cfg.puid,
             pgid: cfg.pgid,
@@ -1117,6 +1184,7 @@ impl ShutdownCoordinator {
             network_mode: "initializing".to_string(),
             mtu: cfg.agent_mtu,
             fast_boot: cfg.fast_boot,
+            active_snapshot: cfg.snapshot.clone(),
             volumes: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
@@ -1711,6 +1779,7 @@ pub struct MountSession {
     signal_task: Option<JoinHandle<()>>,
     stats_sync_task: Option<JoinHandle<()>>,
     idle_ram_task: Option<JoinHandle<()>>,
+    idle_unmount_task: Option<JoinHandle<()>>,
     completed_report: Arc<Mutex<Option<UnmountReport>>>,
 }
 
@@ -1735,6 +1804,7 @@ impl MountSession {
             signal_task: None,
             stats_sync_task: None,
             idle_ram_task: None,
+            idle_unmount_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -1773,6 +1843,9 @@ impl MountSession {
             task.abort();
         }
         if let Some(task) = self.idle_ram_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.idle_unmount_task.take() {
             task.abort();
         }
         self.coordinator.set_phase(SessionPhase::Unmounting);
@@ -2182,6 +2255,7 @@ where
         signal_task,
         stats_sync_task: None,
         idle_ram_task: None,
+        idle_unmount_task: None,
         completed_report: Arc::new(Mutex::new(None)),
     };
 
@@ -2362,15 +2436,38 @@ where
         }
     }
 
-    let mounted_volumes = match mount_target_volumes(&pool, &selection.disk.dev_id, cfg).await {
-        Ok(v) => v,
-        Err(e) => {
-            coordinator.set_error(e.to_string());
-            if let Some(ref obs) = opts.observer {
-                obs.on_status_changed(coordinator.snapshot_status());
+    let selection = if !locked_vols.is_empty() {
+        match pool.list_disks().await {
+            Ok(latest) => select_target_disk(&latest, expected_size).unwrap_or(selection),
+            Err(_) => selection,
+        }
+    } else {
+        selection
+    };
+
+    let mounted_volumes = if let Some(ref snap_name) = cfg.snapshot {
+        match mount_target_snapshot(&pool, &selection, snap_name, cfg).await {
+            Ok(v) => v,
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(e);
             }
-            let _ = session.graceful_shutdown().await;
-            return Err(e);
+        }
+    } else {
+        match mount_target_volumes(&pool, &selection.disk.dev_id, cfg).await {
+            Ok(v) => v,
+            Err(e) => {
+                coordinator.set_error(e.to_string());
+                if let Some(ref obs) = opts.observer {
+                    obs.on_status_changed(coordinator.snapshot_status());
+                }
+                let _ = session.graceful_shutdown().await;
+                return Err(e);
+            }
         }
     };
 
@@ -2387,8 +2484,13 @@ where
         crate::config::DiskBus::VirtioBlk | crate::config::DiskBus::Nvme
     );
 
+    let mut effective_fuse_cfg = cfg.clone();
+    if cfg.snapshot.is_some() {
+        effective_fuse_cfg.read_only = true;
+    }
+
     let fuse_ctx = MountFuseContext {
-        cfg: cfg.clone(),
+        cfg: effective_fuse_cfg,
         pool: Arc::clone(&pool),
         target_disk: selection.disk.clone(),
         volumes: mounted_volumes.clone(),
@@ -2463,6 +2565,44 @@ where
 
     let boxed_handle: Box<dyn FuseHandleLike> = Box::new(handle);
     session.fuse_handle = Some(boxed_handle);
+
+    if opts.install_signal_handlers && cfg.idle_timeout_secs > 0 {
+        let coord_idle_unmount = Arc::clone(&coordinator);
+        let reader_idle_unmount = stats_reader.clone();
+        let timeout_secs = cfg.idle_timeout_secs;
+        session.idle_unmount_task = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            let mut last_ops = reader_idle_unmount
+                .as_ref()
+                .map(|r| r().ops_total)
+                .unwrap_or(0);
+            let mut last_activity = Instant::now();
+
+            loop {
+                ticker.tick().await;
+                if coord_idle_unmount.is_shutdown_requested() {
+                    break;
+                }
+                let cur_ops = reader_idle_unmount
+                    .as_ref()
+                    .map(|r| r().ops_total)
+                    .unwrap_or(last_ops);
+                if cur_ops != last_ops {
+                    last_ops = cur_ops;
+                    last_activity = Instant::now();
+                } else if last_activity.elapsed() >= Duration::from_secs(timeout_secs) {
+                    info!(
+                        idle_timeout_secs = timeout_secs,
+                        "CLI 模式空闲超时，触发自动安全卸载"
+                    );
+                    coord_idle_unmount.request_shutdown("空闲超时自动安全卸载");
+                    break;
+                }
+            }
+        }));
+    }
 
     if let Some(qemu_pid) = session.vm.as_ref().and_then(|v| v.pid()) {
         let coord_idle = Arc::clone(&coordinator);
@@ -2586,6 +2726,8 @@ mod tests {
             passphrase: None,
             key_file: None,
             volume: None,
+            snapshot: None,
+            idle_timeout_secs: 0,
             cpu_cores: 4,
             ram_mib: 4096,
             disk_bus: crate::config::DiskBus::Auto,
@@ -3207,6 +3349,7 @@ mod tests {
             signal_task: None,
             stats_sync_task: None,
             idle_ram_task: None,
+            idle_unmount_task: None,
             completed_report: Arc::new(Mutex::new(None)),
         };
 
@@ -3431,5 +3574,97 @@ mod tests {
         .await;
         assert!(res.is_ok());
         assert_eq!(calls, vec!["fusermount3 -uz", "fusermount -uz"]);
+    }
+
+    #[test]
+    fn select_target_apfs_volume_dev_id_skips_system_and_honors_filter() {
+        let selection = TargetDiskSelection {
+            disk: DiskInfo {
+                dev_id: "disk2".into(),
+                media_name: "Test APFS".into(),
+                size_bytes: 10_000_000_000,
+                sector_size: 512,
+                protocol: "VirtIO".into(),
+                removable: false,
+                internal: true,
+                ejectable: false,
+                partitions: vec![],
+            },
+            containers: vec![ApfsContainerInfo {
+                container_dev: "disk3".into(),
+                uuid: "CONT-UUID".into(),
+                physical_store: "disk2s2".into(),
+                capacity_bytes: 9_000_000_000,
+                free_bytes: 4_000_000_000,
+                volumes: vec![
+                    VolumeInfo {
+                        dev_id: "disk3s1".into(),
+                        name: "Preboot".into(),
+                        uuid: "UUID-PREBOOT".into(),
+                        fs_type: "apfs".into(),
+                        role: "Preboot".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 9_000_000_000,
+                        free_bytes: 4_000_000_000,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk3s2".into(),
+                        name: "DataVol".into(),
+                        uuid: "UUID-DATA".into(),
+                        fs_type: "apfs".into(),
+                        role: "Data".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 9_000_000_000,
+                        free_bytes: 4_000_000_000,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk3s3".into(),
+                        name: "SecondVol".into(),
+                        uuid: "UUID-SECOND".into(),
+                        fs_type: "apfs".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 9_000_000_000,
+                        free_bytes: 4_000_000_000,
+                    },
+                ],
+            }],
+            hfs_volumes: vec![],
+        };
+
+        assert_eq!(
+            select_target_apfs_volume_dev_id(&selection, None).unwrap(),
+            "disk3s2"
+        );
+        assert_eq!(
+            select_target_apfs_volume_dev_id(&selection, Some("SecondVol")).unwrap(),
+            "disk3s3"
+        );
+        assert_eq!(
+            select_target_apfs_volume_dev_id(&selection, Some("UUID-SECOND")).unwrap(),
+            "disk3s3"
+        );
+        assert!(matches!(
+            select_target_apfs_volume_dev_id(&selection, Some("NoSuchVol")),
+            Err(LifecycleError::VolumeFilterNoMatch { .. })
+        ));
+    }
+
+    #[test]
+    fn shutdown_coordinator_forces_read_only_when_snapshot_set() {
+        let dir = PathBuf::from(".tmp/lc-snap-coord");
+        let mut cfg = test_runtime_config(dir.clone(), dir.join("mnt"));
+        cfg.read_only = false;
+        cfg.snapshot = Some("r3_snap_1".into());
+        let coord = ShutdownCoordinator::new(&cfg);
+        let st = coord.snapshot_status();
+        assert!(st.read_only);
+        assert_eq!(st.active_snapshot.as_deref(), Some("r3_snap_1"));
     }
 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import type {
+  ApfsSnapshotInfo,
   DiskEntry,
   DisksResponse,
   MountRequest,
@@ -12,6 +13,8 @@ import { formatBytes, normalizeFsLabel } from '../utils';
 import { CopyButton } from './CopyButton';
 import {
   IconAlert,
+  IconCamera,
+  IconClock,
   IconDisk,
   IconEject,
   IconFolder,
@@ -19,6 +22,7 @@ import {
   IconRefresh,
   IconShield,
   IconUnlock,
+  IconZap,
 } from './Icons';
 
 interface StoragePanelProps {
@@ -65,6 +69,23 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
+
+  // Idle Auto-Sleep & Hot Wake
+  const [idleTimeoutSecs, setIdleTimeoutSecs] = useState<number>(0);
+  const [idleSaving, setIdleSaving] = useState(false);
+  const [wakeBusy, setWakeBusy] = useState(false);
+
+  // Hotplug banner dismissal
+  const [dismissedHotplug, setDismissedHotplug] = useState<string | null>(null);
+
+  // APFS local snapshots
+  const [selectedSnapDev, setSelectedSnapDev] = useState('');
+  const [snapshots, setSnapshots] = useState<ApfsSnapshotInfo[]>([]);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotsError, setSnapshotsError] = useState<string | null>(null);
+  const [newSnapName, setNewSnapName] = useState('');
+  const [snapCreateBusy, setSnapCreateBusy] = useState(false);
+  const [snapMountBusy, setSnapMountBusy] = useState(false);
 
   const stateLower = (status?.state || 'idle').toLowerCase();
   const isMounted = stateLower === 'mounted';
@@ -132,6 +153,161 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
       void fetchLogs();
     }
   }, [showLogs, status?.state, fetchLogs]);
+
+  useEffect(() => {
+    if (typeof status?.idle_timeout_secs === 'number') {
+      setIdleTimeoutSecs(status.idle_timeout_secs);
+    }
+  }, [status?.idle_timeout_secs]);
+
+  useEffect(() => {
+    if (status?.recent_hotplug && status.recent_hotplug !== dismissedHotplug) {
+      void scanDisks();
+    }
+  }, [status?.recent_hotplug, dismissedHotplug, scanDisks]);
+
+  const apfsVolumes = useMemo(
+    () =>
+      (status?.volumes ?? []).filter((v) =>
+        (v.fs_type || '').toLowerCase().includes('apfs')
+      ),
+    [status?.volumes]
+  );
+
+  useEffect(() => {
+    if (!isMounted || apfsVolumes.length === 0) {
+      if (!isMounted) {
+        setSnapshots([]);
+        setSnapshotsError(null);
+      }
+      return;
+    }
+    if (!selectedSnapDev || !apfsVolumes.some((v) => v.dev === selectedSnapDev)) {
+      setSelectedSnapDev(apfsVolumes[0].dev);
+    }
+  }, [isMounted, apfsVolumes, selectedSnapDev]);
+
+  const fetchSnapshots = useCallback(async (dev: string) => {
+    if (!dev) return;
+    setSnapshotsLoading(true);
+    setSnapshotsError(null);
+    try {
+      const res = await api.listSnapshots(dev);
+      setSnapshots(res.snapshots || []);
+    } catch (err) {
+      setSnapshotsError(err instanceof Error ? err.message : '查询 APFS 快照失败');
+    } finally {
+      setSnapshotsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isMounted && selectedSnapDev) {
+      void fetchSnapshots(selectedSnapDev);
+    }
+  }, [isMounted, selectedSnapDev, status?.active_snapshot, fetchSnapshots]);
+
+  const handleIdleTimeoutChange = async (nextSecs: number) => {
+    setIdleSaving(true);
+    setActionMsg(null);
+    try {
+      const res = await api.setIdleSettings(nextSecs);
+      setIdleTimeoutSecs(res.idle_timeout_secs);
+      setActionMsg({
+        type: 'ok',
+        text:
+          res.idle_timeout_secs === 0
+            ? '已关闭空闲自动休眠'
+            : `已将空闲自动休眠设为 ${Math.round(res.idle_timeout_secs / 60) || res.idle_timeout_secs}${
+                res.idle_timeout_secs >= 60 && res.idle_timeout_secs % 60 === 0 ? ' 分钟' : ' 秒'
+              }`,
+      });
+      await onRefreshStatus();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '更新空闲自动休眠设置失败',
+      });
+    } finally {
+      setIdleSaving(false);
+    }
+  };
+
+  const handleWake = async () => {
+    setWakeBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await api.wake();
+      setActionMsg({
+        type: 'ok',
+        text: res.message || '正在热唤醒挂载，请稍候...',
+      });
+      await onRefreshStatus();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '热唤醒挂载失败',
+      });
+    } finally {
+      setWakeBusy(false);
+    }
+  };
+
+  const handleCreateSnapshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const dev = selectedSnapDev || apfsVolumes[0]?.dev || '';
+    const name = newSnapName.trim();
+    if (!dev || !name) {
+      setActionMsg({ type: 'err', text: '请选择 APFS 卷并输入快照名称。' });
+      return;
+    }
+    setSnapCreateBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await api.createSnapshot({ device: dev, snapshot_name: name });
+      setNewSnapName('');
+      setActionMsg({
+        type: 'ok',
+        text: `已创建 APFS 本地快照：${res.snapshot_name} (${res.dev_id})`,
+      });
+      await fetchSnapshots(dev);
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '创建 APFS 快照失败',
+      });
+    } finally {
+      setSnapCreateBusy(false);
+    }
+  };
+
+  const handleMountSnapshot = async (snapshotName: string | null) => {
+    setSnapMountBusy(true);
+    setActionMsg(null);
+    try {
+      const dev = selectedSnapDev || apfsVolumes[0]?.dev || null;
+      const res = await api.mountSnapshot({
+        device: dev,
+        snapshot_name: snapshotName,
+      });
+      setActionMsg({
+        type: 'ok',
+        text:
+          res.message ||
+          (snapshotName
+            ? `正在以只读模式重新挂载快照 ${snapshotName}`
+            : '正在切回实时可读写卷'),
+      });
+      await onRefreshStatus();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '切换快照/实时卷失败',
+      });
+    } finally {
+      setSnapMountBusy(false);
+    }
+  };
 
   // Pre-fill locked device if status reports a locked volume
   useEffect(() => {
@@ -361,6 +537,56 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         </div>
       )}
 
+      {status?.recent_hotplug && status.recent_hotplug !== dismissedHotplug && (
+        <div className="alert alert-info">
+          <IconDisk size={16} />
+          <span>
+            检测到新接入外部磁盘：<code className="mono">{status.recent_hotplug}</code>
+          </span>
+          <div className="btn-row alert-close">
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={() => {
+                setTarget(status.recent_hotplug || '');
+                void scanDisks();
+              }}
+            >
+              一键选择
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setDismissedHotplug(status.recent_hotplug || null)}
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
+
+      {status?.auto_slept && stateLower === 'idle' && (
+        <div className="alert alert-info">
+          <IconZap size={16} />
+          <div>
+            <strong>已休眠释放内存</strong>
+            <div>
+              上次目标 <code className="mono">{status.last_target || '-'}</code>{' '}
+              因空闲超时已安全卸载并停止 QEMU，点击右侧按钮可快速热唤醒恢复挂载。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm alert-close"
+            onClick={handleWake}
+            disabled={wakeBusy}
+          >
+            <IconZap size={14} />
+            <span>{wakeBusy ? '正在热唤醒...' : '热唤醒挂载'}</span>
+          </button>
+        </div>
+      )}
+
       {status?.error && (
         <div className="alert alert-danger">
           <IconAlert size={16} />
@@ -384,6 +610,16 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
             </div>
 
             <div className="btn-row">
+              {status?.active_snapshot && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={snapMountBusy || unmountBusy}
+                  onClick={() => handleMountSnapshot(null)}
+                >
+                  {snapMountBusy ? '切换中...' : '切回实时卷'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-danger"
@@ -404,6 +640,16 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               </button>
             </div>
           </div>
+
+          {status?.active_snapshot && (
+            <div className="alert alert-warn snapshot-banner">
+              <IconCamera size={15} />
+              <span>
+                当前已只读挂载 APFS 本地快照：<code className="mono">{status.active_snapshot}</code>
+                （任何写入均返回 EROFS）。
+              </span>
+            </div>
+          )}
 
           {effectiveVolumes.length > 0 && (
             <div className="table-wrap">
@@ -464,6 +710,158 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                               </span>
                             )}
                           </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* APFS Local Snapshots Panel */}
+      {isMounted && (apfsVolumes.length > 0 || Boolean(status?.active_snapshot)) && (
+        <section className="card">
+          <div className="card-header">
+            <div className="title-with-icon">
+              <IconCamera size={18} />
+              <div>
+                <h2 className="card-title">APFS 本地快照</h2>
+                <p className="card-subtitle">
+                  列出、创建 APFS 本地快照，支持一键切换为只读快照视图或切回实时可读写卷。
+                </p>
+              </div>
+            </div>
+
+            <div className="btn-row">
+              {apfsVolumes.length > 1 && (
+                <select
+                  aria-label="选择 APFS 卷"
+                  className="input input-compact mono"
+                  value={selectedSnapDev}
+                  onChange={(e) => setSelectedSnapDev(e.target.value)}
+                >
+                  {apfsVolumes.map((v) => (
+                    <option key={v.dev} value={v.dev}>
+                      {v.name || v.dev} ({v.dev})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {status?.active_snapshot && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={snapMountBusy || unmountBusy}
+                  onClick={() => handleMountSnapshot(null)}
+                >
+                  {snapMountBusy ? '切换中...' : '切回实时卷'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={snapshotsLoading || !selectedSnapDev}
+                onClick={() => fetchSnapshots(selectedSnapDev)}
+              >
+                <IconRefresh size={14} className={snapshotsLoading ? 'spin' : ''} />
+                <span>{snapshotsLoading ? '刷新中...' : '刷新快照'}</span>
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={handleCreateSnapshot} className="snapshot-create-form">
+            <div className="field field-grow">
+              <label htmlFor="new-snapshot-name">新建本地快照名称</label>
+              <input
+                id="new-snapshot-name"
+                className="input mono"
+                value={newSnapName}
+                onChange={(e) => setNewSnapName(e.target.value)}
+                placeholder="例如 r3_snap_1 或 com.anymacfs.backup"
+                disabled={Boolean(status?.active_snapshot) || effectiveReadOnly || snapCreateBusy}
+              />
+            </div>
+            <div className="field field-btn">
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={
+                  Boolean(status?.active_snapshot) ||
+                  effectiveReadOnly ||
+                  snapCreateBusy ||
+                  !newSnapName.trim()
+                }
+                title={
+                  status?.active_snapshot || effectiveReadOnly
+                    ? '只读模式或快照视图下无法创建新快照，请先切回实时卷'
+                    : '在当前 APFS 卷创建本地快照'
+                }
+              >
+                {snapCreateBusy ? '创建中...' : '创建快照'}
+              </button>
+            </div>
+          </form>
+
+          {snapshotsError && (
+            <div className="alert alert-danger snapshot-alert">
+              <IconAlert size={15} />
+              <span>{snapshotsError}</span>
+            </div>
+          )}
+
+          {snapshots.length === 0 ? (
+            <div className="empty-box">
+              {snapshotsLoading ? '正在加载 APFS 快照列表...' : '当前 APFS 卷暂无本地快照。'}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>快照名称</th>
+                    <th>UUID</th>
+                    <th>XID</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {snapshots.map((snap) => {
+                    const isActiveSnap = status?.active_snapshot === snap.name;
+                    return (
+                      <tr key={snap.name}>
+                        <td>
+                          <strong className="mono">{snap.name}</strong>
+                          {isActiveSnap && (
+                            <span className="pill pill-warn snapshot-active-pill">当前挂载</span>
+                          )}
+                        </td>
+                        <td className="mono muted-text">{snap.uuid || '-'}</td>
+                        <td className="mono muted-text">
+                          {typeof snap.xid === 'number' ? snap.xid : '-'}
+                        </td>
+                        <td>
+                          {isActiveSnap ? (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-xs"
+                              disabled={snapMountBusy || unmountBusy}
+                              onClick={() => handleMountSnapshot(null)}
+                            >
+                              切回实时卷
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              disabled={snapMountBusy || unmountBusy}
+                              onClick={() => handleMountSnapshot(snap.name)}
+                            >
+                              只读挂载快照
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -579,7 +977,16 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                       </div>
                       <div className="badge-group">
                         {disk.has_apple_fs && <span className="pill pill-success">含 Apple 分区</span>}
-                        {disk.removable && <span className="pill">可移动</span>}
+                        {disk.usb_external && <span className="pill pill-info">USB</span>}
+                        {disk.is_4kn && (
+                          <span
+                            className="pill pill-warn"
+                            title={`逻辑扇区 ${disk.logical_sector_size ?? 4096} B / 物理扇区 ${disk.physical_sector_size ?? 4096} B`}
+                          >
+                            4Kn
+                          </span>
+                        )}
+                        {disk.removable && !disk.usb_external && <span className="pill">可移动</span>}
                         {disk.read_only && <span className="pill pill-warn">硬件只读</span>}
                         {disk.mounted_on_host && (
                           <span className="pill pill-danger">宿主机已挂载</span>
@@ -997,6 +1404,43 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     <pre className="cmd-pre mono">{cmd.command}</pre>
                   </div>
                 ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Idle Auto-Sleep Settings Card */}
+          <section className="card">
+            <div className="card-header idle-card-header">
+              <div className="title-with-icon">
+                <IconClock size={18} />
+                <div>
+                  <h2 className="card-title">空闲自动休眠与内存释放</h2>
+                  <p className="card-subtitle">
+                    无 FUSE I/O 且无活跃网页终端达到设定时长后，自动安全卸载并停止 QEMU 释放内存，支持一键热唤醒。
+                  </p>
+                </div>
+              </div>
+              <div className="idle-select-wrap">
+                <label htmlFor="idle-timeout-select" className="muted-text">
+                  超时时间
+                </label>
+                <select
+                  id="idle-timeout-select"
+                  className="input input-compact"
+                  value={String(idleTimeoutSecs)}
+                  disabled={idleSaving}
+                  onChange={(e) => handleIdleTimeoutChange(Number(e.target.value))}
+                >
+                  <option value="0">关闭</option>
+                  <option value="300">5 分钟</option>
+                  <option value="900">15 分钟</option>
+                  <option value="1800">30 分钟</option>
+                  {![0, 300, 900, 1800].includes(idleTimeoutSecs) && (
+                    <option value={String(idleTimeoutSecs)}>
+                      自定义 ({idleTimeoutSecs} 秒)
+                    </option>
+                  )}
+                </select>
               </div>
             </div>
           </section>

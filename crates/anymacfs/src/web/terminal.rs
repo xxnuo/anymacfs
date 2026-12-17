@@ -274,6 +274,7 @@ async fn handle_ws_container_pty(
         send_ws_error_and_close(&mut socket, "容器网页终端并发会话数已达上限").await;
         return Ok(());
     };
+    let _pty_guard = state.track_web_pty();
 
     let (master_fd, mut child) = match spawn_local_pty(cols, rows, None) {
         Ok(pair) => pair,
@@ -475,6 +476,7 @@ async fn handle_ws_guest_pty(
         send_ws_error_and_close(&mut socket, &format!("启动 Guest PTY 失败: {e}")).await;
         return Ok(());
     }
+    let _pty_guard = state.track_web_pty();
 
     let PooledConn {
         reader,

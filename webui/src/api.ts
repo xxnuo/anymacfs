@@ -1,15 +1,21 @@
 import type {
+  CreateSnapshotRequest,
+  CreateSnapshotResponse,
   DisksResponse,
+  IdleSettingsResponse,
+  ListSnapshotsResponse,
   LlmGuideResponse,
   LogsResponse,
   MountRequest,
   MountResponse,
+  MountSnapshotRequest,
   StatusResponse,
   UnlockRequest,
   UnlockResponse,
   UnmountRequest,
   UnmountResponse,
   UsageResponse,
+  WakeResponse,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'anymacfs_web_token';
@@ -134,6 +140,42 @@ export const api = {
     return requestJson<UnmountResponse>('/api/v1/unmount', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  listSnapshots(device?: string): Promise<ListSnapshotsResponse> {
+    const query = device ? `?device=${encodeURIComponent(device)}` : '';
+    return requestJson<ListSnapshotsResponse>(`/api/v1/snapshots${query}`);
+  },
+
+  createSnapshot(payload: CreateSnapshotRequest): Promise<CreateSnapshotResponse> {
+    return requestJson<CreateSnapshotResponse>('/api/v1/snapshots/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  mountSnapshot(payload: MountSnapshotRequest): Promise<MountResponse> {
+    return requestJson<MountResponse>('/api/v1/snapshots/mount', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getIdleSettings(): Promise<IdleSettingsResponse> {
+    return requestJson<IdleSettingsResponse>('/api/v1/settings/idle');
+  },
+
+  setIdleSettings(idle_timeout_secs: number): Promise<IdleSettingsResponse> {
+    return requestJson<IdleSettingsResponse>('/api/v1/settings/idle', {
+      method: 'POST',
+      body: JSON.stringify({ idle_timeout_secs }),
+    });
+  },
+
+  wake(): Promise<WakeResponse> {
+    return requestJson<WakeResponse>('/api/v1/wake', {
+      method: 'POST',
     });
   },
 

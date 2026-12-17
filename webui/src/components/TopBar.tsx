@@ -98,6 +98,21 @@ export const TopBar: React.FC<TopBarProps> = ({
             </div>
           </div>
 
+          {status?.active_snapshot && (
+            <span
+              className="pill pill-warn"
+              title={`当前处于只读 APFS 本地快照视图: ${status.active_snapshot}`}
+            >
+              快照只读: {status.active_snapshot}
+            </span>
+          )}
+
+          {status?.auto_slept && (status?.state || '').toLowerCase() === 'idle' && (
+            <span className="pill pill-info" title="空闲自动休眠已释放 QEMU 内存">
+              已休眠
+            </span>
+          )}
+
           <span className={`state-badge tone-${stateMeta.tone}`} title={stateMeta.zhLabel}>
             <span className="state-dot" />
             <span>{stateMeta.badgeText}</span>

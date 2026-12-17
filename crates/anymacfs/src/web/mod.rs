@@ -3,15 +3,19 @@ pub mod assets;
 pub mod docs;
 pub mod terminal;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anymacfs_proto::control::{ListDisksResponse, UnlockVolumeResponse};
+use anymacfs_proto::control::{
+    CreateSnapshotResponse, ListDisksResponse, ListSnapshotsResponse, UnlockVolumeResponse,
+};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -23,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
-use tracing::info;
+use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::RuntimeConfig;
@@ -99,6 +103,14 @@ pub struct HostDiskInfo {
     pub mounted_on_host: bool,
     pub has_apple_fs: bool,
     #[serde(default)]
+    pub is_4kn: bool,
+    #[serde(default)]
+    pub usb_external: bool,
+    #[serde(default)]
+    pub logical_sector_size: u32,
+    #[serde(default)]
+    pub physical_sector_size: u32,
+    #[serde(default)]
     pub partitions: Vec<HostPartitionInfo>,
     pub recommended_mount_cmd: String,
 }
@@ -125,6 +137,8 @@ pub struct MountParams {
     pub pgid: Option<u32>,
     #[serde(default)]
     pub volume: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<String>,
     #[serde(default)]
     pub passphrase: Option<String>,
     #[serde(default)]
@@ -154,6 +168,7 @@ impl fmt::Debug for MountParams {
             .field("puid", &self.puid)
             .field("pgid", &self.pgid)
             .field("volume", &self.volume)
+            .field("snapshot", &self.snapshot)
             .field(
                 "passphrase",
                 &self.passphrase.as_ref().map(|_| "<redacted>"),
@@ -254,6 +269,17 @@ pub trait MountController: Send + Sync {
     ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>>;
 
     fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>>;
+
+    fn list_snapshots(
+        &self,
+        dev_id: String,
+    ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>>;
+
+    fn create_snapshot(
+        &self,
+        dev_id: String,
+        snapshot_name: String,
+    ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>>;
 }
 
 /// Minimal fallback controller for standalone testing or unmounted previews.
@@ -305,6 +331,29 @@ impl MountController for NoopMountController {
             ))
         })
     }
+
+    fn list_snapshots(
+        &self,
+        _dev_id: String,
+    ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "macOS Recovery 虚拟机未运行，无法查询快照".to_string(),
+            ))
+        })
+    }
+
+    fn create_snapshot(
+        &self,
+        _dev_id: String,
+        _snapshot_name: String,
+    ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "macOS Recovery 虚拟机未运行，无法创建快照".to_string(),
+            ))
+        })
+    }
 }
 
 pub fn detect_runtime_mode() -> String {
@@ -343,6 +392,16 @@ pub struct WebSessionSnapshot {
     pub network_mode: String,
     pub mtu: u32,
     pub fast_boot: bool,
+    #[serde(default)]
+    pub active_snapshot: Option<String>,
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub auto_slept: bool,
+    #[serde(default)]
+    pub last_target: Option<String>,
+    #[serde(default)]
+    pub recent_hotplug: Option<String>,
     pub volumes: Vec<MountedVolumeStatus>,
     pub stats: IoStatsSnapshot,
     pub error: Option<String>,
@@ -369,7 +428,7 @@ impl WebSessionSnapshot {
             target: cfg.target.clone(),
             mount_point: cfg.mount_point.clone(),
             host_usage_hint,
-            read_only: cfg.read_only,
+            read_only: cfg.read_only || cfg.snapshot.is_some(),
             ignore_permissions: cfg.ignore_permissions,
             puid: cfg.puid,
             pgid: cfg.pgid,
@@ -382,6 +441,11 @@ impl WebSessionSnapshot {
             },
             mtu: cfg.agent_mtu,
             fast_boot: cfg.fast_boot,
+            active_snapshot: cfg.snapshot.clone(),
+            idle_timeout_secs: cfg.idle_timeout_secs,
+            auto_slept: false,
+            last_target: cfg.target.clone(),
+            recent_hotplug: None,
             volumes: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
@@ -401,6 +465,9 @@ impl WebSessionSnapshot {
         self.state = st.phase;
         self.phase = st.phase;
         self.pid = st.pid;
+        if st.target.is_some() {
+            self.last_target = st.target.clone();
+        }
         self.target = st.target;
         self.mount_point = st.mount_point.clone();
         self.host_usage_hint = format_host_usage_hint(&self.runtime_mode, &st.mount_point);
@@ -413,6 +480,10 @@ impl WebSessionSnapshot {
         self.network_mode = st.network_mode;
         self.mtu = st.mtu;
         self.fast_boot = st.fast_boot;
+        self.active_snapshot = st.active_snapshot;
+        if st.phase == SessionPhase::Mounted {
+            self.auto_slept = false;
+        }
         self.volumes = st.volumes;
         self.stats = st.stats;
         self.error = st.error;
@@ -433,6 +504,7 @@ impl WebSessionSnapshot {
         self.network_mode = "idle".to_string();
         self.mtu = cfg.agent_mtu;
         self.fast_boot = cfg.fast_boot;
+        self.active_snapshot = None;
         self.volumes.clear();
         self.stats = IoStatsSnapshot::default();
         self.error = None;
@@ -524,6 +596,16 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+pub struct WebPtyGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for WebPtyGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct WebAppState {
     pub config: RuntimeConfig,
@@ -532,6 +614,11 @@ pub struct WebAppState {
     pub auth: WebAuthPolicy,
     pub logs: Arc<RwLock<VecDeque<String>>>,
     pub pty_slots: Arc<Semaphore>,
+    pub active_web_ptys: Arc<AtomicUsize>,
+    pub last_mount_params: Arc<RwLock<Option<MountParams>>>,
+    pub idle_timeout_secs: Arc<AtomicU64>,
+    pub idle_setting_epoch: Arc<AtomicU64>,
+    pub idle_reset_at: Arc<RwLock<Instant>>,
 }
 
 impl fmt::Debug for WebAppState {
@@ -553,6 +640,7 @@ impl WebAppState {
         controller: Arc<dyn MountController>,
     ) -> Self {
         let auth = WebAuthPolicy::from_config(&config, true);
+        let idle_secs = config.idle_timeout_secs;
         let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
             &config,
             initial_phase,
@@ -566,6 +654,11 @@ impl WebAppState {
             auth,
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+            active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            last_mount_params: Arc::new(RwLock::new(None)),
+            idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
+            idle_setting_epoch: Arc::new(AtomicU64::new(0)),
+            idle_reset_at: Arc::new(RwLock::new(Instant::now())),
         }
     }
 
@@ -576,6 +669,7 @@ impl WebAppState {
         controller: Arc<dyn MountController>,
         auth: WebAuthPolicy,
     ) -> Self {
+        let idle_secs = config.idle_timeout_secs;
         let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
             &config,
             initial_phase,
@@ -589,7 +683,74 @@ impl WebAppState {
             auth,
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+            active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            last_mount_params: Arc::new(RwLock::new(None)),
+            idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
+            idle_setting_epoch: Arc::new(AtomicU64::new(0)),
+            idle_reset_at: Arc::new(RwLock::new(Instant::now())),
         }
+    }
+
+    pub fn track_web_pty(&self) -> WebPtyGuard {
+        self.active_web_ptys.fetch_add(1, Ordering::Relaxed);
+        WebPtyGuard {
+            counter: Arc::clone(&self.active_web_ptys),
+        }
+    }
+
+    pub fn active_web_pty_count(&self) -> usize {
+        self.active_web_ptys.load(Ordering::Relaxed)
+    }
+
+    pub fn get_idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_idle_timeout_secs(&self, secs: u64) {
+        self.idle_timeout_secs.store(secs, Ordering::Relaxed);
+        *self.idle_reset_at.write().await = Instant::now();
+        self.idle_setting_epoch.fetch_add(1, Ordering::SeqCst);
+        self.snapshot.write().await.idle_timeout_secs = secs;
+    }
+
+    pub async fn save_last_mount_params(&self, params: &MountParams) {
+        let mut sanitized = params.clone();
+        // Never retain FileVault passphrases in cached wake/remount parameters.
+        if let Some(ref mut p) = sanitized.passphrase {
+            p.zeroize();
+        }
+        sanitized.passphrase = None;
+        let target = sanitized.target.trim().to_string();
+        if !target.is_empty() {
+            self.snapshot.write().await.last_target = Some(target);
+        }
+        *self.last_mount_params.write().await = Some(sanitized);
+    }
+
+    pub async fn get_or_synthesize_last_mount_params(&self) -> Option<MountParams> {
+        if let Some(saved) = self.last_mount_params.read().await.clone() {
+            return Some(saved);
+        }
+        let snap = self.snapshot.read().await.clone();
+        let target = snap.target.or(snap.last_target)?;
+        if target.trim().is_empty() {
+            return None;
+        }
+        Some(MountParams {
+            target,
+            mount_point: Some(snap.mount_point),
+            read_only: Some(snap.read_only),
+            ignore_permissions: Some(snap.ignore_permissions),
+            puid: Some(snap.puid),
+            pgid: Some(snap.pgid),
+            volume: self.config.volume.clone(),
+            snapshot: snap.active_snapshot,
+            passphrase: None,
+            key_file: self.config.key_file.clone(),
+            fast_boot: Some(snap.fast_boot),
+            macos_version: Some(snap.macos_version),
+            disk_bus: Some(snap.disk_bus),
+        })
     }
 
     pub async fn push_log(&self, line: impl Into<String>) {
@@ -876,6 +1037,14 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/unlock", post(api::post_unlock))
         .route("/api/v1/unmount", post(api::post_unmount))
         .route("/api/v1/eject", post(api::post_unmount))
+        .route("/api/v1/snapshots", get(api::get_snapshots))
+        .route("/api/v1/snapshots/create", post(api::post_snapshots_create))
+        .route("/api/v1/snapshots/mount", post(api::post_snapshots_mount))
+        .route(
+            "/api/v1/settings/idle",
+            get(api::get_idle_settings).post(api::post_idle_settings),
+        )
+        .route("/api/v1/wake", post(api::post_wake))
         .route("/api/v1/usage", get(api::get_usage))
         .route("/api/v1/logs", get(api::get_logs))
         .route("/ws/terminal", get(terminal::ws_terminal))
@@ -932,9 +1101,201 @@ pub async fn serve_web_with_listener(
         );
     }
 
+    let web_mode = state.snapshot.read().await.web_mode;
+    let bg_tasks = if web_mode {
+        Some(spawn_web_background_monitors(state.clone()))
+    } else {
+        None
+    };
+
     let app = build_router(state);
-    axum::serve(listener, app).await?;
+    let res = axum::serve(listener, app).await;
+    if let Some((idle_task, hotplug_task)) = bg_tasks {
+        idle_task.abort();
+        hotplug_task.abort();
+    }
+    res?;
     Ok(())
+}
+
+/// Scans a `/sys/block`-like directory and returns non-loop/non-ram block device names.
+pub(crate) fn scan_sys_block_names(sys_block_dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(sys_block_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("zram")
+        {
+            continue;
+        }
+        out.insert(name);
+    }
+    out
+}
+
+fn spawn_web_background_monitors(
+    state: WebAppState,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let idle_state = state.clone();
+    let idle_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut seen_epoch = idle_state.idle_setting_epoch.load(Ordering::SeqCst);
+        let mut last_ops: Option<u64> = None;
+        let mut idle_since: Option<Instant> = None;
+
+        loop {
+            ticker.tick().await;
+            let timeout_secs = idle_state.get_idle_timeout_secs();
+            let cur_epoch = idle_state.idle_setting_epoch.load(Ordering::SeqCst);
+
+            let (phase, ops_total) = {
+                let snap = idle_state.snapshot.read().await;
+                (snap.phase, snap.stats.ops_total)
+            };
+
+            if timeout_secs == 0 || phase != SessionPhase::Mounted {
+                last_ops = None;
+                idle_since = None;
+                seen_epoch = cur_epoch;
+                continue;
+            }
+
+            if cur_epoch != seen_epoch {
+                seen_epoch = cur_epoch;
+                last_ops = Some(ops_total);
+                idle_since = Some(*idle_state.idle_reset_at.read().await);
+            }
+
+            if idle_state.active_web_pty_count() > 0 {
+                last_ops = Some(ops_total);
+                idle_since = Some(Instant::now());
+                continue;
+            }
+
+            match last_ops {
+                Some(prev) if prev == ops_total => {
+                    let started = *idle_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_secs(timeout_secs) {
+                        if let Some(saved) = idle_state.get_or_synthesize_last_mount_params().await {
+                            idle_state.save_last_mount_params(&saved).await;
+                        }
+                        let target_for_log = {
+                            let mut snap = idle_state.snapshot.write().await;
+                            if snap.phase != SessionPhase::Mounted {
+                                last_ops = None;
+                                idle_since = None;
+                                continue;
+                            }
+                            if snap.last_target.is_none() {
+                                snap.last_target = snap.target.clone();
+                            }
+                            snap.auto_slept = true;
+                            snap.set_phase(SessionPhase::Unmounting);
+                            snap.last_target.clone()
+                        };
+
+                        info!(
+                            idle_timeout_secs = timeout_secs,
+                            target = ?target_for_log,
+                            "空闲超时，自动休眠卸载并停止 QEMU 以释放内存"
+                        );
+                        idle_state
+                            .push_log(format!(
+                                "空闲超时 ({timeout_secs}s)，自动休眠卸载并停止 QEMU 释放内存"
+                            ))
+                            .await;
+
+                        match idle_state
+                            .controller
+                            .unmount(UnmountParams {
+                                force: false,
+                                stop_vm: true,
+                            })
+                            .await
+                        {
+                            Ok(res) => {
+                                let mut snap = idle_state.snapshot.write().await;
+                                if snap.web_mode || res.ok {
+                                    snap.reset_to_idle(&idle_state.config);
+                                    snap.auto_slept = true;
+                                }
+                                idle_state
+                                    .push_log(format!(
+                                        "自动休眠完成（已释放 QEMU 内存）: {}",
+                                        res.message
+                                    ))
+                                    .await;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "空闲自动休眠卸载失败");
+                                idle_state.snapshot.write().await.auto_slept = false;
+                                idle_state
+                                    .push_log(format!("空闲自动休眠卸载失败: {e}"))
+                                    .await;
+                            }
+                        }
+
+                        last_ops = None;
+                        idle_since = None;
+                    }
+                }
+                _ => {
+                    last_ops = Some(ops_total);
+                    idle_since = Some(Instant::now());
+                }
+            }
+        }
+    });
+
+    let hotplug_state = state;
+    let hotplug_task = tokio::spawn(async move {
+        let sys_block = PathBuf::from("/sys/block");
+        let mut known = tokio::task::spawn_blocking({
+            let p = sys_block.clone();
+            move || scan_sys_block_names(&p)
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            let p = sys_block.clone();
+            let current = tokio::task::spawn_blocking(move || scan_sys_block_names(&p))
+                .await
+                .unwrap_or_default();
+
+            let added: Vec<String> = current.difference(&known).cloned().collect();
+            known = current;
+
+            if let Some(new_dev_name) = added.first() {
+                let dev_path = format!("/dev/{new_dev_name}");
+                info!(device = %dev_path, "热插拔监控检测到新接入块设备，刷新磁盘列表");
+                let _ = hotplug_state.controller.list_disks().await;
+                {
+                    let mut snap = hotplug_state.snapshot.write().await;
+                    snap.recent_hotplug = Some(dev_path.clone());
+                }
+                hotplug_state
+                    .push_log(format!("检测到新接入块设备: {dev_path}"))
+                    .await;
+            }
+        }
+    });
+
+    (idle_task, hotplug_task)
 }
 
 #[cfg(test)]
@@ -969,6 +1330,8 @@ mod tests {
             passphrase: None,
             key_file: None,
             volume: None,
+            snapshot: None,
+            idle_timeout_secs: 0,
             cpu_cores: 4,
             ram_mib: 4096,
             disk_bus: DiskBus::Auto,
@@ -997,6 +1360,7 @@ mod tests {
         unmount_called: AtomicBool,
         guest_shell_addr: AsyncMutex<Option<SocketAddr>>,
         guest_token: [u8; 32],
+        snapshots: AsyncMutex<Vec<anymacfs_proto::control::ApfsSnapshotInfo>>,
     }
 
     impl MockWebController {
@@ -1007,6 +1371,7 @@ mod tests {
                 unmount_called: AtomicBool::new(false),
                 guest_shell_addr: AsyncMutex::new(None),
                 guest_token: [0x5Au8; 32],
+                snapshots: AsyncMutex::new(Vec::new()),
             }
         }
     }
@@ -1024,6 +1389,10 @@ mod tests {
                         read_only: false,
                         mounted_on_host: false,
                         has_apple_fs: true,
+                        is_4kn: false,
+                        usb_external: true,
+                        logical_sector_size: 512,
+                        physical_sector_size: 4096,
                         partitions: vec![HostPartitionInfo {
                             index: 2,
                             name: "TestPlain".into(),
@@ -1043,11 +1412,19 @@ mod tests {
         fn mount(&self, mut params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
             self.mount_called.store(true, Ordering::SeqCst);
             let _pw = params.take_passphrase_zeroizing();
+            let snap_opt = params.snapshot.clone();
+            let ro = params.read_only.unwrap_or(false) || snap_opt.is_some();
+            let target = params.target.clone();
             let snap = Arc::clone(&self.snapshot);
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let mut g = snap.write().await;
                 g.set_phase(SessionPhase::Mounted);
+                g.target = Some(target.clone());
+                g.last_target = Some(target);
+                g.read_only = ro;
+                g.active_snapshot = snap_opt;
+                g.auto_slept = false;
                 g.network_mode = "tap+vhost-net".into();
                 g.volumes = vec![MountedVolumeStatus {
                     vol_id: 1,
@@ -1114,6 +1491,38 @@ mod tests {
                 .map_err(|e| WebControllerError::ServiceUnavailable(e.to_string()))
             })
         }
+
+        fn list_snapshots(
+            &self,
+            dev_id: String,
+        ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>> {
+            Box::pin(async move {
+                let snapshots = self.snapshots.lock().await.clone();
+                Ok(ListSnapshotsResponse { dev_id, snapshots })
+            })
+        }
+
+        fn create_snapshot(
+            &self,
+            dev_id: String,
+            snapshot_name: String,
+        ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
+            Box::pin(async move {
+                let mut list = self.snapshots.lock().await;
+                let idx = list.len();
+                list.push(anymacfs_proto::control::ApfsSnapshotInfo {
+                    name: snapshot_name.clone(),
+                    uuid: format!("UUID-{}", idx + 1),
+                    xid: Some((idx + 10) as u64),
+                    purgeable: Some(false),
+                });
+                Ok(CreateSnapshotResponse {
+                    dev_id,
+                    snapshot_name,
+                    created: true,
+                })
+            })
+        }
     }
 
     async fn spawn_test_server(
@@ -1127,6 +1536,7 @@ mod tests {
             true,
         )));
         let ctrl = Arc::new(MockWebController::new(Arc::clone(&snapshot)));
+        let idle_secs = cfg.idle_timeout_secs;
         let state = WebAppState {
             config: cfg,
             snapshot,
@@ -1134,6 +1544,11 @@ mod tests {
             auth,
             logs: Arc::new(RwLock::new(VecDeque::new())),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
+            active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            last_mount_params: Arc::new(RwLock::new(None)),
+            idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
+            idle_setting_epoch: Arc::new(AtomicU64::new(0)),
+            idle_reset_at: Arc::new(RwLock::new(Instant::now())),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1993,5 +2408,189 @@ mod tests {
         assert!(container_cmds
             .iter()
             .any(|c| c.contains("docker run") && c.contains(":rshared")));
+    }
+
+    #[tokio::test]
+    async fn round3_snapshots_idle_sleep_and_hot_wake_api() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, true);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Mount live R/W
+        let m = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "/dev/sdb",
+                    "read_only": false,
+                    "fast_boot": true
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 2. Create and list APFS snapshots
+        let c = client
+            .post(format!("{base}/api/v1/snapshots/create"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "r3_snap_1"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c.status(), StatusCode::OK);
+
+        let ls: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/v1/snapshots?device=disk2s1"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ls["dev_id"], "disk2s1");
+        assert_eq!(ls["snapshots"][0]["name"], "r3_snap_1");
+
+        // 3. Mount snapshot read-only -> active_snapshot == "r3_snap_1" && read_only == true
+        let ms = client
+            .post(format!("{base}/api/v1/snapshots/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "r3_snap_1"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ms.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let snap = state.snapshot.read().await;
+            assert_eq!(snap.phase, SessionPhase::Mounted);
+            assert_eq!(snap.active_snapshot.as_deref(), Some("r3_snap_1"));
+            assert!(snap.read_only);
+        }
+
+        // 4. Switch back to live R/W mount (snapshot_name = null)
+        let live = client
+            .post(format!("{base}/api/v1/snapshots/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": null
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let snap = state.snapshot.read().await;
+            assert_eq!(snap.phase, SessionPhase::Mounted);
+            assert_eq!(snap.active_snapshot, None);
+            assert!(!snap.read_only);
+        }
+
+        // 5. Configure idle auto-sleep to 1s and verify auto-sleep triggers cleanly
+        let idle_set = client
+            .post(format!("{base}/api/v1/settings/idle"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "idle_timeout_secs": 1 })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(idle_set.status(), StatusCode::OK);
+
+        let idle_get: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/v1/settings/idle"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idle_get["idle_timeout_secs"], 1);
+
+        // Wait up to 3.5s for the 1s idle monitor to unmount and mark auto_slept == true
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let snap = state.snapshot.read().await;
+            if snap.phase == SessionPhase::Idle && snap.auto_slept {
+                assert_eq!(snap.last_target.as_deref(), Some("/dev/sdb"));
+                break;
+            }
+            drop(snap);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for idle auto-sleep"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Disable idle timeout before waking so it stays mounted during assertion
+        let _ = client
+            .post(format!("{base}/api/v1/settings/idle"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "idle_timeout_secs": 0 })).unwrap())
+            .send()
+            .await
+            .unwrap();
+
+        // 6. Hot wake via POST /api/v1/wake
+        let wake = client
+            .post(format!("{base}/api/v1/wake"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wake.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let snap = state.snapshot.read().await;
+            assert_eq!(snap.phase, SessionPhase::Mounted);
+            assert!(!snap.auto_slept);
+            assert_eq!(snap.target.as_deref(), Some("/dev/sdb"));
+        }
+    }
+
+    #[test]
+    fn sys_block_scanner_filters_loop_and_ram_devices() {
+        let dir = PathBuf::from(format!(".tmp/sys-block-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["loop0", "loop1", "ram0", "zram0", "sda", "sdb", "nvme0n1"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        let scanned = scan_sys_block_names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(scanned.contains("sda"));
+        assert!(scanned.contains("sdb"));
+        assert!(scanned.contains("nvme0n1"));
+        assert!(!scanned.contains("loop0"));
+        assert!(!scanned.contains("ram0"));
+        assert!(!scanned.contains("zram0"));
     }
 }

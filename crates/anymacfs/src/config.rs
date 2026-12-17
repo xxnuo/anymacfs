@@ -199,6 +199,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub assets_dir: Option<PathBuf>,
 
+    /// Automatically unmount and stop QEMU after SECS of FUSE/terminal inactivity (0 = disabled, env: IDLE_UNMOUNT_SECS)
+    #[arg(long, global = true, value_name = "SECS")]
+    pub idle_timeout: Option<u64>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -291,6 +295,10 @@ pub struct MountArgs {
     /// Specific APFS/HFS+ volume name or UUID to expose at root
     #[arg(long)]
     pub volume: Option<String>,
+
+    /// APFS local snapshot name to mount strictly read-only (env: SNAPSHOT)
+    #[arg(long, value_name = "NAME")]
+    pub snapshot: Option<String>,
 
     /// FileVault passphrase file path
     #[arg(long)]
@@ -476,6 +484,8 @@ pub struct RuntimeConfig {
     pub passphrase: Option<SecretString>,
     pub key_file: Option<PathBuf>,
     pub volume: Option<String>,
+    pub snapshot: Option<String>,
+    pub idle_timeout_secs: u64,
     pub cpu_cores: u32,
     pub ram_mib: u64,
     pub disk_bus: DiskBus,
@@ -575,6 +585,18 @@ impl RuntimeConfig {
             .clone()
             .or_else(|| env_nonempty("VOLUME"));
 
+        let snapshot = mount
+            .snapshot
+            .clone()
+            .or_else(|| env_nonempty("SNAPSHOT"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let idle_timeout_secs = match cli.idle_timeout {
+            Some(v) => v,
+            None => parse_env_u64("IDLE_UNMOUNT_SECS", 0)?,
+        };
+
         let cpu_cores = parse_env_u32("CPU_CORES", 4)?;
         if !(1..=64).contains(&cpu_cores) {
             return Err(ConfigError::InvalidValue {
@@ -671,6 +693,8 @@ impl RuntimeConfig {
             passphrase,
             key_file,
             volume,
+            snapshot,
+            idle_timeout_secs,
             cpu_cores,
             ram_mib,
             disk_bus,
@@ -1073,6 +1097,16 @@ fn parse_env_bool(name: &'static str, default: bool) -> Result<bool, ConfigError
     }
 }
 
+fn parse_env_u64(name: &'static str, default: u64) -> Result<u64, ConfigError> {
+    let Some(raw) = env_nonempty(name) else {
+        return Ok(default);
+    };
+    raw.parse::<u64>().map_err(|e| ConfigError::InvalidValue {
+        key: name,
+        reason: format!("invalid u64 '{raw}': {e}"),
+    })
+}
+
 fn parse_env_u32(name: &'static str, default: u32) -> Result<u32, ConfigError> {
     let Some(raw) = env_nonempty(name) else {
         return Ok(default);
@@ -1318,5 +1352,31 @@ mod tests {
         let dbg = format!("{cli:?}");
         assert!(!dbg.contains("cli-secret-pass"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn cli_snapshot_and_idle_timeout_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--snapshot",
+            "r3_snap_1",
+            "--idle-timeout",
+            "300",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m)) = cli.command else {
+            panic!("expected mount");
+        };
+        let cfg = RuntimeConfig::from_env_and_cli(&cli, Some(m)).unwrap();
+        assert_eq!(cfg.snapshot.as_deref(), Some("r3_snap_1"));
+        assert_eq!(cfg.idle_timeout_secs, 300);
+
+        let cli_web = Cli::try_parse_from(["anymacfs", "web", "--idle-timeout", "900"]).unwrap();
+        let cfg_web = RuntimeConfig::from_env_and_cli(&cli_web, None).unwrap();
+        assert_eq!(cfg_web.snapshot, None);
+        assert_eq!(cfg_web.idle_timeout_secs, 900);
     }
 }

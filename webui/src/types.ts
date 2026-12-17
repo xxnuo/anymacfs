@@ -43,6 +43,11 @@ export interface StatusResponse {
   network_mode?: string | null;
   mtu?: number | null;
   fast_boot?: boolean;
+  active_snapshot?: string | null;
+  idle_timeout_secs?: number;
+  auto_slept?: boolean;
+  last_target?: string | null;
+  recent_hotplug?: string | null;
   volumes: MountedVolumeInfo[];
   stats: StatusStats;
   error?: string | null;
@@ -71,6 +76,10 @@ export interface DiskEntry {
   read_only?: boolean;
   mounted_on_host?: boolean;
   has_apple_fs?: boolean;
+  is_4kn?: boolean;
+  usb_external?: boolean;
+  logical_sector_size?: number;
+  physical_sector_size?: number;
   partitions: DiskPartition[];
   recommended_mount_cmd?: string | null;
 }
@@ -127,6 +136,7 @@ export interface MountRequest {
   puid?: number;
   pgid?: number;
   volume?: string | null;
+  snapshot?: string | null;
   passphrase?: string | null;
   key_file?: string | null;
   fast_boot?: boolean;
@@ -191,6 +201,50 @@ export interface UsageResponse {
 
 export interface LogsResponse {
   lines: string[];
+}
+
+export interface ApfsSnapshotInfo {
+  name: string;
+  uuid?: string;
+  xid?: number | null;
+  purgeable?: boolean | null;
+}
+
+export interface ListSnapshotsResponse {
+  dev_id: string;
+  snapshots: ApfsSnapshotInfo[];
+}
+
+export interface CreateSnapshotRequest {
+  device: string;
+  snapshot_name: string;
+}
+
+export interface CreateSnapshotResponse {
+  ok?: boolean;
+  dev_id: string;
+  snapshot_name: string;
+  created: boolean;
+}
+
+export interface MountSnapshotRequest {
+  device?: string | null;
+  snapshot_name?: string | null;
+}
+
+export interface IdleSettingsResponse {
+  ok?: boolean;
+  idle_timeout_secs: number;
+  auto_slept?: boolean;
+  last_target?: string | null;
+}
+
+export interface WakeResponse {
+  ok: boolean;
+  state?: string;
+  target?: string | null;
+  message?: string;
+  error?: string;
 }
 
 export interface LlmGuideResponse {

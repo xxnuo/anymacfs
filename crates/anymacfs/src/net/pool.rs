@@ -10,9 +10,11 @@ use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{
-    decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, FsckCheckRequest,
-    FsckCheckResponse, ListDisksResponse, MountVolumesRequest, MountVolumesResponse, PingResponse,
-    UnlockVolumeRequest, UnlockVolumeResponse, UnmountAllRequest, UnmountAllResponse,
+    decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, CreateSnapshotRequest,
+    CreateSnapshotResponse, FsckCheckRequest, FsckCheckResponse, ListDisksResponse,
+    ListSnapshotsRequest, ListSnapshotsResponse, MountSnapshotRequest, MountVolumesRequest,
+    MountVolumesResponse, PingResponse, PrepareSnapshotResponse, UnlockVolumeRequest,
+    UnlockVolumeResponse, UnmountAllRequest, UnmountAllResponse,
 };
 use anymacfs_proto::{
     discard_payload, read_frame, read_frame_into, read_payload_into, write_frame,
@@ -1679,6 +1681,41 @@ impl PooledConn {
         poison_guard.disarmed = true;
         Ok(resp_hdr)
     }
+
+    pub async fn list_snapshots(
+        &self,
+        req: &ListSnapshotsRequest,
+    ) -> Result<ListSnapshotsResponse, RpcError> {
+        let body = encode_json(req)?;
+        let (_, payload) = self.call(Opcode::ListSnapshots, 0, &body).await?;
+        Ok(decode_json(&payload)?)
+    }
+
+    pub async fn create_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<CreateSnapshotResponse, RpcError> {
+        let body = encode_json(req)?;
+        let (_, payload) = self.call(Opcode::CreateSnapshot, 0, &body).await?;
+        Ok(decode_json(&payload)?)
+    }
+
+    pub async fn mount_snapshot(
+        &self,
+        req: &MountSnapshotRequest,
+    ) -> Result<MountVolumesResponse, RpcError> {
+        let body = encode_json(req)?;
+        let (_, payload) = self.call(Opcode::MountSnapshot, 0, &body).await?;
+        Ok(decode_json(&payload)?)
+    }
+
+    pub async fn prepare_snapshot(&self) -> Result<PrepareSnapshotResponse, RpcError> {
+        let (_, payload) = self.call(Opcode::PrepareSnapshot, 0, &[]).await?;
+        if payload.is_empty() {
+            return Ok(PrepareSnapshotResponse::default());
+        }
+        Ok(decode_json(&payload)?)
+    }
 }
 
 /// Single choke point for agent TCP connects (network-namespace aware connect plugs in here).
@@ -2051,6 +2088,31 @@ impl AgentPool {
         Ok(decode_json(&payload)?)
     }
 
+    pub async fn list_snapshots(
+        &self,
+        req: &ListSnapshotsRequest,
+    ) -> Result<ListSnapshotsResponse, RpcError> {
+        self.ctrl.list_snapshots(req).await
+    }
+
+    pub async fn create_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<CreateSnapshotResponse, RpcError> {
+        self.ctrl.create_snapshot(req).await
+    }
+
+    pub async fn mount_snapshot(
+        &self,
+        req: &MountSnapshotRequest,
+    ) -> Result<MountVolumesResponse, RpcError> {
+        self.ctrl.mount_snapshot(req).await
+    }
+
+    pub async fn prepare_snapshot(&self) -> Result<PrepareSnapshotResponse, RpcError> {
+        self.ctrl.prepare_snapshot().await
+    }
+
     pub async fn shutdown(&self) -> Result<(), RpcError> {
         match self.ctrl.call(Opcode::Shutdown, 0, &[]).await {
             Ok(_) => Ok(()),
@@ -2239,6 +2301,82 @@ mod tests {
                                 );
                                 write_frame(&mut wr, &rh, &[]).await.unwrap();
                             }
+                            Opcode::ListSnapshots => {
+                                let req: ListSnapshotsRequest = decode_json(&payload).unwrap();
+                                let resp = ListSnapshotsResponse {
+                                    dev_id: req.dev_id,
+                                    snapshots: vec![anymacfs_proto::control::ApfsSnapshotInfo {
+                                        name: "r3_snap_1".into(),
+                                        uuid: "SNAP-UUID-1".into(),
+                                        xid: Some(99),
+                                        purgeable: Some(false),
+                                    }],
+                                };
+                                let body = encode_json(&resp).unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::ListSnapshots,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::CreateSnapshot => {
+                                let req: CreateSnapshotRequest = decode_json(&payload).unwrap();
+                                let resp = CreateSnapshotResponse {
+                                    dev_id: req.dev_id,
+                                    snapshot_name: req.snapshot_name,
+                                    created: true,
+                                };
+                                let body = encode_json(&resp).unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::CreateSnapshot,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::MountSnapshot => {
+                                let req: MountSnapshotRequest = decode_json(&payload).unwrap();
+                                let resp = MountVolumesResponse {
+                                    volumes: vec![anymacfs_proto::control::MountedVolume {
+                                        vol_id: 1,
+                                        dev_id: req.dev_id,
+                                        name: format!("Snap@{}", req.snapshot_name),
+                                        uuid: "SNAP-VOL-UUID".into(),
+                                        guest_mount_path: "/Volumes/Snap".into(),
+                                        fs_type: "apfs".into(),
+                                        role: "Data".into(),
+                                        read_only: true,
+                                        block_size: 4096,
+                                        capacity_bytes: 1_000_000,
+                                        free_bytes: 500_000,
+                                    }],
+                                };
+                                let body = encode_json(&resp).unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::MountSnapshot,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
+                            Opcode::PrepareSnapshot => {
+                                let resp = PrepareSnapshotResponse {
+                                    synced: true,
+                                    note: Some("synced guest buffers".into()),
+                                };
+                                let body = encode_json(&resp).unwrap();
+                                let rh = FrameHeader::response(
+                                    Opcode::PrepareSnapshot,
+                                    hdr.request_id,
+                                    body.len() as u32,
+                                    0,
+                                );
+                                write_frame(&mut wr, &rh, &body).await.unwrap();
+                            }
                             Opcode::Shutdown => {
                                 let rh = FrameHeader::response(
                                     Opcode::Shutdown,
@@ -2307,6 +2445,42 @@ mod tests {
         assert!(unlock_ok.unlocked);
 
         pool.sync_all().await.unwrap();
+
+        let snaps = pool
+            .list_snapshots(&ListSnapshotsRequest {
+                dev_id: "disk2s1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(snaps.dev_id, "disk2s1");
+        assert_eq!(snaps.snapshots.len(), 1);
+        assert_eq!(snaps.snapshots[0].name, "r3_snap_1");
+
+        let created = pool
+            .create_snapshot(&CreateSnapshotRequest {
+                dev_id: "disk2s1".into(),
+                snapshot_name: "r3_snap_2".into(),
+            })
+            .await
+            .unwrap();
+        assert!(created.created);
+        assert_eq!(created.snapshot_name, "r3_snap_2");
+
+        let mounted = pool
+            .mount_snapshot(&MountSnapshotRequest {
+                dev_id: "disk2s1".into(),
+                snapshot_name: "r3_snap_1".into(),
+                ignore_permissions: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mounted.volumes.len(), 1);
+        assert!(mounted.volumes[0].read_only);
+
+        let prep = pool.prepare_snapshot().await.unwrap();
+        assert!(prep.synced);
+        assert_eq!(prep.note.as_deref(), Some("synced guest buffers"));
+
         pool.shutdown().await.unwrap();
     }
 

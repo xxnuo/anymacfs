@@ -68,6 +68,13 @@ pub async fn post_mount(
         );
     }
 
+    let active_snapshot = params
+        .snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     {
         let mut snap = state.snapshot.write().await;
         if !matches!(snap.phase, SessionPhase::Idle | SessionPhase::Error) {
@@ -83,12 +90,17 @@ pub async fn post_mount(
 
         snap.set_phase(SessionPhase::Booting);
         snap.target = Some(target.clone());
+        snap.last_target = Some(target.clone());
+        snap.auto_slept = false;
+        snap.active_snapshot = active_snapshot.clone();
         if let Some(ref mp) = params.mount_point {
             snap.mount_point = mp.clone();
             snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
         }
         if let Some(ro) = params.read_only {
-            snap.read_only = ro;
+            snap.read_only = ro || active_snapshot.is_some();
+        } else if active_snapshot.is_some() {
+            snap.read_only = true;
         }
         if let Some(ip) = params.ignore_permissions {
             snap.ignore_permissions = ip;
@@ -111,6 +123,8 @@ pub async fn post_mount(
         snap.volumes.clear();
         snap.error = None;
     }
+
+    state.save_last_mount_params(&params).await;
 
     info!(
         target = %target,
@@ -209,6 +223,7 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
 
     {
         let mut snap = state.snapshot.write().await;
+        snap.auto_slept = false;
         if matches!(
             snap.phase,
             SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
@@ -229,6 +244,7 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
                 let mut snap = state.snapshot.write().await;
                 if snap.web_mode || res.ok {
                     snap.reset_to_idle(&state.config);
+                    snap.auto_slept = false;
                 }
                 snap.state
             };
@@ -410,4 +426,388 @@ pub async fn get_logs(
     Json(serde_json::json!({
         "lines": lines,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotsQuery {
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+}
+
+async fn resolve_snapshot_device(
+    state: &WebAppState,
+    explicit: Option<&str>,
+) -> Result<String, Response> {
+    if let Some(dev) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(dev.to_string());
+    }
+    let snap = state.snapshot.read().await;
+    if let Some(vol) = snap
+        .volumes
+        .iter()
+        .find(|v| v.fs_type.eq_ignore_ascii_case("apfs"))
+        .or_else(|| snap.volumes.first())
+    {
+        if !vol.dev.trim().is_empty() {
+            return Ok(vol.dev.clone());
+        }
+    }
+    Err(err_response(
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "缺少参数 device，且当前未发现已挂载的 APFS 卷",
+    ))
+}
+
+pub async fn get_snapshots(
+    State(state): State<WebAppState>,
+    Query(query): Query<SnapshotsQuery>,
+) -> Response {
+    let device = match resolve_snapshot_device(&state, query.device.as_deref()).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+
+    match state.controller.list_snapshots(device).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => controller_err_response(e),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateSnapshotParams {
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+    #[serde(alias = "name")]
+    pub snapshot_name: String,
+}
+
+pub async fn post_snapshots_create(
+    State(state): State<WebAppState>,
+    Json(params): Json<CreateSnapshotParams>,
+) -> Response {
+    let device = match resolve_snapshot_device(&state, params.device.as_deref()).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let snap_name = params.snapshot_name.trim().to_string();
+    if snap_name.is_empty() || snap_name.contains('\0') || snap_name.contains('/') {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "快照名称不能为空，且不能包含 '/' 或空字符",
+        );
+    }
+
+    info!(device = %device, snapshot = %snap_name, "收到 Web API 创建 APFS 快照请求");
+    match state
+        .controller
+        .create_snapshot(device.clone(), snap_name.clone())
+        .await
+    {
+        Ok(resp) => {
+            state
+                .push_log(format!(
+                    "已创建 APFS 本地快照: device={}, snapshot={}",
+                    resp.dev_id, resp.snapshot_name
+                ))
+                .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": resp.created,
+                    "dev_id": resp.dev_id,
+                    "snapshot_name": resp.snapshot_name,
+                    "created": resp.created,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => controller_err_response(e),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MountSnapshotParams {
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+    #[serde(default, alias = "name")]
+    pub snapshot_name: Option<String>,
+}
+
+pub async fn post_snapshots_mount(
+    State(state): State<WebAppState>,
+    Json(params): Json<MountSnapshotParams>,
+) -> Response {
+    let snap_opt = params
+        .snapshot_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref s) = snap_opt {
+        if s.contains('\0') || s.contains('/') {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "快照名称不能包含 '/' 或空字符",
+            );
+        }
+    }
+
+    let Some(mut remount_params) = state.get_or_synthesize_last_mount_params().await else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "当前无已挂载或历史目标磁盘，请先挂载磁盘",
+        );
+    };
+
+    let (need_unmount, matched_vol_filter) = {
+        let snap = state.snapshot.read().await;
+        let active = matches!(
+            snap.phase,
+            SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+        );
+        let vol_filter = if snap.volumes.len() > 1 {
+            params.device.as_deref().and_then(|dev| {
+                let d = dev.trim();
+                snap.volumes
+                    .iter()
+                    .find(|v| v.dev.eq_ignore_ascii_case(d))
+                    .map(|v| {
+                        if !v.uuid.is_empty() {
+                            v.uuid.clone()
+                        } else {
+                            v.name.clone()
+                        }
+                    })
+            })
+        } else {
+            None
+        };
+        (active, vol_filter)
+    };
+
+    if remount_params.volume.is_none() {
+        remount_params.volume = matched_vol_filter;
+    }
+
+    remount_params.snapshot = snap_opt.clone();
+    if snap_opt.is_none() {
+        // Returning to live R/W mount.
+        remount_params.read_only = Some(false);
+    }
+
+    if need_unmount {
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.set_phase(SessionPhase::Unmounting);
+            snap.auto_slept = false;
+        }
+        info!(
+            target = %remount_params.target,
+            snapshot = ?snap_opt,
+            "切换 APFS 快照/实时卷挂载前，先安全卸载当前会话"
+        );
+        if let Err(e) = state
+            .controller
+            .unmount(UnmountParams {
+                force: false,
+                stop_vm: true,
+            })
+            .await
+        {
+            state
+                .push_log(format!("切换快照前卸载当前会话失败: {e}"))
+                .await;
+            return controller_err_response(e);
+        }
+    }
+
+    let target = remount_params.target.clone();
+    {
+        let mut snap = state.snapshot.write().await;
+        snap.set_phase(SessionPhase::Booting);
+        snap.target = Some(target.clone());
+        snap.last_target = Some(target.clone());
+        snap.auto_slept = false;
+        snap.active_snapshot = snap_opt.clone();
+        snap.read_only = snap_opt.is_some()
+            || remount_params
+                .read_only
+                .unwrap_or(state.config.read_only);
+        if let Some(ref mp) = remount_params.mount_point {
+            snap.mount_point = mp.clone();
+            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
+        }
+        snap.volumes.clear();
+        snap.error = None;
+    }
+
+    let msg = match &snap_opt {
+        Some(s) => format!("正在以只读方式重新挂载 APFS 快照 '{s}'"),
+        None => "正在切回实时可读写 APFS 卷".to_string(),
+    };
+    state.push_log(msg.clone()).await;
+
+    let st = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = st.controller.mount(remount_params).await {
+            error!(error = %err, "快照/实时卷重新挂载失败");
+            st.push_log(format!("快照/实时卷重新挂载失败: {err}")).await;
+            let mut snap = st.snapshot.write().await;
+            snap.set_phase(SessionPhase::Error);
+            snap.error = Some(err.to_string());
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "state": "booting",
+            "target": target,
+            "active_snapshot": snap_opt,
+            "message": msg,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_idle_settings(State(state): State<WebAppState>) -> impl IntoResponse {
+    let snap = state.snapshot.read().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "idle_timeout_secs": state.get_idle_timeout_secs(),
+        "auto_slept": snap.auto_slept,
+        "last_target": snap.last_target,
+    }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IdleSettingsParams {
+    pub idle_timeout_secs: u64,
+}
+
+pub async fn post_idle_settings(
+    State(state): State<WebAppState>,
+    Json(params): Json<IdleSettingsParams>,
+) -> impl IntoResponse {
+    state.set_idle_timeout_secs(params.idle_timeout_secs).await;
+    info!(
+        idle_timeout_secs = params.idle_timeout_secs,
+        "已更新空闲自动休眠超时设置"
+    );
+    state
+        .push_log(if params.idle_timeout_secs == 0 {
+            "已关闭空闲自动休眠".to_string()
+        } else {
+            format!("已设置空闲自动休眠超时为 {} 秒", params.idle_timeout_secs)
+        })
+        .await;
+    Json(serde_json::json!({
+        "ok": true,
+        "idle_timeout_secs": params.idle_timeout_secs,
+    }))
+}
+
+pub async fn post_wake(State(state): State<WebAppState>) -> Response {
+    let (phase, auto_slept) = {
+        let snap = state.snapshot.read().await;
+        (snap.phase, snap.auto_slept)
+    };
+
+    if !matches!(phase, SessionPhase::Idle | SessionPhase::Error) {
+        return err_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("当前会话处于 {:?} 状态，无需唤醒", phase),
+        );
+    }
+
+    if !auto_slept {
+        return err_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            "当前会话不处于自动休眠状态",
+        );
+    }
+
+    let Some(mut params) = state.get_or_synthesize_last_mount_params().await else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "未找到上次挂载配置，无法执行热唤醒",
+        );
+    };
+
+    // If fast_boot wasn't explicitly disabled and a complete FAST_BOOT snapshot exists,
+    // use FAST_BOOT for ~1.3s hot wake.
+    if params.fast_boot.is_none() && !state.config.fast_boot {
+        if let Ok(snaps) = crate::qemu::snapshot::list_snapshots(&state.config.cache_dir) {
+            if snaps.iter().any(|s| s.complete_files) {
+                params.fast_boot = Some(true);
+            }
+        }
+    }
+
+    let target = params.target.clone();
+    let active_snapshot = params
+        .snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    {
+        let mut snap = state.snapshot.write().await;
+        snap.set_phase(SessionPhase::Booting);
+        snap.target = Some(target.clone());
+        snap.last_target = Some(target.clone());
+        snap.auto_slept = false;
+        snap.active_snapshot = active_snapshot.clone();
+        if let Some(ref mp) = params.mount_point {
+            snap.mount_point = mp.clone();
+            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
+        }
+        if let Some(ro) = params.read_only {
+            snap.read_only = ro || active_snapshot.is_some();
+        } else if active_snapshot.is_some() {
+            snap.read_only = true;
+        }
+        if let Some(fb) = params.fast_boot {
+            snap.fast_boot = fb;
+        }
+        snap.volumes.clear();
+        snap.error = None;
+    }
+
+    info!(target = %target, fast_boot = ?params.fast_boot, "收到 Web API 热唤醒挂载请求");
+    state
+        .push_log(format!("开始热唤醒挂载: target={target}"))
+        .await;
+
+    let st = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = st.controller.mount(params).await {
+            error!(error = %err, "热唤醒挂载失败");
+            st.push_log(format!("热唤醒挂载失败: {err}")).await;
+            let mut snap = st.snapshot.write().await;
+            snap.set_phase(SessionPhase::Error);
+            snap.error = Some(err.to_string());
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "state": "booting",
+            "target": target,
+            "message": "正在热唤醒并恢复挂载，请通过 GET /api/v1/status 轮询状态",
+        })),
+    )
+        .into_response()
 }
