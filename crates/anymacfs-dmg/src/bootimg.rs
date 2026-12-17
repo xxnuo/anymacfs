@@ -28,6 +28,7 @@ pub const ESP_UNIQUE_GUID_STR: &str = "05157F6E-0AE8-4D1A-BEA5-AC172453D02C";
 pub const ESP_PARTITION_NAME: &str = "primary";
 
 pub const DEFAULT_MODEL: &str = "iMacPro1,1";
+pub const BOOT_IMG_REV: u32 = 2;
 pub const APPLE_NVRAM_GUID: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
 pub const BASE_BOOT_ARGS: &str =
     "amfi_get_out_of_my_way=1 keepsyms=1 -lilubeta -wegbeta vmhState=enabled";
@@ -287,10 +288,10 @@ pub fn render_config_plist(tmpl_bytes: &[u8], identity: &Identity, debug: bool) 
         let misc = as_dict_mut(dict_get_mut(root_dict, "Misc")?, "Misc")?;
         let boot = as_dict_mut(dict_get_mut(misc, "Boot")?, "Misc.Boot")?;
         boot.insert("ShowPicker".into(), plist::Value::Boolean(false));
-        boot.insert(
-            "Timeout".into(),
-            plist::Value::Integer(if debug { 1 } else { 0 }.into()),
-        );
+        // Keep Timeout=1 unconditionally: normal boots with ShowPicker=false still take 0s,
+        // while any fallback into the OpenCore Boot Menu auto-boots entry #1 after 1s instead
+        // of hanging indefinitely (Timeout=0 disables auto-boot countdown in OpenCore).
+        boot.insert("Timeout".into(), plist::Value::Integer(1.into()));
 
         let dbg = as_dict_mut(dict_get_mut(misc, "Debug")?, "Misc.Debug")?;
         dbg.insert("AppleDebug".into(), plist::Value::Boolean(debug));
@@ -435,6 +436,7 @@ pub fn compute_boot_signature(
         format!("CONFIG_TMPL={tmpl_hash}"),
         format!("EFI={efi_tree_hash}"),
         format!("DEBUG={}", if debug { "1" } else { "0" }),
+        format!("RENDER_REV={BOOT_IMG_REV}"),
     ] {
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
@@ -1189,6 +1191,31 @@ mod tests {
         let serial = misc.get("Serial").unwrap().as_dictionary().unwrap();
         assert_eq!(serial.get("Init").unwrap().as_boolean(), Some(true));
         assert_eq!(serial.get("Override").unwrap().as_boolean(), Some(true));
+
+        // Non-debug render must also keep ShowPicker=false and Timeout=1 (never 0)
+        // so OpenCore picker fallback auto-boots entry #1 instead of hanging indefinitely.
+        let rendered_release =
+            render_config_plist(&tmpl_bytes, &id, false).expect("render non-debug plist");
+        let parsed_release = plist::Value::from_reader_xml(Cursor::new(&rendered_release)).unwrap();
+        let boot_release = parsed_release
+            .as_dictionary()
+            .unwrap()
+            .get("Misc")
+            .unwrap()
+            .as_dictionary()
+            .unwrap()
+            .get("Boot")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            boot_release.get("ShowPicker").unwrap().as_boolean(),
+            Some(false)
+        );
+        assert_eq!(
+            boot_release.get("Timeout").unwrap().as_signed_integer(),
+            Some(1)
+        );
 
         let sig_a = compute_boot_signature(&id, "1.0.7", &tmpl_bytes, "efihash", false);
         let mut modified_tmpl = tmpl_bytes.clone();
