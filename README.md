@@ -1,5 +1,7 @@
 # anymacfs
 
+> Mount any macOS-supported filesystem read/write using microVM, built with Rust
+
 `anymacfs` 是面向 Linux x86_64 的 APFS / HFS+ 读写挂载工具：通过无头 QEMU/KVM 运行极简 Apple macOS Recovery（原版 XNU + `APFS.kext` + `diskutil`），经纯 Rust FUSE3 驱动暴露给宿主机，提供**单文件本地应用（约 16 MiB）**与**Docker 容器（约 90 MiB）**两种交付形态，并内置 WebUI、REST API 与网页终端。
 
 仓库与镜像不包含任何 Apple 专有系统文件，遵循 Apple EULA：首次运行时程序自动从 Apple 官方服务器拉取 `BaseSystem.dmg` 到本地缓存目录并原地补丁复用。
