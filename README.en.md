@@ -8,11 +8,15 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 
 ## Why anymacfs vs. Alternatives
 
-| Approach | Full R/W & Encryption | Data Safety | Footprint & Setup | Ease of Use |
-|---|---|---|---|---|
-| **anymacfs (This Project)** | Full R/W + native FileVault support | Official Apple drivers, safe and reliable | ~16 MB single binary (caches official recovery) | Plug-and-play, built-in Web UI, normal local folder |
-| Open-source reverse-engineered (`apfs-fuse` / `linux-apfs-rw`) | Read-only or limited write / encryption | Reverse-engineered, risky for writing | Lightweight, needs kernel build | Breaks easily on new kernels |
-| Commercial closed-source (e.g. Paragon) | Good support, paid & closed-source | Closed-source third-party driver | Depends on kernel modules | Paid license, slow kernel updates |
+| Solution | Formats | Read / Write | FileVault Encryption | Write Safety | License & Cost | Setup & Maintenance |
+|---|---|---|---|---|---|---|
+| **anymacfs (This Project)** | APFS / HFS+ and all macOS formats | Full R/W | Native support | Official Apple drivers, safe for data | Free & Open Source | Single binary / Docker, built-in Web UI, kernel-independent |
+| **apfs-fuse** | APFS only | Read-only (no write) | Read-only | Read-only, does not modify disk | Free & Open Source | Needs install/build, cannot write |
+| **linux-apfs-rw** | APFS only | Experimental write | No full encrypted write | Reverse-engineered, risky for writing | Free & Open Source | Out-of-tree kernel module, breaks on kernel upgrades |
+| **Commercial drivers (e.g. Paragon)** | APFS / HFS+ (often sold separately) | Full R/W | Limited / partial support | Closed-source third-party driver | Paid & Closed Source | Kernel module dependency, slow support for new kernels |
+| **Built-in Linux (`hfsplus`)** | Legacy HFS+ only | Read-only when journaled | Unsupported | Legacy format only | Built into Linux | No install needed, does not recognize modern APFS |
+
+> Bottom line: If you want free, safe, plug-and-play full R/W access to modern Mac drives (especially APFS and FileVault) on Linux, anymacfs uses Apple's genuine built-in drivers directly—no reverse-engineering risk and no kernel module headaches.
 
 ## Architecture & Performance Design
 
