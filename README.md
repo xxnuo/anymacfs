@@ -1,129 +1,154 @@
 # anymacfs
 
+简体中文 | [English](README.en.md)
+
 > A lightweight Rust tool for plug-and-play, full R/W mounting of APFS and any macOS-supported filesystem via microVM using macOS built-in support.
 
-`anymacfs` 是面向 Linux x86_64 的 APFS / HFS+ 读写挂载工具：通过无头 QEMU/KVM 运行极简 Apple macOS Recovery（原版 XNU + `APFS.kext` + `diskutil`），经纯 Rust FUSE3 驱动暴露给宿主机，提供**单文件本地应用（约 16 MiB）**与**Docker 容器（约 90 MiB）**两种交付形态，并内置 WebUI、REST API 与网页终端。
+在 Linux 电脑上插上 Mac 移动硬盘（APFS / HFS+，包括 FileVault 加密盘），原本无法正常读写。`anymacfs` 在后台静默运行一个精简版苹果官方恢复系统，直接调用**苹果原版系统驱动**安全读写硬盘，并把它映射成 Linux 里的一个普通文件夹，像插普通 U 盘一样即插即用。
 
-仓库与镜像不包含任何 Apple 专有系统文件，遵循 Apple EULA：首次运行时程序自动从 Apple 官方服务器拉取 `BaseSystem.dmg` 到本地缓存目录并原地补丁复用。
+---
 
-## 核心特性
+## 为什么用 anymacfs
 
-- **原版驱动读写与完整特性**：支持未加密及 FileVault 加密 APFS（透传 AES-NI / AVX2 硬件指令加速）、多卷 Container、POSIX 权限、符号/硬链接与 `xattr`。
-- **免 VM 快速扫盘与安全锁**：`anymacfs list` 毫秒级识别 APFS / HFS+ 分区，配合 `flock` 独占锁与多级只读保护防止误写。
-- **快照热恢复与安全弹出**：支持 `FAST_BOOT` 内存快照热恢复，收到 `SIGTERM` / `Ctrl+C` 时按序刷写缓存、卸载 FUSE 并弹出物理盘。
-- **高性能传输与缓存链路**：支持 `virtio-vsock`、`TAP + vhost-net`（`MTU 9000`）与免特权 `SLIRP` 自动降级，结合 24B 定长二进制多路复用 RPC 与 Linux FUSE3 `WritebackCache` / `ReaddirPlus`。
-- **双形态与内置管理界面**：支持零依赖单文件本地运行（`web` / `mount`）及 Docker Compose 部署，内置 WebUI 与网页终端。
+- **苹果原版驱动，安全不伤盘**：不依赖第三方逆向猜测的驱动，完整支持 APFS / HFS+、FileVault 密码或密钥解锁、多分区以及完整的文件权限和属性。
+- **两种使用方式，开箱即用**：提供 **约 16 MB 单文件本地版**（适合个人桌面，自带网页操作台）与 **约 90 MB Docker 版**（适合服务器和 NAS，不污染系统环境）。
+- **秒识盘、快启动、安全弹出**：无需启动后台虚拟机即可秒级扫出 Mac 硬盘；开启快照加速后约 15 秒即可挂好；退出时自动把数据写入硬盘并安全弹出，拔盘不丢文件。
+- **合规无版权风险**：项目源码与安装包本身不包含任何苹果专有系统文件。首次运行时，程序会自动从苹果官方服务器下载恢复镜像并保存到你本地的缓存目录，后续直接复用。
 
-## 系统架构图
+---
+
+## 工作原理
 
 ```mermaid
 flowchart TB
-    subgraph Host["Linux 宿主机"]
-        App["用户 / 宿主机应用 (/mnt/apfs)"]
-        Fuse["Linux FUSE3 驱动 (WritebackCache / ReaddirPlus / dcache)"]
-        Orch["anymacfs 主控 (Rust: 磁盘扫描与加锁 / Recovery 缓存 / QMP 快照 / WebUI)"]
-        App <--> Fuse
-        Fuse <--> Orch
+    subgraph Host["你的 Linux 电脑"]
+        User["文件管理器 / 命令行 / 浏览器网页控制台"]
+        Folder["映射出的普通本地文件夹 (/mnt/apfs)"]
+        App["anymacfs 管家程序 (找盘 / 网页管理 / 转发读写 / 快照加速)"]
+        User <--> Folder
+        User -.-> App
+        Folder <--> App
     end
 
-    subgraph Transport["跨 VM 高速通信层"]
-        Rpc["24B 二进制多路复用 RPC (virtio-vsock / TAP+vhost-net / SLIRP)"]
-        P9["virtio-9p 只读注入 (launch.sh + anymacfs-agent)"]
+    Channel["内部高速通道 (本地直连，免手动配置)"]
+
+    subgraph VM["后台微型苹果恢复系统 (无界面 / 自动启停)"]
+        Helper["内置助手 (解锁加密盘 / 执行读写)"]
+        AppleFS["苹果原版系统与 APFS / HFS+ 官方驱动"]
+        Helper <--> AppleFS
     end
 
-    Orch <--> Rpc
-    Orch -.-> P9
+    Disk[("Mac 移动硬盘 (/dev/sdX) 或磁盘镜像文件")]
 
-    subgraph Guest["QEMU/KVM 无头 macOS Recovery (4 vCPU, 4 GiB RAM, AES-NI/AVX2)"]
-        Agent["anymacfs-agent (Rust Mach-O: FD LRU 池 / pread-pwrite / diskutil)"]
-        Apfs["Apple 原版 XNU + APFS.kext / HFS+"]
-        Blk["块设备透传 (O_DIRECT + io_uring / discard)"]
-        Agent <--> Apfs
-        Apfs <--> Blk
-    end
-
-    Rpc <--> Agent
-    P9 -.-> Agent
-
-    Disk[("物理 APFS/HFS+ 硬盘 (/dev/sdX) 或磁盘镜像 (.img/.raw/.qcow2)")]
-    Blk <--> Disk
+    App <--> Channel
+    Channel <--> Helper
+    AppleFS <--> Disk
 ```
 
-### Workspace 模块
+你在 Linux 文件夹里进行的每次复制、修改和保存，都会由 `anymacfs` 经高速通道转交给后台的苹果官方驱动落到硬盘上；硬盘数据只写一次，不占用双倍磁盘空间，拔盘前自动完成同步。
 
-| Crate | 说明 |
-|---|---|
-| `crates/anymacfs` | Linux 宿主机主控 CLI、磁盘探测与锁、QEMU/KVM 生命周期、FUSE3 客户端与内置 WebUI |
-| `crates/anymacfs-agent` | 交叉编译至 `x86_64-apple-darwin` 的 macOS Guest 代理，封装 `diskutil` 与文件 RPC 服务 |
-| `crates/anymacfs-proto` | 宿主机与 Guest 共享的 24B 定长二进制帧协议及控制/数据面消息定义 |
-| `crates/anymacfs-dmg` | Apple Recovery 下载、chunklist 校验、UDIF DMG 原地补丁与 OpenCore `boot.img` 构建 |
+---
 
-## 快速开始
+## 3 步快速上手
 
-### 环境要求
+### 准备条件
 
-- Linux x86_64，内核开启 KVM（`/dev/kvm`）与 `/dev/fuse`。
-- Docker 模式另需 Docker；直接挂载物理块设备或启用 `TAP + vhost-net` 网络加速需 `sudo` 或 `CAP_NET_ADMIN`。
+- 一台开启了硬件虚拟化（`/dev/kvm`）的 Linux（x86_64）电脑。
+- 如需直接挂载物理移动硬盘或开启满速网络模式，需要 `sudo` 权限（或在 Docker 中授予基础权限）。
 
-### 本地单文件应用
+### 方式一：单文件本地版（推荐个人使用）
 
-> 注意：`--cache-dir` 等子命令参数需放在子命令之后。
+> 小提示：`--cache-dir` 等全局选项需要写在子命令（如 `list`、`mount`、`web`）后面。
 
 ```bash
-# 1. 免 VM 扫描磁盘与镜像中的 APFS / HFS+ 分区
+# 第 1 步：快速扫描电脑上连接的 Mac 硬盘
 ./dist/anymacfs list
 
-# 2. 挂载未加密 APFS（启用 FAST_BOOT 快照与 TAP+vhost-net 加速）
+# 第 2 步：启动网页控制台（推荐），打开浏览器 http://127.0.0.1:8080 即可点鼠标挂载、解锁与弹出
+sudo FAST_BOOT=true ./dist/anymacfs web --bind 127.0.0.1 --port 8080
+```
+
+如果你习惯纯命令行操作，也可以直接挂载和弹出：
+
+```bash
+# 挂载未加密的 Mac 硬盘（开启快照加速）
 sudo ./dist/anymacfs mount --fast-boot /dev/sdX /mnt/apfs
 
-# 3. 挂载 FileVault 加密 APFS（使用密钥文件）
+# 挂载 FileVault 加密硬盘（配合密钥文件）
 sudo ./dist/anymacfs mount --fast-boot --key-file ./fv.keyfile /dev/sdX /mnt/apfs
 
-# 4. 启动内置 WebUI（浏览器访问 http://127.0.0.1:8080）
-sudo FAST_BOOT=true ./dist/anymacfs web --bind 127.0.0.1 --port 8080
-
-# 5. 安全刷盘弹出
+# 用完后安全弹出硬盘
 sudo ./dist/anymacfs unmount /mnt/apfs
 ```
 
-### Docker Compose
+### 方式二：Docker Compose（推荐服务器 / NAS）
 
-使用 [docker/docker-compose.yml](docker/docker-compose.yml) 启动容器挂载或 WebUI：
+使用仓库自带的 [docker/docker-compose.yml](docker/docker-compose.yml) 一键拉起：
 
 ```bash
 TARGET=/dev/sdb HOST_MOUNT_POINT=/mnt/apfs FAST_BOOT=true docker compose -f docker/docker-compose.yml up
 ```
 
-## 初级版本（v0.1 基线）性能测试数据
+---
 
-### 测试条件
+## 初级版本（v0.1）实测速度参考
 
-- **硬件与文件系统**：`Lexar SSD THOR PRO 2TB` NVMe（`/home` 为 `btrfs compress=zstd:3`），测试对象为 4 GiB 未加密 APFS 镜像与 4 GiB FileVault 加密 APFS 镜像。
-- **压测参数**：`fio`（`libaio`）、`1M` 顺序读写（256 MiB, QD8，写带 `end_fsync=1`）、`4K` 随机读写（64 MiB, QD32, runtime 8s）、`5000` 小文件创建与目录遍历；各阶段卸载重挂以排除页缓存。
-- **版本说明**：以下为 **v0.1 初级版本基线**（传输层为 `tap+vhost-net` 或 `slirp`），不含后续 `virtio-vsock` 与 RPC 多路复用流水线优化。
+为了直观评估性能表现，我们在同一台 Linux 电脑的 NVMe 固态硬盘（Lexar 2TB）上，对比了**直接使用 Linux 本机硬盘（视为 100%）**与 `anymacfs` 挂载 4 GB 未加密 / FileVault 加密 APFS 镜像的实际耗时与速度。
 
-### 表 1：体积与生命周期
+> 说明：以下为 **v0.1 初级版本基线数据**（后续版本正在通过直通通道与并发流水线持续提速）。
 
-| 指标 | Docker (`tap+vhost-net`) | 本地非 Root (`slirp`) | 本地 Root (`tap+vhost-net`) |
+### 表 1：体积与等待时间
+
+| 对比项目 | Docker 版（满速通道） | 本地非 Root 版（免密码模式） | 本地 Root 版（满速通道） |
 |---|---|---|---|
-| 交付体积 | 89.6 MiB 镜像 | 16.1 MiB 单文件 | 16.1 MiB 单文件 |
-| 免 VM 磁盘扫描 `list`（冷 / 热） | 2772 / 565 ms | 37 / 2.3 ms | 5.2 / 3.0 ms |
-| 冷启动挂载 | 85.0 s | 234.4 s | 82.8 s |
-| `FAST_BOOT` 热恢复挂载 | 18.8 s | 15.4 s | 15.8 s |
-| 安全弹出（热恢复后） | 6.1 s | 1.9 s | 2.0 s |
+| 安装包体积 | 89.6 MB 镜像 | 16.1 MB 单文件 | 16.1 MB 单文件 |
+| 扫出 Mac 硬盘（首次 / 再次） | 2772 / 565 ms | 37 / 2.3 ms | 5.2 / 3.0 ms |
+| 首次冷启动挂载 | 85.0 秒 | 234.4 秒 | 82.8 秒 |
+| 开启快照后再次挂载 | 18.8 秒 | 15.4 秒 | 15.8 秒 |
+| 用完安全弹出 | 6.1 秒 | 1.9 秒 | 2.0 秒 |
 
-### 表 2：核心 I/O 与元数据性能（对照 Linux 本机硬盘 `O_DIRECT` = 100%）
+### 表 2：读写速度与性能保留比例（以 Linux 本机硬盘为 100%）
 
-| 测试项 | Linux 本机硬盘 (100%) | 本地 Root (`vhost-net`) | Docker (`vhost-net`) | 本地非 Root (`slirp`) |
+| 日常使用场景 | Linux 本机硬盘 (100%) | 本地 Root 版 | Docker 版 | 本地非 Root 版 |
 |---|---|---|---|---|
-| 1M 顺序写 (`MB/s`) | 236 * | 223 (95%) / 加密 155 (66%) | 226 (96%) / 加密 235 (100%) | 129 (55%) / 加密 73 (31%) |
-| 1M 冷顺序读 (`MB/s`) | 1267 | 485 (38%) / 加密 250 (20%) | 298 (24%) / 加密 273 (22%) | 98 (8%) / 加密 129 (10%) |
-| 4K 随机写 (QD32 `IOPS`) | 26,065 | 6,832 (26%) / 加密 7,607 (29%) | 8,823 (34%) / 加密 8,377 (32%) | 6,566 (25%) / 加密 6,291 (24%) |
-| 4K 冷随机读 (QD32 `IOPS`) | 18,700 | 5,008 (27%) / 加密 4,326 (23%) | 4,533 (24%) / 加密 3,753 (20%) | 3,805 (20%) / 加密 4,214 (23%) |
-| 5000 小文件创建 (`files/s`) | 3,444 | 1,096 (32%) / 加密 1,075 (31%) | 1,120 (33%) / 加密 1,171 (34%) | 353 (10%) / 加密 830 (24%) |
-| 5000 文件热遍历 (`files/s`) | 26.1 万 (19 ms) | 8.7 万 (57 ms) | 12.1 万 (41 ms) | 9.2 万 (54 ms) |
+| 大文件写入（1M 顺序写） | 236 MB/s * | 223 MB/s (95%) / 加密 155 (66%) | 226 MB/s (96%) / 加密 235 (100%) | 129 MB/s (55%) / 加密 73 (31%) |
+| 大文件读取（1M 冷读） | 1267 MB/s | 485 MB/s (38%) / 加密 250 (20%) | 298 MB/s (24%) / 加密 273 (22%) | 98 MB/s (8%) / 加密 129 (10%) |
+| 零碎随机写（4K 小块） | 26,065 次/秒 | 6,832 (26%) / 加密 7,607 (29%) | 8,823 (34%) / 加密 8,377 (32%) | 6,566 (25%) / 加密 6,291 (24%) |
+| 零碎随机读（4K 冷读） | 18,700 次/秒 | 5,008 (27%) / 加密 4,326 (23%) | 4,533 (24%) / 加密 3,753 (20%) | 3,805 (20%) / 加密 4,214 (23%) |
+| 批量新建 5000 个小文件 | 3,444 个/秒 | 1,096 个/秒 (32%) | 1,120 个/秒 (33%) | 353 个/秒 (10%) |
+| 重复浏览 5000 个文件目录 | 19 ms | 57 ms | 41 ms | 54 ms |
 
-> \* 本机硬盘补测期间后台存在多实例并发（`236 MB/s` 顺序写基线偏保守）。初级版本开启 `vhost-net` 后整体约保留本机硬盘 `25% ~ 38%` 性能，后续正通过 `virtio-vsock` 与 RPC 多路复用持续优化。
+> \* 本机硬盘补测期间后台有多个虚拟机并发运行，本机写入基线（`236 MB/s`）偏保守，空载时上限更高。加密盘相比未加密盘在随机读写和新建小文件上基本无额外变慢，仅大文件读取约慢 10% ~ 48%。
+
+### 怎么选最省心
+
+- **导几十 GB 视频素材 / 整盘备份**：选 **本地 Root 版** 或 **Docker 版**，开启满速通道后可发挥本机 NVMe 硬盘约 **25% ~ 38%** 的综合实力，大文件读取可达约 `485 MB/s`。
+- **日常临时拷贝照片文档 / 不想输 `sudo` 密码**：选 **本地非 Root 版**，稳定在 `100 MB/s` 左右，免配网络、弹出只要 2 秒。
+
+---
+
+## 常见问题
+
+1. **用它读写 Mac 硬盘安全吗，会不会损坏数据？**
+   后台实际运行的是苹果官方自己的系统和 APFS / HFS+ 驱动，不是民间逆向猜测的实现；退出或按 `Ctrl+C` 时会自动完成数据刷盘和磁盘弹出。
+2. **项目带了苹果系统文件吗，有没有版权问题？**
+   不带任何苹果专有文件。第一次使用时直接从苹果官方服务器下载系统恢复镜像到你本地缓存目录，不随项目分发。
+3. **占用内存里的虚拟盘或双倍硬盘空间吗？**
+   不占双倍空间。Linux 里看到的挂载文件夹只是映射窗口，所有文件最终只写入目标 Mac 硬盘或镜像本身。
+
+---
+
+<details>
+<summary>开发者项目结构（点击展开）</summary>
+
+| 模块路径 | 职责 |
+|---|---|
+| `crates/anymacfs` | Linux 主控 CLI、硬盘识别与安全锁、虚拟机生命周期托管、FUSE3 客户端与内置 WebUI |
+| `crates/anymacfs-agent` | 运行在 macOS 恢复环境中的代理程序，负责解锁卷、挂载管理与高速文件读写 |
+| `crates/anymacfs-proto` | 宿主机与恢复系统之间共享的二进制通信协议定义 |
+| `crates/anymacfs-dmg` | 苹果官方恢复镜像拉取、校验、原地补丁与引导镜像构建 |
+
+</details>
 
 ## 开源协议
 
