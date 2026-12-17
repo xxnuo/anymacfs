@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::net::SocketAddr;
+use std::io::{self, IoSlice};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use anymacfs_proto::control::{
@@ -25,8 +27,8 @@ use anymacfs_proto::{
     Opcode, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
@@ -39,6 +41,414 @@ use crate::fs_ops::{FsState, ReadData};
 
 const SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024; // 4 MiB
 const MAX_ACTIVE_PTYS: usize = 8;
+const AF_VSOCK_NUM: u16 = 40;
+
+// ============================================================================
+// Non-blocking AF_VSOCK async stream (Darwin/Linux) & unified AgentStream
+// ============================================================================
+
+#[derive(Debug)]
+struct AsyncVsockStream {
+    inner: Arc<AsyncFd<OwnedFd>>,
+}
+
+#[derive(Debug)]
+struct AsyncVsockReadHalf(Arc<AsyncFd<OwnedFd>>);
+
+#[derive(Debug)]
+struct AsyncVsockWriteHalf(Arc<AsyncFd<OwnedFd>>);
+
+impl AsyncVsockStream {
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        set_cloexec(fd.as_raw_fd())?;
+        set_nonblocking(fd.as_raw_fd())?;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        Ok(Self {
+            // SAFETY: `fd` is an owned descriptor exclusively managed by this `AsyncFd`.
+            inner: Arc::new(unsafe { AsyncFd::register(fd)? }),
+        })
+    }
+
+    fn into_split(self) -> (AsyncVsockReadHalf, AsyncVsockWriteHalf) {
+        let rd = Arc::clone(&self.inner);
+        (AsyncVsockReadHalf(rd), AsyncVsockWriteHalf(self.inner))
+    }
+}
+
+fn poll_read_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    loop {
+        let mut guard = ready!(afd.poll_read_ready(cx))?;
+        let dst = unsafe { buf.unfilled_mut() };
+        if dst.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let rc = unsafe { libc::read(afd.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len()) };
+        if rc >= 0 {
+            let n = rc as usize;
+            unsafe {
+                buf.assume_init(n);
+            }
+            buf.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn poll_write_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        let mut guard = ready!(afd.poll_write_ready(cx))?;
+        let rc = unsafe { libc::write(afd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+        if rc >= 0 {
+            return Poll::Ready(Ok(rc as usize));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn poll_writev_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    if bufs.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    let iovcnt = bufs.len().min(64) as libc::c_int;
+    loop {
+        let mut guard = ready!(afd.poll_write_ready(cx))?;
+        let rc = unsafe {
+            libc::writev(afd.as_raw_fd(), bufs.as_ptr().cast::<libc::iovec>(), iovcnt)
+        };
+        if rc >= 0 {
+            return Poll::Ready(Ok(rc as usize));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn shutdown_write_fd(fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOTCONN) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+impl AsyncRead for AsyncVsockReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_read_async_fd(&self.0, cx, buf)
+    }
+}
+
+impl AsyncWrite for AsyncVsockWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_async_fd(&self.0, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_writev_async_fd(&self.0, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(shutdown_write_fd(self.0.as_raw_fd()))
+    }
+}
+
+impl AsyncRead for AsyncVsockStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_read_async_fd(&self.inner, cx, buf)
+    }
+}
+
+impl AsyncWrite for AsyncVsockStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_async_fd(&self.inner, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_writev_async_fd(&self.inner, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(shutdown_write_fd(self.inner.as_raw_fd()))
+    }
+}
+
+enum AgentStream {
+    Tcp(TcpStream),
+    Vsock(AsyncVsockStream),
+}
+
+enum AgentReadHalf {
+    Tcp(OwnedReadHalf),
+    Vsock(AsyncVsockReadHalf),
+}
+
+enum AgentWriteHalf {
+    Tcp(OwnedWriteHalf),
+    Vsock(AsyncVsockWriteHalf),
+}
+
+impl AgentStream {
+    fn from_vsock_fd(fd: OwnedFd) -> io::Result<Self> {
+        Ok(Self::Vsock(AsyncVsockStream::from_fd(fd)?))
+    }
+
+    fn into_split(self) -> (AgentReadHalf, AgentWriteHalf) {
+        match self {
+            Self::Tcp(s) => {
+                let (r, w) = s.into_split();
+                (AgentReadHalf::Tcp(r), AgentWriteHalf::Tcp(w))
+            }
+            Self::Vsock(s) => {
+                let (r, w) = s.into_split();
+                (AgentReadHalf::Vsock(r), AgentWriteHalf::Vsock(w))
+            }
+        }
+    }
+}
+
+impl AsyncRead for AgentStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Vsock(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for AgentStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Vsock(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Vsock(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(s) => s.is_write_vectored(),
+            Self::Vsock(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Vsock(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Vsock(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl AsyncRead for AgentReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Vsock(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for AgentWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Vsock(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Vsock(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(w) => w.is_write_vectored(),
+            Self::Vsock(w) => w.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            Self::Vsock(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Vsock(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+fn accept_stream_nonblocking(listen_fd: RawFd) -> io::Result<(OwnedFd, String)> {
+    loop {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len: libc::socklen_t =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let fd = unsafe {
+            libc::accept(
+                listen_fd,
+                (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                &mut len,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let family = storage.ss_family as u16;
+        let peer_label = if family == AF_VSOCK_NUM && (len as usize) >= 12 {
+            // Both Darwin and Linux sockaddr_vm place svm_port at bytes 4..8 and svm_cid at 8..12.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    (&storage as *const libc::sockaddr_storage).cast::<u8>(),
+                    12,
+                )
+            };
+            let port = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let cid = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            format!("vsock://{cid}:{port}")
+        } else {
+            format!("stream-fd:{fd}")
+        };
+        return Ok((owned, peer_label));
+    }
+}
 
 /// Shared runtime configuration & state passed to all connection handlers.
 pub struct AgentState {
@@ -70,9 +480,12 @@ pub async fn run_server(listener: TcpListener, state: Arc<AgentState>) -> anyhow
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let st = Arc::clone(&state);
+                let peer_label = peer.to_string();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, peer, st).await {
-                        debug!("connection {} closed: {}", peer, e);
+                    if let Err(e) =
+                        handle_connection(AgentStream::Tcp(stream), peer_label.clone(), st).await
+                    {
+                        debug!("connection {} closed: {}", peer_label, e);
                     }
                 });
             }
@@ -80,6 +493,51 @@ pub async fn run_server(listener: TcpListener, state: Arc<AgentState>) -> anyhow
                 error!("TCP accept error: {}", e);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+    }
+}
+
+/// Runs the `AF_VSOCK` RPC accept loop on a bound, listening socket `OwnedFd`, feeding every
+/// accepted connection into the same pipelined worker / batched-`writev` engine as [`run_server`].
+#[allow(dead_code)]
+pub async fn run_vsock_server(
+    listener_fd: OwnedFd,
+    state: Arc<AgentState>,
+) -> anyhow::Result<()> {
+    set_cloexec(listener_fd.as_raw_fd())?;
+    set_nonblocking(listener_fd.as_raw_fd())?;
+    // SAFETY: `listener_fd` is an owned descriptor exclusively managed by this `AsyncFd`.
+    let listener = unsafe { AsyncFd::register(listener_fd)? };
+    info!(
+        "anymacfs-agent listening on AF_VSOCK (fd={})",
+        listener.as_raw_fd()
+    );
+
+    loop {
+        let mut guard = listener.readable().await?;
+        match guard.try_io(|inner| accept_stream_nonblocking(inner.as_raw_fd())) {
+            Ok(Ok((conn_fd, peer_label))) => {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    match AgentStream::from_vsock_fd(conn_fd) {
+                        Ok(stream) => {
+                            if let Err(e) =
+                                handle_connection(stream, peer_label.clone(), st).await
+                            {
+                                debug!("vsock connection {} closed: {}", peer_label, e);
+                            }
+                        }
+                        Err(e) => {
+                            warn!("failed to wrap accepted vsock stream {}: {}", peer_label, e);
+                        }
+                    }
+                });
+            }
+            Ok(Err(e)) => {
+                error!("vsock accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_would_block) => continue,
         }
     }
 }
@@ -139,7 +597,7 @@ trait FrameOut {
     async fn flush_out(&mut self) -> anyhow::Result<()>;
 }
 
-impl FrameOut for TcpStream {
+impl FrameOut for AgentStream {
     async fn send_frame(&mut self, hdr: &FrameHeader, payload: &[u8]) -> anyhow::Result<()> {
         write_frame(self, hdr, payload).await?;
         Ok(())
@@ -232,11 +690,13 @@ async fn send_json_ok<T: serde::Serialize>(
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
-    peer: SocketAddr,
+    mut stream: AgentStream,
+    peer: String,
     state: Arc<AgentState>,
 ) -> anyhow::Result<()> {
-    configure_socket(&stream);
+    if let AgentStream::Tcp(ref tcp) = stream {
+        configure_socket(tcp);
+    }
     let mut buf = Vec::with_capacity(64 * 1024);
 
     // 1. Enforce OP_AUTH as the very first frame on every TCP connection.
@@ -648,7 +1108,7 @@ pub(crate) fn exec_data_op(
 /// Serial data-plane dispatch used by non-pipelined channels (`Ctrl`): one blocking worker task per
 /// request, response written inline.
 async fn dispatch_data_plane(
-    stream: &mut TcpStream,
+    stream: &mut AgentStream,
     _role: ChannelRole,
     hdr: FrameHeader,
     payload: &mut Vec<u8>,
@@ -708,7 +1168,7 @@ impl Response {
 }
 
 /// Single writer path of one connection: batches queued responses into one vectored write.
-async fn response_writer(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Response>) {
+async fn response_writer(mut wr: AgentWriteHalf, mut rx: mpsc::Receiver<Response>) {
     let mut batch: Vec<Response> = Vec::with_capacity(WRITE_BATCH);
     loop {
         let n = rx.recv_many(&mut batch, WRITE_BATCH).await;
@@ -860,9 +1320,9 @@ fn lane_of(op: Opcode, payload: &[u8]) -> Option<((u32, u64), bool)> {
 /// Runs the authenticated request loop of a `Meta` / `Read` / `Write` channel: keeps reading
 /// frames while blocking syscalls run on the warm worker pool; responses complete out of order.
 async fn handle_data_connection(
-    stream: TcpStream,
+    stream: AgentStream,
     role: ChannelRole,
-    peer: SocketAddr,
+    peer: String,
     state: Arc<AgentState>,
 ) -> anyhow::Result<()> {
     let (mut rd, wr) = stream.into_split();
@@ -1175,7 +1635,7 @@ async fn reap_pty_child(mut child: std::process::Child) {
 }
 
 async fn run_shell_pty_session(
-    mut stream: TcpStream,
+    mut stream: AgentStream,
     hdr: FrameHeader,
     payload: &[u8],
     state: &Arc<AgentState>,
@@ -2294,6 +2754,153 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         let (h, _) = read_frame(&mut client).await.unwrap();
         assert!(!h.is_error());
         assert_eq!(h.opcode, Opcode::SyncAll);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_vsock_server_accepts_and_pipelines_over_async_fd() {
+        use anymacfs_proto::fs::{OpenResp, WriteResp, PROTO_O_CREAT, PROTO_O_RDWR};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("server_vsock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let token = Zeroizing::new([0xA7u8; 32]);
+        let state = Arc::new(AgentState::new(token, "en0".to_string()));
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk9".into(),
+            container_dev: None,
+            dev_id: "disk9s1".into(),
+            name: "VsockVol".into(),
+            uuid: "uuid-v".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        // Pass a raw listening stream OwnedFd to run_vsock_server to exercise the exact
+        // AsyncFd<OwnedFd> accept + AsyncVsockStream (read/writev) + pipelined worker path.
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let listener_fd: OwnedFd = std_listener.into();
+        let srv = tokio::spawn(run_vsock_server(listener_fd, Arc::clone(&state)));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let auth = AuthRequest::new([0xA7u8; 32], ChannelRole::Write).encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let (ar, _) = read_frame(&mut client).await.unwrap();
+        assert!(!ar.is_error());
+
+        let open_req = OpenReq {
+            vol_id,
+            rel_path: "vsock.bin".into(),
+            flags: PROTO_O_RDWR | PROTO_O_CREAT,
+            mode: 0o644,
+        }
+        .encode()
+        .unwrap();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Open, 2, open_req.len() as u32, 0),
+            &open_req,
+        )
+        .await
+        .unwrap();
+        let (oh, ob) = read_frame(&mut client).await.unwrap();
+        assert!(!oh.is_error());
+        let fh = OpenResp::decode(&ob).unwrap().fh;
+
+        // Pipeline 32 x 16 KiB writes + fsync, then verify read back.
+        let (mut rd, mut wr) = client.into_split();
+        let collector = tokio::spawn(async move {
+            let mut got = HashMap::new();
+            while got.len() < 33 {
+                let (h, b) = read_frame(&mut rd).await.unwrap();
+                got.insert(h.request_id, (h, b.to_vec()));
+            }
+            (got, rd)
+        });
+
+        for i in 0..32u64 {
+            let wh = WriteHeader {
+                vol_id,
+                fh,
+                offset: i * 16384,
+                write_flags: 0,
+            }
+            .encode();
+            let mut payload = Vec::with_capacity(wh.len() + 16384);
+            payload.extend_from_slice(&wh);
+            payload.resize(wh.len() + 16384, (i as u8).wrapping_add(1));
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Write, 100 + i, payload.len() as u32, 0),
+                &payload,
+            )
+            .await
+            .unwrap();
+        }
+        let fs_req = FsyncReq {
+            vol_id,
+            fh,
+            datasync: false,
+        }
+        .encode();
+        write_frame(
+            &mut wr,
+            &FrameHeader::request(Opcode::Fsync, 200, fs_req.len() as u32, 0),
+            &fs_req,
+        )
+        .await
+        .unwrap();
+
+        let (got, mut rd) = tokio::time::timeout(Duration::from_secs(10), collector)
+            .await
+            .expect("vsock pipelined replies timed out")
+            .unwrap();
+        for i in 0..32u64 {
+            let (h, b) = &got[&(100 + i)];
+            assert!(!h.is_error());
+            assert_eq!(WriteResp::decode(b).unwrap().written, 16384);
+        }
+        assert!(!got[&200].0.is_error());
+
+        // Read back full 512 KiB in one response (exercises large writev over AsyncVsockWriteHalf).
+        let rq = ReadReq {
+            vol_id,
+            fh,
+            offset: 0,
+            size: 32 * 16384,
+        }
+        .encode();
+        write_frame(
+            &mut wr,
+            &FrameHeader::request(Opcode::Read, 300, rq.len() as u32, 0),
+            &rq,
+        )
+        .await
+        .unwrap();
+        let (rh, rb) = read_frame(&mut rd).await.unwrap();
+        assert!(!rh.is_error());
+        assert_eq!(rb.len(), 32 * 16384);
+        for i in 0..32usize {
+            let expected = (i as u8).wrapping_add(1);
+            assert!(rb[i * 16384..(i + 1) * 16384].iter().all(|&b| b == expected));
+        }
+
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
     }

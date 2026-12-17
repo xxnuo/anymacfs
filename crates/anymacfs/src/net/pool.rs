@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{
@@ -15,8 +19,10 @@ use anymacfs_proto::{
     write_frame_vectored, FrameHeader, Opcode, ProtoError, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex};
@@ -25,10 +31,547 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB
 /// Each data channel is fully multiplexed (many in-flight requests per socket); several sockets
-/// per role spread TCP/CPU work across cores on both ends.
+/// per role spread transport/CPU work across cores on both ends.
 pub const DEFAULT_META_CONNS: usize = 4;
 pub const DEFAULT_READ_CONNS: usize = 4;
 pub const DEFAULT_WRITE_CONNS: usize = 4;
+/// Requests at or below this payload size prefer the dedicated eager (low-latency) lane when
+/// callers use `read_conn_for_size` / `write_conn_for_size`, avoiding bulk-frame head-of-line
+/// blocking.
+pub const EAGER_IO_THRESHOLD: usize = 32 * 1024;
+const EAGER_LANE_SOFT_CAP: usize = 16;
+
+/// Transport address of `anymacfs-agent`: either TCP (`SocketAddr`) or virtio-vsock (`cid`, `port`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentEndpoint {
+    Tcp(SocketAddr),
+    Vsock { cid: u32, port: u32 },
+}
+
+#[allow(dead_code)]
+impl AgentEndpoint {
+    #[inline]
+    pub const fn is_vsock(&self) -> bool {
+        matches!(self, Self::Vsock { .. })
+    }
+
+    #[inline]
+    pub const fn tcp_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(addr) => Some(*addr),
+            Self::Vsock { .. } => None,
+        }
+    }
+
+    /// Parses either `"vsock://<cid>:<port>"` or a standard `SocketAddr` (`"ip:port"`).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        if let Some(rest) = s.strip_prefix("vsock://") {
+            let (cid_s, port_s) = rest.split_once(':')?;
+            let cid = cid_s.parse::<u32>().ok()?;
+            let port = port_s.parse::<u32>().ok()?;
+            return Some(Self::Vsock { cid, port });
+        }
+        s.parse::<SocketAddr>().ok().map(Self::Tcp)
+    }
+}
+
+impl From<SocketAddr> for AgentEndpoint {
+    #[inline]
+    fn from(addr: SocketAddr) -> Self {
+        Self::Tcp(addr)
+    }
+}
+
+impl fmt::Display for AgentEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            Self::Vsock { cid, port } => write!(f, "vsock://{cid}:{port}"),
+        }
+    }
+}
+
+// ============================================================================
+// Non-blocking AF_VSOCK async stream (Linux host) & unified AgentStream
+// ============================================================================
+
+const AF_VSOCK_LINUX: libc::c_int = 40;
+const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+const VSOCK_BUF_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const VSOCK_BUF_BYTES: u64 = 2 * 1024 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxSockAddrVm {
+    svm_family: u16,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<LinuxSockAddrVm>() == 16);
+
+impl LinuxSockAddrVm {
+    const fn new(cid: u32, port: u32) -> Self {
+        Self {
+            svm_family: AF_VSOCK_LINUX as u16,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+            svm_flags: 0,
+            svm_zero: [0; 3],
+        }
+    }
+}
+
+fn set_fd_cloexec_nonblocking(fd: RawFd) -> io::Result<()> {
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Non-blocking `AF_VSOCK` stream backed by `Arc<AsyncFd<OwnedFd>>` with `libc::writev` support.
+#[derive(Debug)]
+pub struct AsyncVsockStream {
+    inner: Arc<AsyncFd<OwnedFd>>,
+}
+
+#[derive(Debug)]
+pub struct AsyncVsockReadHalf(Arc<AsyncFd<OwnedFd>>);
+
+#[derive(Debug)]
+pub struct AsyncVsockWriteHalf(Arc<AsyncFd<OwnedFd>>);
+
+#[allow(dead_code)]
+impl AsyncVsockStream {
+    pub async fn connect(cid: u32, port: u32) -> io::Result<Self> {
+        let raw_fd = unsafe {
+            libc::socket(
+                AF_VSOCK_LINUX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // Best-effort raise vsock ring/buffer sizes on Linux host (non-fatal).
+        unsafe {
+            let max_sz = VSOCK_BUF_MAX_BYTES;
+            let _ = libc::setsockopt(
+                owned.as_raw_fd(),
+                AF_VSOCK_LINUX,
+                SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                (&max_sz as *const u64).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
+            let buf_sz = VSOCK_BUF_BYTES;
+            let _ = libc::setsockopt(
+                owned.as_raw_fd(),
+                AF_VSOCK_LINUX,
+                SO_VM_SOCKETS_BUFFER_SIZE,
+                (&buf_sz as *const u64).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
+        }
+
+        let addr = LinuxSockAddrVm::new(cid, port);
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const LinuxSockAddrVm).cast::<libc::sockaddr>(),
+                std::mem::size_of::<LinuxSockAddrVm>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(Self {
+                // SAFETY: `owned` is an owned descriptor exclusively managed by this `AsyncFd`.
+                inner: Arc::new(unsafe { AsyncFd::register(owned)? }),
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+
+        // SAFETY: `owned` is an owned descriptor exclusively managed by this `AsyncFd`.
+        let async_fd = Arc::new(unsafe { AsyncFd::register(owned)? });
+        let _guard = async_fd.writable().await?;
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let g_rc = unsafe {
+            libc::getsockopt(
+                async_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if g_rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if so_err != 0 {
+            return Err(io::Error::from_raw_os_error(so_err));
+        }
+        Ok(Self { inner: async_fd })
+    }
+
+    /// Wraps an already-connected stream `OwnedFd` (sets `O_NONBLOCK` + `FD_CLOEXEC`).
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        set_fd_cloexec_nonblocking(fd.as_raw_fd())?;
+        Ok(Self {
+            // SAFETY: `fd` is an owned descriptor exclusively managed by this `AsyncFd`.
+            inner: Arc::new(unsafe { AsyncFd::register(fd)? }),
+        })
+    }
+
+    pub fn into_split(self) -> (AsyncVsockReadHalf, AsyncVsockWriteHalf) {
+        let rd = Arc::clone(&self.inner);
+        (AsyncVsockReadHalf(rd), AsyncVsockWriteHalf(self.inner))
+    }
+}
+
+impl AsRawFd for AsyncVsockStream {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
+    }
+}
+
+impl AsRawFd for AsyncVsockReadHalf {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl AsRawFd for AsyncVsockWriteHalf {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+fn poll_read_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    loop {
+        let mut guard = ready!(afd.poll_read_ready(cx))?;
+        let dst = unsafe { buf.unfilled_mut() };
+        if dst.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let rc = unsafe { libc::read(afd.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len()) };
+        if rc >= 0 {
+            let n = rc as usize;
+            unsafe {
+                buf.assume_init(n);
+            }
+            buf.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn poll_write_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        let mut guard = ready!(afd.poll_write_ready(cx))?;
+        let rc = unsafe { libc::write(afd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+        if rc >= 0 {
+            return Poll::Ready(Ok(rc as usize));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn poll_writev_async_fd(
+    afd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    if bufs.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    let iovcnt = bufs.len().min(64) as libc::c_int;
+    loop {
+        let mut guard = ready!(afd.poll_write_ready(cx))?;
+        let rc = unsafe {
+            libc::writev(afd.as_raw_fd(), bufs.as_ptr().cast::<libc::iovec>(), iovcnt)
+        };
+        if rc >= 0 {
+            return Poll::Ready(Ok(rc as usize));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            guard.clear_ready();
+            continue;
+        }
+        return Poll::Ready(Err(err));
+    }
+}
+
+fn shutdown_write_fd(fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOTCONN) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+impl AsyncRead for AsyncVsockReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_read_async_fd(&self.0, cx, buf)
+    }
+}
+
+impl AsyncWrite for AsyncVsockWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_async_fd(&self.0, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_writev_async_fd(&self.0, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(shutdown_write_fd(self.0.as_raw_fd()))
+    }
+}
+
+impl AsyncRead for AsyncVsockStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_read_async_fd(&self.inner, cx, buf)
+    }
+}
+
+impl AsyncWrite for AsyncVsockStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_async_fd(&self.inner, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_writev_async_fd(&self.inner, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(shutdown_write_fd(self.inner.as_raw_fd()))
+    }
+}
+
+/// Unified host-side agent transport stream (`Tcp` or `Vsock`).
+#[derive(Debug)]
+pub enum AgentStream {
+    Tcp(TcpStream),
+    Vsock(AsyncVsockStream),
+}
+
+impl AgentStream {
+    pub fn into_split(self) -> (AgentReadHalf, AgentWriteHalf) {
+        match self {
+            Self::Tcp(s) => {
+                let (r, w) = s.into_split();
+                (AgentReadHalf::Tcp(r), AgentWriteHalf::Tcp(w))
+            }
+            Self::Vsock(s) => {
+                let (r, w) = s.into_split();
+                (AgentReadHalf::Vsock(r), AgentWriteHalf::Vsock(w))
+            }
+        }
+    }
+}
+
+impl AsRawFd for AgentStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Vsock(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+/// Read half of an [`AgentStream`].
+#[derive(Debug)]
+pub enum AgentReadHalf {
+    Tcp(OwnedReadHalf),
+    Vsock(AsyncVsockReadHalf),
+    /// Placeholder kept in `PooledConn::reader` once a multiplexed channel hands its real read
+    /// half to the background demux task.
+    Detached,
+}
+
+impl AgentReadHalf {
+    fn raw_fd(&self) -> Option<RawFd> {
+        match self {
+            Self::Tcp(r) => Some(r.as_ref().as_raw_fd()),
+            Self::Vsock(r) => Some(r.as_raw_fd()),
+            Self::Detached => None,
+        }
+    }
+}
+
+impl AsyncRead for AgentReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Vsock(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Detached => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "read half is owned by multiplexed reader task",
+            ))),
+        }
+    }
+}
+
+/// Write half of an [`AgentStream`].
+#[derive(Debug)]
+pub enum AgentWriteHalf {
+    Tcp(OwnedWriteHalf),
+    Vsock(AsyncVsockWriteHalf),
+}
+
+impl AsyncWrite for AgentWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Vsock(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write_vectored(cx, buf_slice_check(bufs)),
+            Self::Vsock(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(w) => w.is_write_vectored(),
+            Self::Vsock(w) => w.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            Self::Vsock(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Vsock(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+#[inline]
+fn buf_slice_check<'a>(bufs: &'a [IoSlice<'a>]) -> &'a [IoSlice<'a>] {
+    bufs
+}
 
 fn conns_from_env(var: &str, default: usize) -> usize {
     std::env::var(var)
@@ -165,7 +708,7 @@ impl Drop for CallGuard<'_> {
     }
 }
 
-async fn mux_reader_task(state: Arc<MuxState>, mut rd: OwnedReadHalf) {
+async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
     let (kind, msg) = loop {
         let mut hb = [0u8; HEADER_LEN];
         if let Err(e) = rd.read_exact(&mut hb).await {
@@ -216,29 +759,21 @@ fn dup_owned_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(r) })
 }
 
-/// Creates an independent tokio read half on a dup of `fd`. It is never read from; it only keeps
-/// the legacy `PooledConn::reader` field populated for multiplexed channels.
-fn dup_read_half(fd: RawFd) -> std::io::Result<OwnedReadHalf> {
-    let owned = dup_owned_fd(fd)?;
-    let std_stream = std::net::TcpStream::from(owned);
-    std_stream.set_nonblocking(true)?;
-    let (rd, wr) = TcpStream::from_std(std_stream)?.into_split();
-    wr.forget();
-    Ok(rd)
-}
-
-/// Starts the background reader for a freshly authenticated socket. Returns the new state and
-/// the dummy read half for the legacy field.
-fn start_mux(rd: OwnedReadHalf) -> std::io::Result<(Arc<MuxState>, OwnedReadHalf)> {
-    let fd = rd.as_ref().as_raw_fd();
-    let compat = dup_read_half(fd)?;
+/// Starts the background reader for a freshly authenticated stream.
+fn start_mux(rd: AgentReadHalf) -> std::io::Result<Arc<MuxState>> {
+    let fd = rd.raw_fd().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot start multiplexer on detached read half",
+        )
+    })?;
     let state = Arc::new(MuxState {
         pending: StdMutex::new(HashMap::new()),
         dead: AtomicBool::new(false),
         kill_fd: dup_owned_fd(fd)?,
     });
     tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
-    Ok((state, compat))
+    Ok(state)
 }
 
 fn mux_enabled_for(role: ChannelRole) -> bool {
@@ -272,14 +807,14 @@ pub struct PooledConn {
     pub raw_fd: RawFd,
     /// Serializes request/response exchanges on non-multiplexed channels (`Ctrl`, `Shell`).
     pub rpc_lock: Mutex<()>,
-    /// Real read half on non-multiplexed channels. On multiplexed channels the real half is owned
-    /// by the background reader and this holds an unused dup (kept for source compatibility).
-    pub reader: Mutex<OwnedReadHalf>,
+    /// Real read half on non-multiplexed channels (`Ctrl`, `Shell`). On multiplexed channels the
+    /// real half is owned by the background demux task and this holds `AgentReadHalf::Detached`.
+    pub reader: Mutex<AgentReadHalf>,
     /// Write half; on multiplexed channels the lock is held for the duration of one request frame
     /// write, so frames never interleave.
-    pub writer: Mutex<OwnedWriteHalf>,
+    pub writer: Mutex<AgentWriteHalf>,
     next_req_id: AtomicU64,
-    addr: SocketAddr,
+    endpoint: AgentEndpoint,
     token: Zeroizing<[u8; 32]>,
     poisoned: AtomicBool,
     mux: Option<MuxCell>,
@@ -311,20 +846,20 @@ impl std::fmt::Debug for PooledConn {
 
 impl PooledConn {
     pub async fn connect_and_auth(
-        addr: SocketAddr,
+        endpoint: impl Into<AgentEndpoint>,
         token: [u8; 32],
         role: ChannelRole,
         connect_timeout: Duration,
     ) -> Result<Self, RpcError> {
-        let stream = tokio::time::timeout(connect_timeout, connect_tcp(addr))
+        let endpoint = endpoint.into();
+        let stream = tokio::time::timeout(connect_timeout, connect_endpoint(endpoint))
             .await
             .map_err(|_| {
                 RpcError::Timeout(format!(
-                    "TCP connect to {addr} ({role:?}) timed out after {connect_timeout:?}"
+                    "connect to {endpoint} ({role:?}) timed out after {connect_timeout:?}"
                 ))
             })??;
 
-        configure_tcp_socket(&stream);
         let raw_fd = stream.as_raw_fd();
         let (reader, writer) = stream.into_split();
 
@@ -335,7 +870,7 @@ impl PooledConn {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             next_req_id: AtomicU64::new(1),
-            addr,
+            endpoint,
             token: Zeroizing::new(token),
             poisoned: AtomicBool::new(false),
             mux: None,
@@ -344,16 +879,19 @@ impl PooledConn {
         conn.authenticate(token).await?;
 
         if mux_enabled_for(role) {
-            let tmp = dup_read_half(raw_fd)?;
-            let real_rd = std::mem::replace(conn.reader.get_mut(), tmp);
-            let (state, compat) = start_mux(real_rd)?;
-            *conn.reader.get_mut() = compat;
+            let real_rd = std::mem::replace(conn.reader.get_mut(), AgentReadHalf::Detached);
+            let state = start_mux(real_rd)?;
             conn.mux = Some(MuxCell {
                 state: RwLock::new(state),
                 inflight: AtomicUsize::new(0),
             });
         }
         Ok(conn)
+    }
+
+    #[allow(dead_code)]
+    pub fn endpoint(&self) -> AgentEndpoint {
+        self.endpoint
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -388,19 +926,18 @@ impl PooledConn {
         self.reconnect_locked().await
     }
 
-    /// Dials a fresh TCP connection and completes the `OP_AUTH` handshake on it.
-    async fn dial_and_auth(&self) -> Result<(OwnedReadHalf, OwnedWriteHalf), RpcError> {
+    /// Dials a fresh connection (TCP or vsock) and completes the `OP_AUTH` handshake on it.
+    async fn dial_and_auth(&self) -> Result<(AgentReadHalf, AgentWriteHalf), RpcError> {
         let timeout = Duration::from_secs(5);
-        let stream = tokio::time::timeout(timeout, connect_tcp(self.addr))
+        let stream = tokio::time::timeout(timeout, connect_endpoint(self.endpoint))
             .await
             .map_err(|_| {
                 RpcError::Timeout(format!(
-                    "TCP reconnect to {} ({:?}) timed out after {timeout:?}",
-                    self.addr, self.role
+                    "reconnect to {} ({:?}) timed out after {timeout:?}",
+                    self.endpoint, self.role
                 ))
             })??;
 
-        configure_tcp_socket(&stream);
         let (mut new_rd, mut new_wr) = stream.into_split();
 
         let auth_req = AuthRequest::new(*self.token, self.role);
@@ -477,7 +1014,7 @@ impl PooledConn {
             *reader = new_rd;
         }
         self.poisoned.store(false, Ordering::Release);
-        debug!(role = ?self.role, addr = %self.addr, "reconnected poisoned/reset agent TCP channel");
+        debug!(role = ?self.role, endpoint = %self.endpoint, "reconnected poisoned/reset agent channel");
         Ok(())
     }
 
@@ -494,11 +1031,11 @@ impl PooledConn {
         }
         seen.kill();
         let (new_rd, new_wr) = self.dial_and_auth().await?;
-        let (state, compat) = start_mux(new_rd)?;
+        let state = start_mux(new_rd)?;
         *w = new_wr;
-        *self.reader.lock().await = compat;
+        *self.reader.lock().await = AgentReadHalf::Detached;
         *mux.state.write().unwrap() = state;
-        debug!(role = ?self.role, addr = %self.addr, "reconnected multiplexed agent TCP channel");
+        debug!(role = ?self.role, endpoint = %self.endpoint, "reconnected multiplexed agent channel");
         Ok(())
     }
 
@@ -755,6 +1292,21 @@ async fn connect_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
     TcpStream::connect(addr).await
 }
 
+/// Connects to an [`AgentEndpoint`] (`Tcp` with socket tuning, or `Vsock` without TCP options).
+async fn connect_endpoint(endpoint: AgentEndpoint) -> std::io::Result<AgentStream> {
+    match endpoint {
+        AgentEndpoint::Tcp(addr) => {
+            let stream = connect_tcp(addr).await?;
+            configure_tcp_socket(&stream);
+            Ok(AgentStream::Tcp(stream))
+        }
+        AgentEndpoint::Vsock { cid, port } => {
+            let stream = AsyncVsockStream::connect(cid, port).await?;
+            Ok(AgentStream::Vsock(stream))
+        }
+    }
+}
+
 fn configure_tcp_socket(stream: &TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
         warn!(error = %e, "failed to set TCP_NODELAY on agent socket");
@@ -792,11 +1344,12 @@ fn configure_tcp_socket(stream: &TcpStream) {
     }
 }
 
-/// Multi-channel persistent TCP connection pool separating `Ctrl`, `Meta`, `Read`, and `Write`
-/// traffic to prevent bulk I/O from head-of-line blocking metadata or control RPCs.
+/// Multi-channel persistent agent connection pool (TCP or virtio-vsock) separating `Ctrl`, `Meta`,
+/// `Read`, and `Write` traffic to prevent bulk I/O from head-of-line blocking metadata or control
+/// RPCs.
 #[allow(dead_code)]
 pub struct AgentPool {
-    addr: SocketAddr,
+    endpoint: AgentEndpoint,
     token: [u8; 32],
     ctrl: Arc<PooledConn>,
     meta: Vec<Arc<PooledConn>>,
@@ -810,7 +1363,7 @@ pub struct AgentPool {
 impl std::fmt::Debug for AgentPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentPool")
-            .field("addr", &self.addr)
+            .field("endpoint", &self.endpoint)
             .field("token", &"<redacted>")
             .field("meta_conns", &self.meta.len())
             .field("read_conns", &self.read.len())
@@ -828,12 +1381,12 @@ impl Drop for AgentPool {
 #[allow(dead_code)]
 impl AgentPool {
     pub async fn connect(
-        addr: SocketAddr,
+        endpoint: impl Into<AgentEndpoint>,
         token: [u8; 32],
         connect_timeout: Duration,
     ) -> Result<Self, RpcError> {
         Self::connect_with_counts(
-            addr,
+            endpoint,
             token,
             connect_timeout,
             conns_from_env("ANYMACFS_META_CONNS", DEFAULT_META_CONNS),
@@ -844,25 +1397,35 @@ impl AgentPool {
     }
 
     pub async fn connect_with_counts(
-        addr: SocketAddr,
+        endpoint: impl Into<AgentEndpoint>,
         token: [u8; 32],
         connect_timeout: Duration,
         meta_count: usize,
         read_count: usize,
         write_count: usize,
     ) -> Result<Self, RpcError> {
+        let endpoint = endpoint.into();
         let ctrl = Arc::new(
-            PooledConn::connect_and_auth(addr, token, ChannelRole::Ctrl, connect_timeout).await?,
+            PooledConn::connect_and_auth(endpoint, token, ChannelRole::Ctrl, connect_timeout)
+                .await?,
         );
-        Self::finish_pool(addr, token, ctrl, connect_timeout, meta_count, read_count, write_count)
-            .await
+        Self::finish_pool(
+            endpoint,
+            token,
+            ctrl,
+            connect_timeout,
+            meta_count,
+            read_count,
+            write_count,
+        )
+        .await
     }
 
-    /// Waits for `anymacfs-agent` to accept TCP connections, pass `OP_AUTH`, and pass `OP_PING`,
-    /// retrying across transient connection resets (including SLIRP immediate-accept + guest-close
-    /// while macOS Recovery is still booting).
+    /// Waits for `anymacfs-agent` to accept connections (TCP or vsock), pass `OP_AUTH`, and pass
+    /// `OP_PING`, retrying across transient connection resets (including SLIRP immediate-accept +
+    /// guest-close or vsock `ECONNRESET` while macOS Recovery is still booting).
     pub async fn wait_and_connect<F>(
-        addr: SocketAddr,
+        endpoint: impl Into<AgentEndpoint>,
         token: [u8; 32],
         ready_timeout: Duration,
         poll_interval: Duration,
@@ -871,6 +1434,7 @@ impl AgentPool {
     where
         F: FnMut() -> Result<(), String>,
     {
+        let endpoint = endpoint.into();
         let start = Instant::now();
         let per_attempt_timeout = Duration::from_secs(3);
         let mut last_err: Option<String> = None;
@@ -882,22 +1446,27 @@ impl AgentPool {
 
             if start.elapsed() >= ready_timeout {
                 return Err(RpcError::Timeout(format!(
-                    "agent at {addr} not ready within {ready_timeout:?}{}",
+                    "agent at {endpoint} not ready within {ready_timeout:?}{}",
                     last_err
                         .map(|e| format!(" (last error: {e})"))
                         .unwrap_or_default()
                 )));
             }
 
-            match PooledConn::connect_and_auth(addr, token, ChannelRole::Ctrl, per_attempt_timeout)
-                .await
+            match PooledConn::connect_and_auth(
+                endpoint,
+                token,
+                ChannelRole::Ctrl,
+                per_attempt_timeout,
+            )
+            .await
             {
                 Ok(ctrl_conn) => {
                     let ctrl = Arc::new(ctrl_conn);
                     match call_ping_on(&ctrl).await {
                         Ok(ping_resp) => {
                             let pool = Self::finish_pool(
-                                addr,
+                                endpoint,
                                 token,
                                 ctrl,
                                 per_attempt_timeout,
@@ -919,7 +1488,7 @@ impl AgentPool {
                 }
                 Err(e) => {
                     last_err = Some(e.to_string());
-                    trace!(addr = %addr, error = %e, "waiting for anymacfs-agent TCP readiness");
+                    trace!(endpoint = %endpoint, error = %e, "waiting for anymacfs-agent readiness");
                 }
             }
 
@@ -928,7 +1497,7 @@ impl AgentPool {
     }
 
     async fn finish_pool(
-        addr: SocketAddr,
+        endpoint: AgentEndpoint,
         token: [u8; 32],
         ctrl: Arc<PooledConn>,
         connect_timeout: Duration,
@@ -939,7 +1508,7 @@ impl AgentPool {
         let mut meta = Vec::with_capacity(meta_count);
         for _ in 0..meta_count.max(1) {
             meta.push(Arc::new(
-                PooledConn::connect_and_auth(addr, token, ChannelRole::Meta, connect_timeout)
+                PooledConn::connect_and_auth(endpoint, token, ChannelRole::Meta, connect_timeout)
                     .await?,
             ));
         }
@@ -947,7 +1516,7 @@ impl AgentPool {
         let mut read = Vec::with_capacity(read_count);
         for _ in 0..read_count.max(1) {
             read.push(Arc::new(
-                PooledConn::connect_and_auth(addr, token, ChannelRole::Read, connect_timeout)
+                PooledConn::connect_and_auth(endpoint, token, ChannelRole::Read, connect_timeout)
                     .await?,
             ));
         }
@@ -955,13 +1524,13 @@ impl AgentPool {
         let mut write = Vec::with_capacity(write_count);
         for _ in 0..write_count.max(1) {
             write.push(Arc::new(
-                PooledConn::connect_and_auth(addr, token, ChannelRole::Write, connect_timeout)
+                PooledConn::connect_and_auth(endpoint, token, ChannelRole::Write, connect_timeout)
                     .await?,
             ));
         }
 
         debug!(
-            addr = %addr,
+            endpoint = %endpoint,
             meta = meta.len(),
             read = read.len(),
             write = write.len(),
@@ -969,7 +1538,7 @@ impl AgentPool {
         );
 
         Ok(Self {
-            addr,
+            endpoint,
             token,
             ctrl,
             meta,
@@ -981,8 +1550,19 @@ impl AgentPool {
         })
     }
 
+    #[allow(dead_code)]
+    pub fn endpoint(&self) -> AgentEndpoint {
+        self.endpoint
+    }
+
+    /// Legacy TCP address accessor; prefer [`Self::endpoint`].
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        match self.endpoint {
+            AgentEndpoint::Tcp(addr) => addr,
+            AgentEndpoint::Vsock { port, .. } => {
+                SocketAddr::from(([0, 0, 0, 0], port.min(u16::MAX as u32) as u16))
+            }
+        }
     }
 
     pub fn ctrl(&self) -> &Arc<PooledConn> {
@@ -1001,8 +1581,20 @@ impl AgentPool {
         pick_least_loaded(&self.write, &self.write_idx)
     }
 
+    /// Size-affinity read channel selection: small eager reads (`<= EAGER_IO_THRESHOLD`) prefer
+    /// lane 0 so bulk reads (`> EAGER_IO_THRESHOLD`) on lanes `1..` never head-of-line-block them.
+    pub fn read_conn_for_size(&self, size: usize) -> &Arc<PooledConn> {
+        pick_for_size(&self.read, &self.read_idx, size)
+    }
+
+    /// Size-affinity write channel selection: small eager writes (`<= EAGER_IO_THRESHOLD`) prefer
+    /// lane 0 so bulk writes (`> EAGER_IO_THRESHOLD`) on lanes `1..` never head-of-line-block them.
+    pub fn write_conn_for_size(&self, size: usize) -> &Arc<PooledConn> {
+        pick_for_size(&self.write, &self.write_idx, size)
+    }
+
     pub async fn open_shell_conn(&self, timeout: Duration) -> Result<PooledConn, RpcError> {
-        PooledConn::connect_and_auth(self.addr, self.token, ChannelRole::Shell, timeout).await
+        PooledConn::connect_and_auth(self.endpoint, self.token, ChannelRole::Shell, timeout).await
     }
 
     pub async fn reconnect_ctrl(&self) -> Result<(), RpcError> {
@@ -1118,6 +1710,26 @@ fn pick_least_loaded<'a>(conns: &'a [Arc<PooledConn>], rr: &AtomicUsize) -> &'a 
         }
     }
     &conns[best]
+}
+
+/// Separates small eager I/O (`<= EAGER_IO_THRESHOLD`) onto lane 0 while routing bulk I/O
+/// (`> EAGER_IO_THRESHOLD`) across lanes `1..`. If lane 0 exceeds `EAGER_LANE_SOFT_CAP` under a
+/// pure-small-I/O workload, eager traffic overflows across all lanes.
+fn pick_for_size<'a>(
+    conns: &'a [Arc<PooledConn>],
+    rr: &AtomicUsize,
+    size: usize,
+) -> &'a Arc<PooledConn> {
+    if conns.len() < 2 {
+        return &conns[0];
+    }
+    if size <= EAGER_IO_THRESHOLD {
+        if conns[0].inflight() < EAGER_LANE_SOFT_CAP {
+            return &conns[0];
+        }
+        return pick_least_loaded(conns, rr);
+    }
+    pick_least_loaded(&conns[1..], rr)
 }
 
 async fn call_ping_on(conn: &PooledConn) -> Result<PingResponse, RpcError> {
@@ -1828,5 +2440,96 @@ mod tests {
             mux_elapsed * 5 < serial_elapsed,
             "multiplexed {mux_elapsed:?} should be >=5x faster than serial {serial_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn agent_endpoint_display_parse_and_serde_roundtrip() {
+        let tcp_addr: SocketAddr = "10.99.0.2:19999".parse().unwrap();
+        let tcp_ep: AgentEndpoint = tcp_addr.into();
+        assert!(!tcp_ep.is_vsock());
+        assert_eq!(tcp_ep.tcp_addr(), Some(tcp_addr));
+        assert_eq!(tcp_ep.to_string(), "10.99.0.2:19999");
+        assert_eq!(AgentEndpoint::parse_str("10.99.0.2:19999"), Some(tcp_ep));
+        let j = serde_json::to_string(&tcp_ep).unwrap();
+        assert_eq!(serde_json::from_str::<AgentEndpoint>(&j).unwrap(), tcp_ep);
+
+        let vsock_ep = AgentEndpoint::Vsock { cid: 42, port: 19999 };
+        assert!(vsock_ep.is_vsock());
+        assert_eq!(vsock_ep.tcp_addr(), None);
+        assert_eq!(vsock_ep.to_string(), "vsock://42:19999");
+        assert_eq!(AgentEndpoint::parse_str("vsock://42:19999"), Some(vsock_ep));
+        let j = serde_json::to_string(&vsock_ep).unwrap();
+        assert_eq!(serde_json::from_str::<AgentEndpoint>(&j).unwrap(), vsock_ep);
+        assert_eq!(AgentEndpoint::parse_str("vsock://bad"), None);
+    }
+
+    #[tokio::test]
+    async fn async_vsock_stream_vectored_write_and_large_frame_roundtrip() {
+        // Exercise AsyncVsockStream (AsyncFd<OwnedFd> + libc::writev + uninit read) over a
+        // kernel stream socketpair so the test runs even without a live guest CID.
+        let mut fds = [-1i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let a = AsyncVsockStream::from_fd(unsafe { OwnedFd::from_raw_fd(fds[0]) }).unwrap();
+        let b = AsyncVsockStream::from_fd(unsafe { OwnedFd::from_raw_fd(fds[1]) }).unwrap();
+        let (mut a_rd, mut a_wr) = a.into_split();
+        let (mut b_rd, mut b_wr) = b.into_split();
+
+        let part1 = vec![0xA5u8; 256 * 1024];
+        let part2 = vec![0x5Au8; 768 * 1024];
+        let total = (part1.len() + part2.len()) as u32;
+        let hdr = FrameHeader::request(Opcode::Write, 777, total, 0);
+
+        let p1 = part1.clone();
+        let p2 = part2.clone();
+        let writer = tokio::spawn(async move {
+            write_frame_vectored(&mut a_wr, &hdr, &[&p1, &p2])
+                .await
+                .unwrap();
+            a_wr.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        let got_hdr = read_frame_into(&mut b_rd, &mut got).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(got_hdr.request_id, 777);
+        assert_eq!(got_hdr.opcode, Opcode::Write);
+        assert_eq!(got.len(), total as usize);
+        assert_eq!(&got[..part1.len()], &part1[..]);
+        assert_eq!(&got[part1.len()..], &part2[..]);
+
+        // Also test reverse direction and shutdown propagation.
+        let reply_hdr = FrameHeader::response(Opcode::Write, 777, 4, 0);
+        write_frame(&mut b_wr, &reply_hdr, b"done").await.unwrap();
+        b_wr.shutdown().await.unwrap();
+        let (rh, rb) = read_frame(&mut a_rd).await.unwrap();
+        assert_eq!(rh.request_id, 777);
+        assert_eq!(&rb[..], b"done");
+        assert!(read_frame(&mut a_rd).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pool_size_affinity_separates_eager_and_bulk_lanes() {
+        let token = [0x29u8; 32];
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (addr, _) = spawn_pipelined_mock(token, delayed_echo_handler(order)).await;
+        let pool = AgentPool::connect_with_counts(addr, token, Duration::from_secs(2), 2, 4, 4)
+            .await
+            .unwrap();
+        assert_eq!(pool.endpoint(), AgentEndpoint::Tcp(addr));
+
+        let eager = pool.read_conn_for_size(4096);
+        assert!(Arc::ptr_eq(eager, &pool.read[0]));
+        for _ in 0..8 {
+            let bulk = pool.read_conn_for_size(1024 * 1024);
+            assert!(
+                !Arc::ptr_eq(bulk, &pool.read[0]),
+                "bulk I/O must stay off eager lane 0"
+            );
+        }
+        let eager_w = pool.write_conn_for_size(EAGER_IO_THRESHOLD);
+        assert!(Arc::ptr_eq(eager_w, &pool.write[0]));
+        let bulk_w = pool.write_conn_for_size(EAGER_IO_THRESHOLD + 1);
+        assert!(!Arc::ptr_eq(bulk_w, &pool.write[0]));
     }
 }
