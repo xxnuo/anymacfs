@@ -14,24 +14,47 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 | Open-source reverse-engineered (`apfs-fuse` / `linux-apfs-rw`) | Read-only or limited write / encryption | Reverse-engineered, risky for writing | Lightweight, needs kernel build | Breaks easily on new kernels |
 | Commercial closed-source (e.g. Paragon) | Good support, paid & closed-source | Closed-source third-party driver | Depends on kernel modules | Paid license, slow kernel updates |
 
-## How It Works
+## Architecture & Performance Design
 
 ```mermaid
 flowchart TB
-    User["Your Linux Computer (File Manager / Web Console)"]
-    Folder["Normal Local Folder (/mnt/apfs)"]
-    App["anymacfs (Scan / Web UI / Forward R/W)"]
-    VM["Headless Apple Official System (Official Disk Drivers)"]
-    Disk[("Mac External Drive or Disk Image")]
+    subgraph Host["Linux Host (anymacfs, Rust)"]
+        App["Host Apps / File Manager (/mnt/apfs)"]
+        Fuse["FUSE3 Client (WritebackCache / ReaddirPlus / dcache)"]
+        Orch["Orchestrator (Disk Lock / QMP FAST_BOOT Snapshot / WebUI)"]
+        RpcClient["Multiplexed Binary RPC Pool (24B Frames / Size-Affinity Lanes)"]
+        App <--> Fuse
+        Fuse <--> RpcClient
+        Orch -.-> Fuse
+    end
 
-    User <--> Folder
-    User -.-> App
-    Folder <--> App
-    App <--> VM
-    VM <--> Disk
+    subgraph Transport["High-Speed Cross-VM Transport (Auto-Selected)"]
+        Link["virtio-vsock / Private-netns TAP+vhost-net (MTU 9000) / SLIRP"]
+        P9["virtio-9p Read-Only Inject (launch.sh + anymacfs-agent)"]
+    end
+
+    Orch -.-> P9
+    RpcClient <--> Link
+
+    subgraph Guest["QEMU/KVM Headless macOS Recovery (4 vCPU, 4 GiB, AES-NI / AVX2)"]
+        Agent["anymacfs-agent (Rust Mach-O: FD LRU Pool / Concurrent pread-pwrite / diskutil)"]
+        Apfs["Apple Official XNU + APFS.kext / HFS+ (No Desktop or Spotlight Overhead)"]
+        Blk["Block Device Layer (O_DIRECT + aio=io_uring + TRIM Passthrough)"]
+        Agent <--> Apfs
+        Apfs <--> Blk
+    end
+
+    Link <--> Agent
+    P9 -.-> Agent
+
+    Disk[("Physical APFS/HFS+ Drive (/dev/sdX) or Disk Image (.img/.raw/.qcow2)")]
+    Blk <--> Disk
 ```
 
-All reads and writes go straight through Apple's official driver to your target drive—no double storage usage, and safe sync before eject on exit.
+- **FUSE3 Caching Cuts Round-Trips**: Enables `WritebackCache` and `ReaddirPlus` batch prefetching; warm directory lookups hit the Linux kernel `dcache` directly with zero cross-VM RPCs.
+- **Fast Transport + Pipelined RPC**: Automatically picks `virtio-vsock`, private-netns `TAP + vhost-net` (bypassing host firewall/conntrack), or rootless `SLIRP`, paired with 24B fixed-header multiplexed binary RPC and size-affinity lanes so bulk I/O never stalls metadata ops.
+- **Hardware Acceleration + Fast Resume**: Strips desktop and Spotlight overhead from headless Recovery, passes through `AES-NI / AVX2` for FileVault encryption speed, and restores `FAST_BOOT` memory snapshots in ~15 seconds.
+- **Zero Double-Caching Storage**: QEMU accesses the target drive via `O_DIRECT` + `io_uring` with `TRIM` passthrough, avoiding double disk usage and safely flushing/ejecting on exit.
 
 ## Quick Start
 

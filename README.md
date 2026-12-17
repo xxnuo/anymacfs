@@ -14,24 +14,47 @@
 | 开源逆向驱动（`apfs-fuse` / `linux-apfs-rw`） | 仅只读，或写盘/加密盘支持受限 | 民间逆向实现，写盘有损坏风险 | 轻量，但需随内核编译维护 | 新内核易失效，折腾成本高 |
 | 商业闭源驱动（如 Paragon） | 支持较好，但付费闭源 | 闭源第三方实现 | 依赖内核模块 | 付费授权，Linux 新内核适配慢 |
 
-## 工作原理
+## 架构与高性能设计
 
 ```mermaid
 flowchart TB
-    User["你的 Linux 电脑 (文件管理器 / 网页控制台)"]
-    Folder["普通本地文件夹 (/mnt/apfs)"]
-    App["anymacfs (找盘 / 网页界面 / 转发读写)"]
-    VM["后台无界面苹果原版系统 (官方磁盘驱动)"]
-    Disk[("Mac 移动硬盘或磁盘镜像")]
+    subgraph Host["Linux 宿主机 (anymacfs, Rust)"]
+        App["宿主机应用 / 文件管理器 (/mnt/apfs)"]
+        Fuse["FUSE3 客户端 (WritebackCache / ReaddirPlus / dcache)"]
+        Orch["主控编排 (扫盘加锁 / QMP FAST_BOOT 快照 / WebUI)"]
+        RpcClient["多路复用二进制 RPC 池 (24B 帧 / 大小包分道流水线)"]
+        App <--> Fuse
+        Fuse <--> RpcClient
+        Orch -.-> Fuse
+    end
 
-    User <--> Folder
-    User -.-> App
-    Folder <--> App
-    App <--> VM
-    VM <--> Disk
+    subgraph Transport["跨 VM 高速通道 (自动择优)"]
+        Link["virtio-vsock / 私有 netns TAP+vhost-net (MTU 9000) / SLIRP"]
+        P9["virtio-9p 只读注入 (launch.sh + anymacfs-agent)"]
+    end
+
+    Orch -.-> P9
+    RpcClient <--> Link
+
+    subgraph Guest["QEMU/KVM 无头 macOS Recovery (4 vCPU, 4 GiB, AES-NI / AVX2)"]
+        Agent["anymacfs-agent (Rust Mach-O: FD LRU 池 / 并发 pread-pwrite / diskutil)"]
+        Apfs["Apple 原版 XNU + APFS.kext / HFS+ (无桌面与 Spotlight 干扰)"]
+        Blk["块设备层 (O_DIRECT + aio=io_uring + TRIM 透传)"]
+        Agent <--> Apfs
+        Apfs <--> Blk
+    end
+
+    Link <--> Agent
+    P9 -.-> Agent
+
+    Disk[("物理 APFS/HFS+ 硬盘 (/dev/sdX) 或磁盘镜像 (.img/.raw/.qcow2)")]
+    Blk <--> Disk
 ```
 
-所有读写直接交给苹果原版驱动落到目标硬盘，不占双倍磁盘空间，退出自动刷盘并安全弹出。
+- **FUSE3 缓存减往返**：开启 `WritebackCache` 与 `ReaddirPlus` 批量预取，热目录遍历直接命中宿主机内核 `dcache`（零跨 VM 请求）。
+- **高速直连 + 流水线 RPC**：按环境自动择优 `virtio-vsock`、私有 netns `TAP + vhost-net`（绕过宿主机防火墙/连接跟踪）或免特权 `SLIRP`，并采用 24B 定长二进制多路复用与大小包分道，避免大块传输阻塞元数据。
+- **原生硬件加速 + 快照热启**：无头 Recovery 砍掉桌面栈与 Spotlight 后台扫盘，透传 `AES-NI / AVX2` 保障 FileVault 加密卷吞吐，配合 `FAST_BOOT` 内存快照实现约 15 秒热恢复。
+- **零双缓存直通存储**：QEMU 侧采用 `O_DIRECT` + `io_uring` 读写目标盘并透传 `TRIM`，不占用双倍磁盘空间，退出自动刷盘弹出。
 
 ## 快速开始
 
