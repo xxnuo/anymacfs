@@ -23,8 +23,8 @@ use anymacfs_proto::fs::{
     SetattrReq, SetxattrReq, StatfsReq, SymlinkReq, WriteHeader,
 };
 use anymacfs_proto::{
-    read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame, FrameHeader,
-    Opcode, HEADER_LEN, MAX_PAYLOAD_LEN,
+    read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame,
+    BatchReleaseReq, FrameHeader, Opcode, WriteCloseHeader, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1189,6 +1189,16 @@ pub(crate) fn exec_data_op(
             let req = dec!(CopyFileRangeReq);
             bytes!(st.fs.copy_file_range(&st.mounts, &req))
         }
+        Opcode::WriteClose => {
+            let wh = WriteCloseHeader::decode(payload).map_err(|_| einval)?;
+            st.fs
+                .write_close(&wh, &payload[WriteCloseHeader::ENCODED_LEN..])
+                .map(|r| RespBody::Bytes(r.encode().to_vec()))
+        }
+        Opcode::BatchRelease => {
+            let req = dec!(BatchReleaseReq);
+            bytes!(st.fs.batch_release(&req))
+        }
         Opcode::Opendir => {
             const OPENDIR_INITIAL_MAX_BYTES: usize = 256 * 1024;
             let req = dec!(PathTarget);
@@ -1458,67 +1468,172 @@ fn lane_of(op: Opcode, payload: &[u8]) -> Option<((u32, u64), bool)> {
             .ok()
             .map(|r| ((r.dst_vol_id, r.dst_fh), true)),
         Opcode::Release => ReleaseReq::decode(payload).ok().map(|r| ((r.vol_id, r.fh), true)),
+        Opcode::WriteClose => WriteCloseHeader::decode(payload)
+            .ok()
+            .map(|w| ((w.vol_id, w.fh), true)),
         _ => None,
     }
 }
 
-fn read_exact_blocking(fd: RawFd, mut dst: &mut [u8]) -> io::Result<bool> {
-    let mut read_any = false;
-    while !dst.is_empty() {
-        let rc = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
-        if rc == 0 {
-            if !read_any {
-                return Ok(false);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while reading frame header",
-            ));
-        }
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        read_any = true;
-        dst = &mut dst[rc as usize..];
-    }
-    Ok(true)
+const VSOCK_READ_BUF_SIZE: usize = 65536;
+const GUEST_INLINE_MAX_PAYLOAD: u32 = 16384;
+
+#[inline]
+fn guest_inline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ANYMACFS_GUEST_INLINE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
 }
 
-fn read_payload_blocking(fd: RawFd, buf: &mut Vec<u8>, len: usize) -> io::Result<()> {
-    buf.clear();
-    if len == 0 {
-        return Ok(());
-    }
-    buf.reserve(len);
-    let mut got = 0usize;
-    while got < len {
-        let spare = buf.spare_capacity_mut();
-        let to_read = (len - got).min(spare.len());
-        let rc = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), to_read) };
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while reading frame payload",
-            ));
+/// 64 KiB buffered reader over a blocking `AF_VSOCK` descriptor that coalesces frame header +
+/// small payload reads into a single `read(2)` syscall while streaming payloads > 64 KiB
+/// directly into the destination buffer without double-copying.
+struct VsockBufReader {
+    fd: RawFd,
+    buf: Box<[u8; VSOCK_READ_BUF_SIZE]>,
+    pos: usize,
+    filled: usize,
+}
+
+impl VsockBufReader {
+    fn new(fd: RawFd) -> Self {
+        let buf: Box<[u8; VSOCK_READ_BUF_SIZE]> = vec![0u8; VSOCK_READ_BUF_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .expect("exact 64 KiB buffer");
+        Self {
+            fd,
+            buf,
+            pos: 0,
+            filled: 0,
         }
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    }
+
+    #[inline]
+    fn buffered_remaining(&self) -> usize {
+        self.filled - self.pos
+    }
+
+    fn fill_buf(&mut self) -> io::Result<usize> {
+        if self.pos < self.filled {
+            return Ok(self.filled - self.pos);
+        }
+        self.pos = 0;
+        self.filled = 0;
+        loop {
+            let rc = unsafe {
+                libc::read(
+                    self.fd,
+                    self.buf.as_mut_ptr().cast(),
+                    VSOCK_READ_BUF_SIZE,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        got += rc as usize;
-        // SAFETY: `libc::read` initialized `rc` bytes starting at `buf.len()`.
-        unsafe {
-            buf.set_len(got);
+            self.filled = rc as usize;
+            return Ok(self.filled);
         }
     }
-    Ok(())
+
+    fn read_header(&mut self, dst: &mut [u8; HEADER_LEN]) -> io::Result<bool> {
+        if self.buffered_remaining() >= HEADER_LEN {
+            dst.copy_from_slice(&self.buf[self.pos..self.pos + HEADER_LEN]);
+            self.pos += HEADER_LEN;
+            return Ok(true);
+        }
+        let mut got = 0usize;
+        while got < HEADER_LEN {
+            if self.buffered_remaining() == 0 {
+                let n = self.fill_buf()?;
+                if n == 0 {
+                    if got == 0 {
+                        return Ok(false);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading frame header",
+                    ));
+                }
+            }
+            let take = (HEADER_LEN - got).min(self.buffered_remaining());
+            dst[got..got + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            got += take;
+        }
+        Ok(true)
+    }
+
+    fn read_payload(&mut self, out: &mut Vec<u8>, len: usize) -> io::Result<()> {
+        out.clear();
+        if len == 0 {
+            return Ok(());
+        }
+        out.reserve(len);
+
+        // Copy any buffered prefix first.
+        let avail = self.buffered_remaining();
+        if avail > 0 {
+            let take = len.min(avail);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            if out.len() == len {
+                return Ok(());
+            }
+        }
+
+        let rem = len - out.len();
+        if rem >= VSOCK_READ_BUF_SIZE {
+            // Large payload: read remainder directly into `out` without extra copy.
+            let mut got = out.len();
+            while got < len {
+                let spare = out.spare_capacity_mut();
+                let to_read = (len - got).min(spare.len());
+                let rc = unsafe { libc::read(self.fd, spare.as_mut_ptr().cast(), to_read) };
+                if rc == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading frame payload",
+                    ));
+                }
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                got += rc as usize;
+                // SAFETY: `libc::read` initialized `rc` bytes starting at `out.len()`.
+                unsafe {
+                    out.set_len(got);
+                }
+            }
+            return Ok(());
+        }
+
+        // Small/medium payload: refill 64 KiB buffer so pipelined next frames are prefetched.
+        while out.len() < len {
+            let n = self.fill_buf()?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading frame payload",
+                ));
+            }
+            let take = (len - out.len()).min(self.buffered_remaining());
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+        }
+        Ok(())
+    }
 }
 
 fn write_all_vectored_blocking(
@@ -1651,11 +1766,13 @@ async fn handle_vsock_data_connection(
     let rd_fd = Arc::clone(&fd);
     std::thread::Builder::new()
         .name("amfs-vsock-rd".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
             let lanes = Arc::new(Lanes::default());
             let pool = WorkerPool::global();
+            let mut reader = VsockBufReader::new(rd_fd.as_raw_fd());
+            let inline_enabled = guest_inline_enabled();
             let mut res: anyhow::Result<()> = Ok(());
 
             loop {
@@ -1671,7 +1788,7 @@ async fn handle_vsock_data_connection(
                 };
 
                 let mut hb = [0u8; HEADER_LEN];
-                match read_exact_blocking(rd_fd.as_raw_fd(), &mut hb) {
+                match reader.read_header(&mut hb) {
                     Ok(true) => {}
                     Ok(false) => {
                         debug!("vsock peer {} ({:?}) disconnected cleanly", peer, role);
@@ -1690,9 +1807,7 @@ async fn handle_vsock_data_connection(
                     }
                 };
                 let mut payload = take_req_buf();
-                if let Err(e) =
-                    read_payload_blocking(rd_fd.as_raw_fd(), &mut payload, hdr.payload_len as usize)
-                {
+                if let Err(e) = reader.read_payload(&mut payload, hdr.payload_len as usize) {
                     put_req_buf(payload);
                     res = Err(e.into());
                     break;
@@ -1707,10 +1822,32 @@ async fn handle_vsock_data_connection(
 
                 if op.is_data() {
                     let lane_ticket = lane_of(op, &payload).map(|(k, b)| lanes.enter(k, b));
+                    let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
+                    if inline_enabled
+                        && hdr.payload_len <= GUEST_INLINE_MAX_PAYLOAD
+                        && reader.buffered_remaining() == 0
+                        && ready
+                    {
+                        let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            exec_data_op(&state, op, &payload)
+                        }))
+                        .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
+                        put_req_buf(payload);
+                        if let Some(t) = &lane_ticket {
+                            lanes.leave(t);
+                        }
+                        let resp = match op_res {
+                            Ok(body) => Response::ok(op, id, body, permit),
+                            Err(e) => Response::err(op, id, e, permit),
+                        };
+                        if tx.blocking_send(resp).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let st = Arc::clone(&state);
                     let txc = tx.clone();
                     let lanes_c = Arc::clone(&lanes);
-                    let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
                     let lane_wait = lane_ticket
                         .as_ref()
                         .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier));
@@ -3588,5 +3725,173 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
 
         drop(client);
         srv.abort();
+    }
+
+    #[test]
+    fn write_close_lane_barrier_and_batch_release_exec_data_op() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("srv_wc_br_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = AgentState::new(Zeroizing::new([0u8; 32]), "en0".into());
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk99".into(),
+            container_dev: None,
+            dev_id: "disk99s1".into(),
+            name: "SrvTest".into(),
+            uuid: "u".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+            disk_ejectable: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        // Open file for WriteClose
+        let open_req = OpenReq {
+            vol_id,
+            flags: anymacfs_proto::fs::PROTO_O_WRONLY
+                | anymacfs_proto::fs::PROTO_O_CREAT
+                | anymacfs_proto::fs::PROTO_O_TRUNC,
+            mode: 0o644,
+            rel_path: "wc.txt".into(),
+        };
+        let open_body = exec_data_op(&state, Opcode::Open, &open_req.encode().unwrap()).unwrap();
+        let open_resp = anymacfs_proto::fs::OpenResp::decode(open_body.as_slice()).unwrap();
+
+        let mut wc_payload = Vec::new();
+        WriteCloseHeader {
+            vol_id,
+            fh: open_resp.fh,
+            offset: 0,
+            flags: anymacfs_proto::WRITE_CLOSE_HAS_DATA | anymacfs_proto::WRITE_CLOSE_DATASYNC,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+        }
+        .encode_into(&mut wc_payload);
+        wc_payload.extend_from_slice(b"hello-r4");
+
+        // Verify WriteClose is registered as a per-handle barrier in lane_of
+        assert_eq!(
+            lane_of(Opcode::WriteClose, &wc_payload),
+            Some(((vol_id, open_resp.fh), true))
+        );
+
+        let wc_body = exec_data_op(&state, Opcode::WriteClose, &wc_payload).unwrap();
+        let wc_resp = anymacfs_proto::WriteCloseResp::decode(wc_body.as_slice()).unwrap();
+        assert_eq!(wc_resp.written, 8);
+        assert_eq!(std::fs::read(root.join("wc.txt")).unwrap(), b"hello-r4");
+        assert_eq!(state.fs.pool.active_fds.len(), 0);
+
+        // Open 2 handles and close via BatchRelease
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = exec_data_op(
+                &state,
+                Opcode::Open,
+                &OpenReq {
+                    vol_id,
+                    flags: anymacfs_proto::fs::PROTO_O_RDONLY,
+                    mode: 0,
+                    rel_path: "wc.txt".into(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            let r = anymacfs_proto::fs::OpenResp::decode(b.as_slice()).unwrap();
+            handles.push(anymacfs_proto::fs::HandleTarget::new(vol_id, r.fh));
+        }
+        let br_payload = BatchReleaseReq { handles }.encode().unwrap();
+        let br_body = exec_data_op(&state, Opcode::BatchRelease, &br_payload).unwrap();
+        let br_resp = anymacfs_proto::BatchReleaseResp::decode(br_body.as_slice()).unwrap();
+        assert_eq!(br_resp.closed, 2);
+        assert_eq!(br_resp.first_errno, 0);
+        assert_eq!(state.fs.pool.active_fds.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vsock_buf_reader_handles_small_pipelined_and_large_frames() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let rd_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let small1 = b"first-small-frame".to_vec();
+        let small2 = b"second-pipelined-frame".to_vec();
+        let large: Vec<u8> = (0..(96 * 1024)).map(|i| (i & 0xff) as u8).collect();
+
+        let h1 = FrameHeader::request(Opcode::Ping, 1, small1.len() as u32, 0).to_bytes();
+        let h2 = FrameHeader::request(Opcode::Ping, 2, small2.len() as u32, 0).to_bytes();
+        let h3 = FrameHeader::request(Opcode::Write, 3, large.len() as u32, 0).to_bytes();
+
+        let writer = std::thread::spawn(move || {
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&h1);
+            combined.extend_from_slice(&small1);
+            combined.extend_from_slice(&h2);
+            combined.extend_from_slice(&small2);
+            combined.extend_from_slice(&h3);
+            combined.extend_from_slice(&large);
+
+            let mut off = 0;
+            while off < combined.len() {
+                let n = unsafe {
+                    libc::write(
+                        wr_fd.as_raw_fd(),
+                        combined[off..].as_ptr().cast(),
+                        combined.len() - off,
+                    )
+                };
+                assert!(n > 0);
+                off += n as usize;
+            }
+            drop(wr_fd);
+        });
+
+        let mut reader = VsockBufReader::new(rd_fd.as_raw_fd());
+        let mut hb = [0u8; HEADER_LEN];
+        let mut payload = Vec::new();
+
+        // Frame 1: small frame, with frame 2 already buffered behind it
+        assert!(reader.read_header(&mut hb).unwrap());
+        let d1 = FrameHeader::decode(&hb).unwrap();
+        assert_eq!(d1.request_id, 1);
+        reader.read_payload(&mut payload, d1.payload_len as usize).unwrap();
+        assert_eq!(payload, b"first-small-frame");
+        assert!(
+            reader.buffered_remaining() > 0,
+            "pipelined frame 2 should already be prefetched in 64 KiB buffer"
+        );
+
+        // Frame 2: small frame served from buffer
+        assert!(reader.read_header(&mut hb).unwrap());
+        let d2 = FrameHeader::decode(&hb).unwrap();
+        assert_eq!(d2.request_id, 2);
+        reader.read_payload(&mut payload, d2.payload_len as usize).unwrap();
+        assert_eq!(payload, b"second-pipelined-frame");
+
+        // Frame 3: large > 64 KiB frame (buffered prefix + direct read remainder)
+        assert!(reader.read_header(&mut hb).unwrap());
+        let d3 = FrameHeader::decode(&hb).unwrap();
+        assert_eq!(d3.request_id, 3);
+        assert_eq!(d3.payload_len as usize, 96 * 1024);
+        reader.read_payload(&mut payload, d3.payload_len as usize).unwrap();
+        assert_eq!(payload.len(), 96 * 1024);
+        assert!(payload.iter().enumerate().all(|(i, &b)| b == (i & 0xff) as u8));
+
+        // Clean EOF at frame boundary
+        assert!(!reader.read_header(&mut hb).unwrap());
+        writer.join().unwrap();
     }
 }

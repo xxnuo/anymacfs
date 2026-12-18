@@ -8,13 +8,21 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::fs::DirEntryPlus;
+use anymacfs_proto::STATELESS_EOF_DH_FLAG;
 
 pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const BUFFER_ALIGN: usize = 4096; // 4 KiB page alignment
 /// Minimum single read/write payload size counted as bulk streaming I/O (64 KiB).
 pub const BULK_IO_MIN_OP_BYTES: usize = 64 * 1024;
-/// Cumulative bulk read+write bytes on one handle before enabling macOS `F_NOCACHE` (2 MiB).
+/// Cumulative bulk read bytes on a pure-read handle before enabling macOS `F_NOCACHE` (2 MiB).
 pub const STREAMING_NOCACHE_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Cumulative write bytes before toggling `F_NOCACHE=1` right before `close(fd)` (16 MiB).
+pub const RELEASE_NOCACHE_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Default sliding write-behind flush window in MiB (`0` disables).
+pub const DEFAULT_WRITE_FLUSH_MIB: u64 = 64;
+/// Darwin `fcntl` command for barrier fsync (flushes dirty buffers with ordering barrier).
+#[cfg(target_os = "macos")]
+pub const DARWIN_F_BARRIERFSYNC: libc::c_int = 85;
 /// Per-step wait budget for out-of-order pipelined sequential writes on one handle.
 const WRITE_REORDER_STEP_WAIT: Duration = Duration::from_millis(2);
 /// Maximum total wait budget across chained sequential writes on one handle.
@@ -23,6 +31,8 @@ const WRITE_REORDER_MAX_WAIT: Duration = Duration::from_millis(6);
 const WRITE_REORDER_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 pub const SHARD_COUNT: usize = 64;
 pub const LRU_SLOTS_PER_SHARD: usize = 16; // 64 * 16 = 1024 total slots
+pub const DIR_CACHE_SHARD_COUNT: usize = 32;
+pub const DIR_CACHE_SLOTS_PER_SHARD: usize = 8; // 32 * 8 = 256 total slots
 /// High-bit tag applied to directory handles (`dh`) so file handles (`fh`) and
 /// directory handles (`dh`) remain strictly disjoint at the protocol layer.
 pub const DIR_HANDLE_FLAG: u64 = 0x8000_0000_0000_0000;
@@ -56,23 +66,71 @@ fn shard_index_u64(key: u64) -> usize {
 }
 
 #[inline]
-fn shard_index_path(vol_id: u32, rel_path: &str) -> usize {
+fn shard_index_path_mask(vol_id: u32, rel_path: &str, mask: usize) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (vol_id as u64);
     for &b in rel_path.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    (h as usize) & (SHARD_COUNT - 1)
+    (h as usize) & mask
 }
 
 #[inline]
-fn guest_nocache_enabled() -> bool {
+fn shard_index_path(vol_id: u32, rel_path: &str) -> usize {
+    shard_index_path_mask(vol_id, rel_path, SHARD_COUNT - 1)
+}
+
+#[inline]
+pub fn guest_nocache_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("ANYMACFS_GUEST_NOCACHE")
             .map(|v| v.trim() != "0")
             .unwrap_or(true)
     })
+}
+
+#[inline]
+pub fn guest_write_nocache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ANYMACFS_GUEST_WRITE_NOCACHE")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+pub fn guest_write_flush_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mib = std::env::var("ANYMACFS_GUEST_WRITE_FLUSH_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WRITE_FLUSH_MIB);
+        mib.saturating_mul(1024 * 1024)
+    })
+}
+
+#[inline]
+pub fn guest_fullfsync_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ANYMACFS_FULLFSYNC")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Durability tier for file synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Data-only sync (`fdatasync` on Linux, `fsync` on macOS).
+    DataSync,
+    /// Barrier fsync (`F_BARRIERFSYNC` with fallback to `F_FULLFSYNC` -> `fsync` on macOS).
+    Barrier,
+    /// Full drive-cache flush (`F_FULLFSYNC` with fallback to `fsync` on macOS).
+    Full,
 }
 
 /// Lightweight per-handle offset-ordering gate for concurrent pipelined bulk writes.
@@ -198,7 +256,10 @@ pub struct OpenFile {
     pub dirty: AtomicBool,
     pub writable: bool,
     pub read_only: bool,
-    pub bulk_io_bytes: AtomicU64,
+    pub bulk_read_bytes: AtomicU64,
+    pub unflushed_write_bytes: AtomicU64,
+    pub total_write_bytes: AtomicU64,
+    pub has_written: AtomicBool,
     pub nocache_set: AtomicBool,
     pub write_gate: WriteOrderGate,
 }
@@ -212,7 +273,10 @@ impl OpenFile {
             dirty: AtomicBool::new(false),
             writable,
             read_only,
-            bulk_io_bytes: AtomicU64::new(0),
+            bulk_read_bytes: AtomicU64::new(0),
+            unflushed_write_bytes: AtomicU64::new(0),
+            total_write_bytes: AtomicU64::new(0),
+            has_written: AtomicBool::new(false),
             nocache_set: AtomicBool::new(false),
             write_gate: WriteOrderGate::new(),
         }
@@ -228,21 +292,134 @@ impl OpenFile {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Tracks cumulative `>= 64 KiB` read/write bytes on this handle and activates macOS
-    /// `F_NOCACHE` once streaming I/O reaches 2 MiB (unless `ANYMACFS_GUEST_NOCACHE=0`).
+    /// Tracks cumulative `>= 64 KiB` read bytes on a pure-read handle and activates macOS
+    /// `F_NOCACHE` once streaming reads reach 2 MiB (unless `ANYMACFS_GUEST_NOCACHE=0` or
+    /// the handle has been written to).
     #[inline]
-    pub fn record_bulk_io(&self, bytes: usize) {
+    pub fn record_bulk_read(&self, bytes: usize) {
         if bytes < BULK_IO_MIN_OP_BYTES {
             return;
         }
-        if self.nocache_set.load(Ordering::Relaxed) {
+        if self.nocache_set.load(Ordering::Relaxed) || self.has_written.load(Ordering::Acquire) {
             return;
         }
         let prev = self
-            .bulk_io_bytes
+            .bulk_read_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
         let total = prev.saturating_add(bytes as u64);
         if total >= STREAMING_NOCACHE_THRESHOLD
+            && !self.has_written.load(Ordering::Acquire)
+            && guest_nocache_enabled()
+            && !self.nocache_set.swap(true, Ordering::AcqRel)
+        {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_NOCACHE, 1);
+            }
+        }
+    }
+
+    /// Marks the handle as written and clears any prior read-triggered `F_NOCACHE` before bulk
+    /// writes so XNU `cluster_write` async write-behind remains active.
+    #[inline]
+    pub fn prepare_write(&self, is_bulk: bool) {
+        self.prepare_write_with(is_bulk, guest_write_nocache_enabled());
+    }
+
+    #[inline]
+    pub fn prepare_write_with(&self, is_bulk: bool, write_nocache: bool) {
+        self.has_written.store(true, Ordering::Release);
+        if is_bulk && !write_nocache && self.nocache_set.swap(false, Ordering::AcqRel) {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_NOCACHE, 0);
+            }
+        }
+    }
+
+    /// Records completed write bytes and triggers a sliding write-behind flush once per
+    /// `ANYMACFS_GUEST_WRITE_FLUSH_MIB` window (default 64 MiB) for bulk writes so dirty
+    /// UBC RAM stays bounded without stalling every 1 MiB `pwrite`.
+    #[inline]
+    pub fn record_write(&self, bytes: usize, is_bulk: bool) {
+        let _ = self.record_write_with(
+            bytes,
+            is_bulk,
+            guest_write_nocache_enabled(),
+            guest_write_flush_bytes(),
+        );
+    }
+
+    pub fn record_write_with(
+        &self,
+        bytes: usize,
+        is_bulk: bool,
+        write_nocache: bool,
+        flush_threshold_bytes: u64,
+    ) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let total = self
+            .total_write_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            .saturating_add(bytes as u64);
+
+        if !is_bulk {
+            return false;
+        }
+
+        if write_nocache {
+            if total >= STREAMING_NOCACHE_THRESHOLD
+                && guest_nocache_enabled()
+                && !self.nocache_set.swap(true, Ordering::AcqRel)
+            {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    let _ = libc::fcntl(self.fd, libc::F_NOCACHE, 1);
+                }
+            }
+            return false;
+        }
+
+        if flush_threshold_bytes == 0 {
+            return false;
+        }
+
+        let unflushed = self
+            .unflushed_write_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            .saturating_add(bytes as u64);
+        if unflushed >= flush_threshold_bytes {
+            let mut cur = self.unflushed_write_bytes.load(Ordering::Acquire);
+            let mut claimed = false;
+            while cur >= flush_threshold_bytes {
+                match self.unflushed_write_bytes.compare_exchange_weak(
+                    cur,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        claimed = true;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if claimed {
+                let _ = self.sync_fd_mode(SyncMode::Barrier);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If the handle accumulated `>= 16 MiB` of writes and `ANYMACFS_GUEST_NOCACHE` is enabled,
+    /// toggles `F_NOCACHE=1` right before `close(fd)` without forcing a synchronous `fsync`.
+    #[inline]
+    pub fn prepare_close_nocache(&self) {
+        if self.total_write_bytes.load(Ordering::Relaxed) >= RELEASE_NOCACHE_THRESHOLD
             && guest_nocache_enabled()
             && !self.nocache_set.swap(true, Ordering::AcqRel)
         {
@@ -256,39 +433,66 @@ impl OpenFile {
     /// Resets streaming cache heuristics after replacing the underlying FD via `dup2`.
     #[inline]
     pub fn reset_streaming_state(&self) {
-        self.bulk_io_bytes.store(0, Ordering::Release);
+        self.bulk_read_bytes.store(0, Ordering::Release);
+        self.unflushed_write_bytes.store(0, Ordering::Release);
+        self.total_write_bytes.store(0, Ordering::Release);
+        self.has_written.store(false, Ordering::Release);
         self.nocache_set.store(false, Ordering::Release);
     }
 
-    /// Flushes dirty file data (and metadata if `full == true`) to disk.
-    /// On macOS with `full == true`, issues `fcntl(F_FULLFSYNC)` with fallback to `fsync`.
-    pub fn sync_fd(&self, full: bool) -> Result<(), i32> {
+    /// Flushes dirty file data according to the requested [`SyncMode`].
+    pub fn sync_fd_mode(&self, mode: SyncMode) -> Result<(), i32> {
         loop {
             #[cfg(target_os = "macos")]
             let rc = unsafe {
-                if full {
-                    let r = libc::fcntl(self.fd, libc::F_FULLFSYNC);
-                    if r != 0 {
-                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if err == libc::ENOTSUP || err == libc::EINVAL {
-                            libc::fsync(self.fd)
+                match mode {
+                    SyncMode::Full => {
+                        let r = libc::fcntl(self.fd, libc::F_FULLFSYNC);
+                        if r != 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if err == libc::ENOTSUP || err == libc::EINVAL {
+                                libc::fsync(self.fd)
+                            } else {
+                                r
+                            }
                         } else {
-                            r
+                            0
                         }
-                    } else {
-                        0
                     }
-                } else {
-                    libc::fsync(self.fd)
+                    SyncMode::Barrier => {
+                        let r = libc::fcntl(self.fd, DARWIN_F_BARRIERFSYNC);
+                        if r != 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if err == libc::ENOTSUP || err == libc::EINVAL {
+                                let r2 = libc::fcntl(self.fd, libc::F_FULLFSYNC);
+                                if r2 != 0 {
+                                    let err2 = std::io::Error::last_os_error()
+                                        .raw_os_error()
+                                        .unwrap_or(0);
+                                    if err2 == libc::ENOTSUP || err2 == libc::EINVAL {
+                                        libc::fsync(self.fd)
+                                    } else {
+                                        r2
+                                    }
+                                } else {
+                                    0
+                                }
+                            } else {
+                                r
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    SyncMode::DataSync => libc::fsync(self.fd),
                 }
             };
 
             #[cfg(not(target_os = "macos"))]
             let rc = unsafe {
-                if full {
-                    libc::fsync(self.fd)
-                } else {
-                    libc::fdatasync(self.fd)
+                match mode {
+                    SyncMode::Full | SyncMode::Barrier => libc::fsync(self.fd),
+                    SyncMode::DataSync => libc::fdatasync(self.fd),
                 }
             };
 
@@ -303,6 +507,16 @@ impl OpenFile {
             }
             return Err(os_errno_to_linux(raw));
         }
+    }
+
+    /// Flushes dirty file data (and metadata if `full == true`) to disk.
+    /// On macOS with `full == true`, issues `fcntl(F_FULLFSYNC)` with fallback to `fsync`.
+    pub fn sync_fd(&self, full: bool) -> Result<(), i32> {
+        self.sync_fd_mode(if full {
+            SyncMode::Full
+        } else {
+            SyncMode::DataSync
+        })
     }
 }
 
@@ -570,6 +784,142 @@ impl Default for ShardedLruPool {
     }
 }
 
+/// Bounded sharded LRU parent-directory FD cache (32 shards * 8 slots = 256 total slots)
+/// holding `O_RDONLY | O_DIRECTORY | O_CLOEXEC` descriptors for fast `*at()` operations.
+pub struct DirFdCache {
+    shards: Vec<Mutex<LruShard>>,
+}
+
+impl DirFdCache {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(DIR_CACHE_SHARD_COUNT);
+        for _ in 0..DIR_CACHE_SHARD_COUNT {
+            shards.push(Mutex::new(LruShard {
+                tick: 0,
+                slots: Vec::with_capacity(DIR_CACHE_SLOTS_PER_SHARD),
+            }));
+        }
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_idx(vol_id: u32, parent_rel_path: &str) -> usize {
+        shard_index_path_mask(vol_id, parent_rel_path, DIR_CACHE_SHARD_COUNT - 1)
+    }
+
+    pub fn get(&self, vol_id: u32, parent_rel_path: &str) -> Option<Arc<CachedPathFd>> {
+        let idx = Self::shard_idx(vol_id, parent_rel_path);
+        let mut shard = self.shards[idx].lock().expect("dir_fd_cache lock poisoned");
+        shard.tick = shard.tick.wrapping_add(1);
+        let now = shard.tick;
+        for slot in &mut shard.slots {
+            if slot.vol_id == vol_id && slot.rel_path == parent_rel_path {
+                slot.last_used = now;
+                return Some(Arc::clone(&slot.handle));
+            }
+        }
+        None
+    }
+
+    pub fn insert(&self, vol_id: u32, parent_rel_path: String, fd: RawFd) -> Arc<CachedPathFd> {
+        let handle = Arc::new(CachedPathFd::new(fd));
+        let idx = Self::shard_idx(vol_id, &parent_rel_path);
+        let mut shard = self.shards[idx].lock().expect("dir_fd_cache lock poisoned");
+        shard.tick = shard.tick.wrapping_add(1);
+        let now = shard.tick;
+
+        if let Some(existing) = shard
+            .slots
+            .iter_mut()
+            .find(|s| s.vol_id == vol_id && s.rel_path == parent_rel_path)
+        {
+            existing.handle = Arc::clone(&handle);
+            existing.last_used = now;
+            return handle;
+        }
+
+        if shard.slots.len() >= DIR_CACHE_SLOTS_PER_SHARD {
+            if let Some((evict_idx, _)) = shard
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            {
+                shard.slots.swap_remove(evict_idx);
+            }
+        }
+
+        shard.slots.push(LruSlot {
+            vol_id,
+            rel_path: parent_rel_path,
+            handle: Arc::clone(&handle),
+            last_used: now,
+        });
+        handle
+    }
+
+    pub fn invalidate_path(&self, vol_id: u32, rel_path: &str) {
+        let idx = Self::shard_idx(vol_id, rel_path);
+        let mut shard = self.shards[idx].lock().expect("dir_fd_cache lock poisoned");
+        shard
+            .slots
+            .retain(|s| !(s.vol_id == vol_id && s.rel_path == rel_path));
+    }
+
+    /// Invalidates `prefix` and any descendant paths (`prefix/...`) across all shards.
+    pub fn invalidate_prefix(&self, vol_id: u32, prefix: &str) {
+        if prefix.is_empty() {
+            self.invalidate_vol(vol_id);
+            return;
+        }
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("dir_fd_cache lock poisoned");
+            shard.slots.retain(|s| {
+                if s.vol_id != vol_id {
+                    return true;
+                }
+                if s.rel_path == prefix {
+                    return false;
+                }
+                if let Some(rest) = s.rel_path.strip_prefix(prefix) {
+                    if rest.starts_with('/') {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+    }
+
+    pub fn invalidate_vol(&self, vol_id: u32) {
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("dir_fd_cache lock poisoned");
+            shard.slots.retain(|s| s.vol_id != vol_id);
+        }
+    }
+
+    pub fn clear(&self) {
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("dir_fd_cache lock poisoned");
+            shard.slots.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().expect("dir_fd_cache lock poisoned").slots.len())
+            .sum()
+    }
+}
+
+impl Default for DirFdCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Immutable directory snapshot created at `OP_OPENDIR` for deterministic `OP_READDIRPLUS` pagination.
 pub struct DirSnapshot {
     pub vol_id: u32,
@@ -596,12 +946,21 @@ impl OpenDirTable {
 
     pub fn insert(&self, vol_id: u32, entries: Vec<DirEntryPlus>) -> u64 {
         let seq = self.next_dh.fetch_add(1, Ordering::Relaxed);
-        let dh = DIR_HANDLE_FLAG | (seq & !DIR_HANDLE_FLAG);
+        let dh = DIR_HANDLE_FLAG | (seq & !(DIR_HANDLE_FLAG | STATELESS_EOF_DH_FLAG));
         let snap = Arc::new(DirSnapshot { vol_id, entries });
         let idx = shard_index_u64(dh);
         let mut guard = self.shards[idx].write().expect("open_dirs lock poisoned");
         guard.insert(dh, snap);
         dh
+    }
+
+    /// Allocates a stateless directory handle for `eof == true` `OP_OPENDIR` responses
+    /// without inserting anything into the open-directory table.
+    pub fn alloc_stateless_dh(&self) -> u64 {
+        let seq = self.next_dh.fetch_add(1, Ordering::Relaxed);
+        DIR_HANDLE_FLAG
+            | STATELESS_EOF_DH_FLAG
+            | (seq & !(DIR_HANDLE_FLAG | STATELESS_EOF_DH_FLAG))
     }
 
     pub fn get(&self, vol_id: u32, dh: u64) -> Result<Arc<DirSnapshot>, i32> {
@@ -863,6 +1222,7 @@ pub fn put_req_buf(mut v: Vec<u8>) {
 pub struct FdPool {
     pub active_fds: ActiveFdTable,
     pub lru_pool: ShardedLruPool,
+    pub dir_fd_cache: DirFdCache,
     pub open_dirs: OpenDirTable,
     pub buf_pool: Arc<BufferPool>,
 }
@@ -876,6 +1236,7 @@ impl FdPool {
         Self {
             active_fds: ActiveFdTable::new(),
             lru_pool: ShardedLruPool::new(),
+            dir_fd_cache: DirFdCache::new(),
             open_dirs: OpenDirTable::new(),
             buf_pool: BufferPool::new(initial_bufs, max_bufs),
         }
@@ -922,6 +1283,7 @@ impl FdPool {
         }
         self.open_dirs.clear();
         self.lru_pool.clear();
+        self.dir_fd_cache.clear();
         unsafe {
             libc::sync();
         }
@@ -1136,33 +1498,113 @@ mod tests {
     }
 
     #[test]
-    fn open_file_bulk_io_threshold_triggers_nocache_at_2mib() {
+    fn open_file_split_read_write_nocache_and_sliding_flush() {
         let dir = crate_test_dir("fd_pool_nocache");
         let path = dir.join("stream.bin");
         std::fs::write(&path, b"x").unwrap();
-        let raw_fd = File::open(&path).unwrap().into_raw_fd();
-        let file = OpenFile::new(1, 1, raw_fd, false, true);
+        let raw_fd = File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .into_raw_fd();
+        let file = OpenFile::new(1, 1, raw_fd, true, false);
 
-        // Small ops (< 64 KiB) never contribute to bulk streaming counter
+        // Small ops (< 64 KiB) never contribute to bulk read counter
         for _ in 0..100 {
-            file.record_bulk_io(4096);
+            file.record_bulk_read(4096);
         }
-        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 0);
         assert!(!file.nocache_set.load(Ordering::Relaxed));
 
-        // 1.5 MiB (< 2 MiB) keeps file cached
-        file.record_bulk_io(1024 * 1024);
-        file.record_bulk_io(512 * 1024);
-        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 1536 * 1024);
+        // 1.5 MiB (< 2 MiB) keeps pure-read handle cached
+        file.record_bulk_read(1024 * 1024);
+        file.record_bulk_read(512 * 1024);
+        assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 1536 * 1024);
         assert!(!file.nocache_set.load(Ordering::Relaxed));
 
-        // Reaching 2 MiB sets nocache_set once
-        file.record_bulk_io(512 * 1024);
+        // Reaching 2 MiB on pure-read handle sets nocache_set once
+        file.record_bulk_read(512 * 1024);
+        assert!(file.nocache_set.load(Ordering::Relaxed));
+
+        // Bulk write on O_RDWR handle marks has_written and clears read-triggered nocache_set
+        file.prepare_write_with(true, false);
+        assert!(file.has_written.load(Ordering::Acquire));
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // Subsequent bulk reads must NOT re-enable nocache_set once written
+        file.record_bulk_read(4 * 1024 * 1024);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // Sliding write-behind flush triggers once per threshold window and resets unflushed counter
+        let flush_win = 2 * 1024 * 1024;
+        assert!(!file.record_write_with(1024 * 1024, true, false, flush_win));
+        assert_eq!(file.unflushed_write_bytes.load(Ordering::Relaxed), 1024 * 1024);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        assert!(file.record_write_with(1024 * 1024, true, false, flush_win));
+        assert_eq!(file.unflushed_write_bytes.load(Ordering::Relaxed), 0);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // Accumulating >= 16 MiB total writes enables nocache_set on prepare_close_nocache
+        assert!(!file.record_write_with(14 * 1024 * 1024, true, false, 0));
+        assert_eq!(file.total_write_bytes.load(Ordering::Relaxed), 16 * 1024 * 1024);
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+        file.prepare_close_nocache();
         assert!(file.nocache_set.load(Ordering::Relaxed));
 
         file.reset_streaming_state();
-        assert_eq!(file.bulk_io_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(file.unflushed_write_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(file.total_write_bytes.load(Ordering::Relaxed), 0);
+        assert!(!file.has_written.load(Ordering::Relaxed));
         assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_fd_cache_bounds_prefix_invalidation_and_drain() {
+        let dir = crate_test_dir("fd_pool_dir_cache");
+        let sub = dir.join("sub");
+        let nested = sub.join("nested");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let open_dir_fd = |p: &std::path::Path| -> RawFd {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            let fd = unsafe {
+                libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            };
+            assert!(fd >= 0);
+            fd
+        };
+
+        let pool = FdPool::with_buffer_pool(1, 2);
+        pool.dir_fd_cache.insert(1, "sub".into(), open_dir_fd(&sub));
+        pool.dir_fd_cache
+            .insert(1, "sub/nested".into(), open_dir_fd(&nested));
+        pool.dir_fd_cache
+            .insert(1, "other".into(), open_dir_fd(&other));
+        assert_eq!(pool.dir_fd_cache.len(), 3);
+
+        pool.dir_fd_cache.invalidate_prefix(1, "sub");
+        assert!(pool.dir_fd_cache.get(1, "sub").is_none());
+        assert!(pool.dir_fd_cache.get(1, "sub/nested").is_none());
+        assert!(pool.dir_fd_cache.get(1, "other").is_some());
+
+        // Inserting 600 distinct keys stays bounded at <= 32 * 8 = 256 slots
+        for i in 0..600 {
+            pool.dir_fd_cache
+                .insert(1, format!("dir_{i}"), open_dir_fd(&other));
+        }
+        assert!(pool.dir_fd_cache.len() <= DIR_CACHE_SHARD_COUNT * DIR_CACHE_SLOTS_PER_SHARD);
+        assert!(pool.dir_fd_cache.len() > 0);
+
+        // drain_and_sync_all must clear all cached dirfds so unmount never hits EBUSY
+        pool.drain_and_sync_all().unwrap();
+        assert_eq!(pool.dir_fd_cache.len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

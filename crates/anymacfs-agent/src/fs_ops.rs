@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anymacfs_proto::fs::{
     proto_to_darwin_rename_flags, proto_to_darwin_xattr_flags, CopyFileRangeReq,
@@ -30,11 +30,16 @@ use anymacfs_proto::fs::{
 use anymacfs_proto::fs::{
     PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, PROTO_XATTR_CREATE, PROTO_XATTR_REPLACE,
 };
-use anymacfs_proto::MAX_PAYLOAD_LEN;
+use anymacfs_proto::{
+    BatchReleaseReq, BatchReleaseResp, WriteCloseHeader, WriteCloseResp, MAX_PAYLOAD_LEN,
+    STATELESS_EOF_DH_FLAG, WRITE_CLOSE_DATASYNC, WRITE_CLOSE_FSYNC, WRITE_CLOSE_HAS_DATA,
+    WRITE_CLOSE_SET_MTIME,
+};
 
 use crate::diskutil::MountRegistry;
 use crate::fd_pool::{
-    last_os_errno_linux, os_errno_to_linux, FdPool, PooledBuf, BUFFER_SIZE, BULK_IO_MIN_OP_BYTES,
+    guest_fullfsync_enabled, last_os_errno_linux, os_errno_to_linux, CachedPathFd, FdPool,
+    PooledBuf, SyncMode, BUFFER_SIZE, BULK_IO_MIN_OP_BYTES,
 };
 
 const COPY_FILE_RANGE_FALLBACK_MAX: u64 = 16 * 1024 * 1024;
@@ -96,6 +101,8 @@ impl FsState {
     }
 
     pub fn clear_volumes(&self) {
+        self.pool.dir_fd_cache.clear();
+        self.pool.lru_pool.clear();
         let mut guard = self.volumes.write().expect("volumes lock poisoned");
         guard.clear();
     }
@@ -204,10 +211,22 @@ impl FsState {
             return Err(os_errno_to_linux(libc::EROFS));
         }
         let norm = normalize_nonempty_rel_path(&req.link_path)?;
-        let link_c = resolve_host_cstr(&vol.path, &norm)?;
         let target_c = CString::new(req.target.as_str())
             .map_err(|_| os_errno_to_linux(libc::EINVAL))?;
 
+        if let Some((parent_rel, base)) = split_parent_basename(&norm) {
+            if let Some(dir) = self.get_or_open_parent_dir(req.vol_id, &vol.path, parent_rel)? {
+                let base_c =
+                    CString::new(base).map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+                let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir.fd, base_c.as_ptr()) };
+                if rc != 0 {
+                    return Err(last_os_errno_linux());
+                }
+                return fstatat_cstr(dir.fd, &base_c);
+            }
+        }
+
+        let link_c = resolve_host_cstr(&vol.path, &norm)?;
         let rc = unsafe { libc::symlink(target_c.as_ptr(), link_c.as_ptr()) };
         if rc != 0 {
             return Err(last_os_errno_linux());
@@ -267,9 +286,21 @@ impl FsState {
             return Err(os_errno_to_linux(libc::EROFS));
         }
         let norm = normalize_nonempty_rel_path(&req.rel_path)?;
-        let c_path = resolve_host_cstr(&vol.path, &norm)?;
         let perms = (req.mode & 0o7777) & !(req.umask & 0o777);
 
+        if let Some((parent_rel, base)) = split_parent_basename(&norm) {
+            if let Some(dir) = self.get_or_open_parent_dir(req.vol_id, &vol.path, parent_rel)? {
+                let base_c =
+                    CString::new(base).map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+                let rc = unsafe { libc::mkdirat(dir.fd, base_c.as_ptr(), perms as libc::mode_t) };
+                if rc != 0 {
+                    return Err(last_os_errno_linux());
+                }
+                return fstatat_cstr(dir.fd, &base_c);
+            }
+        }
+
+        let c_path = resolve_host_cstr(&vol.path, &norm)?;
         let rc = unsafe { libc::mkdir(c_path.as_ptr(), perms as libc::mode_t) };
         if rc != 0 {
             return Err(last_os_errno_linux());
@@ -283,9 +314,22 @@ impl FsState {
             return Err(os_errno_to_linux(libc::EROFS));
         }
         let norm = normalize_nonempty_rel_path(&req.rel_path)?;
-        let c_path = resolve_host_cstr(&vol.path, &norm)?;
         self.pool.lru_pool.invalidate_path(req.vol_id, &norm);
+        self.pool.dir_fd_cache.invalidate_path(req.vol_id, &norm);
 
+        if let Some((parent_rel, base)) = split_parent_basename(&norm) {
+            if let Some(dir) = self.get_or_open_parent_dir(req.vol_id, &vol.path, parent_rel)? {
+                let base_c =
+                    CString::new(base).map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+                let rc = unsafe { libc::unlinkat(dir.fd, base_c.as_ptr(), 0) };
+                if rc != 0 {
+                    return Err(last_os_errno_linux());
+                }
+                return Ok(());
+            }
+        }
+
+        let c_path = resolve_host_cstr(&vol.path, &norm)?;
         let rc = unsafe { libc::unlink(c_path.as_ptr()) };
         if rc != 0 {
             return Err(last_os_errno_linux());
@@ -301,6 +345,7 @@ impl FsState {
         let norm = normalize_nonempty_rel_path(&req.rel_path)?;
         let c_path = resolve_host_cstr(&vol.path, &norm)?;
         self.pool.lru_pool.invalidate_path(req.vol_id, &norm);
+        self.pool.dir_fd_cache.invalidate_prefix(req.vol_id, &norm);
 
         let rc = unsafe { libc::rmdir(c_path.as_ptr()) };
         if rc != 0 {
@@ -321,6 +366,12 @@ impl FsState {
 
         self.pool.lru_pool.invalidate_prefix(req.vol_id, &old_norm);
         self.pool.lru_pool.invalidate_prefix(req.vol_id, &new_norm);
+        self.pool
+            .dir_fd_cache
+            .invalidate_prefix(req.vol_id, &old_norm);
+        self.pool
+            .dir_fd_cache
+            .invalidate_prefix(req.vol_id, &new_norm);
 
         if req.flags == 0 {
             let rc = unsafe { libc::rename(old_c.as_ptr(), new_c.as_ptr()) };
@@ -425,7 +476,6 @@ impl FsState {
     pub fn open(&self, registry: &MountRegistry, req: &OpenReq) -> Result<OpenResp, i32> {
         let vol = self.resolve_volume(registry, req.vol_id)?;
         let norm = normalize_rel_path(&req.rel_path)?;
-        let c_path = resolve_host_cstr(&vol.path, &norm)?;
 
         let acc = req.flags & PROTO_O_ACCMODE;
         let is_mutating = acc != PROTO_O_RDONLY
@@ -440,24 +490,47 @@ impl FsState {
         }
 
         let os_flags = proto_to_os_open_flags(req.flags, true) | libc::O_CLOEXEC;
-        let mut fd = unsafe {
-            libc::open(c_path.as_ptr(), os_flags, (req.mode & 0o7777) as libc::c_uint)
-        };
+        let mode = (req.mode & 0o7777) as libc::c_uint;
 
-        // Fallback if write-only file permissions forbid O_RDWR upgrade on non-root tests.
-        if fd < 0 && acc == PROTO_O_WRONLY && (req.flags & PROTO_O_CREAT) == 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::EACCES {
-                let raw_flags = proto_to_os_open_flags(req.flags, false) | libc::O_CLOEXEC;
-                fd = unsafe {
-                    libc::open(
-                        c_path.as_ptr(),
-                        raw_flags,
-                        (req.mode & 0o7777) as libc::c_uint,
-                    )
-                };
+        let fd = if let Some((parent_rel, base)) = split_parent_basename(&norm) {
+            if let Some(dir) = self.get_or_open_parent_dir(req.vol_id, &vol.path, parent_rel)? {
+                let base_c =
+                    CString::new(base).map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+                let mut f = unsafe { libc::openat(dir.fd, base_c.as_ptr(), os_flags, mode) };
+                if f < 0 && acc == PROTO_O_WRONLY && (req.flags & PROTO_O_CREAT) == 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EACCES {
+                        let raw_flags =
+                            proto_to_os_open_flags(req.flags, false) | libc::O_CLOEXEC;
+                        f = unsafe { libc::openat(dir.fd, base_c.as_ptr(), raw_flags, mode) };
+                    }
+                }
+                f
+            } else {
+                let c_path = resolve_host_cstr(&vol.path, &norm)?;
+                let mut f = unsafe { libc::open(c_path.as_ptr(), os_flags, mode) };
+                if f < 0 && acc == PROTO_O_WRONLY && (req.flags & PROTO_O_CREAT) == 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EACCES {
+                        let raw_flags =
+                            proto_to_os_open_flags(req.flags, false) | libc::O_CLOEXEC;
+                        f = unsafe { libc::open(c_path.as_ptr(), raw_flags, mode) };
+                    }
+                }
+                f
             }
-        }
+        } else {
+            let c_path = resolve_host_cstr(&vol.path, &norm)?;
+            let mut f = unsafe { libc::open(c_path.as_ptr(), os_flags, mode) };
+            if f < 0 && acc == PROTO_O_WRONLY && (req.flags & PROTO_O_CREAT) == 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EACCES {
+                    let raw_flags = proto_to_os_open_flags(req.flags, false) | libc::O_CLOEXEC;
+                    f = unsafe { libc::open(c_path.as_ptr(), raw_flags, mode) };
+                }
+            }
+            f
+        };
 
         if fd < 0 {
             return Err(last_os_errno_linux());
@@ -498,12 +571,12 @@ impl FsState {
         if req_size <= BUFFER_SIZE {
             let mut buf = self.pool.buf_pool.acquire();
             let n = pread_loop(file.fd, &mut buf[..req_size], req.offset)?;
-            file.record_bulk_io(n);
+            file.record_bulk_read(n);
             Ok(ReadData::Pooled { buf, len: n })
         } else {
             let mut vec_buf = vec![0u8; req_size];
             let n = pread_loop(file.fd, &mut vec_buf, req.offset)?;
-            file.record_bulk_io(n);
+            file.record_bulk_read(n);
             vec_buf.truncate(n);
             Ok(ReadData::Heap(vec_buf))
         }
@@ -522,8 +595,8 @@ impl FsState {
         }
 
         let is_bulk = data.len() >= BULK_IO_MIN_OP_BYTES;
+        file.prepare_write(is_bulk);
         let written = if is_bulk {
-            file.record_bulk_io(data.len());
             file.write_gate.begin(hdr.offset);
             match pwrite_loop(file.fd, data, hdr.offset) {
                 Ok(n) => {
@@ -540,6 +613,7 @@ impl FsState {
         };
         if written > 0 {
             file.mark_dirty();
+            file.record_write(written, is_bulk);
         }
         let written_u32 = u32::try_from(written)
             .map_err(|_| os_errno_to_linux(libc::EOVERFLOW))?;
@@ -560,6 +634,7 @@ impl FsState {
     pub fn release(&self, req: &ReleaseReq) -> Result<(), i32> {
         // Close the guest FD without forcing an APFS fsync(2) on every close(2).
         let file = self.pool.active_fds.remove(req.vol_id, req.fh)?;
+        file.prepare_close_nocache();
         drop(file);
         Ok(())
     }
@@ -569,9 +644,116 @@ impl FsState {
         if !file.writable && !file.is_dirty() {
             return Ok(());
         }
-        file.sync_fd(!req.datasync)?;
+        let mode = if req.datasync {
+            SyncMode::DataSync
+        } else if guest_fullfsync_enabled() {
+            SyncMode::Full
+        } else {
+            SyncMode::Barrier
+        };
+        file.sync_fd_mode(mode)?;
         file.dirty.store(false, Ordering::Release);
+        file.unflushed_write_bytes.store(0, Ordering::Release);
         Ok(())
+    }
+
+    /// Fused final write + optional mtime + optional fsync + close (`OP_WRITE_CLOSE`).
+    /// Always removes and closes `(hdr.vol_id, hdr.fh)` even if write, mtime, or sync fails.
+    pub fn write_close(&self, hdr: &WriteCloseHeader, data: &[u8]) -> Result<WriteCloseResp, i32> {
+        let file = self.pool.active_fds.remove(hdr.vol_id, hdr.fh)?;
+
+        let result: Result<u32, i32> = (|| {
+            let mut written_u32 = 0u32;
+            let has_data = (hdr.flags & WRITE_CLOSE_HAS_DATA) != 0 || !data.is_empty();
+            if has_data {
+                if file.read_only {
+                    return Err(os_errno_to_linux(libc::EROFS));
+                }
+                if !file.writable {
+                    return Err(os_errno_to_linux(libc::EBADF));
+                }
+                if hdr.offset > i64::MAX as u64 {
+                    return Err(os_errno_to_linux(libc::EINVAL));
+                }
+                let is_bulk = data.len() >= BULK_IO_MIN_OP_BYTES;
+                file.prepare_write(is_bulk);
+                let written = pwrite_loop(file.fd, data, hdr.offset)?;
+                if written > 0 {
+                    file.mark_dirty();
+                    file.total_write_bytes
+                        .fetch_add(written as u64, Ordering::Relaxed);
+                }
+                written_u32 = u32::try_from(written)
+                    .map_err(|_| os_errno_to_linux(libc::EOVERFLOW))?;
+            }
+
+            if (hdr.flags & WRITE_CLOSE_SET_MTIME) != 0 {
+                if file.read_only {
+                    return Err(os_errno_to_linux(libc::EROFS));
+                }
+                let times = [
+                    libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: libc::UTIME_OMIT,
+                    },
+                    libc::timespec {
+                        tv_sec: hdr.mtime_sec as libc::time_t,
+                        tv_nsec: hdr.mtime_nsec as libc::c_long,
+                    },
+                ];
+                let rc = unsafe { libc::futimens(file.fd, times.as_ptr()) };
+                if rc != 0 {
+                    return Err(last_os_errno_linux());
+                }
+            }
+
+            if (hdr.flags & (WRITE_CLOSE_FSYNC | WRITE_CLOSE_DATASYNC)) != 0 {
+                let mode = if (hdr.flags & WRITE_CLOSE_FSYNC) != 0 {
+                    if guest_fullfsync_enabled() {
+                        SyncMode::Full
+                    } else {
+                        SyncMode::Barrier
+                    }
+                } else {
+                    SyncMode::DataSync
+                };
+                file.sync_fd_mode(mode)?;
+                file.dirty.store(false, Ordering::Release);
+                file.unflushed_write_bytes.store(0, Ordering::Release);
+            }
+
+            Ok(written_u32)
+        })();
+
+        file.prepare_close_nocache();
+        drop(file);
+        result.map(|written| WriteCloseResp { written })
+    }
+
+    /// Batched close of up to 256 file handles (`OP_BATCH_RELEASE`).
+    /// Ignores `EBADF` and records the first non-`EBADF` errno if any.
+    pub fn batch_release(&self, req: &BatchReleaseReq) -> Result<BatchReleaseResp, i32> {
+        let ebadf = os_errno_to_linux(libc::EBADF);
+        let mut closed: u16 = 0;
+        let mut first_errno: i32 = 0;
+        for h in &req.handles {
+            match self.pool.active_fds.remove(h.vol_id, h.fh) {
+                Ok(file) => {
+                    file.prepare_close_nocache();
+                    drop(file);
+                    closed = closed.saturating_add(1);
+                }
+                Err(e) => {
+                    if e != ebadf && first_errno == 0 {
+                        first_errno = e;
+                    }
+                }
+            }
+        }
+        Ok(BatchReleaseResp {
+            closed,
+            first_errno,
+        })
     }
 
     pub fn fallocate(&self, req: &FallocateReq) -> Result<(), i32> {
@@ -720,9 +902,11 @@ impl FsState {
             if n == 0 {
                 break;
             }
-            src_file.record_bulk_io(n);
-            dst_file.record_bulk_io(n);
+            src_file.record_bulk_read(n);
+            let is_bulk = n >= BULK_IO_MIN_OP_BYTES;
+            dst_file.prepare_write(is_bulk);
             let w = pwrite_loop(dst_file.fd, &buf[..n], req.dst_off + copied)?;
+            dst_file.record_write(w, w >= BULK_IO_MIN_OP_BYTES);
             copied += w as u64;
             if w < n {
                 break;
@@ -863,22 +1047,32 @@ impl FsState {
         let budget = max_initial_bytes
             .min((MAX_PAYLOAD_LEN as usize).saturating_sub(OpendirResp::ENCODED_LEN));
         let mut used = ReaddirPlusResp::HEADER_OVERHEAD;
-        let mut initial_entries = Vec::new();
+        let mut fit_count = 0usize;
         for entry in &entries {
             let entry_len = entry.encoded_len();
             if used.saturating_add(entry_len) > budget {
                 break;
             }
             used += entry_len;
-            initial_entries.push(entry.clone());
+            fit_count += 1;
         }
-        let eof = initial_entries.len() >= entries.len();
+        if fit_count == entries.len() {
+            let dh = self.pool.open_dirs.alloc_stateless_dh();
+            return Ok((
+                dh,
+                ReaddirPlusResp {
+                    entries,
+                    eof: true,
+                },
+            ));
+        }
+        let initial_entries = entries[..fit_count].to_vec();
         let dh = self.pool.open_dirs.insert(req.vol_id, entries);
         Ok((
             dh,
             ReaddirPlusResp {
                 entries: initial_entries,
-                eof,
+                eof: false,
             },
         ))
     }
@@ -964,6 +1158,12 @@ impl FsState {
     }
 
     pub fn readdirplus(&self, req: &ReaddirPlusReq) -> Result<ReaddirPlusResp, i32> {
+        if (req.dh & STATELESS_EOF_DH_FLAG) != 0 {
+            return Ok(ReaddirPlusResp {
+                entries: Vec::new(),
+                eof: true,
+            });
+        }
         let snap = self.pool.open_dirs.get(req.vol_id, req.dh)?;
         let start = usize::try_from(req.offset).unwrap_or(usize::MAX);
         if start >= snap.entries.len() {
@@ -995,6 +1195,9 @@ impl FsState {
     }
 
     pub fn releasedir(&self, req: &ReleasedirReq) -> Result<(), i32> {
+        if (req.dh & STATELESS_EOF_DH_FLAG) != 0 {
+            return Ok(());
+        }
         self.pool.open_dirs.remove(req.vol_id, req.dh)?;
         Ok(())
     }
@@ -1139,8 +1342,46 @@ impl FsState {
     // Internal helpers
     // ========================================================================
 
-    fn stat_path(&self, _vol_id: u32, vol_root: &Path, rel_path: &str) -> Result<StatAttr, i32> {
+    fn get_or_open_parent_dir(
+        &self,
+        vol_id: u32,
+        vol_root: &Path,
+        parent_rel: &str,
+    ) -> Result<Option<Arc<CachedPathFd>>, i32> {
+        if let Some(cached) = self.pool.dir_fd_cache.get(vol_id, parent_rel) {
+            return Ok(Some(cached));
+        }
+        let c_parent = resolve_host_cstr(vol_root, parent_rel)?;
+        let fd = unsafe {
+            libc::open(
+                c_parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let raw = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if raw == libc::EACCES || raw == libc::EMFILE || raw == libc::ENFILE {
+                return Ok(None);
+            }
+            return Err(os_errno_to_linux(raw));
+        }
+        Ok(Some(self.pool.dir_fd_cache.insert(
+            vol_id,
+            parent_rel.to_owned(),
+            fd,
+        )))
+    }
+
+    fn stat_path(&self, vol_id: u32, vol_root: &Path, rel_path: &str) -> Result<StatAttr, i32> {
         let norm = normalize_rel_path(rel_path)?;
+        if let Some((parent_rel, base)) = split_parent_basename(&norm) {
+            if let Some(dir) = self.get_or_open_parent_dir(vol_id, vol_root, parent_rel)? {
+                let base_c = CString::new(base).map_err(|_| os_errno_to_linux(libc::EINVAL))?;
+                return fstatat_cstr(dir.fd, &base_c);
+            }
+        }
         let c_path = resolve_host_cstr(vol_root, &norm)?;
         lstat_cstr(&c_path)
     }
@@ -1752,6 +1993,16 @@ fn normalize_nonempty_rel_path(rel_path: &str) -> Result<String, i32> {
     Ok(norm)
 }
 
+fn split_parent_basename(norm_rel: &str) -> Option<(&str, &str)> {
+    if norm_rel.is_empty() {
+        return None;
+    }
+    match norm_rel.rsplit_once('/') {
+        Some((parent, base)) => Some((parent, base)),
+        None => Some(("", norm_rel)),
+    }
+}
+
 fn resolve_host_cstr(vol_root: &Path, norm_rel: &str) -> Result<CString, i32> {
     let full = if norm_rel.is_empty() {
         vol_root.to_path_buf()
@@ -1809,13 +2060,17 @@ fn fstat_fd(fd: RawFd) -> Result<StatAttr, i32> {
     Ok(stat_to_attr(&st))
 }
 
-fn lstat_cstr(path: &CStr) -> Result<StatAttr, i32> {
+fn fstatat_cstr(dir_fd: RawFd, name: &CStr) -> Result<StatAttr, i32> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatat(libc::AT_FDCWD, path.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if rc != 0 {
         return Err(last_os_errno_linux());
     }
     Ok(stat_to_attr(&st))
+}
+
+fn lstat_cstr(path: &CStr) -> Result<StatAttr, i32> {
+    fstatat_cstr(libc::AT_FDCWD, path)
 }
 
 #[inline]
@@ -2896,5 +3151,260 @@ mod tests {
         assert_eq!(out[1].ino, 1002);
         assert_eq!(out[1].attr.mode, 0o040755);
         assert_eq!(out[1].attr.nlink, 1);
+    }
+
+    #[test]
+    fn write_close_data_mtime_sync_and_always_closes_on_error() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_write_close", false);
+
+        // 1. Write + set_mtime + fsync in a single write_close
+        let opened = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT | PROTO_O_TRUNC,
+                    mode: 0o644,
+                    rel_path: "wc.bin".into(),
+                },
+            )
+            .unwrap();
+        let wc_resp = fs
+            .write_close(
+                &WriteCloseHeader {
+                    vol_id,
+                    fh: opened.fh,
+                    offset: 0,
+                    flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_SET_MTIME | WRITE_CLOSE_FSYNC,
+                    mtime_sec: 1_700_000_555,
+                    mtime_nsec: 123_000_000,
+                },
+                b"fused-write-close",
+            )
+            .unwrap();
+        assert_eq!(wc_resp.written, 17);
+        assert_eq!(fs.pool.active_fds.len(), 0);
+        assert_eq!(std::fs::read(root.join("wc.bin")).unwrap(), b"fused-write-close");
+        let st = fs
+            .lookup(
+                &reg,
+                &LookupReq {
+                    vol_id,
+                    rel_path: "wc.bin".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(st.mtime_sec, 1_700_000_555);
+
+        // 2. Write-close on a read-only open handle with HAS_DATA returns EBADF AND still closes fh
+        let ro_open = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_RDONLY,
+                    mode: 0,
+                    rel_path: "wc.bin".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(fs.pool.active_fds.len(), 1);
+        let err = fs
+            .write_close(
+                &WriteCloseHeader {
+                    vol_id,
+                    fh: ro_open.fh,
+                    offset: 0,
+                    flags: WRITE_CLOSE_HAS_DATA,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                },
+                b"should-fail",
+            )
+            .unwrap_err();
+        assert_eq!(err, os_errno_to_linux(libc::EBADF));
+        assert_eq!(
+            fs.pool.active_fds.len(),
+            0,
+            "write_close must remove and close fh even when write fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_release_closes_valid_and_ignores_ebadf() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_batch_release", false);
+        std::fs::write(root.join("f.txt"), b"data").unwrap();
+
+        let mut fhs = Vec::new();
+        for _ in 0..4 {
+            let o = fs
+                .open(
+                    &reg,
+                    &OpenReq {
+                        vol_id,
+                        flags: PROTO_O_RDONLY,
+                        mode: 0,
+                        rel_path: "f.txt".into(),
+                    },
+                )
+                .unwrap();
+            fhs.push(o.fh);
+        }
+        assert_eq!(fs.pool.active_fds.len(), 4);
+
+        let resp = fs
+            .batch_release(&BatchReleaseReq {
+                handles: vec![
+                    anymacfs_proto::fs::HandleTarget::new(vol_id, fhs[0]),
+                    anymacfs_proto::fs::HandleTarget::new(vol_id, 999_999), // EBADF
+                    anymacfs_proto::fs::HandleTarget::new(vol_id, fhs[1]),
+                    anymacfs_proto::fs::HandleTarget::new(vol_id, fhs[2]),
+                ],
+            })
+            .unwrap();
+        assert_eq!(resp.closed, 3);
+        assert_eq!(resp.first_errno, 0);
+        assert_eq!(fs.pool.active_fds.len(), 1);
+        assert!(fs.pool.active_fds.get(vol_id, fhs[3]).is_ok());
+
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: fhs[3],
+            flags: 0,
+        })
+        .unwrap();
+        assert_eq!(fs.pool.active_fds.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stateless_opendir_skips_open_dirs_and_releasedir_succeeds() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_stateless_dir", false);
+        std::fs::create_dir_all(root.join("small")).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("small/f{i}.txt")), b"x").unwrap();
+        }
+
+        // Small dir fits in budget -> eof == true, stateless handle, nothing in open_dirs
+        let (dh, resp) = fs
+            .opendir_with_initial(&reg, &PathTarget::new(vol_id, "small"), 64 * 1024)
+            .unwrap();
+        assert!(resp.eof);
+        assert_eq!(resp.entries.len(), 5);
+        assert_ne!(dh & STATELESS_EOF_DH_FLAG, 0);
+        assert_eq!(fs.pool.open_dirs.len(), 0);
+
+        // readdirplus and releasedir on stateless handle both succeed cleanly
+        let next = fs
+            .readdirplus(&ReaddirPlusReq {
+                vol_id,
+                dh,
+                offset: 5,
+                max_bytes: 4096,
+            })
+            .unwrap();
+        assert!(next.eof);
+        assert!(next.entries.is_empty());
+        fs.releasedir(&ReleasedirReq { vol_id, dh }).unwrap();
+
+        // Tiny budget forces pagination -> eof == false, stateful handle in open_dirs
+        let (dh2, resp2) = fs
+            .opendir_with_initial(&reg, &PathTarget::new(vol_id, "small"), 256)
+            .unwrap();
+        assert!(!resp2.eof);
+        assert_eq!(dh2 & STATELESS_EOF_DH_FLAG, 0);
+        assert_eq!(fs.pool.open_dirs.len(), 1);
+        fs.releasedir(&ReleasedirReq { vol_id, dh: dh2 }).unwrap();
+        assert_eq!(fs.pool.open_dirs.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_fd_cache_populates_and_invalidates_on_rmdir_rename_clear_volumes() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_dir_cache", false);
+
+        fs.mkdir(
+            &reg,
+            &MkdirReq {
+                vol_id,
+                mode: 0o755,
+                umask: 0,
+                rel_path: "a".into(),
+            },
+        )
+        .unwrap();
+        fs.mkdir(
+            &reg,
+            &MkdirReq {
+                vol_id,
+                mode: 0o755,
+                umask: 0,
+                rel_path: "a/b".into(),
+            },
+        )
+        .unwrap();
+
+        // Open + lookup inside "a/b" caches parent dirfd "a/b"
+        let o = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT,
+                    mode: 0o644,
+                    rel_path: "a/b/file.txt".into(),
+                },
+            )
+            .unwrap();
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: o.fh,
+            flags: 0,
+        })
+        .unwrap();
+        assert!(fs.pool.dir_fd_cache.get(vol_id, "a/b").is_some());
+
+        // Rename "a" -> "a_moved" invalidates "a" and "a/b"
+        fs.rename(
+            &reg,
+            &RenameReq {
+                vol_id,
+                flags: 0,
+                old_path: "a".into(),
+                new_path: "a_moved".into(),
+            },
+        )
+        .unwrap();
+        assert!(fs.pool.dir_fd_cache.get(vol_id, "a").is_none());
+        assert!(fs.pool.dir_fd_cache.get(vol_id, "a/b").is_none());
+
+        // Lookup under "a_moved/b" repopulates cache
+        fs.lookup(
+            &reg,
+            &LookupReq {
+                vol_id,
+                rel_path: "a_moved/b/file.txt".into(),
+            },
+        )
+        .unwrap();
+        assert!(fs.pool.dir_fd_cache.get(vol_id, "a_moved/b").is_some());
+
+        // Unlink + rmdir invalidates "a_moved/b"
+        fs.unlink(&reg, &PathTarget::new(vol_id, "a_moved/b/file.txt"))
+            .unwrap();
+        fs.rmdir(&reg, &PathTarget::new(vol_id, "a_moved/b"))
+            .unwrap();
+        assert!(fs.pool.dir_fd_cache.get(vol_id, "a_moved/b").is_none());
+
+        // clear_volumes clears all remaining cached dirfds (such as root "")
+        assert!(fs.pool.dir_fd_cache.len() > 0);
+        fs.clear_volumes();
+        assert_eq!(fs.pool.dir_fd_cache.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
