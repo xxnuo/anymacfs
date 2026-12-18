@@ -24,7 +24,8 @@ use crate::fuse::fs::{
     FuseCreateIn, FuseFallocateIn, FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn,
     FuseGetxattrIn, FuseInHeader, FuseInitIn, FuseInitOut, FuseLinkIn, FuseLseekIn, FuseMkdirIn,
     FuseMknodIn, FuseOpenIn, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In, FuseRenameIn,
-    FuseReply, FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, FUSE_ACCESS, FUSE_BATCH_FORGET,
+    FuseReply, FuseSetattrIn, FuseSetxattrInCompat, FuseWriteIn, InlineFuseReply, FUSE_ACCESS,
+    FUSE_BATCH_FORGET,
     FUSE_COPY_FILE_RANGE, FUSE_COPY_FILE_RANGE_64, FUSE_CREATE, FUSE_DEV_BUF_SIZE, FUSE_FALLOCATE,
     FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETATTR, FUSE_GETXATTR, FUSE_INIT,
     FUSE_INIT_EXT, FUSE_LINK, FUSE_LISTXATTR, FUSE_LSEEK, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN,
@@ -1636,11 +1637,39 @@ async fn fuse_worker_loop(
             continue;
         };
         let end = (hdr.len as usize).min(n);
+        let body: &[u8] = if end > hdr_len { &ctx.req_buf[hdr_len..end] } else { &[] };
 
-        // FORGET never replies and never suspends: handle inline to keep kernel ordering.
-        if hdr.opcode == FUSE_FORGET || hdr.opcode == FUSE_BATCH_FORGET {
-            let body: &[u8] = if end > hdr_len { &ctx.req_buf[hdr_len..end] } else { &[] };
-            let _ = fs.dispatch(&hdr, body, &mut ctx.resp_buf, &mut ctx.rpc_scratch).await;
+        // Inline sync fast-path: pure in-memory hits (FORGET, LOOKUP/GETATTR/OPENDIR/READDIR/READ
+        // cache hits, FLUSH, stateless RELEASEDIR) reply directly on the worker task with zero
+        // `tokio::spawn` hop and zero extra payload copy.
+        if let Some(reply) = fs.try_dispatch_inline(&hdr, body, &mut ctx.resp_buf) {
+            let write_res = match reply {
+                InlineFuseReply::NoReply => Ok(()),
+                InlineFuseReply::Ok => write_fuse_reply_sync(
+                    dev.get_ref().as_raw_fd(),
+                    hdr.unique,
+                    0,
+                    &ctx.resp_buf,
+                ),
+                InlineFuseReply::Slice(slice) => write_fuse_reply_sync(
+                    dev.get_ref().as_raw_fd(),
+                    hdr.unique,
+                    0,
+                    slice.as_slice(),
+                ),
+                InlineFuseReply::Errno(errno) => {
+                    write_fuse_reply_sync(dev.get_ref().as_raw_fd(), hdr.unique, -errno, &[])
+                }
+            };
+            if let Err(e) = write_res {
+                match e.raw_os_error() {
+                    Some(libc::ENOENT) | Some(libc::ENODEV) | Some(libc::EBADF)
+                    | Some(libc::ECONNABORTED) => {}
+                    _ => {
+                        debug!(unique = hdr.unique, opcode = hdr.opcode, error = %e, "inline write reply to /dev/fuse failed");
+                    }
+                }
+            }
             ctxs.put(ctx);
             drop(permit);
             continue;
@@ -1659,14 +1688,20 @@ async fn fuse_worker_loop(
                 rpc_scratch,
             } = &mut ctx;
             let body: &[u8] = if end > hdr_len { &req_buf[hdr_len..end] } else { &[] };
-            let reply = fs_t.dispatch(&hdr, body, resp_buf, rpc_scratch).await;
+            let reply = fs_t.dispatch_zero_copy(&hdr, body, resp_buf, rpc_scratch).await;
 
             let write_res = match reply {
-                FuseReply::NoReply => Ok(()),
-                FuseReply::Ok => {
+                InlineFuseReply::NoReply => Ok(()),
+                InlineFuseReply::Ok => {
                     write_fuse_reply_sync(dev_t.get_ref().as_raw_fd(), hdr.unique, 0, resp_buf)
                 }
-                FuseReply::Errno(errno) => {
+                InlineFuseReply::Slice(slice) => write_fuse_reply_sync(
+                    dev_t.get_ref().as_raw_fd(),
+                    hdr.unique,
+                    0,
+                    slice.as_slice(),
+                ),
+                InlineFuseReply::Errno(errno) => {
                     write_fuse_reply_sync(dev_t.get_ref().as_raw_fd(), hdr.unique, -errno, &[])
                 }
             };

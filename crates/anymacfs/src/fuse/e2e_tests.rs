@@ -153,7 +153,15 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
         "Linux security.capability probe must not cross the VM boundary"
     );
     assert_eq!(m.agent.count(Opcode::Open), N, "one guest open per create");
-    assert_eq!(m.agent.count(Opcode::Write), N);
+    assert_eq!(
+        m.agent.count(Opcode::Write),
+        0,
+        "small contiguous creates must buffer in RAM and flush via OP_WRITE_CLOSE"
+    );
+    assert!(
+        !m.handle.as_ref().unwrap().io_uring_active,
+        "FUSE-over-io_uring must remain OFF by default"
+    );
 
     // Negative lookups are answered without RPC (known-complete dir + kernel negative dentry).
     let mp2 = mp.clone();
@@ -185,8 +193,23 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
 
     let handle = m.handle.as_ref().unwrap();
     handle.drain_pending().await;
-    assert_eq!(m.agent.count(Opcode::Release), 2 * N, "every close (create + read) reaches the guest (async)");
-    assert_eq!(m.agent.count(Opcode::Setattr), N, "write-behind mtime updates all reach the guest");
+    assert_eq!(
+        m.agent.count(Opcode::WriteClose),
+        N,
+        "every created small file must flush via fused OP_WRITE_CLOSE"
+    );
+    assert_eq!(
+        m.agent.count(Opcode::WriteClose)
+            + m.agent.batch_released_handles()
+            + m.agent.count(Opcode::Release),
+        2 * N,
+        "every close (create + read) reaches the guest (async)"
+    );
+    assert_eq!(
+        m.agent.count(Opcode::Setattr),
+        0,
+        "write-behind mtime updates on buffered small writes fold into OP_WRITE_CLOSE"
+    );
     // The kernel's mtime and the guest's mtime must agree once drained.
     let mp2 = mp.clone();
     let host_mtimes: Vec<i64> = blocking(move || {
@@ -403,16 +426,34 @@ async fn concurrent_creates_and_unmount_drains_closes() {
     })
     .await;
 
-    // Unmount must wait for every asynchronous guest RELEASE.
-    let agent_releases = {
+    // Unmount must wait for every asynchronous guest WRITE_CLOSE / BATCH_RELEASE / RELEASE.
+    let (write_closes, batch_release_rpcs, batch_released_handles, legacy_releases, open_left) = {
         let mut m = m;
         let mut h = m.handle.take().unwrap();
         h.unmount().await.unwrap();
-        let n = m.agent.count(Opcode::Release);
+        let wc = m.agent.count(Opcode::WriteClose);
+        let br_rpcs = m.agent.count(Opcode::BatchRelease);
+        let br_handles = m.agent.batch_released_handles();
+        let rel = m.agent.count(Opcode::Release);
+        let open = m.agent.open_file_count();
         m.finish().await;
-        n
+        (wc, br_rpcs, br_handles, rel, open)
     };
-    assert_eq!(agent_releases, THREADS * PER * 2, "writes + reads all released before unmount returns");
+    assert_eq!(open_left, 0, "all guest file handles must be closed before unmount returns");
+    assert_eq!(
+        write_closes,
+        THREADS * PER,
+        "every created small file must flush via fused OP_WRITE_CLOSE"
+    );
+    assert!(
+        batch_release_rpcs > 0 && batch_release_rpcs < THREADS * PER,
+        "read closes must coalesce into fewer OP_BATCH_RELEASE RPCs (got {batch_release_rpcs})"
+    );
+    assert_eq!(
+        write_closes + batch_released_handles + legacy_releases,
+        THREADS * PER * 2,
+        "writes + reads all released before unmount returns"
+    );
 }
 
 /// Informational: wall time of sequential small-file creates with 2 ms emulated RPC latency
@@ -810,5 +851,160 @@ async fn proactive_n_plus_1_prefetch_fast_bus_e2e_and_clean_unmount() {
     );
 
     // Unmount cleanly awaits all background N+1 prefetch tasks via ActiveTasks::wait_idle.
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_small_write_barriers_write_close_batch_release_and_unmount_drain() {
+    let Some(mut m) = mount("r4_swb", |a| {
+        for i in 0..40 {
+            a.seed(&format!("ro/f{i}.txt"), b"readonly-seed");
+        }
+    })
+    .await
+    else {
+        return;
+    };
+    assert!(
+        !m.handle.as_ref().unwrap().io_uring_active,
+        "io_uring_active must remain false"
+    );
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    // 1. Small create + contiguous write + close -> 0 foreground Write, 1 WriteClose.
+    let mp1 = mp.clone();
+    blocking(move || {
+        fs::write(mp1.join("small.txt"), b"hello-write-close").unwrap();
+    })
+    .await;
+    assert_eq!(m.agent.count(Opcode::Write), 0);
+
+    // 2. Read-after-write BEFORE close triggers flush barrier and returns exact bytes.
+    let mp2 = mp.clone();
+    blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(mp2.join("raw.txt"))
+            .unwrap();
+        f.write_all(b"buffered-before-read").unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let mut got = String::new();
+        f.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "buffered-before-read");
+    })
+    .await;
+
+    // 3. fsync before close triggers flush barrier (Opcode::Write + Opcode::Fsync).
+    let mp3 = mp.clone();
+    blocking(move || {
+        let mut f = fs::File::create(mp3.join("synced.txt")).unwrap();
+        f.write_all(b"must-flush-before-fsync").unwrap();
+        f.sync_all().unwrap();
+    })
+    .await;
+    assert!(m.agent.count(Opcode::Fsync) >= 1);
+
+    // 4. >64 KiB overflow write flushes buffered prefix and writes full payload intact.
+    let big = pattern(96 * 1024, 0x77);
+    let big_c = big.clone();
+    let mp4 = mp.clone();
+    blocking(move || {
+        let mut f = fs::File::create(mp4.join("over64k.bin")).unwrap();
+        f.write_all(&big_c[..32 * 1024]).unwrap();
+        f.write_all(&big_c[32 * 1024..]).unwrap();
+    })
+    .await;
+
+    // 5. 40 clean read opens+closes coalesce into OP_BATCH_RELEASE.
+    let mp5 = mp.clone();
+    blocking(move || {
+        for i in 0..40 {
+            let got = fs::read(mp5.join(format!("ro/f{i}.txt"))).unwrap();
+            assert_eq!(got, b"readonly-seed");
+        }
+    })
+    .await;
+
+    // Unmount must drain 100% of pending WriteClose + BatchRelease handles before returning.
+    let mut h = m.handle.take().unwrap();
+    h.unmount().await.unwrap();
+    assert_eq!(m.agent.open_file_count(), 0);
+    assert_eq!(
+        m.agent.file_data("small.txt").as_deref(),
+        Some(b"hello-write-close".as_slice())
+    );
+    assert_eq!(
+        m.agent.file_data("raw.txt").as_deref(),
+        Some(b"buffered-before-read".as_slice())
+    );
+    assert_eq!(
+        m.agent.file_data("synced.txt").as_deref(),
+        Some(b"must-flush-before-fsync".as_slice())
+    );
+    assert_eq!(m.agent.file_data("over64k.bin").as_deref(), Some(big.as_slice()));
+    assert!(m.agent.count(Opcode::WriteClose) >= 1);
+    assert!(m.agent.count(Opcode::BatchRelease) >= 1);
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_hot_opendir_stateless_eof_invalidation_and_sibling_lookahead() {
+    let Some(m) = mount("r4_dir", |a| {
+        for i in 0..10 {
+            a.seed(&format!("tree/d{i:02}/item.txt"), b"x");
+        }
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    // Enumerate parent `tree`, then walk all 10 sibling subdirs.
+    let mp1 = mp.clone();
+    blocking(move || {
+        let mut dirs: Vec<String> = fs::read_dir(mp1.join("tree"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs.len(), 10);
+        for d in &dirs {
+            let names: Vec<String> = fs::read_dir(mp1.join("tree").join(d))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["item.txt".to_string()]);
+        }
+    })
+    .await;
+
+    // Every directory fit in a single piggybacked EOF batch -> 0 RELEASEDIR RPCs and 0 open dirs on guest!
+    assert_eq!(
+        m.agent.count(Opcode::Releasedir),
+        0,
+        "stateless EOF dir handles must incur 0 OP_RELEASEDIR RPCs"
+    );
+    assert_eq!(m.agent.open_dir_count(), 0);
+
+    // Mutation inside `tree/d00` must invalidate its DirSnapshotCache so the new file is visible immediately.
+    let mp2 = mp.clone();
+    blocking(move || {
+        fs::write(mp2.join("tree/d00/new.txt"), b"fresh").unwrap();
+        let mut names: Vec<String> = fs::read_dir(mp2.join("tree/d00"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["item.txt".to_string(), "new.txt".to_string()]);
+    })
+    .await;
+
     m.finish().await;
 }

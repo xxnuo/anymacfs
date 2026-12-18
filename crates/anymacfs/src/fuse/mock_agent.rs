@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex};
 
 use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
 use anymacfs_proto::fs::{
-    CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq,
-    MkdirReq, NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
-    ReaddirPlusResp, ReleaseReq, RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteHeader,
+    BatchReleaseReq, BatchReleaseResp, CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus,
+    FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq, OpenResp,
+    OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq, ReleasedirReq,
+    RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteCloseHeader, WriteCloseResp, WriteHeader,
     WriteResp, PROTO_FALLOC_KEEP_SIZE, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC,
     PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
+    STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
@@ -54,6 +56,7 @@ pub struct MockFs {
     clock: i64,
     files: HashMap<u64, String>,
     dirs: HashMap<u64, Vec<(String, Node)>>,
+    batch_released_handles: usize,
 }
 
 impl MockFs {
@@ -270,6 +273,18 @@ impl MockAgent {
 
     pub fn guest_ino_of(&self, path: &str) -> Option<u64> {
         self.fs.lock().unwrap().nodes.get(path).map(|n| n.ino)
+    }
+
+    pub fn open_file_count(&self) -> usize {
+        self.fs.lock().unwrap().files.len()
+    }
+
+    pub fn open_dir_count(&self) -> usize {
+        self.fs.lock().unwrap().dirs.len()
+    }
+
+    pub fn batch_released_handles(&self) -> usize {
+        self.fs.lock().unwrap().batch_released_handles
     }
 }
 
@@ -521,6 +536,43 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             fs.files.remove(&req.fh);
             Ok(Vec::new())
         }
+        Opcode::WriteClose => {
+            let hdr = WriteCloseHeader::decode(payload).map_err(|_| libc::EINVAL)?;
+            let data = &payload[WriteCloseHeader::ENCODED_LEN..];
+            let path = fs.files.remove(&hdr.fh).ok_or(libc::EBADF)?;
+            let t = fs.tick();
+            let n = fs.nodes.get_mut(&path).ok_or(libc::EBADF)?;
+            let written = if (hdr.flags & WRITE_CLOSE_HAS_DATA) != 0 && !data.is_empty() {
+                let off = hdr.offset as usize;
+                if n.data.len() < off + data.len() {
+                    n.data.resize(off + data.len(), 0);
+                }
+                n.data[off..off + data.len()].copy_from_slice(data);
+                n.mtime = t;
+                data.len() as u32
+            } else {
+                0
+            };
+            if (hdr.flags & WRITE_CLOSE_SET_MTIME) != 0 {
+                n.mtime = hdr.mtime_sec;
+            }
+            Ok(WriteCloseResp { written }.encode().to_vec())
+        }
+        Opcode::BatchRelease => {
+            let req = BatchReleaseReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let mut closed = 0u16;
+            for h in &req.handles {
+                fs.files.remove(&h.fh);
+                closed += 1;
+            }
+            fs.batch_released_handles += closed as usize;
+            Ok(BatchReleaseResp {
+                closed,
+                first_errno: 0,
+            }
+            .encode()
+            .to_vec())
+        }
         Opcode::CopyFileRange => {
             let req = CopyFileRangeReq::decode(payload).map_err(|_| libc::EINVAL)?;
             if req.src_vol_id != req.dst_vol_id {
@@ -606,9 +658,14 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             }
             let snapshot = fs.children(&pt.rel_path);
             let initial = fs.pack_readdirplus_batch(&snapshot, 0, OPENDIR_INITIAL_BATCH_BYTES);
-            let dh = fs.next_fh;
+            let raw_dh = fs.next_fh;
             fs.next_fh += 1;
-            fs.dirs.insert(dh, snapshot);
+            let dh = if initial.eof {
+                raw_dh | STATELESS_EOF_DH_FLAG
+            } else {
+                fs.dirs.insert(raw_dh, snapshot);
+                raw_dh
+            };
             OpendirResp::encode_with_initial(dh, &initial).map_err(|_| libc::EIO)
         }
         Opcode::Readdirplus => {
@@ -619,7 +676,8 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             batch.encode().map_err(|_| libc::EIO)
         }
         Opcode::Releasedir => {
-            fs.dirs.retain(|_, _| true);
+            let req = ReleasedirReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            fs.dirs.remove(&req.dh);
             Ok(Vec::new())
         }
         Opcode::Statfs => Ok(StatFsInfo {

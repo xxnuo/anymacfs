@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::MountedVolume;
-use anymacfs_proto::fs::StatAttr;
+use anymacfs_proto::fs::{DirEntryPlus, StatAttr};
 use tokio::sync::Notify;
 
 use crate::fuse::{FuseError, MountedVolumeRoute};
@@ -26,8 +26,139 @@ pub const COMPLETE_DIR_TTL: Duration = Duration::from_secs(30);
 const MAX_COMPLETE_DIRS: usize = 4_096;
 const MAX_COMPLETE_DIR_NAMES: usize = 262_144;
 const MAX_COMPLETE_NAMES_TOTAL: usize = 1_048_576;
+const MAX_DIR_SNAPSHOT_DIRS: usize = 1_024;
+const MAX_DIR_SNAPSHOT_ENTRIES: usize = 131_072;
 const CACHE_PRUNE_THRESHOLD: usize = 16_384;
 const CACHE_HARD_CAP: usize = 65_536;
+
+/// A batch of guest directory entries starting at guest cookie `start`.
+#[derive(Debug)]
+pub struct DirPrefetch {
+    pub start: u64,
+    pub entries: Vec<DirEntryPlus>,
+    pub eof: bool,
+    pub fetched_at: Instant,
+}
+
+impl DirPrefetch {
+    /// Index of the first entry that begins at guest cookie `offset` (`entries[i].off` is the
+    /// cookie *after* entry `i`).
+    pub fn index_for(&self, offset: u64) -> Option<usize> {
+        if offset == self.start {
+            return Some(0);
+        }
+        self.entries
+            .binary_search_by_key(&offset, |e| e.off)
+            .ok()
+            .map(|i| i + 1)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DirSnapshotEntry {
+    prefetch: Arc<DirPrefetch>,
+    listing_token: u64,
+    expires_at: Instant,
+}
+
+/// Bounded in-memory cache of complete (`start == 0 && eof == true`) directory snapshots
+/// serving hot `FUSE_OPENDIR` + `FUSE_READDIR(PLUS)` with zero cross-VM RPCs.
+#[derive(Debug, Default)]
+pub struct DirSnapshotCache {
+    dirs: HashMap<u64, DirSnapshotEntry>,
+    total_entries: usize,
+}
+
+impl DirSnapshotCache {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, dir_ino: u64, listing_token: u64, now: Instant) -> Option<Arc<DirPrefetch>> {
+        let entry = self.dirs.get(&dir_ino)?;
+        if entry.listing_token == listing_token && now < entry.expires_at {
+            Some(Arc::clone(&entry.prefetch))
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        dir_ino: u64,
+        prefetch: Arc<DirPrefetch>,
+        listing_token: u64,
+        now: Instant,
+    ) -> bool {
+        if prefetch.start != 0 || !prefetch.eof {
+            return false;
+        }
+        let entry_count = prefetch.entries.len();
+        if entry_count > MAX_DIR_SNAPSHOT_ENTRIES {
+            return false;
+        }
+        if let Some(old) = self.dirs.remove(&dir_ino) {
+            self.total_entries = self.total_entries.saturating_sub(old.prefetch.entries.len());
+        }
+        if self.dirs.len() >= MAX_DIR_SNAPSHOT_DIRS
+            || self.total_entries + entry_count > MAX_DIR_SNAPSHOT_ENTRIES
+        {
+            self.prune_expired(now);
+            if self.dirs.len() >= MAX_DIR_SNAPSHOT_DIRS
+                || self.total_entries + entry_count > MAX_DIR_SNAPSHOT_ENTRIES
+            {
+                self.dirs.clear();
+                self.total_entries = 0;
+            }
+        }
+        self.total_entries += entry_count;
+        self.dirs.insert(
+            dir_ino,
+            DirSnapshotEntry {
+                prefetch,
+                listing_token,
+                expires_at: now + ENTRY_TTL,
+            },
+        );
+        true
+    }
+
+    pub fn invalidate(&mut self, dir_ino: u64) {
+        if let Some(old) = self.dirs.remove(&dir_ino) {
+            self.total_entries = self.total_entries.saturating_sub(old.prefetch.entries.len());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dirs.clear();
+        self.total_entries = 0;
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) {
+        let mut total = 0usize;
+        self.dirs.retain(|_, entry| {
+            let keep = now < entry.expires_at;
+            if keep {
+                total += entry.prefetch.entries.len();
+            }
+            keep
+        });
+        self.total_entries = total;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.dirs.len()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn total_entries(&self) -> usize {
+        self.total_entries
+    }
+}
 
 /// Identity mapped to a FUSE inode number (`fuse_ino`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -746,6 +877,7 @@ pub struct MetadataCache {
     negative_cache: HashMap<(u64, String), Vec<(String, Instant)>>,
     complete_dirs: HashMap<u64, CompleteDir>,
     complete_names_total: usize,
+    dir_snapshots: DirSnapshotCache,
     /// Bumped by every namespace mutation; lets a directory listing detect concurrent changes.
     mutation_seq: u64,
 }
@@ -908,6 +1040,34 @@ impl MetadataCache {
         self.mutation_seq
     }
 
+    /// Returns a cached complete directory snapshot if fresh and matching `mutation_seq`.
+    pub fn get_dir_snapshot(&self, dir_ino: u64, now: Instant) -> Option<(Arc<DirPrefetch>, u64)> {
+        let token = self.mutation_seq;
+        self.dir_snapshots
+            .get(dir_ino, token, now)
+            .map(|pf| (pf, token))
+    }
+
+    /// Inserts a complete (`start == 0 && eof == true`) directory snapshot if no namespace
+    /// mutation occurred since `token`.
+    pub fn insert_dir_snapshot(
+        &mut self,
+        dir_ino: u64,
+        prefetch: Arc<DirPrefetch>,
+        token: u64,
+        now: Instant,
+    ) -> bool {
+        if token != self.mutation_seq {
+            return false;
+        }
+        self.dir_snapshots.insert(dir_ino, prefetch, token, now)
+    }
+
+    /// Actively invalidates any cached directory snapshot for `dir_ino`.
+    pub fn invalidate_dir_snapshot(&mut self, dir_ino: u64) {
+        self.dir_snapshots.invalidate(dir_ino);
+    }
+
     /// Promotes a fully enumerated directory to known-complete if nothing mutated since `token`.
     pub fn mark_dir_complete(
         &mut self,
@@ -950,6 +1110,7 @@ impl MetadataCache {
         if let Some(old) = self.complete_dirs.remove(&dir_ino) {
             self.complete_names_total = self.complete_names_total.saturating_sub(old.names.len());
         }
+        self.dir_snapshots.invalidate(dir_ino);
     }
 
     /// Drops everything cached for an inode the kernel no longer references.
@@ -995,6 +1156,7 @@ impl MetadataCache {
     ) {
         self.mutation_seq += 1;
         self.attr_cache.remove(&parent_ino);
+        self.dir_snapshots.invalidate(parent_ino);
         self.complete_add(parent_ino, name, now);
         self.insert_dentry(parent_ino, name, ino, attr, now);
     }
@@ -1010,6 +1172,7 @@ impl MetadataCache {
     ) {
         self.mutation_seq += 1;
         self.invalidate_dir_entry(parent_ino, name, removed_ino);
+        self.dir_snapshots.invalidate(parent_ino);
         self.complete_remove(parent_ino, name);
         if let (true, Some(ino)) = (was_dir, removed_ino) {
             self.drop_dir_state(ino);
@@ -1038,6 +1201,14 @@ impl MetadataCache {
             moved_ino,
             replaced_ino,
         );
+        self.dir_snapshots.invalidate(old_parent);
+        self.dir_snapshots.invalidate(new_parent);
+        if let Some(m) = moved_ino {
+            self.dir_snapshots.invalidate(m);
+        }
+        if let Some(r) = replaced_ino {
+            self.dir_snapshots.invalidate(r);
+        }
         if exchange {
             self.complete_add(old_parent, old_name, now);
             self.complete_add(new_parent, new_name, now);
@@ -1096,6 +1267,7 @@ impl MetadataCache {
         self.negative_cache.clear();
         self.complete_dirs.clear();
         self.complete_names_total = 0;
+        self.dir_snapshots.clear();
         self.mutation_seq += 1;
     }
 
@@ -1146,14 +1318,16 @@ pub const READ_PREFETCH_WINDOW: usize = 1024 * 1024;
 pub const READ_PREFETCH_MIN_CHUNK: usize = 64 * 1024;
 /// Consecutive contiguous `>= 64 KiB` reads on the same stripe required to arm prefetching.
 pub const READ_PREFETCH_SEQ_THRESHOLD: u32 = 2;
-/// Number of 1 MiB stripe-indexed prefetch slots per open handle (handles `iodepth=8`
-/// concurrent 1 MiB reads interleaved as 128 KiB kernel `FUSE_READ`s without thrashing).
-const READ_PREFETCH_SLOTS: usize = 8;
+/// Number of 1 MiB stripe-indexed prefetch slots per open handle (handles `iodepth=8`+
+/// concurrent 1 MiB reads and 4-stripe lookahead without slot thrashing).
+const READ_PREFETCH_SLOTS: usize = 16;
 const READ_PREFETCH_SLOT_MASK: usize = READ_PREFETCH_SLOTS - 1;
-/// Hard cap on concurrently allocated per-handle prefetch buffers (`64 * 1 MiB = 64 MiB`).
-const MAX_ACTIVE_PREFETCH_BUFFERS: usize = 64;
+/// Hard cap on concurrently allocated per-handle prefetch buffers (`128 * 1 MiB = 128 MiB`).
+const MAX_ACTIVE_PREFETCH_BUFFERS: usize = 128;
 /// Maximum number of recycled `1 MiB` prefetch buffers retained in [`PrefetchBufPool`].
-pub const MAX_POOLED_PREFETCH_BUFFERS: usize = 64;
+pub const MAX_POOLED_PREFETCH_BUFFERS: usize = 128;
+/// Maximum proactive read-ahead stripe depth on fast disk buses once streak >= 2.
+pub const READ_PREFETCH_FAST_BUS_DEPTH: u64 = 4;
 
 /// Free-list pool of recycled `1 MiB` (`READ_PREFETCH_WINDOW`) buffers.
 ///
@@ -1204,16 +1378,32 @@ impl PrefetchBufPool {
     }
 }
 
+/// Zero-extra-copy slice view into a prefetched `1 MiB` stripe buffer.
+#[derive(Debug, Clone)]
+pub struct HitSlice {
+    pub buf: Arc<Vec<u8>>,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl HitSlice {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.offset..self.offset + self.len]
+    }
+}
+
 /// Decision returned by [`HandleReadPrefetch::lookup_or_plan`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum PrefetchLookup {
-    /// Served directly from host RAM (`resp_buf` is already populated).
-    Hit,
+    /// Served directly from host RAM without copying into `resp_buf`.
+    Hit(HitSlice),
     /// Another concurrent read on this handle is already fetching a window covering `offset`;
     /// caller should await [`HandleReadPrefetch::inflight_notify`] and re-check.
     WaitInflight,
     /// Sequential miss: caller should fetch `[offset .. offset + len)` in one RPC and call
-    /// [`HandleReadPrefetch::complete_prefetch`] (or [`HandleReadPrefetch::abort_prefetch`] on error).
+    /// [`HandleReadPrefetch::complete_prefetch`] / [`HandleReadPrefetch::complete_prefetch_arc`]
+    /// (or [`HandleReadPrefetch::abort_prefetch`] on error).
     FetchPrefetch { offset: u64, len: usize },
     /// Non-sequential, oversized (`>= 1 MiB`), or cap-limited read: issue a normal RPC directly.
     PassThrough,
@@ -1222,7 +1412,7 @@ pub enum PrefetchLookup {
 struct PrefetchSlot {
     stripe: u64,
     buf_start: u64,
-    buf: Vec<u8>,
+    buf: Option<Arc<Vec<u8>>>,
     eof: bool,
     last_end: Option<u64>,
     seq_reads: u32,
@@ -1235,7 +1425,7 @@ impl PrefetchSlot {
         Self {
             stripe: u64::MAX,
             buf_start: 0,
-            buf: Vec::new(),
+            buf: None,
             eof: false,
             last_end: None,
             seq_reads: 0,
@@ -1243,20 +1433,40 @@ impl PrefetchSlot {
             holds_global_slot: false,
         }
     }
+
+    #[inline]
+    fn buf_len(&self) -> usize {
+        self.buf.as_ref().map_or(0, |b| b.len())
+    }
+
+    #[inline]
+    fn buf_is_empty(&self) -> bool {
+        self.buf_len() == 0
+    }
+
+    fn take_recyclable(&mut self) -> Option<Vec<u8>> {
+        let arc = self.buf.take()?;
+        Arc::try_unwrap(arc).ok().filter(|v| v.capacity() > 0)
+    }
 }
 
 struct HandlePrefetchInner {
     slots: [PrefetchSlot; READ_PREFETCH_SLOTS],
     armed: bool,
+    /// Number of stripes that have completed sequentially on this handle.
+    /// Once `>= 2` on `fast_disk_bus`, proactive prefetch widens from `N+1` to `N+1 ..= N+4`.
+    completed_stripes: u32,
 }
 
-/// Per-open-handle 8-slot 1-MiB-stripe-indexed sequential read prefetch cache with single-flight
-/// coalescing and proactive `N+1` stripe reservation.
+/// Per-open-handle 16-slot 1-MiB-stripe-indexed sequential read prefetch cache with single-flight
+/// coalescing, zero-extra-copy `Arc<Vec<u8>>` slice replies, and multi-stripe `N+1 .. N+4`
+/// proactive read-ahead.
 pub struct HandleReadPrefetch {
     inner: Mutex<HandlePrefetchInner>,
     inflight_done: Notify,
     global_active: Arc<AtomicUsize>,
     buf_pool: Arc<PrefetchBufPool>,
+    empty_buf: Arc<Vec<u8>>,
 }
 
 impl HandleReadPrefetch {
@@ -1265,10 +1475,12 @@ impl HandleReadPrefetch {
             inner: Mutex::new(HandlePrefetchInner {
                 slots: std::array::from_fn(|_| PrefetchSlot::empty()),
                 armed: false,
+                completed_stripes: 0,
             }),
             inflight_done: Notify::new(),
             global_active,
             buf_pool,
+            empty_buf: Arc::new(Vec::new()),
         }
     }
 
@@ -1313,6 +1525,49 @@ impl HandleReadPrefetch {
         }
     }
 
+    /// Pure non-blocking RAM hit check used by the inline sync fast-path.
+    ///
+    /// Never sets `inflight` or mutates miss state: if this returns `None`, the caller may
+    /// safely fall through to async `op_read` (`lookup_or_plan`) without risk of self-deadlock.
+    pub fn try_lookup_hit(&self, offset: u64, size: usize) -> Option<HitSlice> {
+        let mut inner = self.inner.lock().unwrap();
+        let (stripe, slot_idx) = Self::stripe_and_slot(offset);
+        let slot = &mut inner.slots[slot_idx];
+        if slot.stripe == stripe && (!slot.buf_is_empty() || slot.eof) {
+            let buf_len = slot.buf_len();
+            let buf_end = slot.buf_start.saturating_add(buf_len as u64);
+            if offset >= slot.buf_start && offset < buf_end {
+                let rel = (offset - slot.buf_start) as usize;
+                let avail = buf_len - rel;
+                if avail >= size || slot.eof {
+                    let take = avail.min(size);
+                    let buf_arc = Arc::clone(slot.buf.as_ref().unwrap());
+                    if size >= READ_PREFETCH_MIN_CHUNK {
+                        let end = offset.saturating_add(take as u64);
+                        slot.last_end = Some(slot.last_end.map_or(end, |prev| prev.max(end)));
+                        slot.seq_reads = slot
+                            .seq_reads
+                            .saturating_add(1)
+                            .max(READ_PREFETCH_SEQ_THRESHOLD);
+                        inner.armed = true;
+                    }
+                    return Some(HitSlice {
+                        buf: buf_arc,
+                        offset: rel,
+                        len: take,
+                    });
+                }
+            } else if slot.eof && offset == buf_end {
+                return Some(HitSlice {
+                    buf: Arc::clone(&self.empty_buf),
+                    offset: 0,
+                    len: 0,
+                });
+            }
+        }
+        None
+    }
+
     /// Checks whether `(offset, size)` can be served immediately from RAM, should wait on an
     /// in-flight prefetch, should trigger a new stripe prefetch RPC, or should pass through.
     pub fn lookup_or_plan(
@@ -1320,7 +1575,6 @@ impl HandleReadPrefetch {
         offset: u64,
         size: usize,
         known_file_size: Option<u64>,
-        resp_buf: &mut Vec<u8>,
     ) -> PrefetchLookup {
         let mut recycled: Option<Vec<u8>> = None;
         let result = {
@@ -1330,15 +1584,15 @@ impl HandleReadPrefetch {
             // 1. Fast path: check cached buffer in the stripe's slot (including short-read EOF).
             {
                 let slot = &mut inner.slots[slot_idx];
-                if slot.stripe == stripe && (!slot.buf.is_empty() || slot.eof) {
-                    let buf_end = slot.buf_start.saturating_add(slot.buf.len() as u64);
+                if slot.stripe == stripe && (!slot.buf_is_empty() || slot.eof) {
+                    let buf_len = slot.buf_len();
+                    let buf_end = slot.buf_start.saturating_add(buf_len as u64);
                     if offset >= slot.buf_start && offset < buf_end {
                         let rel = (offset - slot.buf_start) as usize;
-                        let avail = slot.buf.len() - rel;
+                        let avail = buf_len - rel;
                         if avail >= size || slot.eof {
                             let take = avail.min(size);
-                            resp_buf.clear();
-                            resp_buf.extend_from_slice(&slot.buf[rel..rel + take]);
+                            let buf_arc = Arc::clone(slot.buf.as_ref().unwrap());
                             if size >= READ_PREFETCH_MIN_CHUNK {
                                 let end = offset.saturating_add(take as u64);
                                 slot.last_end =
@@ -1349,11 +1603,18 @@ impl HandleReadPrefetch {
                                     .max(READ_PREFETCH_SEQ_THRESHOLD);
                                 inner.armed = true;
                             }
-                            return PrefetchLookup::Hit;
+                            return PrefetchLookup::Hit(HitSlice {
+                                buf: buf_arc,
+                                offset: rel,
+                                len: take,
+                            });
                         }
                     } else if slot.eof && offset == buf_end {
-                        resp_buf.clear();
-                        return PrefetchLookup::Hit;
+                        return PrefetchLookup::Hit(HitSlice {
+                            buf: Arc::clone(&self.empty_buf),
+                            offset: 0,
+                            len: 0,
+                        });
                     }
                 }
 
@@ -1371,6 +1632,7 @@ impl HandleReadPrefetch {
             // 3. Small (< 64 KiB) reads reset arming & stripe streak and pass through.
             if size < READ_PREFETCH_MIN_CHUNK {
                 inner.armed = false;
+                inner.completed_stripes = 0;
                 let slot = &mut inner.slots[slot_idx];
                 if slot.stripe == stripe {
                     slot.seq_reads = 0;
@@ -1398,10 +1660,7 @@ impl HandleReadPrefetch {
                 if slot.inflight.is_some() {
                     return PrefetchLookup::PassThrough;
                 }
-                let old = std::mem::take(&mut slot.buf);
-                if old.capacity() > 0 {
-                    recycled = Some(old);
-                }
+                recycled = slot.take_recyclable();
                 slot.buf_start = 0;
                 slot.eof = false;
                 Self::release_slot_locked(&self.global_active, slot);
@@ -1466,83 +1725,163 @@ impl HandleReadPrefetch {
         result
     }
 
-    /// Reserves next stripe `current_stripe + 1` for proactive background read-ahead when this
-    /// handle is `armed == true`, `next_offset < known_file_size` (or size is unknown), and slot
-    /// `(current_stripe + 1) & 7` is free (or holds a fully-consumed older stripe).
+    /// Reserves up to `depth` ahead stripes (`current_stripe + 1 ..= current_stripe + depth`)
+    /// for proactive background read-ahead.
     ///
-    /// Returns `Some((next_offset, fetch_len))` if reserved; the caller must complete it via
-    /// [`Self::complete_prefetch`] or cancel via [`Self::abort_prefetch`].
+    /// On the first armed stripe (`completed_stripes < 2`) or slow buses (`!fast_disk_bus`),
+    /// `depth = 1` (`N+1`). Once `completed_stripes >= 2` on `fast_disk_bus`, `depth = 4`
+    /// (`N+1 ..= N+4`).
+    pub fn reserve_ahead_stripes(
+        &self,
+        current_stripe: u64,
+        fast_disk_bus: bool,
+        known_file_size: Option<u64>,
+    ) -> Vec<(u64, usize)> {
+        let mut recycled: Vec<Vec<u8>> = Vec::new();
+        let mut reserved: Vec<(u64, usize)> = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.armed {
+                return reserved;
+            }
+            let cur_slot_idx = (current_stripe as usize) & READ_PREFETCH_SLOT_MASK;
+            let cur_slot = &inner.slots[cur_slot_idx];
+            if cur_slot.stripe == current_stripe && cur_slot.eof {
+                return reserved;
+            }
+
+            let depth = if fast_disk_bus && inner.completed_stripes >= 2 {
+                READ_PREFETCH_FAST_BUS_DEPTH
+            } else {
+                1
+            };
+
+            for step in 1..=depth {
+                let Some(next_stripe) = current_stripe.checked_add(step) else {
+                    break;
+                };
+                let Some(next_offset) = next_stripe.checked_mul(READ_PREFETCH_WINDOW as u64) else {
+                    break;
+                };
+                let fetch_len = match known_file_size {
+                    Some(file_size) => {
+                        if next_offset >= file_size {
+                            break;
+                        }
+                        let rem_plus_margin = (file_size - next_offset).saturating_add(4096);
+                        (READ_PREFETCH_WINDOW as u64).min(rem_plus_margin) as usize
+                    }
+                    None => READ_PREFETCH_WINDOW,
+                };
+                if fetch_len == 0 {
+                    break;
+                }
+
+                let next_slot_idx = (next_stripe as usize) & READ_PREFETCH_SLOT_MASK;
+                let slot = &mut inner.slots[next_slot_idx];
+                if slot.stripe == next_stripe {
+                    // Already cached or in-flight; if this cached stripe hit EOF, stop looking further ahead.
+                    if slot.eof {
+                        break;
+                    }
+                    continue;
+                }
+                if slot.inflight.is_some() {
+                    continue;
+                }
+                let slot_free = slot.stripe == u64::MAX
+                    || (slot.buf_is_empty() && !slot.eof)
+                    || (slot.stripe < next_stripe
+                        && slot.last_end.is_some_and(|le| {
+                            le >= slot.buf_start.saturating_add(slot.buf_len() as u64)
+                        }));
+                if !slot_free {
+                    continue;
+                }
+                if !Self::try_acquire_slot_locked(&self.global_active, slot) {
+                    break;
+                }
+
+                if let Some(old) = slot.take_recyclable() {
+                    recycled.push(old);
+                }
+                slot.stripe = next_stripe;
+                slot.buf_start = next_offset;
+                slot.eof = false;
+                slot.last_end = None;
+                slot.seq_reads = 0;
+                slot.inflight = Some((next_offset, next_offset.saturating_add(fetch_len as u64)));
+                reserved.push((next_offset, fetch_len));
+            }
+        }
+        for buf in recycled {
+            self.buf_pool.put(buf);
+        }
+        reserved
+    }
+
+    /// Reserves next stripe `current_stripe + 1` for proactive background read-ahead.
+    #[allow(dead_code)]
     pub fn reserve_next_stripe(
         &self,
         current_stripe: u64,
         known_file_size: Option<u64>,
     ) -> Option<(u64, usize)> {
-        let mut recycled: Option<Vec<u8>> = None;
-        let reserved = {
+        self.reserve_ahead_stripes(current_stripe, false, known_file_size)
+            .into_iter()
+            .next()
+    }
+
+    /// Commits a finished prefetch RPC (wrapped in `Arc<Vec<u8>>`) into host RAM (or discards it
+    /// if `epoch_matched == false` or the stripe was replaced) and wakes any concurrent readers.
+    pub fn complete_prefetch_arc(
+        &self,
+        fetch_offset: u64,
+        requested_len: usize,
+        data: Arc<Vec<u8>>,
+        epoch_matched: bool,
+    ) {
+        let mut to_recycle: [Option<Vec<u8>>; 2] = [None, None];
+        {
             let mut inner = self.inner.lock().unwrap();
-            if !inner.armed {
-                return None;
-            }
-            let cur_slot_idx = (current_stripe as usize) & READ_PREFETCH_SLOT_MASK;
-            let cur_slot = &inner.slots[cur_slot_idx];
-            if cur_slot.stripe == current_stripe && cur_slot.eof {
-                return None;
-            }
-
-            let next_stripe = current_stripe.checked_add(1)?;
-            let next_offset = next_stripe.checked_mul(READ_PREFETCH_WINDOW as u64)?;
-            let fetch_len = match known_file_size {
-                Some(file_size) => {
-                    if next_offset >= file_size {
-                        return None;
+            let (stripe, slot_idx) = Self::stripe_and_slot(fetch_offset);
+            let mut committed = false;
+            {
+                let slot = &mut inner.slots[slot_idx];
+                if slot.stripe == stripe {
+                    slot.inflight = None;
+                    if epoch_matched {
+                        let hit_eof = data.len() < requested_len;
+                        let is_empty = data.is_empty();
+                        slot.buf_start = fetch_offset;
+                        to_recycle[0] = slot.take_recyclable();
+                        slot.buf = Some(data);
+                        slot.eof = hit_eof;
+                        if is_empty && !slot.eof {
+                            to_recycle[1] = slot.take_recyclable();
+                            Self::release_slot_locked(&self.global_active, slot);
+                        } else {
+                            committed = true;
+                        }
+                    } else {
+                        to_recycle[0] = Arc::try_unwrap(data).ok().filter(|v| v.capacity() > 0);
+                        to_recycle[1] = slot.take_recyclable();
+                        slot.buf_start = 0;
+                        slot.eof = false;
+                        Self::release_slot_locked(&self.global_active, slot);
                     }
-                    let rem_plus_margin = (file_size - next_offset).saturating_add(4096);
-                    (READ_PREFETCH_WINDOW as u64).min(rem_plus_margin) as usize
+                } else {
+                    to_recycle[0] = Arc::try_unwrap(data).ok().filter(|v| v.capacity() > 0);
                 }
-                None => READ_PREFETCH_WINDOW,
-            };
-            if fetch_len == 0 {
-                return None;
             }
-
-            let next_slot_idx = (next_stripe as usize) & READ_PREFETCH_SLOT_MASK;
-            let slot = &mut inner.slots[next_slot_idx];
-            if slot.stripe == next_stripe {
-                // Already cached or in-flight for `next_stripe`.
-                return None;
+            if committed {
+                inner.completed_stripes = inner.completed_stripes.saturating_add(1);
             }
-            if slot.inflight.is_some() {
-                return None;
-            }
-            let slot_free = slot.stripe == u64::MAX
-                || (slot.buf.is_empty() && !slot.eof)
-                || (slot.stripe < next_stripe
-                    && slot
-                        .last_end
-                        .is_some_and(|le| le >= slot.buf_start.saturating_add(slot.buf.len() as u64)));
-            if !slot_free {
-                return None;
-            }
-            if !Self::try_acquire_slot_locked(&self.global_active, slot) {
-                return None;
-            }
-
-            let old = std::mem::take(&mut slot.buf);
-            if old.capacity() > 0 {
-                recycled = Some(old);
-            }
-            slot.stripe = next_stripe;
-            slot.buf_start = next_offset;
-            slot.eof = false;
-            slot.last_end = None;
-            slot.seq_reads = 0;
-            slot.inflight = Some((next_offset, next_offset.saturating_add(fetch_len as u64)));
-            Some((next_offset, fetch_len))
-        };
-        if let Some(buf) = recycled {
+        }
+        for buf in to_recycle.into_iter().flatten() {
             self.buf_pool.put(buf);
         }
-        reserved
+        self.inflight_done.notify_waiters();
     }
 
     /// Commits a finished prefetch RPC into host RAM (or discards it if `epoch_matched == false`
@@ -1554,46 +1893,7 @@ impl HandleReadPrefetch {
         data: Vec<u8>,
         epoch_matched: bool,
     ) {
-        let mut to_recycle: [Option<Vec<u8>>; 2] = [None, None];
-        {
-            let mut inner = self.inner.lock().unwrap();
-            let (stripe, slot_idx) = Self::stripe_and_slot(fetch_offset);
-            let slot = &mut inner.slots[slot_idx];
-            if slot.stripe == stripe {
-                slot.inflight = None;
-                if epoch_matched {
-                    let hit_eof = data.len() < requested_len;
-                    slot.buf_start = fetch_offset;
-                    let old = std::mem::replace(&mut slot.buf, data);
-                    if old.capacity() > 0 {
-                        to_recycle[0] = Some(old);
-                    }
-                    slot.eof = hit_eof;
-                    if slot.buf.is_empty() && !slot.eof {
-                        let empty = std::mem::take(&mut slot.buf);
-                        if empty.capacity() > 0 {
-                            to_recycle[1] = Some(empty);
-                        }
-                        Self::release_slot_locked(&self.global_active, slot);
-                    }
-                } else {
-                    to_recycle[0] = Some(data);
-                    let old = std::mem::take(&mut slot.buf);
-                    if old.capacity() > 0 {
-                        to_recycle[1] = Some(old);
-                    }
-                    slot.buf_start = 0;
-                    slot.eof = false;
-                    Self::release_slot_locked(&self.global_active, slot);
-                }
-            } else {
-                to_recycle[0] = Some(data);
-            }
-        }
-        for buf in to_recycle.into_iter().flatten() {
-            self.buf_pool.put(buf);
-        }
-        self.inflight_done.notify_waiters();
+        self.complete_prefetch_arc(fetch_offset, requested_len, Arc::new(data), epoch_matched);
     }
 
     /// Clears in-flight state for `fetch_offset`'s stripe after a failed or cancelled prefetch RPC
@@ -1605,7 +1905,7 @@ impl HandleReadPrefetch {
             let slot = &mut inner.slots[slot_idx];
             if slot.stripe == stripe {
                 slot.inflight = None;
-                if slot.buf.is_empty() && !slot.eof {
+                if slot.buf_is_empty() && !slot.eof {
                     slot.stripe = u64::MAX;
                     slot.buf_start = 0;
                     Self::release_slot_locked(&self.global_active, slot);
@@ -1615,17 +1915,15 @@ impl HandleReadPrefetch {
         self.inflight_done.notify_waiters();
     }
 
-    /// Immediately invalidates and recycles all 8 stripe buffers for this handle.
+    /// Immediately invalidates and recycles all 16 stripe buffers for this handle.
     pub fn invalidate(&self) {
         let mut recycled: [Option<Vec<u8>>; READ_PREFETCH_SLOTS] = Default::default();
         {
             let mut inner = self.inner.lock().unwrap();
             inner.armed = false;
+            inner.completed_stripes = 0;
             for (slot, dst) in inner.slots.iter_mut().zip(recycled.iter_mut()) {
-                let old = std::mem::take(&mut slot.buf);
-                if old.capacity() > 0 {
-                    *dst = Some(old);
-                }
+                *dst = slot.take_recyclable();
                 slot.buf_start = 0;
                 slot.eof = false;
                 slot.last_end = None;
@@ -1648,10 +1946,7 @@ impl Drop for HandleReadPrefetch {
         {
             let mut inner = self.inner.lock().unwrap();
             for (slot, dst) in inner.slots.iter_mut().zip(recycled.iter_mut()) {
-                let old = std::mem::take(&mut slot.buf);
-                if old.capacity() > 0 {
-                    *dst = Some(old);
-                }
+                *dst = slot.take_recyclable();
                 Self::release_slot_locked(&self.global_active, slot);
             }
         }
@@ -2059,77 +2354,79 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let pool = Arc::new(PrefetchBufPool::new());
         let pf = HandleReadPrefetch::new(Arc::clone(&active), Arc::clone(&pool));
-        let mut resp = Vec::new();
         let file_size = 300 * 1024u64; // 300 KiB
 
         // Small 4K random read never arms prefetch.
-        assert_eq!(
-            pf.lookup_or_plan(0, 4096, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(0, 4096, Some(file_size)),
             PrefetchLookup::PassThrough
-        );
+        ));
         // Oversized >= 1 MiB read passes through without extra copy.
-        assert_eq!(
-            pf.lookup_or_plan(0, READ_PREFETCH_WINDOW, Some(4 * 1024 * 1024), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(0, READ_PREFETCH_WINDOW, Some(4 * 1024 * 1024)),
             PrefetchLookup::PassThrough
-        );
+        ));
 
         // First 128 KiB chunk starts sequential streak (seq_reads = 1 -> pass through).
-        assert_eq!(
-            pf.lookup_or_plan(0, 128 * 1024, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(0, 128 * 1024, Some(file_size)),
             PrefetchLookup::PassThrough
-        );
+        ));
         // Second contiguous 128 KiB chunk arms prefetch clamped to remaining + 4 KiB margin.
-        let plan = pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size), &mut resp);
-        assert_eq!(
+        let plan = pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size));
+        assert!(matches!(
             plan,
             PrefetchLookup::FetchPrefetch {
-                offset: 128 * 1024,
-                len: (300 - 128 + 4) * 1024,
-            }
-        );
+                offset,
+                len,
+            } if offset == 128 * 1024 && len == (300 - 128 + 4) * 1024
+        ));
         assert_eq!(active.load(Ordering::Relaxed), 1);
 
         // Concurrent read inside in-flight range waits rather than duplicating RPC.
-        assert_eq!(
-            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size)),
             PrefetchLookup::WaitInflight
-        );
+        ));
 
         // Guest returns short read (172 KiB < 176 KiB -> EOF recorded).
         let fetched: Vec<u8> = (0..(172 * 1024)).map(|i| (i & 0xff) as u8).collect();
         pf.complete_prefetch(128 * 1024, (300 - 128 + 4) * 1024, fetched.clone(), true);
 
         // Third chunk (256..384 KiB) hits RAM and cleanly returns exact 44 KiB tail.
-        assert_eq!(
-            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size), &mut resp),
-            PrefetchLookup::Hit
-        );
-        assert_eq!(resp.len(), 44 * 1024);
-        assert_eq!(resp, &fetched[128 * 1024..]);
+        let PrefetchLookup::Hit(slice) = pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size))
+        else {
+            panic!("expected Hit");
+        };
+        assert_eq!(slice.len, 44 * 1024);
+        assert_eq!(slice.as_slice(), &fetched[128 * 1024..]);
+        drop(slice);
 
         // Exact EOF probe at 300 KiB returns 0 bytes from RAM.
-        assert_eq!(
-            pf.lookup_or_plan(file_size, 128 * 1024, Some(file_size), &mut resp),
-            PrefetchLookup::Hit
-        );
-        assert!(resp.is_empty());
+        let PrefetchLookup::Hit(eof_slice) =
+            pf.lookup_or_plan(file_size, 128 * 1024, Some(file_size))
+        else {
+            panic!("expected EOF Hit");
+        };
+        assert_eq!(eof_slice.len, 0);
+        drop(eof_slice);
 
         // Invalidation clears buffer and releases global active slot.
         pf.invalidate();
         assert_eq!(active.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size)),
             PrefetchLookup::PassThrough
-        );
+        ));
 
         // Epoch mismatch during in-flight prefetch discards potentially stale bytes.
-        assert_eq!(
-            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024)),
             PrefetchLookup::FetchPrefetch {
-                offset: 256 * 1024,
-                len: READ_PREFETCH_WINDOW - 256 * 1024,
-            }
-        );
+                offset,
+                len,
+            } if offset == 256 * 1024 && len == READ_PREFETCH_WINDOW - 256 * 1024
+        ));
         pf.complete_prefetch(
             256 * 1024,
             READ_PREFETCH_WINDOW - 256 * 1024,
@@ -2137,10 +2434,10 @@ mod tests {
             false,
         );
         assert_eq!(active.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(256 * 1024, 128 * 1024, Some(4 * 1024 * 1024)),
             PrefetchLookup::PassThrough
-        );
+        ));
     }
 
     #[test]
@@ -2156,7 +2453,6 @@ mod tests {
 
         let mut rpcs = 0usize;
         let mut hits = 0usize;
-        let mut resp = Vec::new();
 
         // Warm stripe 0 with two contiguous 128 KiB reads (arms handle), then interleave all
         // remaining 128 KiB chunks across all 8 stripes (simulating `fio --bs=1M --iodepth=8`).
@@ -2179,10 +2475,10 @@ mod tests {
         assert_eq!(schedule.len(), 64);
 
         for off in schedule {
-            match pf.lookup_or_plan(off, chunk, Some(file_size), &mut resp) {
-                PrefetchLookup::Hit => {
+            match pf.lookup_or_plan(off, chunk, Some(file_size)) {
+                PrefetchLookup::Hit(slice) => {
                     hits += 1;
-                    assert_eq!(resp, &data[off as usize..off as usize + chunk]);
+                    assert_eq!(slice.as_slice(), &data[off as usize..off as usize + chunk]);
                 }
                 PrefetchLookup::FetchPrefetch {
                     offset: foff,
@@ -2210,14 +2506,14 @@ mod tests {
         assert_eq!(hits + rpcs, 64);
         assert_eq!(active.load(Ordering::Relaxed), 8);
 
-        // Next 8 MiB (stripes 8..15) cleanly reuse the 8 slots with exact 8 RPCs and bounded RAM.
+        // Next 8 MiB (stripes 8..15) cleanly populate slots 8..15 with exact 8 RPCs.
         let file_size_16 = 16 * 1024 * 1024u64;
         let mut second_rpcs = 0usize;
         for sub in 0..8u64 {
             for stripe in 8..16u64 {
                 let off = stripe * READ_PREFETCH_WINDOW as u64 + sub * chunk as u64;
-                match pf.lookup_or_plan(off, chunk, Some(file_size_16), &mut resp) {
-                    PrefetchLookup::Hit => assert_eq!(resp.len(), chunk),
+                match pf.lookup_or_plan(off, chunk, Some(file_size_16)) {
+                    PrefetchLookup::Hit(slice) => assert_eq!(slice.len, chunk),
                     PrefetchLookup::FetchPrefetch {
                         offset: foff,
                         len: flen,
@@ -2231,7 +2527,7 @@ mod tests {
             }
         }
         assert_eq!(second_rpcs, 8, "steady-state 8 MiB interleaved must cost exactly 8 RPCs");
-        assert_eq!(active.load(Ordering::Relaxed), 8);
+        assert_eq!(active.load(Ordering::Relaxed), 16);
 
         pf.invalidate();
         assert_eq!(active.load(Ordering::Relaxed), 0);
@@ -2265,18 +2561,17 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         {
             let pf = HandleReadPrefetch::new(Arc::clone(&active), Arc::clone(&pool2));
-            let mut resp = Vec::new();
-            assert_eq!(
-                pf.lookup_or_plan(0, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+            assert!(matches!(
+                pf.lookup_or_plan(0, 128 * 1024, Some(4 * 1024 * 1024)),
                 PrefetchLookup::PassThrough
-            );
-            assert_eq!(
-                pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(4 * 1024 * 1024), &mut resp),
+            ));
+            assert!(matches!(
+                pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(4 * 1024 * 1024)),
                 PrefetchLookup::FetchPrefetch {
-                    offset: 128 * 1024,
-                    len: READ_PREFETCH_WINDOW - 128 * 1024,
-                }
-            );
+                    offset,
+                    len,
+                } if offset == 128 * 1024 && len == READ_PREFETCH_WINDOW - 128 * 1024
+            ));
             let mut buf = pool2.take();
             buf.resize(READ_PREFETCH_WINDOW - 128 * 1024, 0xAB);
             pf.complete_prefetch(128 * 1024, READ_PREFETCH_WINDOW - 128 * 1024, buf, true);
@@ -2292,89 +2587,142 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let pool = Arc::new(PrefetchBufPool::new());
         let pf = HandleReadPrefetch::new(Arc::clone(&active), Arc::clone(&pool));
-        let mut resp = Vec::new();
-        let file_size = 10 * 1024 * 1024u64;
+        let file_size = 20 * 1024 * 1024u64;
 
         // Unarmed handle never reserves next stripe.
         assert_eq!(pf.reserve_next_stripe(0, Some(file_size)), None);
 
         // Arm handle on stripe 0.
-        assert_eq!(
-            pf.lookup_or_plan(0, 128 * 1024, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(0, 128 * 1024, Some(file_size)),
             PrefetchLookup::PassThrough
-        );
-        assert_eq!(
-            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size), &mut resp),
+        ));
+        assert!(matches!(
+            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size)),
             PrefetchLookup::FetchPrefetch {
-                offset: 128 * 1024,
-                len: READ_PREFETCH_WINDOW - 128 * 1024,
-            }
-        );
+                offset,
+                len,
+            } if offset == 128 * 1024 && len == READ_PREFETCH_WINDOW - 128 * 1024
+        ));
 
-        // Proactive N+1 reservation reserves stripe 1 (1 MiB..2 MiB) once.
+        // First armed stripe (completed_stripes == 0): even on fast_disk_bus, depth == 1 (stripe 1).
         assert_eq!(
-            pf.reserve_next_stripe(0, Some(file_size)),
-            Some((READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW))
+            pf.reserve_ahead_stripes(0, true, Some(file_size)),
+            vec![(READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW)]
         );
         assert_eq!(active.load(Ordering::Relaxed), 2);
-        // Duplicate call while inflight returns None.
-        assert_eq!(pf.reserve_next_stripe(0, Some(file_size)), None);
+        // Duplicate call while inflight returns empty.
+        assert!(pf.reserve_ahead_stripes(0, true, Some(file_size)).is_empty());
 
         // Concurrent foreground reader at 1 MiB waits on inflight N+1 reservation.
-        assert_eq!(
-            pf.lookup_or_plan(READ_PREFETCH_WINDOW as u64, 128 * 1024, Some(file_size), &mut resp),
+        assert!(matches!(
+            pf.lookup_or_plan(READ_PREFETCH_WINDOW as u64, 128 * 1024, Some(file_size)),
             PrefetchLookup::WaitInflight
-        );
+        ));
 
-        // Complete stripe 1 -> foreground hits RAM immediately.
+        // Complete stripe 1 -> foreground hits RAM immediately via zero-copy HitSlice.
         let mut b1 = pool.take();
         b1.resize(READ_PREFETCH_WINDOW, 0x42);
         pf.complete_prefetch(READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW, b1, true);
-        assert_eq!(
-            pf.lookup_or_plan(READ_PREFETCH_WINDOW as u64, 128 * 1024, Some(file_size), &mut resp),
-            PrefetchLookup::Hit
-        );
-        assert_eq!(resp.len(), 128 * 1024);
-        assert!(resp.iter().all(|&b| b == 0x42));
+        let PrefetchLookup::Hit(slice) =
+            pf.lookup_or_plan(READ_PREFETCH_WINDOW as u64, 128 * 1024, Some(file_size))
+        else {
+            panic!("expected Hit on stripe 1");
+        };
+        assert_eq!(slice.len, 128 * 1024);
+        assert!(slice.as_slice().iter().all(|&b| b == 0x42));
+        drop(slice);
 
-        // Past EOF (stripe 9 -> next stripe 10 at 10 MiB >= file_size) returns None.
-        assert_eq!(pf.reserve_next_stripe(9, Some(file_size)), None);
+        // Past EOF (stripe 19 -> next stripe 20 at 20 MiB >= file_size) returns None.
+        assert_eq!(pf.reserve_next_stripe(19, Some(file_size)), None);
 
-        // Unknown file size still allows reserving next stripe when slot is free.
-        assert_eq!(
-            pf.reserve_next_stripe(1, None),
-            Some((2 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW))
-        );
-        pf.abort_prefetch(2 * READ_PREFETCH_WINDOW as u64);
-        assert_eq!(active.load(Ordering::Relaxed), 2);
-
-        // Complete stripe 0 and verify slot 0 is NOT evicted while stripe 0 is unconsumed,
-        // then IS evicted cleanly once stripe 0 has been fully read up to 1 MiB.
+        // Complete stripe 0 -> completed_stripes reaches 2!
         let mut b0 = pool.take();
         b0.resize(READ_PREFETCH_WINDOW - 128 * 1024, 0x11);
         pf.complete_prefetch(128 * 1024, READ_PREFETCH_WINDOW - 128 * 1024, b0, true);
+
+        // Now on fast_disk_bus, reserve_ahead_stripes(1, true, ...) reserves N+1..=N+4 (stripes 2..=5)!
+        let ahead = pf.reserve_ahead_stripes(1, true, Some(file_size));
         assert_eq!(
-            pf.reserve_next_stripe(7, Some(file_size)),
+            ahead,
+            vec![
+                (2 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW),
+                (3 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW),
+                (4 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW),
+                (5 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW),
+            ]
+        );
+        for (off, _) in ahead {
+            pf.abort_prefetch(off);
+        }
+        assert_eq!(active.load(Ordering::Relaxed), 2);
+
+        // Verify slot 0 is NOT evicted by stripe 16 while stripe 0 is unconsumed,
+        // then IS evicted cleanly once stripe 0 has been fully read up to 1 MiB.
+        assert_eq!(
+            pf.reserve_next_stripe(15, Some(file_size)),
             None,
-            "unconsumed stripe 0 in slot 0 must not be evicted by stripe 8 prefetch"
+            "unconsumed stripe 0 in slot 0 must not be evicted by stripe 16 prefetch"
         );
         // Consume the rest of stripe 0 up to 1 MiB.
         for sub in 2..8u64 {
-            assert_eq!(
-                pf.lookup_or_plan(sub * 128 * 1024, 128 * 1024, Some(file_size), &mut resp),
-                PrefetchLookup::Hit
-            );
+            assert!(matches!(
+                pf.lookup_or_plan(sub * 128 * 1024, 128 * 1024, Some(file_size)),
+                PrefetchLookup::Hit(_)
+            ));
         }
         assert_eq!(
-            pf.reserve_next_stripe(7, Some(file_size)),
-            Some((8 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW)),
-            "fully consumed stripe 0 in slot 0 must be reclaimed and recycled for stripe 8"
+            pf.reserve_next_stripe(15, Some(file_size)),
+            Some((16 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW)),
+            "fully consumed stripe 0 in slot 0 must be reclaimed and recycled for stripe 16"
         );
         assert_eq!(pool.pooled_len(), 1);
 
-        pf.abort_prefetch(8 * READ_PREFETCH_WINDOW as u64);
+        pf.abort_prefetch(16 * READ_PREFETCH_WINDOW as u64);
         pf.invalidate();
         assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn dir_snapshot_cache_respects_ttl_token_and_mutation_invalidation() {
+        let mut cache = MetadataCache::new();
+        let now = Instant::now();
+        let token0 = cache.listing_token();
+
+        let partial = Arc::new(DirPrefetch {
+            start: 0,
+            entries: vec![],
+            eof: false,
+            fetched_at: now,
+        });
+        assert!(
+            !cache.insert_dir_snapshot(10, partial, token0, now),
+            "non-EOF snapshot must not be cached"
+        );
+
+        let complete = Arc::new(DirPrefetch {
+            start: 0,
+            entries: vec![DirEntryPlus {
+                ino: 100,
+                off: 1,
+                kind: anymacfs_proto::fs::FileKind::Regular,
+                name: "a.txt".to_string(),
+                attr: StatAttr::default(),
+            }],
+            eof: true,
+            fetched_at: now,
+        });
+        assert!(cache.insert_dir_snapshot(10, Arc::clone(&complete), token0, now));
+        assert!(cache.get_dir_snapshot(10, now).is_some());
+        assert!(cache.get_dir_snapshot(10, now + ENTRY_TTL).is_none());
+
+        // Namespace mutation invalidates directory snapshot and advances listing_token.
+        cache.record_created(10, "b.txt", 101, StatAttr::default(), now);
+        assert!(cache.get_dir_snapshot(10, now).is_none());
+        assert!(
+            !cache.insert_dir_snapshot(10, complete, token0, now),
+            "stale listing_token must be rejected"
+        );
     }
 
     #[test]
