@@ -21,26 +21,11 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 ## Architecture & Performance Design
 
 ```mermaid
-flowchart TB
-    subgraph Host["Linux Host (anymacfs, Rust)"]
-        App["Apps / File Manager (/mnt/apfs)"]
-        Fuse["FUSE3 Client (Writeback Cache / Prefetch Pool / CoW Clone)"]
-        App <--> Fuse
-    end
-
-    Link["High-Speed Cross-VM Channel (Default virtio-vsock + Multiplexed Binary RPC)"]
-
-    subgraph Guest["Headless macOS Recovery (QEMU/KVM + Shared-Memory 1-2s Snapshot + AES-NI)"]
-        Agent["anymacfs-agent (Concurrent Proxy / Unlock / APFS Snapshots & Clone)"]
-        Apfs["Apple Official APFS / HFS+ Drivers (No Desktop Overhead)"]
-        Agent <--> Apfs
-    end
-
-    Disk[("Mac External Drive or Disk Image (O_DIRECT Passthrough)")]
-
-    Fuse <--> Link
-    Link <--> Agent
-    Apfs <--> Disk
+flowchart LR
+    A["Linux FUSE3 (/mnt/apfs): Writeback Cache + Prefetch"] <--> B["virtio-vsock Direct Link: No TCP Stack + Multiplexed"]
+    B <--> C["Headless macOS Recovery: 1-2s Shared-Mem Snapshot + AES-NI"]
+    C <--> D["Official APFS Driver: Concurrent Agent + 1.9ms Clone"]
+    D <--> E[("Mac Drive / Image: O_DIRECT Zero Double-Cache")]
 ```
 
 - **Fast Transport & Caching**: Docker, root, and rootless modes all default to `virtio-vsock`, paired with multiplexed binary RPC and FUSE3 local caching to cut cross-VM round-trips, plus APFS copy-on-write cloning (`cp --reflink`).

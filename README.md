@@ -21,26 +21,11 @@
 ## 架构与高性能设计
 
 ```mermaid
-flowchart TB
-    subgraph Host["Linux 宿主机 (anymacfs, Rust)"]
-        App["应用 / 文件管理器 (/mnt/apfs)"]
-        Fuse["FUSE3 客户端 (写回缓存 / 预读池 / 盘内克隆)"]
-        App <--> Fuse
-    end
-
-    Link["高速跨 VM 通道 (默认 virtio-vsock + 多路复用二进制 RPC)"]
-
-    subgraph Guest["无头 macOS Recovery (QEMU/KVM + 共享内存秒级快照 + AES-NI)"]
-        Agent["anymacfs-agent (并发代理 / 加密解锁 / APFS 快照与克隆)"]
-        Apfs["Apple 原版 APFS / HFS+ 驱动 (无桌面干扰)"]
-        Agent <--> Apfs
-    end
-
-    Disk[("Mac 移动硬盘或镜像 (O_DIRECT 直通)")]
-
-    Fuse <--> Link
-    Link <--> Agent
-    Apfs <--> Disk
+flowchart LR
+    A["Linux FUSE3 (/mnt/apfs): 写回缓存 + 预读池"] <--> B["virtio-vsock 内存直连: 绕过网络栈 + 多路复用"]
+    B <--> C["无头 macOS Recovery: 1-2s 共享内存快照 + AES-NI"]
+    C <--> D["原版 APFS 驱动: 并发代理 + 1.9ms 盘内克隆"]
+    D <--> E[("Mac 硬盘 / 镜像: O_DIRECT 零双缓存")]
 ```
 
 - **高速传输与缓存**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 免网桥高速通道，配合多路复用二进制 RPC 与 FUSE3 本地缓存，减少跨 VM 往返，并支持 APFS 盘内写时复制（`cp --reflink`）。
