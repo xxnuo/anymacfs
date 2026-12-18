@@ -31,7 +31,7 @@ use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
-    probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache_with_probes,
+    probe_target_size_bytes, resolve_recovery_raw_path, select_target_aio_and_cache_with_probes,
     HostProbes, HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes,
     TargetDiskSpec, FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
 };
@@ -1290,9 +1290,9 @@ async fn hotplug_target_on_qmp(
     let target_path = PathBuf::from(target_str);
     let format = detect_disk_format(&target_path).to_string();
     let sector_sizes = probe_block_sector_sizes(&target_path);
-    let (aio, cache_mode) = select_aio_and_cache_with_probes(&target_path, probes);
+    let (aio, cache_mode, cache_direct) =
+        select_target_aio_and_cache_with_probes(&target_path, cfg.read_only, probes);
     let is_blk = is_block_device(&target_path);
-    let cache_direct = cache_mode == "none";
 
     let blockdev_opts =
         build_hotplug_blockdev_add(&target_path, &format, cfg.read_only, aio, cache_direct, is_blk);
@@ -1311,6 +1311,7 @@ async fn hotplug_target_on_qmp(
         format = %format,
         read_only = cfg.read_only,
         aio = aio.as_str(),
+        cache = cache_mode,
         is_block_device = is_blk,
         bus = bus.tag(),
         "hotplugged target disk via QMP"

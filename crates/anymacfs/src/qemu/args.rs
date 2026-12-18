@@ -90,6 +90,41 @@ impl AioPreference {
     }
 }
 
+/// User override for QEMU target disk cache mode via `ANYMACFS_QEMU_CACHE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePreference {
+    Auto,
+    None,
+    Writeback,
+}
+
+impl CachePreference {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "none" | "direct" => Some(Self::None),
+            "writeback" => Some(Self::Writeback),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        match std::env::var("ANYMACFS_QEMU_CACHE") {
+            Ok(val) => match Self::parse(&val) {
+                Some(pref) => pref,
+                None => {
+                    warn!(
+                        value = %val,
+                        "ignoring unrecognized ANYMACFS_QEMU_CACHE value; using auto"
+                    );
+                    Self::Auto
+                }
+            },
+            Err(_) => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuVendor {
     Intel,
@@ -356,6 +391,100 @@ pub fn select_aio_and_cache(path: &Path, io_uring_allowed: bool) -> (AioBackend,
         io_uring_allowed,
         AioPreference::from_env(),
     )
+}
+
+/// Pure selection logic for target disk `(aio, cache_str, cache_direct)`.
+///
+/// - `S_IFBLK` physical block devices and read-only targets use `O_DIRECT` (`cache=none`)
+///   with `aio=native` -> `io_uring` -> `threads` (falling back to `writeback,threads` if
+///   `O_DIRECT` is unsupported).
+/// - Writable regular image files (`S_IFREG`) default to `cache=writeback` (`cache.direct=off`,
+///   `cache.no-flush=off` so guest flushes still issue real host `fdatasync`) paired with
+///   `aio=io_uring` (when permitted) or `aio=threads`, avoiding host filesystem exclusive
+///   `inode_lock` serialization on concurrent `O_DIRECT` writes (e.g. btrfs / exFAT).
+/// - QEMU rejects `aio=native` with `cache.direct=off`, so `writeback` never pairs with `Native`.
+pub(crate) fn select_target_aio_and_cache_inner(
+    is_block_device: bool,
+    read_only: bool,
+    o_direct: bool,
+    linux_aio_allowed: bool,
+    io_uring_allowed: bool,
+    aio_pref: AioPreference,
+    cache_pref: CachePreference,
+) -> (AioBackend, &'static str, bool) {
+    let use_writeback = match cache_pref {
+        CachePreference::None => false,
+        CachePreference::Writeback => true,
+        CachePreference::Auto => !is_block_device && !read_only,
+    };
+
+    if use_writeback {
+        // QEMU rejects aio=native with cache.direct=off, so never pair Native with writeback.
+        let aio = if io_uring_allowed && aio_pref != AioPreference::Threads {
+            AioBackend::IoUring
+        } else {
+            AioBackend::Threads
+        };
+        return (aio, "writeback", false);
+    }
+
+    let (aio, cache_str) =
+        select_aio_and_cache_inner(o_direct, linux_aio_allowed, io_uring_allowed, aio_pref);
+    let cache_direct = cache_str == "none";
+    (aio, cache_str, cache_direct)
+}
+
+/// Selects `(aio, cache_str, cache_direct)` for a target disk, separating raw block devices
+/// (`S_IFBLK`) and read-only targets (`cache=none,aio=native`) from writable regular image
+/// files (`S_IFREG`, `cache=writeback,aio=io_uring|threads`), with `ANYMACFS_QEMU_CACHE`
+/// override (`auto` | `none` | `writeback`).
+pub fn select_target_aio_and_cache_with_probes(
+    path: &Path,
+    read_only: bool,
+    probes: &HostProbes,
+) -> (AioBackend, &'static str, bool) {
+    let is_blk = is_block_device(path);
+    let cache_pref = CachePreference::from_env();
+    let aio_pref = AioPreference::from_env();
+
+    let needs_o_direct_probe = match cache_pref {
+        CachePreference::None => true,
+        CachePreference::Writeback => false,
+        CachePreference::Auto => is_blk || read_only,
+    };
+
+    let o_direct = if needs_o_direct_probe {
+        let ok = probe_o_direct(path);
+        if !ok {
+            warn!(
+                path = %path.display(),
+                "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
+            );
+        }
+        ok
+    } else {
+        false
+    };
+
+    let (aio, cache_str, cache_direct) = select_target_aio_and_cache_inner(
+        is_blk,
+        read_only,
+        o_direct,
+        probes.linux_aio_allowed,
+        probes.io_uring_allowed,
+        aio_pref,
+        cache_pref,
+    );
+    debug!(
+        path = %path.display(),
+        is_block_device = is_blk,
+        read_only,
+        aio = aio.as_str(),
+        cache = cache_str,
+        cache_direct,
+        "selected QEMU target disk AIO and cache mode"
+    );
+    (aio, cache_str, cache_direct)
 }
 
 pub fn probe_hugepages(required_ram_mib: u64) -> (u64, bool) {
@@ -1290,7 +1419,8 @@ pub fn build_qemu_args(
         args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
         if spec.incoming_exec.is_some() {
             if let Some(ref target) = spec.target {
-                let (t_aio, t_cache) = select_aio_and_cache_with_probes(&target.path, probes);
+                let (t_aio, t_cache, _t_cache_direct) =
+                    select_target_aio_and_cache_with_probes(&target.path, target.read_only, probes);
                 let mut drive_arg = format!(
                     "id={FAST_BOOT_TARGET_DRIVE_ID},if=none,file={},format={},cache={t_cache},aio={}",
                     target.path.display(),
@@ -1329,7 +1459,8 @@ pub fn build_qemu_args(
     } else {
         if spec.incoming_exec.is_none() {
             if let Some(ref target) = spec.target {
-                let (t_aio, t_cache) = select_aio_and_cache_with_probes(&target.path, probes);
+                let (t_aio, t_cache, _t_cache_direct) =
+                    select_target_aio_and_cache_with_probes(&target.path, target.read_only, probes);
                 let mut drive_arg = format!(
                     "id=target,if=none,file={},format={},cache={t_cache},aio={}",
                     target.path.display(),
@@ -2449,6 +2580,7 @@ mod tests {
         let restore_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
         assert!(!restore_joined.contains("driver=null-co"));
         assert!(restore_joined.contains("id=target,if=none,"));
+        assert!(restore_joined.contains("cache=writeback,aio=io_uring"));
         assert!(restore_joined.contains(
             "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
         ));
@@ -2617,17 +2749,18 @@ mod tests {
             debug: false,
         };
 
-        // Raw regular file: no discard=unmap, no detect-zeroes=unmap.
+        // Raw regular file: no discard=unmap, no detect-zeroes=unmap, writeback + io_uring.
         let raw_joined = build_qemu_args(&spec, &probes).unwrap().join(" ");
         assert!(raw_joined.contains("id=target,if=none,"));
+        assert!(raw_joined.contains("format=raw,cache=writeback,aio=io_uring"));
         assert!(!raw_joined.contains("discard=unmap"));
         assert!(!raw_joined.contains("detect-zeroes=unmap"));
 
-        // Writable qcow2 regular file: both enabled.
+        // Writable qcow2 regular file: both enabled, writeback + io_uring.
         spec.target.as_mut().unwrap().path = qcow2_target;
         spec.target.as_mut().unwrap().format = "qcow2".into();
         let qcow2_joined = build_qemu_args(&spec, &probes).unwrap().join(" ");
-        assert!(qcow2_joined.contains("discard=unmap,detect-zeroes=unmap"));
+        assert!(qcow2_joined.contains("format=qcow2,cache=writeback,aio=io_uring,discard=unmap,detect-zeroes=unmap"));
 
         // Read-only qcow2 regular file: readonly=on, neither discard nor detect-zeroes.
         spec.target.as_mut().unwrap().read_only = true;
@@ -2635,6 +2768,378 @@ mod tests {
         assert!(qcow2_ro_joined.contains(",readonly=on"));
         assert!(!qcow2_ro_joined.contains("discard=unmap"));
         assert!(!qcow2_ro_joined.contains("detect-zeroes=unmap"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_aio_and_cache_selection_matrix() {
+        // CachePreference parser.
+        assert_eq!(CachePreference::parse("auto"), Some(CachePreference::Auto));
+        assert_eq!(CachePreference::parse(""), Some(CachePreference::Auto));
+        assert_eq!(CachePreference::parse("none"), Some(CachePreference::None));
+        assert_eq!(CachePreference::parse("DIRECT"), Some(CachePreference::None));
+        assert_eq!(
+            CachePreference::parse("writeback"),
+            Some(CachePreference::Writeback)
+        );
+        assert_eq!(
+            CachePreference::parse(" WriteBack "),
+            Some(CachePreference::Writeback)
+        );
+        assert_eq!(CachePreference::parse("invalid"), None);
+
+        // S_IFBLK writable (auto): O_DIRECT + native -> io_uring -> threads.
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Native, "none", true)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                false,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::IoUring, "none", true)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                false,
+                false,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "none", true)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                false,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+
+        // S_IFREG writable (auto): writeback + io_uring (when allowed) or threads (when blocked or forced).
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::IoUring, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                false,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Threads,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+        // Never pair aio=native with cache=writeback even if ANYMACFS_QEMU_AIO=native.
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Native,
+                CachePreference::Auto,
+            ),
+            (AioBackend::IoUring, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                false,
+                AioPreference::Native,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+
+        // S_IFREG read-only (auto): O_DIRECT + native (same as system drives).
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                true,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Native, "none", true)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                true,
+                false,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Auto,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+
+        // ANYMACFS_QEMU_CACHE=none forces O_DIRECT path on writable S_IFREG.
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::None,
+            ),
+            (AioBackend::Native, "none", true)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                false,
+                false,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::None,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+
+        // ANYMACFS_QEMU_CACHE=writeback forces writeback + io_uring|threads even on S_IFBLK / read-only.
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Writeback,
+            ),
+            (AioBackend::IoUring, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Native,
+                CachePreference::Writeback,
+            ),
+            (AioBackend::IoUring, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                true,
+                true,
+                AioPreference::Threads,
+                CachePreference::Writeback,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                true,
+                false,
+                true,
+                true,
+                false,
+                AioPreference::Auto,
+                CachePreference::Writeback,
+            ),
+            (AioBackend::Threads, "writeback", false)
+        );
+        assert_eq!(
+            select_target_aio_and_cache_inner(
+                false,
+                true,
+                true,
+                true,
+                true,
+                AioPreference::Auto,
+                CachePreference::Writeback,
+            ),
+            (AioBackend::IoUring, "writeback", false)
+        );
+    }
+
+    #[test]
+    fn build_qemu_args_separates_writable_reg_target_from_readonly_and_system_drives() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-target-cache")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let raw_rec = dir.join("BaseSystem.raw");
+        let target_img = dir.join("target.img");
+        let ram_bin = dir.join("ram.bin");
+        for f in [
+            &ovmf_code,
+            &ovmf_vars,
+            &boot_img,
+            &raw_rec,
+            &target_img,
+            &ram_bin,
+        ] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let probes_uring = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            linux_aio_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+        let mut probes_no_uring = probes_uring.clone();
+        probes_no_uring.io_uring_allowed = false;
+
+        let mut cold_spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img: boot_img.clone(),
+            recovery_dmg: dir.join("BaseSystem.dmg"),
+            recovery_raw: Some(raw_rec.clone()),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: Some(TargetDiskSpec {
+                path: target_img.clone(),
+                format: "raw".into(),
+                bus: DiskBus::VirtioBlk,
+                read_only: false,
+                sector_sizes: None,
+            }),
+            target_logical_block_size: 512,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: false,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        // Cold boot writable S_IFREG: writeback + io_uring (when allowed) or threads (when blocked).
+        let cold_uring = build_qemu_args(&cold_spec, &probes_uring).unwrap();
+        let target_drive_uring = cold_uring
+            .iter()
+            .find(|a| a.starts_with("id=target,if=none,"))
+            .expect("target drive present");
+        assert!(target_drive_uring.contains("cache=writeback,aio=io_uring"));
+
+        // System drives (opencore, recovery) remain on select_aio_and_cache_with_probes.
+        let (expected_boot_aio, expected_boot_cache) =
+            select_aio_and_cache_with_probes(&boot_img, &probes_uring);
+        let opencore_drive = cold_uring
+            .iter()
+            .find(|a| a.starts_with("id=opencore,if=none,"))
+            .expect("opencore drive present");
+        assert!(opencore_drive.contains(&format!(
+            "cache={expected_boot_cache},aio={}",
+            expected_boot_aio.as_str()
+        )));
+
+        let cold_no_uring = build_qemu_args(&cold_spec, &probes_no_uring).unwrap();
+        let target_drive_no_uring = cold_no_uring
+            .iter()
+            .find(|a| a.starts_with("id=target,if=none,"))
+            .expect("target drive present");
+        assert!(target_drive_no_uring.contains("cache=writeback,aio=threads"));
+
+        // VirtioBlkSwap restore writable S_IFREG: also uses writeback + io_uring / threads.
+        let mut restore_spec = cold_spec.clone();
+        restore_spec.fast_boot = true;
+        restore_spec.incoming_exec = Some("defer".into());
+        restore_spec.ram_file = Some(RamBackendSpec::FileCow(ram_bin));
+
+        let restore_no_uring = build_qemu_args(&restore_spec, &probes_no_uring).unwrap();
+        let restore_target_drive = restore_no_uring
+            .iter()
+            .find(|a| a.starts_with("id=target,if=none,"))
+            .expect("restore target drive present");
+        assert!(restore_target_drive.contains("cache=writeback,aio=threads"));
+
+        // Read-only S_IFREG target follows select_aio_and_cache_with_probes (O_DIRECT when supported).
+        cold_spec.target.as_mut().unwrap().read_only = true;
+        let (expected_ro_aio, expected_ro_cache) =
+            select_aio_and_cache_with_probes(&target_img, &probes_uring);
+        let cold_ro = build_qemu_args(&cold_spec, &probes_uring).unwrap();
+        let ro_target_drive = cold_ro
+            .iter()
+            .find(|a| a.starts_with("id=target,if=none,"))
+            .expect("ro target drive present");
+        assert!(ro_target_drive.contains(&format!(
+            "cache={expected_ro_cache},aio={},readonly=on",
+            expected_ro_aio.as_str()
+        )));
 
         let _ = fs::remove_dir_all(&dir);
     }
