@@ -1289,3 +1289,81 @@ async fn round6_deferred_create_unlink_coherence_barriers_and_16thread_chaos() {
 
     m.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_opendir_then_deferred_unlink_then_readdir_and_rmtree_has_no_enoent() {
+    let Some(m) = mount("r6_opendir_race", |_| {}).await else {
+        return;
+    };
+    let mp = m.mp.clone();
+
+    // Repeat several rounds to deterministically exercise the exact
+    // OPENDIR(dir) -> deferred UNLINK(dir/f) -> READDIR(offset=0) -> RMDIR sequence.
+    let mp1 = mp.clone();
+    blocking(move || {
+        use std::ffi::{CStr, CString};
+
+        for round in 0..8usize {
+            let dir = mp1.join(format!("burst_{round}"));
+            fs::create_dir(&dir).unwrap();
+            for i in 0..8usize {
+                fs::write(dir.join(format!("f_{i}.txt")), b"payload").unwrap();
+            }
+            // Populate dentry cache so subsequent unlinks take the deferred UnlinkBatcher path.
+            for i in 0..8usize {
+                let _ = fs::metadata(dir.join(format!("f_{i}.txt"))).unwrap();
+            }
+
+            // 1. OPENDIR(dir) before unlinking (captures pre-mutation listing_token).
+            let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+            let dirp = unsafe { libc::opendir(c_dir.as_ptr()) };
+            assert!(!dirp.is_null(), "opendir failed: {}", std::io::Error::last_os_error());
+
+            // 2. Deferred UNLINK(dir/f_0..f_3) while DIR* is open and before first READDIR.
+            for i in 0..4usize {
+                fs::remove_file(dir.join(format!("f_{i}.txt"))).unwrap();
+            }
+
+            // 3. READDIR(offset=0) on the stale DIR*: must flush pending dir ops before
+            //    refreshing via Opcode::Opendir so f_0..f_3 are NEVER returned.
+            let mut seen = Vec::new();
+            loop {
+                unsafe {
+                    *libc::__errno_location() = 0;
+                    let ent = libc::readdir(dirp);
+                    if ent.is_null() {
+                        let err = *libc::__errno_location();
+                        assert_eq!(err, 0, "readdir failed with errno {err}");
+                        break;
+                    }
+                    let name = CStr::from_ptr((*ent).d_name.as_ptr())
+                        .to_string_lossy()
+                        .into_owned();
+                    if name != "." && name != ".." {
+                        seen.push(name);
+                    }
+                }
+            }
+            unsafe {
+                assert_eq!(libc::closedir(dirp), 0);
+            }
+
+            seen.sort();
+            let expected: Vec<String> = (4..8usize).map(|i| format!("f_{i}.txt")).collect();
+            assert_eq!(
+                seen, expected,
+                "round {round}: READDIR(offset=0) after deferred UNLINK must not return unlinked entries"
+            );
+
+            // 4. Unlink remaining entries (deferred) and immediately RMDIR: zero ENOENT / ENOTEMPTY.
+            for name in &seen {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+            fs::remove_dir(&dir).unwrap();
+            assert!(!dir.exists());
+        }
+    })
+    .await;
+
+    m.finish().await;
+}

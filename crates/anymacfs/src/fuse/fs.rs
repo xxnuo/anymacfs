@@ -1104,6 +1104,18 @@ impl InflightWriteCloses {
         }
     }
 
+    fn has_bucket(&self, bucket: usize) -> bool {
+        self.inflight_by_bucket[bucket].load(Ordering::Acquire) != 0
+    }
+
+    fn has_inode(&self, ino: u64) -> bool {
+        let bucket = inode_bucket(ino);
+        if self.inflight_by_bucket[bucket].load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.counts.lock().unwrap().contains_key(&ino)
+    }
+
     async fn wait_inode(&self, ino: u64) {
         let bucket = inode_bucket(ino);
         if self.inflight_by_bucket[bucket].load(Ordering::Acquire) == 0 {
@@ -2011,7 +2023,7 @@ pub struct AnymacFs {
     /// Striped count of open handles currently holding an unmaterialized `DeferredCreateSpec`.
     deferred_creates_by_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
     /// Striped count of open deferred-create handles indexed by parent directory inode bucket.
-    open_deferred_creates_by_parent_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    open_deferred_creates_by_parent_bucket: Arc<[AtomicU32; INODE_EPOCH_BUCKETS]>,
     /// Total open handles currently holding an unmaterialized `DeferredCreateSpec`.
     total_open_deferred_creates: AtomicUsize,
     /// Cached free bytes on the target volume (`u64::MAX` until first `op_statfs`).
@@ -2147,7 +2159,9 @@ impl AnymacFs {
             prefetch_handles_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             pending_small_writes_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             deferred_creates_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
-            open_deferred_creates_by_parent_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            open_deferred_creates_by_parent_bucket: Arc::new(std::array::from_fn(|_| {
+                AtomicU32::new(0)
+            })),
             total_open_deferred_creates: AtomicUsize::new(0),
             cached_free_bytes: AtomicU64::new(u64::MAX),
             open_dirs: Mutex::new(HashMap::new()),
@@ -2644,44 +2658,102 @@ impl AnymacFs {
     /// for `ino`, and waits for any in-flight async write-close / create-write-close on `ino`.
     async fn flush_pending_writes_for_inode(&self, ino: u64) -> Result<(), i32> {
         let bucket = inode_bucket(ino);
-        if self.pending_small_writes_by_bucket[bucket].load(Ordering::Acquire) != 0
-            || self.deferred_creates_by_bucket[bucket].load(Ordering::Acquire) != 0
-        {
-            let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
-                (f.ino == ino
-                    && (f.has_pending_write.load(Ordering::Acquire)
-                        || f.has_deferred_create.load(Ordering::Acquire)))
-                .then(|| Arc::clone(f))
-            });
-            for file in handles {
-                self.flush_pending_write_for_handle(&file).await?;
+        loop {
+            if self.pending_small_writes_by_bucket[bucket].load(Ordering::Acquire) != 0
+                || self.deferred_creates_by_bucket[bucket].load(Ordering::Acquire) != 0
+            {
+                let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
+                    (f.ino == ino
+                        && (f.has_pending_write.load(Ordering::Acquire)
+                            || f.has_deferred_create.load(Ordering::Acquire)))
+                    .then(|| Arc::clone(f))
+                });
+                for file in handles {
+                    self.flush_pending_write_for_handle(&file).await?;
+                }
+            }
+            self.create_write_close_batcher.flush_inode_now(ino).await;
+            self.write_close_batcher.flush_inode_now(ino).await;
+            if self.inflight_write_closes.has_inode(ino) {
+                self.inflight_write_closes.wait_inode(ino).await;
+                continue;
+            }
+            let still_open = (self.pending_small_writes_by_bucket[bucket].load(Ordering::Acquire)
+                != 0
+                || self.deferred_creates_by_bucket[bucket].load(Ordering::Acquire) != 0)
+                && !self
+                    .open_files
+                    .collect_matching(|_, f| {
+                        (f.ino == ino
+                            && (f.has_pending_write.load(Ordering::Acquire)
+                                || f.has_deferred_create.load(Ordering::Acquire)))
+                        .then_some(())
+                    })
+                    .is_empty();
+            if !still_open {
+                break;
             }
         }
-        self.create_write_close_batcher.flush_inode_now(ino).await;
-        self.write_close_batcher.flush_inode_now(ino).await;
-        self.inflight_write_closes.wait_inode(ino).await;
         Ok(())
+    }
+
+    /// Returns `true` if `dir_ino`'s hash bucket has any open deferred creates, queued
+    /// deferred creates/unlinks, or in-flight deferred parent create/unlink RPCs.
+    fn has_pending_deferred_dir_bucket(&self, dir_ino: u64) -> bool {
+        let b = inode_bucket(dir_ino);
+        self.open_deferred_creates_by_parent_bucket[b].load(Ordering::Acquire) != 0
+            || self.create_write_close_batcher.queued_by_parent_bucket[b].load(Ordering::Acquire)
+                != 0
+            || self.unlink_batcher.queued_by_parent_bucket[b].load(Ordering::Acquire) != 0
+            || self.inflight_parent_creates.has_bucket(b)
+            || self.inflight_parent_unlinks.has_bucket(b)
     }
 
     /// Flushes all pending deferred creates (including open unmaterialized handles in `dir_ino`)
     /// and deferred unlinks for parent directory `dir_ino` and awaits their in-flight completions.
     async fn flush_pending_dir_ops(&self, dir_ino: u64) {
         let bucket = inode_bucket(dir_ino);
-        if self.open_deferred_creates_by_parent_bucket[bucket].load(Ordering::Acquire) != 0 {
-            let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
-                (f.deferred_parent_ino == dir_ino && f.has_deferred_create.load(Ordering::Acquire))
+        loop {
+            if self.open_deferred_creates_by_parent_bucket[bucket].load(Ordering::Acquire) != 0 {
+                let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
+                    (f.deferred_parent_ino == dir_ino
+                        && f.has_deferred_create.load(Ordering::Acquire))
                     .then(|| Arc::clone(f))
-            });
-            for file in handles {
-                let _ = self.materialize_deferred_create(&file).await;
+                });
+                for file in handles {
+                    let _ = self.materialize_deferred_create(&file).await;
+                }
+            }
+            self.create_write_close_batcher
+                .flush_parent_now(dir_ino)
+                .await;
+            self.unlink_batcher.flush_parent_now(dir_ino).await;
+            let has_inflight_creates = self.inflight_parent_creates.has_inode(dir_ino);
+            let has_inflight_unlinks = self.inflight_parent_unlinks.has_inode(dir_ino);
+            if has_inflight_creates || has_inflight_unlinks {
+                if has_inflight_creates {
+                    self.inflight_parent_creates.wait_inode(dir_ino).await;
+                }
+                if has_inflight_unlinks {
+                    self.inflight_parent_unlinks.wait_inode(dir_ino).await;
+                }
+                continue;
+            }
+            let still_open = self.open_deferred_creates_by_parent_bucket[bucket]
+                .load(Ordering::Acquire)
+                != 0
+                && !self
+                    .open_files
+                    .collect_matching(|_, f| {
+                        (f.deferred_parent_ino == dir_ino
+                            && f.has_deferred_create.load(Ordering::Acquire))
+                        .then_some(())
+                    })
+                    .is_empty();
+            if !still_open {
+                break;
             }
         }
-        self.create_write_close_batcher
-            .flush_parent_now(dir_ino)
-            .await;
-        self.unlink_batcher.flush_parent_now(dir_ino).await;
-        self.inflight_parent_creates.wait_inode(dir_ino).await;
-        self.inflight_parent_unlinks.wait_inode(dir_ino).await;
     }
 
     /// Flushes ALL open deferred creates, queued `CreateWriteCloseBatcher`, `WriteCloseBatcher`,
@@ -2806,7 +2878,9 @@ impl AnymacFs {
                         return;
                     };
                     if let Some(sib_ino) = inodes.ino_for_path(vol_id, &sib_rel) {
-                        if cache.get_dir_snapshot(sib_ino, now).is_some() {
+                        if cache.get_dir_snapshot(sib_ino, now).is_some()
+                            || self.has_pending_deferred_dir_bucket(sib_ino)
+                        {
                             state.scheduled.insert(entry.name.clone());
                             return;
                         }
@@ -2848,7 +2922,9 @@ impl AnymacFs {
                     for (sib_rel, guest_ino) in candidates {
                         let (sib_ino, _) =
                             inodes.lookup_or_insert_with_guest(vol_id, &sib_rel, guest_ino, false);
-                        picked.push((sib_ino, sib_rel));
+                        if !self.has_pending_deferred_dir_bucket(sib_ino) {
+                            picked.push((sib_ino, sib_rel));
+                        }
                     }
                 }
                 picked
@@ -2864,10 +2940,26 @@ impl AnymacFs {
         let inflight_dir_mutations = Arc::clone(&self.inflight_dir_mutations);
         let inodes = Arc::clone(&self.inodes);
         let cache = Arc::clone(&self.cache);
+        let open_deferred_creates_by_parent_bucket =
+            Arc::clone(&self.open_deferred_creates_by_parent_bucket);
+        let create_write_close_batcher = Arc::clone(&self.create_write_close_batcher);
+        let unlink_batcher = Arc::clone(&self.unlink_batcher);
+        let inflight_parent_creates = Arc::clone(&self.inflight_parent_creates);
+        let inflight_parent_unlinks = Arc::clone(&self.inflight_parent_unlinks);
         let task_guard = self.active_tasks.enter();
 
         tokio::spawn(async move {
             let _task_guard = task_guard;
+            let sib_has_pending_deferred = |dir_ino: u64| -> bool {
+                let b = inode_bucket(dir_ino);
+                open_deferred_creates_by_parent_bucket[b].load(Ordering::Acquire) != 0
+                    || create_write_close_batcher.queued_by_parent_bucket[b]
+                        .load(Ordering::Acquire)
+                        != 0
+                    || unlink_batcher.queued_by_parent_bucket[b].load(Ordering::Acquire) != 0
+                    || inflight_parent_creates.has_bucket(b)
+                    || inflight_parent_unlinks.has_bucket(b)
+            };
             if shutting_down.load(Ordering::Acquire)
                 || inflight_dir_mutations.load(Ordering::Acquire) != 0
                 || cache.read().unwrap().listing_token() != token
@@ -2972,11 +3064,13 @@ impl AnymacFs {
 
                         if shutting_down.load(Ordering::Acquire)
                             || inflight_dir_mutations.load(Ordering::Acquire) != 0
+                            || sib_has_pending_deferred(sib_ino)
                         {
                             continue;
                         }
                         let mut cache_w = cache.write().unwrap();
                         if inflight_dir_mutations.load(Ordering::Acquire) == 0
+                            && !sib_has_pending_deferred(sib_ino)
                             && cache_w.listing_token() == token
                         {
                             cache_w.insert_dir_snapshot(sib_ino, Arc::clone(&pf), token, now);
@@ -3005,13 +3099,31 @@ impl AnymacFs {
                 if futs.len() >= SIBLING_LOOKAHEAD_QD {
                     let _ = futs.next().await;
                 }
+                if sib_has_pending_deferred(sib_ino) {
+                    continue;
+                }
                 let pool = Arc::clone(&pool);
                 let shutting_down = Arc::clone(&shutting_down);
                 let inflight_dir_mutations = Arc::clone(&inflight_dir_mutations);
                 let cache = Arc::clone(&cache);
+                let open_deferred = Arc::clone(&open_deferred_creates_by_parent_bucket);
+                let create_batcher = Arc::clone(&create_write_close_batcher);
+                let unlink_b = Arc::clone(&unlink_batcher);
+                let inflight_creates = Arc::clone(&inflight_parent_creates);
+                let inflight_unlinks = Arc::clone(&inflight_parent_unlinks);
                 futs.push(async move {
+                    let sib_pending = || -> bool {
+                        let b = inode_bucket(sib_ino);
+                        open_deferred[b].load(Ordering::Acquire) != 0
+                            || create_batcher.queued_by_parent_bucket[b].load(Ordering::Acquire)
+                                != 0
+                            || unlink_b.queued_by_parent_bucket[b].load(Ordering::Acquire) != 0
+                            || inflight_creates.has_bucket(b)
+                            || inflight_unlinks.has_bucket(b)
+                    };
                     if shutting_down.load(Ordering::Acquire)
                         || inflight_dir_mutations.load(Ordering::Acquire) != 0
+                        || sib_pending()
                         || cache.read().unwrap().listing_token() != token
                     {
                         return;
@@ -3046,6 +3158,7 @@ impl AnymacFs {
                         if batch.eof
                             && !shutting_down.load(Ordering::Acquire)
                             && inflight_dir_mutations.load(Ordering::Acquire) == 0
+                            && !sib_pending()
                         {
                             let now = Instant::now();
                             let pf = Arc::new(DirPrefetch {
@@ -3055,7 +3168,10 @@ impl AnymacFs {
                                 fetched_at: now,
                             });
                             let mut cache_w = cache.write().unwrap();
-                            if inflight_dir_mutations.load(Ordering::Acquire) == 0 {
+                            if inflight_dir_mutations.load(Ordering::Acquire) == 0
+                                && !sib_pending()
+                                && cache_w.listing_token() == token
+                            {
                                 cache_w.insert_dir_snapshot(sib_ino, pf, token, now);
                             }
                         }
@@ -4525,6 +4641,7 @@ impl AnymacFs {
                 if !self.has_open_handle_for_inode(child_ino) {
                     self.flush_pending_writes_for_inode(child_ino).await?;
                     if !self.has_open_handle_for_inode(child_ino) {
+                        let parent_guard = self.inflight_parent_unlinks.enter(parent_ino);
                         let removed_ino = {
                             let mut inodes = self.inodes.write().unwrap();
                             let mut cache = self.cache.write().unwrap();
@@ -4534,7 +4651,6 @@ impl AnymacFs {
                             rem
                         };
                         let _ = removed_ino;
-                        let parent_guard = self.inflight_parent_unlinks.enter(parent_ino);
                         self.unlink_batcher.enqueue(PendingUnlinkItem {
                             vol_id,
                             parent_ino,
@@ -4876,6 +4992,7 @@ impl AnymacFs {
                 let effective_mode = (libc::S_IFREG as u32)
                     | ((create_in.mode & 0o7777) & !(create_in.umask & 0o777));
                 let (now_sec, now_nsec) = wall_clock_now();
+                let creating_guard = self.inflight_parent_creates.enter(parent_ino);
                 let deferred_alloc = {
                     let mut inodes = self.inodes.write().unwrap();
                     let mut cache = self.cache.write().unwrap();
@@ -4934,6 +5051,7 @@ impl AnymacFs {
                             Arc::clone(&self.prefetch_buf_pool),
                         ),
                     );
+                    drop(creating_guard);
                     push_pod(resp_buf, &self.to_entry_out(child_ino, gen, synth_attr));
                     push_pod(
                         resp_buf,
@@ -4945,6 +5063,7 @@ impl AnymacFs {
                     );
                     return Ok(());
                 }
+                drop(creating_guard);
             }
         }
 
@@ -6073,6 +6192,7 @@ impl AnymacFs {
                         d.contiguous = true;
                     }
                 } else {
+                    self.flush_pending_dir_ops(dir_ino).await;
                     let req = PathTarget::new(vol_id, &rel_path)
                         .encode()
                         .map_err(|_| libc::EINVAL)?;
@@ -6166,6 +6286,9 @@ impl AnymacFs {
         let (pf, first_idx) = match cached {
             Some(hit) => hit,
             None => {
+                if guest_offset == 0 {
+                    self.flush_pending_dir_ops(dir_ino).await;
+                }
                 let req = ReaddirPlusReq {
                     vol_id,
                     dh: guest_dh,
