@@ -24,8 +24,8 @@ use anymacfs_proto::fs::{
 };
 use anymacfs_proto::{
     read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame,
-    BatchOpendirReq, BatchReleaseReq, BatchWriteCloseReq, FrameHeader, Opcode, WriteCloseHeader,
-    HEADER_LEN, MAX_PAYLOAD_LEN,
+    BatchCreateWriteCloseReq, BatchOpendirReq, BatchReleaseReq, BatchUnlinkReq,
+    BatchWriteCloseReq, FrameHeader, Opcode, WriteCloseHeader, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1179,6 +1179,10 @@ pub(crate) fn exec_data_op(
             let req = dec!(StatfsReq);
             bytes!(st.fs.statfs(&st.mounts, &req))
         }
+        Opcode::BatchUnlink => {
+            let req = dec!(BatchUnlinkReq);
+            bytes!(st.fs.batch_unlink(&st.mounts, &req))
+        }
         Opcode::Open => {
             let req = dec!(OpenReq);
             bytes!(st.fs.open(&st.mounts, &req))
@@ -1216,6 +1220,10 @@ pub(crate) fn exec_data_op(
         Opcode::BatchWriteClose => {
             let req = dec!(BatchWriteCloseReq);
             bytes!(st.fs.batch_write_close(&req))
+        }
+        Opcode::BatchCreateWriteClose => {
+            let req = dec!(BatchCreateWriteCloseReq);
+            enc!(st.fs.batch_create_write_close(&st.mounts, req))
         }
         Opcode::Opendir => {
             const OPENDIR_INITIAL_MAX_BYTES: usize = 256 * 1024;
@@ -4308,6 +4316,81 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
 
         drop(wr);
         let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exec_data_op_batch_create_write_close_and_batch_unlink() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("srv_batch_cwc_unlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = AgentState::new(Zeroizing::new([0x55; 32]), "en0".into());
+        let vol_id = 1u32;
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk9".into(),
+            container_dev: None,
+            dev_id: "disk9s1".into(),
+            name: "BatchVol".into(),
+            uuid: "uuid-batch".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+            disk_ejectable: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        let cwc_req = BatchCreateWriteCloseReq {
+            vol_id,
+            items: (0..4)
+                .map(|i| anymacfs_proto::BatchCreateWriteCloseItem {
+                    rel_path: format!("f{i}.txt"),
+                    mode: 0o644,
+                    flags: anymacfs_proto::fs::PROTO_O_WRONLY
+                        | anymacfs_proto::fs::PROTO_O_CREAT
+                        | anymacfs_proto::fs::PROTO_O_TRUNC,
+                    write_close_flags: anymacfs_proto::WRITE_CLOSE_HAS_DATA,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    data: format!("payload-{i}").into_bytes(),
+                })
+                .collect(),
+        };
+        let cwc_body =
+            exec_data_op(&state, Opcode::BatchCreateWriteClose, &cwc_req.encode().unwrap())
+                .unwrap();
+        let cwc_resp =
+            anymacfs_proto::BatchCreateWriteCloseResp::decode(cwc_body.as_slice()).unwrap();
+        assert_eq!(cwc_resp.results.len(), 4);
+        for (i, r) in cwc_resp.results.iter().enumerate() {
+            assert_eq!(r.errno, 0);
+            assert_eq!(r.attr.unwrap().size, format!("payload-{i}").len() as u64);
+        }
+
+        let unlink_req = BatchUnlinkReq {
+            vol_id,
+            rel_paths: vec![
+                "f0.txt".into(),
+                "f1.txt".into(),
+                "nope.txt".into(),
+                "f2.txt".into(),
+                "f3.txt".into(),
+            ],
+        };
+        let unlink_body =
+            exec_data_op(&state, Opcode::BatchUnlink, &unlink_req.encode().unwrap()).unwrap();
+        let unlink_resp =
+            anymacfs_proto::BatchUnlinkResp::decode(unlink_body.as_slice()).unwrap();
+        assert_eq!(unlink_resp.unlinked, 4);
+        assert_eq!(unlink_resp.first_errno, os_errno_to_linux(libc::ENOENT));
+        for i in 0..4 {
+            assert!(!root.join(format!("f{i}.txt")).exists());
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

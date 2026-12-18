@@ -14,8 +14,10 @@ pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const BUFFER_ALIGN: usize = 4096; // 4 KiB page alignment
 /// Minimum single read/write payload size counted as bulk streaming I/O (64 KiB).
 pub const BULK_IO_MIN_OP_BYTES: usize = 64 * 1024;
-/// Cumulative bulk read bytes on a pure-read handle before enabling macOS `F_NOCACHE` (2 MiB).
-pub const STREAMING_NOCACHE_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Cumulative bulk read bytes on a pure-read handle before enabling macOS `F_NOCACHE` (16 MiB).
+pub const STREAMING_NOCACHE_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Cumulative bulk read bytes before toggling `F_NOCACHE=1` right before `close(fd)` (4 MiB).
+pub const RELEASE_READ_NOCACHE_THRESHOLD: u64 = 4 * 1024 * 1024;
 /// Cumulative write bytes before toggling `F_NOCACHE=1` right before `close(fd)` (16 MiB).
 pub const RELEASE_NOCACHE_THRESHOLD: u64 = 16 * 1024 * 1024;
 /// Default sliding write-behind flush window in MiB (`0` disables inline flush during `OP_WRITE`).
@@ -24,9 +26,9 @@ pub const DEFAULT_WRITE_FLUSH_MIB: u64 = 0;
 #[cfg(target_os = "macos")]
 pub const DARWIN_F_BARRIERFSYNC: libc::c_int = 85;
 /// Per-step wait budget for out-of-order pipelined sequential writes on one handle.
-const WRITE_REORDER_STEP_WAIT: Duration = Duration::from_millis(2);
+const WRITE_REORDER_STEP_WAIT: Duration = Duration::from_micros(350);
 /// Maximum total wait budget across chained sequential writes on one handle.
-const WRITE_REORDER_MAX_WAIT: Duration = Duration::from_millis(6);
+const WRITE_REORDER_MAX_WAIT: Duration = Duration::from_micros(1200);
 /// Maximum forward offset window (8 MiB) treated as part of the active sequential stream.
 const WRITE_REORDER_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 pub const SHARD_COUNT: usize = 64;
@@ -135,6 +137,75 @@ pub enum SyncMode {
     Full,
 }
 
+/// Flushes dirty file data on a raw file descriptor according to [`SyncMode`].
+pub fn sync_raw_fd_mode(fd: RawFd, mode: SyncMode) -> Result<(), i32> {
+    loop {
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            match mode {
+                SyncMode::Full => {
+                    let r = libc::fcntl(fd, libc::F_FULLFSYNC);
+                    if r != 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::ENOTSUP || err == libc::EINVAL {
+                            libc::fsync(fd)
+                        } else {
+                            r
+                        }
+                    } else {
+                        0
+                    }
+                }
+                SyncMode::Barrier => {
+                    let r = libc::fcntl(fd, DARWIN_F_BARRIERFSYNC);
+                    if r != 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::ENOTSUP || err == libc::EINVAL {
+                            let r2 = libc::fcntl(fd, libc::F_FULLFSYNC);
+                            if r2 != 0 {
+                                let err2 = std::io::Error::last_os_error()
+                                    .raw_os_error()
+                                    .unwrap_or(0);
+                                if err2 == libc::ENOTSUP || err2 == libc::EINVAL {
+                                    libc::fsync(fd)
+                                } else {
+                                    r2
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            r
+                        }
+                    } else {
+                        0
+                    }
+                }
+                SyncMode::Standard | SyncMode::DataSync => libc::fsync(fd),
+            }
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let rc = unsafe {
+            match mode {
+                SyncMode::Full | SyncMode::Barrier | SyncMode::Standard => libc::fsync(fd),
+                SyncMode::DataSync => libc::fdatasync(fd),
+            }
+        };
+
+        if rc == 0 {
+            return Ok(());
+        }
+        let raw = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if raw == libc::EINTR {
+            continue;
+        }
+        return Err(os_errno_to_linux(raw));
+    }
+}
+
 /// Lightweight per-handle offset-ordering gate for concurrent pipelined bulk writes.
 ///
 /// When the host pipelines `QD=3` sequential 1 MiB writes over `vsock`, worker threads may
@@ -154,65 +225,9 @@ impl WriteOrderGate {
         }
     }
 
-    /// Waits briefly if `offset` lies just ahead of the currently expected sequential write offset.
-    pub fn begin(&self, offset: u64) {
-        let mut expected = self
-            .expected_write_off
-            .lock()
-            .expect("write order gate lock poisoned");
-        match *expected {
-            None => {
-                *expected = Some(offset);
-                return;
-            }
-            Some(exp) if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES => {
-                return;
-            }
-            Some(_) => {}
-        }
-
-        let overall_deadline = Instant::now() + WRITE_REORDER_MAX_WAIT;
-        let mut step_deadline = Instant::now() + WRITE_REORDER_STEP_WAIT;
-        let mut last_exp = *expected;
-
-        loop {
-            let Some(exp) = *expected else {
-                *expected = Some(offset);
-                return;
-            };
-            if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES {
-                return;
-            }
-            if last_exp != Some(exp) {
-                last_exp = Some(exp);
-                step_deadline = (Instant::now() + WRITE_REORDER_STEP_WAIT).min(overall_deadline);
-            }
-            let now = Instant::now();
-            let target_deadline = step_deadline.min(overall_deadline);
-            if now >= target_deadline {
-                return;
-            }
-            let remaining = target_deadline.saturating_duration_since(now);
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout(expected, remaining)
-                .expect("write order gate lock poisoned");
-            expected = guard;
-            if timeout.timed_out() {
-                if *expected == last_exp {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Advances `expected_write_off` after `pwrite_loop` completes and wakes waiting writers.
-    pub fn finish(&self, offset: u64, written: usize) {
-        let next = offset.saturating_add(written as u64);
-        let mut expected = self
-            .expected_write_off
-            .lock()
-            .expect("write order gate lock poisoned");
+    #[inline]
+    fn advance_expected(expected: &mut Option<u64>, offset: u64, len: usize) -> bool {
+        let next = offset.saturating_add(len as u64);
         let should_update = match *expected {
             None => true,
             Some(exp) => {
@@ -224,8 +239,98 @@ impl WriteOrderGate {
         if should_update {
             *expected = Some(next);
         }
+        should_update
+    }
+
+    /// Waits briefly if `offset` lies just ahead of the currently expected sequential write offset.
+    #[allow(dead_code)]
+    pub fn begin(&self, offset: u64) {
+        self.begin_with_len(offset, 0);
+    }
+
+    /// Waits briefly if `offset` lies just ahead of the currently expected sequential write
+    /// offset, then immediately advances `expected_write_off` to `offset + len` and wakes
+    /// waiting writers before entering `pwrite_loop` so sequential multi-lane writes overlap.
+    pub fn begin_with_len(&self, offset: u64, len: usize) {
+        let mut expected = self
+            .expected_write_off
+            .lock()
+            .expect("write order gate lock poisoned");
+        match *expected {
+            None => {
+                *expected = Some(offset.saturating_add(len as u64));
+                drop(expected);
+                self.cv.notify_all();
+                return;
+            }
+            Some(exp) if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES => {
+                if Self::advance_expected(&mut expected, offset, len) {
+                    drop(expected);
+                    self.cv.notify_all();
+                }
+                return;
+            }
+            Some(_) => {}
+        }
+
+        let overall_deadline = Instant::now() + WRITE_REORDER_MAX_WAIT;
+        let mut step_deadline = Instant::now() + WRITE_REORDER_STEP_WAIT;
+        let mut last_exp = *expected;
+
+        loop {
+            let Some(exp) = *expected else {
+                *expected = Some(offset.saturating_add(len as u64));
+                drop(expected);
+                self.cv.notify_all();
+                return;
+            };
+            if offset <= exp || offset - exp > WRITE_REORDER_WINDOW_BYTES {
+                if Self::advance_expected(&mut expected, offset, len) {
+                    drop(expected);
+                    self.cv.notify_all();
+                }
+                return;
+            }
+            if last_exp != Some(exp) {
+                last_exp = Some(exp);
+                step_deadline = (Instant::now() + WRITE_REORDER_STEP_WAIT).min(overall_deadline);
+            }
+            let now = Instant::now();
+            let target_deadline = step_deadline.min(overall_deadline);
+            if now >= target_deadline {
+                if Self::advance_expected(&mut expected, offset, len) {
+                    drop(expected);
+                    self.cv.notify_all();
+                }
+                return;
+            }
+            let remaining = target_deadline.saturating_duration_since(now);
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(expected, remaining)
+                .expect("write order gate lock poisoned");
+            expected = guard;
+            if timeout.timed_out() && *expected == last_exp {
+                if Self::advance_expected(&mut expected, offset, len) {
+                    drop(expected);
+                    self.cv.notify_all();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Advances `expected_write_off` after `pwrite_loop` completes and wakes waiting writers.
+    pub fn finish(&self, offset: u64, written: usize) {
+        let mut expected = self
+            .expected_write_off
+            .lock()
+            .expect("write order gate lock poisoned");
+        let updated = Self::advance_expected(&mut expected, offset, written);
         drop(expected);
-        self.cv.notify_all();
+        if updated {
+            self.cv.notify_all();
+        }
     }
 
     /// Releases any waiting writers if a bulk write fails before completing.
@@ -263,6 +368,7 @@ pub struct OpenFile {
     pub total_write_bytes: AtomicU64,
     pub has_written: AtomicBool,
     pub nocache_set: AtomicBool,
+    pub rdahead_set: AtomicBool,
     pub write_gate: WriteOrderGate,
 }
 
@@ -280,6 +386,7 @@ impl OpenFile {
             total_write_bytes: AtomicU64::new(0),
             has_written: AtomicBool::new(false),
             nocache_set: AtomicBool::new(false),
+            rdahead_set: AtomicBool::new(false),
             write_gate: WriteOrderGate::new(),
         }
     }
@@ -294,15 +401,26 @@ impl OpenFile {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Tracks cumulative `>= 64 KiB` read bytes on a pure-read handle and activates macOS
-    /// `F_NOCACHE` once streaming reads reach 2 MiB (unless `ANYMACFS_GUEST_NOCACHE=0` or
-    /// the handle has been written to).
+    /// Tracks cumulative `>= 64 KiB` read bytes on a pure-read handle, enables macOS `F_RDAHEAD`
+    /// on the first bulk read, and activates `F_NOCACHE` once streaming reads reach 16 MiB
+    /// (unless `ANYMACFS_GUEST_NOCACHE=0` or the handle has been written to).
     #[inline]
     pub fn record_bulk_read(&self, bytes: usize) {
         if bytes < BULK_IO_MIN_OP_BYTES {
             return;
         }
-        if self.nocache_set.load(Ordering::Relaxed) || self.has_written.load(Ordering::Acquire) {
+        if self.has_written.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.rdahead_set.load(Ordering::Relaxed)
+            && !self.rdahead_set.swap(true, Ordering::AcqRel)
+        {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_RDAHEAD, 1);
+            }
+        }
+        if self.nocache_set.load(Ordering::Relaxed) {
             return;
         }
         let prev = self
@@ -417,11 +535,15 @@ impl OpenFile {
         false
     }
 
-    /// If the handle accumulated `>= 16 MiB` of writes and `ANYMACFS_GUEST_NOCACHE` is enabled,
-    /// toggles `F_NOCACHE=1` right before `close(fd)` without forcing a synchronous `fsync`.
+    /// If the handle accumulated `>= 16 MiB` of writes or `>= 4 MiB` of bulk reads and
+    /// `ANYMACFS_GUEST_NOCACHE` is enabled, toggles `F_NOCACHE=1` right before `close(fd)`
+    /// without forcing a synchronous `fsync`.
     #[inline]
     pub fn prepare_close_nocache(&self) {
-        if self.total_write_bytes.load(Ordering::Relaxed) >= RELEASE_NOCACHE_THRESHOLD
+        let should_nocache = self.total_write_bytes.load(Ordering::Relaxed)
+            >= RELEASE_NOCACHE_THRESHOLD
+            || self.bulk_read_bytes.load(Ordering::Relaxed) >= RELEASE_READ_NOCACHE_THRESHOLD;
+        if should_nocache
             && guest_nocache_enabled()
             && !self.nocache_set.swap(true, Ordering::AcqRel)
         {
@@ -440,75 +562,12 @@ impl OpenFile {
         self.total_write_bytes.store(0, Ordering::Release);
         self.has_written.store(false, Ordering::Release);
         self.nocache_set.store(false, Ordering::Release);
+        self.rdahead_set.store(false, Ordering::Release);
     }
 
     /// Flushes dirty file data according to the requested [`SyncMode`].
     pub fn sync_fd_mode(&self, mode: SyncMode) -> Result<(), i32> {
-        loop {
-            #[cfg(target_os = "macos")]
-            let rc = unsafe {
-                match mode {
-                    SyncMode::Full => {
-                        let r = libc::fcntl(self.fd, libc::F_FULLFSYNC);
-                        if r != 0 {
-                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if err == libc::ENOTSUP || err == libc::EINVAL {
-                                libc::fsync(self.fd)
-                            } else {
-                                r
-                            }
-                        } else {
-                            0
-                        }
-                    }
-                    SyncMode::Barrier => {
-                        let r = libc::fcntl(self.fd, DARWIN_F_BARRIERFSYNC);
-                        if r != 0 {
-                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if err == libc::ENOTSUP || err == libc::EINVAL {
-                                let r2 = libc::fcntl(self.fd, libc::F_FULLFSYNC);
-                                if r2 != 0 {
-                                    let err2 = std::io::Error::last_os_error()
-                                        .raw_os_error()
-                                        .unwrap_or(0);
-                                    if err2 == libc::ENOTSUP || err2 == libc::EINVAL {
-                                        libc::fsync(self.fd)
-                                    } else {
-                                        r2
-                                    }
-                                } else {
-                                    0
-                                }
-                            } else {
-                                r
-                            }
-                        } else {
-                            0
-                        }
-                    }
-                    SyncMode::Standard | SyncMode::DataSync => libc::fsync(self.fd),
-                }
-            };
-
-            #[cfg(not(target_os = "macos"))]
-            let rc = unsafe {
-                match mode {
-                    SyncMode::Full | SyncMode::Barrier | SyncMode::Standard => libc::fsync(self.fd),
-                    SyncMode::DataSync => libc::fdatasync(self.fd),
-                }
-            };
-
-            if rc == 0 {
-                return Ok(());
-            }
-            let raw = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if raw == libc::EINTR {
-                continue;
-            }
-            return Err(os_errno_to_linux(raw));
-        }
+        sync_raw_fd_mode(self.fd, mode)
     }
 
     /// Flushes dirty file data (and metadata if `full == true`) to disk.
@@ -1491,12 +1550,55 @@ mod tests {
         });
 
         // Give t1 a brief moment to park on the condvar, then finish offset 0.
-        std::thread::sleep(Duration::from_micros(300));
+        std::thread::sleep(Duration::from_micros(100));
         order.lock().unwrap().push(0);
         gate.finish(0, 1024 * 1024);
 
         t1.join().unwrap();
         assert_eq!(*order.lock().unwrap(), vec![0, 1024 * 1024]);
+    }
+
+    #[test]
+    fn write_order_gate_begin_with_len_allows_concurrent_pwrite_handoff() {
+        let gate = Arc::new(WriteOrderGate::new());
+        let entered = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        // Chunk 0 claims its turn and advances expected_write_off to 1 MiB BEFORE pwrite finishes.
+        gate.begin_with_len(0, 1024 * 1024);
+        entered.lock().unwrap().push(0);
+
+        // Chunks 2 and 1 arrive while chunk 0 has NOT called finish() yet.
+        let g2 = Arc::clone(&gate);
+        let e2 = Arc::clone(&entered);
+        let t2 = std::thread::spawn(move || {
+            g2.begin_with_len(2 * 1024 * 1024, 1024 * 1024);
+            e2.lock().unwrap().push(2 * 1024 * 1024);
+        });
+
+        std::thread::sleep(Duration::from_micros(80));
+
+        // Chunk 1 matches expected_write_off = 1 MiB immediately without waiting for chunk 0's
+        // finish(), advances expected_write_off to 2 MiB, and wakes chunk 2 immediately.
+        let started = Instant::now();
+        gate.begin_with_len(1024 * 1024, 1024 * 1024);
+        entered.lock().unwrap().push(1024 * 1024);
+        t2.join().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            *entered.lock().unwrap(),
+            vec![0, 1024 * 1024, 2 * 1024 * 1024],
+            "chunks must hand off in sequential order before chunk 0 finishes"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "concurrent handoff must not stall on reorder timeout (took {:?})",
+            elapsed
+        );
+
+        gate.finish(0, 1024 * 1024);
+        gate.finish(1024 * 1024, 1024 * 1024);
+        gate.finish(2 * 1024 * 1024, 1024 * 1024);
     }
 
     #[test]
@@ -1512,21 +1614,24 @@ mod tests {
             .into_raw_fd();
         let file = OpenFile::new(1, 1, raw_fd, true, false);
 
-        // Small ops (< 64 KiB) never contribute to bulk read counter
+        // Small ops (< 64 KiB) never contribute to bulk read counter or F_RDAHEAD
         for _ in 0..100 {
             file.record_bulk_read(4096);
         }
         assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 0);
+        assert!(!file.rdahead_set.load(Ordering::Relaxed));
         assert!(!file.nocache_set.load(Ordering::Relaxed));
 
-        // 1.5 MiB (< 2 MiB) keeps pure-read handle cached
+        // 15 MiB (< 16 MiB) activates F_RDAHEAD on first bulk read while keeping handle cached
+        for _ in 0..15 {
+            file.record_bulk_read(1024 * 1024);
+        }
+        assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 15 * 1024 * 1024);
+        assert!(file.rdahead_set.load(Ordering::Relaxed));
+        assert!(!file.nocache_set.load(Ordering::Relaxed));
+
+        // Reaching 16 MiB on pure-read handle sets nocache_set once
         file.record_bulk_read(1024 * 1024);
-        file.record_bulk_read(512 * 1024);
-        assert_eq!(file.bulk_read_bytes.load(Ordering::Relaxed), 1536 * 1024);
-        assert!(!file.nocache_set.load(Ordering::Relaxed));
-
-        // Reaching 2 MiB on pure-read handle sets nocache_set once
-        file.record_bulk_read(512 * 1024);
         assert!(file.nocache_set.load(Ordering::Relaxed));
 
         // Bulk write on O_RDWR handle marks has_written and clears read-triggered nocache_set
@@ -1535,7 +1640,7 @@ mod tests {
         assert!(!file.nocache_set.load(Ordering::Relaxed));
 
         // Subsequent bulk reads must NOT re-enable nocache_set once written
-        file.record_bulk_read(4 * 1024 * 1024);
+        file.record_bulk_read(16 * 1024 * 1024);
         assert!(!file.nocache_set.load(Ordering::Relaxed));
 
         // Sliding write-behind flush triggers once per threshold window and resets unflushed counter
@@ -1561,6 +1666,37 @@ mod tests {
         assert_eq!(file.total_write_bytes.load(Ordering::Relaxed), 0);
         assert!(!file.has_written.load(Ordering::Relaxed));
         assert!(!file.nocache_set.load(Ordering::Relaxed));
+        assert!(!file.rdahead_set.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_read_rdahead_and_4mib_close_nocache() {
+        let dir = crate_test_dir("fd_pool_read_close_nocache");
+        let path = dir.join("read4m.bin");
+        std::fs::write(&path, b"x").unwrap();
+
+        // Below 4 MiB: rdahead activates, but neither streaming nor close nocache flips.
+        let fd_small = File::open(&path).unwrap().into_raw_fd();
+        let small = OpenFile::new(1, 1, fd_small, false, true);
+        small.record_bulk_read(3 * 1024 * 1024);
+        assert!(small.rdahead_set.load(Ordering::Relaxed));
+        assert!(!small.nocache_set.load(Ordering::Relaxed));
+        small.prepare_close_nocache();
+        assert!(!small.nocache_set.load(Ordering::Relaxed));
+
+        // At 4 MiB (< 16 MiB): rdahead activates, streaming stays cached, close flips nocache.
+        let fd_mid = File::open(&path).unwrap().into_raw_fd();
+        let mid = OpenFile::new(2, 1, fd_mid, false, true);
+        for _ in 0..4 {
+            mid.record_bulk_read(1024 * 1024);
+        }
+        assert!(mid.rdahead_set.load(Ordering::Relaxed));
+        assert_eq!(mid.bulk_read_bytes.load(Ordering::Relaxed), RELEASE_READ_NOCACHE_THRESHOLD);
+        assert!(!mid.nocache_set.load(Ordering::Relaxed));
+        mid.prepare_close_nocache();
+        assert!(mid.nocache_set.load(Ordering::Relaxed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
