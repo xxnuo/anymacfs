@@ -43,8 +43,8 @@ flowchart TB
     Apfs <--> Disk
 ```
 
-- **Fast Transport & Caching**: Auto-selects `virtio-vsock`, `vhost-net`, or a rootless fallback, paired with multiplexed binary RPC and FUSE3 local caching to cut cross-VM round-trips.
-- **Native Drivers + Hardware Acceleration**: Runs stripped headless Recovery with genuine Apple drivers and `AES-NI` encryption passthrough, resuming `FAST_BOOT` snapshots in ~15 seconds.
+- **Fast Transport & Caching**: Docker, root, and rootless modes all default to `virtio-vsock`, paired with multiplexed binary RPC and FUSE3 local caching to cut cross-VM round-trips, plus APFS copy-on-write cloning (`cp --reflink`).
+- **Native Drivers + Hardware Acceleration**: Runs stripped headless Recovery with genuine Apple drivers and `AES-NI` encryption passthrough, warm-mounting `FAST_BOOT` snapshots in **~1.2 - 2 s** (**~1.9 - 2.5 s** for FileVault).
 - **Zero Double-Caching**: Accesses the target drive directly via `O_DIRECT` with no double disk usage, and safely flushes and ejects on exit.
 
 ## Quick Start
@@ -57,18 +57,33 @@ sudo FAST_BOOT=true ./dist/anymacfs web --port 8080
 TARGET=/dev/sdb HOST_MOUNT_POINT=/mnt/apfs FAST_BOOT=true docker compose -f docker/docker-compose.yml up
 ```
 
-## Early Release (v0.1) Speed Snapshot
+## Performance Benchmarks
 
-Tested on the same NVMe SSD, comparing direct Linux host disk access against `anymacfs` v0.1:
+Measured with identical parameters (`256 MiB` sequential, `64 MiB / 8s` 4K random, `5,000` small files, full unmount & cache drop between phases) against native Linux filesystems (`100%` baseline) on the exact same drives:
 
-| Everyday Task | Native Linux Disk | Full-Speed (Root / Docker) | Passwordless (Non-Root) |
+### 1. External USB4 NVMe Drive (Everyday Plug-and-Play)
+
+| Benchmark | Native Linux ext4 / exFAT | anymacfs Plain APFS (Native / Docker) | anymacfs FileVault Encrypted | vs. Native |
+|---|---|---|---|---|
+| Warm Mount Time | 0.13 s (LUKS2 0.56 s) | **1.16 - 1.82 s** | **1.87 - 2.50 s** | 1-2s plug-and-play |
+| Large File Read (Seq) | 442 / 435 MB/s | **404 - 427 MB/s** | **399 - 402 MB/s** | **91% - 98%** (near drive limit) |
+| Large File Write (Seq) | 391 / 371 MB/s | **243 MB/s** | **239 - 242 MB/s** | **59% - 66%** (no encryption drop) |
+| 4K Random Write | 109.5k / 97.7k IOPS | **81.6k - 84.4k IOPS** | **81.3k - 85.0k IOPS** | **75% - 86%** (no encryption drop) |
+| 4K Random Read | 7.5k / 6.4k IOPS | **12.0k - 13.0k IOPS** | **12.4k - 12.9k IOPS** | **160% - 202%** *(avoids read-ahead bloat)* |
+| 5k Small Files (Create / Cold / Hot) | exFAT: 22.5k / 79.0k / 290.5k /s | 3.9k-4.3k / 38.2k-39.5k / 183k-201k /s | 4.1k-4.2k / 36.1k-39.4k / 171k-205k /s | **~18% / 49% / 66%** of exFAT |
+
+### 2. Internal PCIe NVMe Image (Peak Bandwidth & APFS Cloning)
+
+| Benchmark | Native Linux btrfs (100%) | anymacfs (Native / Docker) | vs. Native |
 |---|---|---|---|
-| Large File Write | 236 MB/s * | ~223-226 MB/s | 129 MB/s |
-| Large File Read | 1267 MB/s | ~298-485 MB/s | 98 MB/s |
-| Create Small Files | 3,444 files/s | ~1,100 files/s | 353 files/s |
-| Mount / Safe Eject | - | ~16-19 s / 2-6 s | ~15 s / 2 s |
+| Large File Write (Seq) | 397 MB/s | 237 - 383 MB/s | **60% - 97%** (Docker near native) |
+| Large File Read (Seq) | 1,610 MB/s | 629 - 662 MB/s | **39% - 41%** |
+| 4K Random Write | 73.5k IOPS | 73.7k - 78.7k IOPS | **100% - 107%** |
+| 256 MB In-Volume Clone (`cp --reflink`) | 2.01 ms | **1.93 ms** | **104%** (native APFS CoW) |
 
-> \* The native write baseline was measured under concurrent load and is higher when idle. Overall, v0.1 full-speed mode retains roughly ~30% of bare-metal NVMe speed (with virtually no extra random I/O penalty for encryption), and newer releases are actively improving throughput.
+- **Near-Native External Drive Reads**: Reaches **91% - 98%** (`400-427 MB/s`) on USB4 external NVMe for both plain and FileVault volumes, with **1.93 ms** 256 MB copy-on-write clones.
+- **Rootless Matches Root & Docker**: All three modes run over `virtio-vsock`, delivering essentially identical throughput (rootless warm mount takes only **1.16 s**).
+- **Remaining Cross-VM Gaps**: High-frequency synchronous small-file creation (~18% of exFAT / ~4% of ext4) and single-stream sequential reads on 1.6 GB/s internal NVMe (~650 MB/s ceiling).
 
 ## License
 
