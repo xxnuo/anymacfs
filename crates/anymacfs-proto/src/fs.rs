@@ -1,4 +1,4 @@
-use crate::frame::ProtoError;
+use crate::frame::{ProtoError, MAX_PAYLOAD_LEN};
 
 // ============================================================================
 // Normalized protocol constants (OS-independent wire values)
@@ -54,6 +54,12 @@ pub const WRITE_CLOSE_DATASYNC: u32 = 1 << 3;
 
 // Maximum handles in a single `OP_BATCH_RELEASE` frame
 pub const BATCH_RELEASE_MAX_HANDLES: usize = 256;
+
+// Maximum items in a single `OP_BATCH_WRITE_CLOSE` frame
+pub const BATCH_WRITE_CLOSE_MAX_ITEMS: usize = 64;
+
+// Maximum directories in a single `OP_BATCH_OPENDIR` frame
+pub const BATCH_OPENDIR_MAX_DIRS: usize = 32;
 
 // ============================================================================
 // Binary cursor helpers
@@ -741,7 +747,7 @@ impl StatfsReq {
 }
 
 // ============================================================================
-// File I/O Opcodes (0x30..=0x39)
+// File I/O Opcodes (0x30..=0x3A)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1229,8 +1235,98 @@ impl BatchReleaseResp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWriteCloseItem {
+    pub header: WriteCloseHeader,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchWriteCloseReq {
+    pub items: Vec<BatchWriteCloseItem>,
+}
+
+impl BatchWriteCloseReq {
+    pub const MAX_ITEMS: usize = BATCH_WRITE_CLOSE_MAX_ITEMS;
+
+    fn encode_iter<'a, I>(count: usize, items: I) -> Result<Vec<u8>, ProtoError>
+    where
+        I: Iterator<Item = (&'a WriteCloseHeader, &'a [u8])> + Clone,
+    {
+        if count > Self::MAX_ITEMS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_WRITE_CLOSE item count exceeds 64",
+            ));
+        }
+        let mut total: usize = 2;
+        for (_, data) in items.clone() {
+            let item_len = (WriteCloseHeader::ENCODED_LEN + 4)
+                .checked_add(data.len())
+                .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+            total = total
+                .checked_add(item_len)
+                .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+            if total > MAX_PAYLOAD_LEN as usize {
+                return Err(ProtoError::PayloadTooLarge(
+                    u32::try_from(total).unwrap_or(u32::MAX),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        for (header, data) in items {
+            header.encode_into(&mut out);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Self::encode_iter(
+            self.items.len(),
+            self.items.iter().map(|it| (&it.header, it.data.as_slice())),
+        )
+    }
+
+    pub fn encode_slices(items: &[(WriteCloseHeader, &[u8])]) -> Result<Vec<u8>, ProtoError> {
+        Self::encode_iter(items.len(), items.iter().map(|(h, d)| (h, *d)))
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() > MAX_PAYLOAD_LEN as usize {
+            return Err(ProtoError::PayloadTooLarge(
+                u32::try_from(src.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let mut c = Cursor::new(src);
+        let count = c.get_u16()? as usize;
+        if count > Self::MAX_ITEMS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_WRITE_CLOSE item count exceeds 64",
+            ));
+        }
+        let min_needed = count * (WriteCloseHeader::ENCODED_LEN + 4);
+        if c.remaining() < min_needed {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_WRITE_CLOSE payload shorter than item count",
+            ));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let hdr_bytes = c.read_exact(WriteCloseHeader::ENCODED_LEN)?;
+            let header = WriteCloseHeader::decode(hdr_bytes)?;
+            let data = c.get_bytes32()?;
+            items.push(BatchWriteCloseItem { header, data });
+        }
+        Ok(Self { items })
+    }
+}
+
+pub type BatchWriteCloseResp = BatchReleaseResp;
+
 // ============================================================================
-// Directory Opcodes (0x40..=0x42)
+// Directory Opcodes (0x40..=0x43)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1405,6 +1501,192 @@ impl ReleasedirReq {
             vol_id: c.get_u32()?,
             dh: c.get_u64()?,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchOpendirReq {
+    pub vol_id: u32,
+    pub max_entry_bytes_per_dir: u32,
+    pub rel_paths: Vec<String>,
+}
+
+impl BatchOpendirReq {
+    pub const MAX_DIRS: usize = BATCH_OPENDIR_MAX_DIRS;
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        if self.rel_paths.len() > Self::MAX_DIRS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR dir count exceeds 32",
+            ));
+        }
+        let mut total: usize = 10;
+        for path in &self.rel_paths {
+            let entry_len = 2usize
+                .checked_add(path.len())
+                .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+            total = total
+                .checked_add(entry_len)
+                .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+            if total > MAX_PAYLOAD_LEN as usize {
+                return Err(ProtoError::PayloadTooLarge(
+                    u32::try_from(total).unwrap_or(u32::MAX),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.vol_id.to_le_bytes());
+        out.extend_from_slice(&self.max_entry_bytes_per_dir.to_le_bytes());
+        out.extend_from_slice(&(self.rel_paths.len() as u16).to_le_bytes());
+        for path in &self.rel_paths {
+            put_str16(&mut out, path)?;
+        }
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() > MAX_PAYLOAD_LEN as usize {
+            return Err(ProtoError::PayloadTooLarge(
+                u32::try_from(src.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let mut c = Cursor::new(src);
+        let vol_id = c.get_u32()?;
+        let max_entry_bytes_per_dir = c.get_u32()?;
+        let count = c.get_u16()? as usize;
+        if count > Self::MAX_DIRS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR dir count exceeds 32",
+            ));
+        }
+        if c.remaining() < count * 2 {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR payload shorter than dir count",
+            ));
+        }
+        let mut rel_paths = Vec::with_capacity(count);
+        for _ in 0..count {
+            rel_paths.push(c.get_str16()?);
+        }
+        Ok(Self {
+            vol_id,
+            max_entry_bytes_per_dir,
+            rel_paths,
+        })
+    }
+}
+
+/// Per-directory result entry inside `BatchOpendirResp`.
+///
+/// Semantics:
+/// - `errno == 0` on success, positive Linux errno (`darwin_to_linux_errno`) on per-dir failure.
+/// - When `errno != 0`, `dh = 0` and `listing` is empty.
+/// - When `errno == 0`, `dh` carries `STATELESS_EOF_DH_FLAG` whenever `listing.eof == true`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchOpendirItem {
+    pub rel_path: String,
+    pub errno: i32,
+    pub dh: u64,
+    pub listing: ReaddirPlusResp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchOpendirResp {
+    pub dirs: Vec<BatchOpendirItem>,
+}
+
+impl BatchOpendirResp {
+    pub const MAX_DIRS: usize = BATCH_OPENDIR_MAX_DIRS;
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        if self.dirs.len() > Self::MAX_DIRS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR response dir count exceeds 32",
+            ));
+        }
+        let mut out = Vec::with_capacity(2 + self.dirs.len() * 32);
+        out.extend_from_slice(&(self.dirs.len() as u16).to_le_bytes());
+        for item in &self.dirs {
+            put_str16(&mut out, &item.rel_path)?;
+            out.extend_from_slice(&item.errno.to_le_bytes());
+            let dh = if item.errno != 0 { 0 } else { item.dh };
+            out.extend_from_slice(&dh.to_le_bytes());
+            if item.errno != 0 {
+                let new_total = out
+                    .len()
+                    .checked_add(4)
+                    .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+                if new_total > MAX_PAYLOAD_LEN as usize {
+                    return Err(ProtoError::PayloadTooLarge(
+                        u32::try_from(new_total).unwrap_or(u32::MAX),
+                    ));
+                }
+                out.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                let listing_bytes = item.listing.encode()?;
+                let listing_len = u32::try_from(listing_bytes.len())
+                    .map_err(|_| ProtoError::PayloadTooLarge(u32::MAX))?;
+                let new_total = out
+                    .len()
+                    .checked_add(4)
+                    .and_then(|n| n.checked_add(listing_bytes.len()))
+                    .ok_or(ProtoError::PayloadTooLarge(u32::MAX))?;
+                if new_total > MAX_PAYLOAD_LEN as usize {
+                    return Err(ProtoError::PayloadTooLarge(
+                        u32::try_from(new_total).unwrap_or(u32::MAX),
+                    ));
+                }
+                out.extend_from_slice(&listing_len.to_le_bytes());
+                out.extend_from_slice(&listing_bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() > MAX_PAYLOAD_LEN as usize {
+            return Err(ProtoError::PayloadTooLarge(
+                u32::try_from(src.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let mut c = Cursor::new(src);
+        let count = c.get_u16()? as usize;
+        if count > Self::MAX_DIRS {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR response dir count exceeds 32",
+            ));
+        }
+        // Minimum per item: str16 len(2) + errno(4) + dh(8) + listing_len(4) = 18 bytes
+        if c.remaining() < count * 18 {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_OPENDIR response payload shorter than dir count",
+            ));
+        }
+        let mut dirs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let rel_path = c.get_str16()?;
+            let errno = c.get_i32()?;
+            let dh = c.get_u64()?;
+            let listing_len = c.get_u32()? as usize;
+            let listing_bytes = c.read_exact(listing_len)?;
+            let listing = if errno != 0 {
+                if listing_len != 0 {
+                    return Err(ProtoError::MalformedPayload(
+                        "OP_BATCH_OPENDIR error item must have zero listing_len",
+                    ));
+                }
+                ReaddirPlusResp::default()
+            } else {
+                ReaddirPlusResp::decode(listing_bytes)?
+            };
+            dirs.push(BatchOpendirItem {
+                rel_path,
+                errno,
+                dh,
+                listing,
+            });
+        }
+        Ok(Self { dirs })
     }
 }
 
@@ -2375,6 +2657,456 @@ mod tests {
         assert!(matches!(
             BatchReleaseResp::decode(&br_resp_bytes[..BatchReleaseResp::ENCODED_LEN - 1]),
             Err(ProtoError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn round5_batch_write_close_roundtrip_and_boundaries() {
+        assert_eq!(BATCH_WRITE_CLOSE_MAX_ITEMS, 64);
+
+        // Empty batch
+        let empty = BatchWriteCloseReq { items: vec![] };
+        let empty_bytes = empty.encode().unwrap();
+        assert_eq!(empty_bytes.len(), 2);
+        assert_eq!(BatchWriteCloseReq::encode_slices(&[]).unwrap(), empty_bytes);
+        assert_eq!(BatchWriteCloseReq::decode(&empty_bytes).unwrap(), empty);
+
+        // Multi-item batch (with and without data, negative mtime, various flags)
+        let h1 = WriteCloseHeader {
+            vol_id: 1,
+            fh: 101,
+            offset: 0,
+            flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_SET_MTIME,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 123_456_789,
+        };
+        let h2 = WriteCloseHeader {
+            vol_id: 2,
+            fh: 202,
+            offset: 4096,
+            flags: WRITE_CLOSE_FSYNC,
+            mtime_sec: -42,
+            mtime_nsec: 0,
+        };
+        let h3 = WriteCloseHeader {
+            vol_id: 3,
+            fh: 303,
+            offset: 8192,
+            flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_DATASYNC,
+            mtime_sec: 0,
+            mtime_nsec: 999_999_999,
+        };
+
+        let req = BatchWriteCloseReq {
+            items: vec![
+                BatchWriteCloseItem {
+                    header: h1,
+                    data: b"alpha-payload".to_vec(),
+                },
+                BatchWriteCloseItem {
+                    header: h2,
+                    data: Vec::new(),
+                },
+                BatchWriteCloseItem {
+                    header: h3,
+                    data: vec![0xAB; 512],
+                },
+            ],
+        };
+        let encoded = req.encode().unwrap();
+        let encoded_slices = BatchWriteCloseReq::encode_slices(&[
+            (h1, b"alpha-payload"),
+            (h2, &[]),
+            (h3, &[0xAB; 512]),
+        ])
+        .unwrap();
+        assert_eq!(encoded, encoded_slices);
+        assert_eq!(
+            encoded.len(),
+            2 + 3 * (WriteCloseHeader::ENCODED_LEN + 4) + 13 + 0 + 512
+        );
+        assert_eq!(BatchWriteCloseReq::decode(&encoded).unwrap(), req);
+
+        // Exact max boundary (64 items)
+        let max_req = BatchWriteCloseReq {
+            items: (0..BATCH_WRITE_CLOSE_MAX_ITEMS as u64)
+                .map(|i| BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id: 1,
+                        fh: i + 1,
+                        offset: i * 4096,
+                        flags: WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: vec![i as u8; 4],
+                })
+                .collect(),
+        };
+        let max_bytes = max_req.encode().unwrap();
+        assert_eq!(BatchWriteCloseReq::decode(&max_bytes).unwrap(), max_req);
+
+        // Over-max (65 items) rejected on encode, encode_slices, and decode
+        let over_req = BatchWriteCloseReq {
+            items: (0..=BATCH_WRITE_CLOSE_MAX_ITEMS as u64)
+                .map(|i| BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id: 1,
+                        fh: i + 1,
+                        offset: 0,
+                        flags: 0,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: Vec::new(),
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            over_req.encode(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        let over_slices: Vec<(WriteCloseHeader, &[u8])> = over_req
+            .items
+            .iter()
+            .map(|it| (it.header, it.data.as_slice()))
+            .collect();
+        assert!(matches!(
+            BatchWriteCloseReq::encode_slices(&over_slices),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        let mut bad_count_wire = Vec::new();
+        bad_count_wire.extend_from_slice(&((BATCH_WRITE_CLOSE_MAX_ITEMS + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&bad_count_wire),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Total payload > MAX_PAYLOAD_LEN rejected on encode, encode_slices, and decode
+        let huge_data = vec![0u8; MAX_PAYLOAD_LEN as usize];
+        let huge_req = BatchWriteCloseReq {
+            items: vec![BatchWriteCloseItem {
+                header: h1,
+                data: huge_data,
+            }],
+        };
+        assert!(matches!(
+            huge_req.encode(),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            BatchWriteCloseReq::encode_slices(&[(h1, huge_req.items[0].data.as_slice())]),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+        let oversized_wire = vec![0u8; MAX_PAYLOAD_LEN as usize + 1];
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&oversized_wire),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+
+        // Malformed / truncated inputs and bogus data_len = u32::MAX (no OOM)
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&[]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&[1]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        // Claims 1 item, truncated header
+        let mut trunc_hdr = vec![1, 0];
+        trunc_hdr.extend_from_slice(&[0u8; WriteCloseHeader::ENCODED_LEN - 1]);
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&trunc_hdr),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        // Claims 1 item with data_len = 100 but only 3 data bytes
+        let mut trunc_data = Vec::new();
+        trunc_data.extend_from_slice(&1u16.to_le_bytes());
+        h1.encode_into(&mut trunc_data);
+        trunc_data.extend_from_slice(&100u32.to_le_bytes());
+        trunc_data.extend_from_slice(b"abc");
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&trunc_data),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        // Bogus data_len = u32::MAX must fail without OOM
+        let mut bogus_len = Vec::new();
+        bogus_len.extend_from_slice(&1u16.to_le_bytes());
+        h1.encode_into(&mut bogus_len);
+        bogus_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            BatchWriteCloseReq::decode(&bogus_len),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // BatchWriteCloseResp is BatchReleaseResp
+        let resp: BatchWriteCloseResp = BatchWriteCloseResp {
+            closed: 3,
+            first_errno: 0,
+        };
+        let resp_bytes = resp.encode();
+        assert_eq!(resp_bytes.len(), BatchWriteCloseResp::ENCODED_LEN);
+        assert_eq!(BatchWriteCloseResp::decode(&resp_bytes).unwrap(), resp);
+    }
+
+    #[test]
+    fn round5_batch_opendir_roundtrip_and_boundaries() {
+        assert_eq!(BATCH_OPENDIR_MAX_DIRS, 32);
+
+        // BatchOpendirReq: empty, normal, max (32), over-max (33), malformed
+        let req_empty = BatchOpendirReq {
+            vol_id: 7,
+            max_entry_bytes_per_dir: 65536,
+            rel_paths: vec![],
+        };
+        let req_empty_bytes = req_empty.encode().unwrap();
+        assert_eq!(req_empty_bytes.len(), 10);
+        assert_eq!(BatchOpendirReq::decode(&req_empty_bytes).unwrap(), req_empty);
+
+        let req = BatchOpendirReq {
+            vol_id: 3,
+            max_entry_bytes_per_dir: 131_072,
+            rel_paths: vec!["".into(), "src".into(), "src/nested/dir".into()],
+        };
+        let req_bytes = req.encode().unwrap();
+        assert_eq!(BatchOpendirReq::decode(&req_bytes).unwrap(), req);
+
+        let req_max = BatchOpendirReq {
+            vol_id: 1,
+            max_entry_bytes_per_dir: 4096,
+            rel_paths: (0..BATCH_OPENDIR_MAX_DIRS)
+                .map(|i| format!("dir_{i}"))
+                .collect(),
+        };
+        assert_eq!(
+            BatchOpendirReq::decode(&req_max.encode().unwrap()).unwrap(),
+            req_max
+        );
+
+        let req_over = BatchOpendirReq {
+            vol_id: 1,
+            max_entry_bytes_per_dir: 4096,
+            rel_paths: (0..=BATCH_OPENDIR_MAX_DIRS)
+                .map(|i| format!("dir_{i}"))
+                .collect(),
+        };
+        assert!(matches!(
+            req_over.encode(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Wire count = 33 rejected on decode
+        let mut bad_req_count = Vec::new();
+        bad_req_count.extend_from_slice(&1u32.to_le_bytes());
+        bad_req_count.extend_from_slice(&4096u32.to_le_bytes());
+        bad_req_count.extend_from_slice(&((BATCH_OPENDIR_MAX_DIRS + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            BatchOpendirReq::decode(&bad_req_count),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Truncated BatchOpendirReq and invalid UTF-8
+        assert!(matches!(
+            BatchOpendirReq::decode(&req_empty_bytes[..9]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        let mut bad_req_utf8 = Vec::new();
+        bad_req_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_req_utf8.extend_from_slice(&4096u32.to_le_bytes());
+        bad_req_utf8.extend_from_slice(&1u16.to_le_bytes());
+        bad_req_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_req_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert!(matches!(
+            BatchOpendirReq::decode(&bad_req_utf8),
+            Err(ProtoError::InvalidUtf8)
+        ));
+
+        // BatchOpendirResp: empty, mixed success + error, max (32)
+        let resp_empty = BatchOpendirResp { dirs: vec![] };
+        let resp_empty_bytes = resp_empty.encode().unwrap();
+        assert_eq!(resp_empty_bytes.len(), 2);
+        assert_eq!(
+            BatchOpendirResp::decode(&resp_empty_bytes).unwrap(),
+            resp_empty
+        );
+
+        let rdp_eof = ReaddirPlusResp {
+            eof: true,
+            entries: vec![DirEntryPlus {
+                ino: 10,
+                off: 1,
+                kind: FileKind::Regular,
+                name: "a.txt".into(),
+                attr: sample_attr(),
+            }],
+        };
+        let rdp_partial = ReaddirPlusResp {
+            eof: false,
+            entries: vec![DirEntryPlus {
+                ino: 20,
+                off: 1,
+                kind: FileKind::Directory,
+                name: "sub".into(),
+                attr: sample_attr(),
+            }],
+        };
+        let resp_mixed = BatchOpendirResp {
+            dirs: vec![
+                BatchOpendirItem {
+                    rel_path: "ok_eof".into(),
+                    errno: 0,
+                    dh: STATELESS_EOF_DH_FLAG | 1,
+                    listing: rdp_eof.clone(),
+                },
+                BatchOpendirItem {
+                    rel_path: "missing".into(),
+                    errno: darwin_to_linux_errno(2), // ENOENT
+                    dh: 0,
+                    listing: ReaddirPlusResp::default(),
+                },
+                BatchOpendirItem {
+                    rel_path: "ok_partial".into(),
+                    errno: 0,
+                    dh: 42,
+                    listing: rdp_partial,
+                },
+            ],
+        };
+        let resp_mixed_bytes = resp_mixed.encode().unwrap();
+        let resp_decoded = BatchOpendirResp::decode(&resp_mixed_bytes).unwrap();
+        assert_eq!(resp_decoded, resp_mixed);
+        assert_ne!(resp_decoded.dirs[0].dh & STATELESS_EOF_DH_FLAG, 0);
+        assert_eq!(resp_decoded.dirs[1].errno, 2);
+        assert_eq!(resp_decoded.dirs[1].dh, 0);
+        assert!(resp_decoded.dirs[1].listing.entries.is_empty());
+
+        // Error item always encodes dh = 0 and listing_len = 0 on wire
+        let resp_err_only = BatchOpendirResp {
+            dirs: vec![BatchOpendirItem {
+                rel_path: "err".into(),
+                errno: 13, // EACCES
+                dh: 999,   // must be zeroed on wire when errno != 0
+                listing: rdp_eof,
+            }],
+        };
+        let err_only_bytes = resp_err_only.encode().unwrap();
+        // count(2) + str16("err")(5) + errno(4) + dh(8) + listing_len(4) = 23
+        assert_eq!(err_only_bytes.len(), 23);
+        let decoded_err_only = BatchOpendirResp::decode(&err_only_bytes).unwrap();
+        assert_eq!(decoded_err_only.dirs[0].errno, 13);
+        assert_eq!(decoded_err_only.dirs[0].dh, 0);
+        assert!(decoded_err_only.dirs[0].listing.entries.is_empty());
+        assert!(!decoded_err_only.dirs[0].listing.eof);
+
+        // Max boundary (32 dirs)
+        let resp_max = BatchOpendirResp {
+            dirs: (0..BATCH_OPENDIR_MAX_DIRS)
+                .map(|i| BatchOpendirItem {
+                    rel_path: format!("d{i}"),
+                    errno: 0,
+                    dh: STATELESS_EOF_DH_FLAG | (i as u64 + 1),
+                    listing: ReaddirPlusResp {
+                        entries: vec![],
+                        eof: true,
+                    },
+                })
+                .collect(),
+        };
+        assert_eq!(
+            BatchOpendirResp::decode(&resp_max.encode().unwrap()).unwrap(),
+            resp_max
+        );
+
+        // Over-max (33 dirs) rejected on encode and decode
+        let resp_over = BatchOpendirResp {
+            dirs: (0..=BATCH_OPENDIR_MAX_DIRS)
+                .map(|i| BatchOpendirItem {
+                    rel_path: format!("d{i}"),
+                    errno: 2,
+                    dh: 0,
+                    listing: ReaddirPlusResp::default(),
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            resp_over.encode(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        let mut bad_resp_count = Vec::new();
+        bad_resp_count.extend_from_slice(&((BATCH_OPENDIR_MAX_DIRS + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            BatchOpendirResp::decode(&bad_resp_count),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Malformed: error item with non-zero listing_len rejected
+        let mut bad_err_listing = Vec::new();
+        bad_err_listing.extend_from_slice(&1u16.to_le_bytes());
+        put_str16(&mut bad_err_listing, "bad").unwrap();
+        bad_err_listing.extend_from_slice(&2i32.to_le_bytes()); // ENOENT
+        bad_err_listing.extend_from_slice(&0u64.to_le_bytes());
+        bad_err_listing.extend_from_slice(&5u32.to_le_bytes()); // non-zero listing_len
+        bad_err_listing.extend_from_slice(&[1, 0, 0, 0, 0]);
+        assert!(matches!(
+            BatchOpendirResp::decode(&bad_err_listing),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Malformed: success item with listing_len == 0 rejected
+        let mut bad_ok_listing = Vec::new();
+        bad_ok_listing.extend_from_slice(&1u16.to_le_bytes());
+        put_str16(&mut bad_ok_listing, "ok").unwrap();
+        bad_ok_listing.extend_from_slice(&0i32.to_le_bytes());
+        bad_ok_listing.extend_from_slice(&1u64.to_le_bytes());
+        bad_ok_listing.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            BatchOpendirResp::decode(&bad_ok_listing),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Malformed: bogus listing_len = u32::MAX rejected without OOM
+        let mut bogus_listing_len = Vec::new();
+        bogus_listing_len.extend_from_slice(&1u16.to_le_bytes());
+        put_str16(&mut bogus_listing_len, "ok").unwrap();
+        bogus_listing_len.extend_from_slice(&0i32.to_le_bytes());
+        bogus_listing_len.extend_from_slice(&1u64.to_le_bytes());
+        bogus_listing_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            BatchOpendirResp::decode(&bogus_listing_len),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Malformed: oversized BatchOpendirResp (> MAX_PAYLOAD_LEN) rejected on encode and decode
+        let big_name = "a".repeat(60_000);
+        let big_entries: Vec<DirEntryPlus> = (0..280u64)
+            .map(|i| DirEntryPlus {
+                ino: i + 1,
+                off: i + 1,
+                kind: FileKind::Regular,
+                name: big_name.clone(),
+                attr: StatAttr::default(),
+            })
+            .collect();
+        let oversized_resp = BatchOpendirResp {
+            dirs: vec![BatchOpendirItem {
+                rel_path: "huge".into(),
+                errno: 0,
+                dh: 1,
+                listing: ReaddirPlusResp {
+                    entries: big_entries,
+                    eof: false,
+                },
+            }],
+        };
+        assert!(matches!(
+            oversized_resp.encode(),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+        let oversized = vec![0u8; MAX_PAYLOAD_LEN as usize + 1];
+        assert!(matches!(
+            BatchOpendirResp::decode(&oversized),
+            Err(ProtoError::PayloadTooLarge(_))
         ));
     }
 }

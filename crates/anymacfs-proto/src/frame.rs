@@ -59,11 +59,13 @@ pub const OP_FALLOCATE: u8 = 0x36;
 pub const OP_COPY_FILE_RANGE: u8 = 0x37;
 pub const OP_WRITE_CLOSE: u8 = 0x38;
 pub const OP_BATCH_RELEASE: u8 = 0x39;
+pub const OP_BATCH_WRITE_CLOSE: u8 = 0x3A;
 
 // Data-plane directory opcodes (0x40..=0x47)
 pub const OP_OPENDIR: u8 = 0x40;
 pub const OP_READDIRPLUS: u8 = 0x41;
 pub const OP_RELEASEDIR: u8 = 0x42;
+pub const OP_BATCH_OPENDIR: u8 = 0x43;
 
 // Data-plane xattr opcodes (0x48..=0x4F)
 pub const OP_GETXATTR: u8 = 0x48;
@@ -141,10 +143,12 @@ pub enum Opcode {
     CopyFileRange = OP_COPY_FILE_RANGE,
     WriteClose = OP_WRITE_CLOSE,
     BatchRelease = OP_BATCH_RELEASE,
+    BatchWriteClose = OP_BATCH_WRITE_CLOSE,
 
     Opendir = OP_OPENDIR,
     Readdirplus = OP_READDIRPLUS,
     Releasedir = OP_RELEASEDIR,
+    BatchOpendir = OP_BATCH_OPENDIR,
 
     Getxattr = OP_GETXATTR,
     Listxattr = OP_LISTXATTR,
@@ -224,10 +228,12 @@ impl TryFrom<u8> for Opcode {
             OP_COPY_FILE_RANGE => Ok(Self::CopyFileRange),
             OP_WRITE_CLOSE => Ok(Self::WriteClose),
             OP_BATCH_RELEASE => Ok(Self::BatchRelease),
+            OP_BATCH_WRITE_CLOSE => Ok(Self::BatchWriteClose),
 
             OP_OPENDIR => Ok(Self::Opendir),
             OP_READDIRPLUS => Ok(Self::Readdirplus),
             OP_RELEASEDIR => Ok(Self::Releasedir),
+            OP_BATCH_OPENDIR => Ok(Self::BatchOpendir),
 
             OP_GETXATTR => Ok(Self::Getxattr),
             OP_LISTXATTR => Ok(Self::Listxattr),
@@ -727,9 +733,11 @@ mod tests {
             OP_COPY_FILE_RANGE,
             OP_WRITE_CLOSE,
             OP_BATCH_RELEASE,
+            OP_BATCH_WRITE_CLOSE,
             OP_OPENDIR,
             OP_READDIRPLUS,
             OP_RELEASEDIR,
+            OP_BATCH_OPENDIR,
             OP_GETXATTR,
             OP_LISTXATTR,
             OP_SETXATTR,
@@ -765,6 +773,18 @@ mod tests {
         assert_eq!(br, Opcode::BatchRelease);
         assert!(br.is_data());
         assert!(!br.is_control());
+
+        let bwc = Opcode::try_from(OP_BATCH_WRITE_CLOSE).unwrap();
+        assert_eq!(bwc, Opcode::BatchWriteClose);
+        assert_eq!(bwc.as_u8(), 0x3A);
+        assert!(bwc.is_data());
+        assert!(!bwc.is_control());
+
+        let bod = Opcode::try_from(OP_BATCH_OPENDIR).unwrap();
+        assert_eq!(bod, Opcode::BatchOpendir);
+        assert_eq!(bod.as_u8(), 0x43);
+        assert!(bod.is_data());
+        assert!(!bod.is_control());
     }
 
     #[tokio::test]
