@@ -2344,6 +2344,7 @@ where
     };
 
     let locked_vols = collect_locked_target_volumes(&selection, cfg.volume.as_deref());
+    let mut unlocked_via_web = false;
     if !locked_vols.is_empty() {
         coordinator.set_phase(SessionPhase::Locked);
         let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
@@ -2399,6 +2400,7 @@ where
                                     .map(|sel| !collect_locked_target_volumes(&sel, cfg.volume.as_deref()).is_empty())
                                     .unwrap_or(false);
                                 if !still_locked {
+                                    unlocked_via_web = true;
                                     break;
                                 }
                             }
@@ -2447,7 +2449,13 @@ where
         }
     }
 
-    let selection = if !locked_vols.is_empty() {
+    // Skip the redundant second `OP_LIST_DISKS` RPC after inline/TTY FileVault unlock when not
+    // mounting an APFS snapshot, since `mount_target_volumes` only uses `selection.disk.dev_id`.
+    let selection = if should_refresh_disks_after_unlock(
+        !locked_vols.is_empty(),
+        cfg.snapshot.is_some(),
+        unlocked_via_web,
+    ) {
         match pool.list_disks().await {
             Ok(latest) => select_target_disk(&latest, expected_size).unwrap_or(selection),
             Err(_) => selection,
@@ -2456,10 +2464,17 @@ where
         selection
     };
 
+    // Pre-heal any stale FUSE mountpoint concurrently while the guest mounts APFS/HFS+ volumes.
+    let pre_heal_mp = cfg.mount_point.clone();
+    let pre_heal_task = tokio::task::spawn_blocking(move || {
+        crate::fuse::session::heal_stale_mount(&pre_heal_mp)
+    });
+
     let mounted_volumes = if let Some(ref snap_name) = cfg.snapshot {
         match mount_target_snapshot(&pool, &selection, snap_name, cfg).await {
             Ok(v) => v,
             Err(e) => {
+                pre_heal_task.abort();
                 coordinator.set_error(e.to_string());
                 if let Some(ref obs) = opts.observer {
                     obs.on_status_changed(coordinator.snapshot_status());
@@ -2472,6 +2487,7 @@ where
         match mount_target_volumes(&pool, &selection.disk.dev_id, cfg).await {
             Ok(v) => v,
             Err(e) => {
+                pre_heal_task.abort();
                 coordinator.set_error(e.to_string());
                 if let Some(ref obs) = opts.observer {
                     obs.on_status_changed(coordinator.snapshot_status());
@@ -2481,6 +2497,24 @@ where
             }
         }
     };
+
+    match pre_heal_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            warn!(
+                mount_point = %cfg.mount_point.display(),
+                error = %e,
+                "concurrent pre-mount stale-mount heal failed; start_fuse will retry"
+            );
+        }
+        Err(e) => {
+            warn!(
+                mount_point = %cfg.mount_point.display(),
+                error = %e,
+                "concurrent pre-mount stale-mount heal task failed"
+            );
+        }
+    }
 
     session.target_disk = Some(selection.disk.clone());
     session.volumes = mounted_volumes.clone();
@@ -2715,6 +2749,19 @@ where
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+/// Decides whether a post-unlock `OP_LIST_DISKS` refresh is needed before mounting.
+///
+/// Inline/TTY `unlock_locked_volumes` does not change `selection.disk.dev_id`, so standard
+/// `mount_target_volumes` skips the extra RPC (`300-450 ms` saved). APFS snapshot mounts
+/// (which inspect volume metadata) and `wait_for_web_unlock` paths retain the refresh.
+fn should_refresh_disks_after_unlock(
+    had_locked_volumes: bool,
+    snapshot_requested: bool,
+    unlocked_via_web: bool,
+) -> bool {
+    had_locked_volumes && (snapshot_requested || unlocked_via_web)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3677,5 +3724,17 @@ mod tests {
         let st = coord.snapshot_status();
         assert!(st.read_only);
         assert_eq!(st.active_snapshot.as_deref(), Some("r3_snap_1"));
+    }
+
+    #[test]
+    fn post_unlock_disk_refresh_skips_redundant_rpc_for_direct_unlock() {
+        assert!(!should_refresh_disks_after_unlock(false, false, false));
+        assert!(!should_refresh_disks_after_unlock(false, true, true));
+        // Direct inline/TTY unlock without snapshot skips redundant list_disks RPC.
+        assert!(!should_refresh_disks_after_unlock(true, false, false));
+        // Snapshot mounts or web-unlock paths keep the refresh.
+        assert!(should_refresh_disks_after_unlock(true, true, false));
+        assert!(should_refresh_disks_after_unlock(true, false, true));
+        assert!(should_refresh_disks_after_unlock(true, true, true));
     }
 }

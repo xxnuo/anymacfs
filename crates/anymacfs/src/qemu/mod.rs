@@ -31,17 +31,18 @@ use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
     is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
-    probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache, HostProbes,
-    HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes, TargetDiskSpec,
-    FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
+    probe_target_size_bytes, resolve_recovery_raw_path, select_aio_and_cache_with_probes,
+    HostProbes, HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes,
+    TargetDiskSpec, FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
 };
 use qmp::{QmpClient, QmpError};
 use snapshot::{
     build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
     check_zstd_available, copy_file_atomic, copy_staged_ram_to_readonly,
     finalize_ram_file_readonly, net_vsock_cid, peek_snapshot_vsock_cid, probe_dir_avail_bytes,
-    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir, snapshots_root,
-    validate_snapshot, validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
+    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir_for_sector_size,
+    snapshots_root, validate_snapshot, validate_x_ignore_shared_vmstate_size,
+    write_snapshot_meta_atomic,
     write_snapshot_token_atomic, SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths,
     RAM_FILENAME, VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
@@ -111,16 +112,19 @@ impl QemuVm {
         boot_img: &BootImgArtifacts,
     ) -> Result<Self, QemuError> {
         let hotplug_bus = effective_hotplug_bus(cfg);
-        let bypass_4kn = cfg.target.as_deref().is_some_and(|t| {
-            should_bypass_fast_boot_for_sector_sizes(probe_block_sector_sizes(Path::new(t)))
-        });
+        let target_logical_block_size = cfg
+            .target
+            .as_deref()
+            .map(|t| target_logical_block_size_for_sector_sizes(probe_block_sector_sizes(Path::new(t))))
+            .unwrap_or(512);
         Self::launch_internal(
             cfg,
             recovery,
             boot_img,
             false,
-            cfg.fast_boot && !bypass_4kn,
+            cfg.fast_boot,
             hotplug_bus,
+            target_logical_block_size,
             None,
             None,
         )
@@ -133,9 +137,9 @@ impl QemuVm {
     ///   `share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`), swapping the
     ///   pre-attached 64 TiB `null-co` `virtio-blk-pci` (`serial=ANYMACFS-TGT`) directly to the
     ///   real target `-drive id=target` at launch time.
-    /// - Native 4Kn (`logical_block_size == 4096`) physical block devices transparently bypass
-    ///   512B snapshot restore/save and cold-boot directly with `logical_block_size=4096,physical_block_size=4096`
-    ///   on `virtio-blk-pci`.
+    /// - Native 4Kn (`logical_block_size == 4096`) physical block devices use a dedicated
+    ///   `{ver}-{cores}c-{ram}m-4kn` snapshot template with `logical_block_size=4096,physical_block_size=4096`
+    ///   baked into `vblk_target` (saving on 1st mount, hot-restoring in ~1.2s thereafter).
     /// - Safe fallbacks: `ANYMACFS_SNAPSHOT_MODE=zstd` (streaming `vmstate.zst`) and
     ///   `ANYMACFS_HOTPLUG_BUS=usb` (`nec-usb-xhci` + `usb-storage` QMP hotplug).
     pub async fn launch_fast_boot(
@@ -143,18 +147,11 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<(Self, bool), QemuError> {
-        if let Some(ref target_str) = cfg.target {
-            let sector_sizes = probe_block_sector_sizes(Path::new(target_str));
-            if should_bypass_fast_boot_for_sector_sizes(sector_sizes) {
-                info!(
-                    target = %target_str,
-                    sector_sizes = ?sector_sizes,
-                    "检测到原生 4Kn (4096B 逻辑扇区) 块设备，自动跳过 512B 快照切换直通扇区冷启动"
-                );
-                let vm = Self::launch_cold_boot_and_wait(cfg, recovery, boot_img).await?;
-                return Ok((vm, false));
-            }
-        }
+        let target_logical_block_size = cfg
+            .target
+            .as_deref()
+            .map(|t| target_logical_block_size_for_sector_sizes(probe_block_sector_sizes(Path::new(t))))
+            .unwrap_or(512);
 
         let snap_mode = SnapshotMode::selected();
         if snap_mode == SnapshotMode::Zstd {
@@ -167,7 +164,13 @@ impl QemuVm {
         if fs::create_dir_all(&snaps_root).is_ok() {
             try_set_nocow(&snaps_root);
         }
-        let snap_dir = snapshot_dir(&cfg.cache_dir, cfg.macos_version, norm_cores, cfg.ram_mib);
+        let snap_dir = snapshot_dir_for_sector_size(
+            &cfg.cache_dir,
+            cfg.macos_version,
+            norm_cores,
+            cfg.ram_mib,
+            target_logical_block_size,
+        );
         let qemu_bin = cfg.resolve_qemu_bin();
         let qemu_ver = probe_qemu_version(&qemu_bin);
 
@@ -190,7 +193,8 @@ impl QemuVm {
             qemu_ver.clone(),
             hotplug_bus.tag(),
         )
-        .with_snapshot_mode(snap_mode);
+        .with_snapshot_mode(snap_mode)
+        .with_target_logical_block_size(target_logical_block_size);
 
         match validate_snapshot(&snap_dir, &expected) {
             Ok(_meta) => {
@@ -199,6 +203,7 @@ impl QemuVm {
                     net = tap.mode.label(),
                     mode = snap_mode.as_str(),
                     bus = hotplug_bus.tag(),
+                    sector_size = target_logical_block_size,
                     "matched valid FAST_BOOT snapshot; restoring VM state"
                 );
                 match Self::try_restore_snapshot(
@@ -209,6 +214,7 @@ impl QemuVm {
                     &snap_dir,
                     snap_mode,
                     hotplug_bus,
+                    target_logical_block_size,
                 )
                 .await
                 {
@@ -229,6 +235,7 @@ impl QemuVm {
                     dir = %snap_dir.display(),
                     mode = snap_mode.as_str(),
                     bus = hotplug_bus.tag(),
+                    sector_size = target_logical_block_size,
                     reason = %reason,
                     "no reusable FAST_BOOT snapshot; cold-booting to create snapshot"
                 );
@@ -256,6 +263,7 @@ impl QemuVm {
             true,
             true,
             hotplug_bus,
+            target_logical_block_size,
             save_ram_backend.clone(),
             None,
         )
@@ -279,6 +287,7 @@ impl QemuVm {
                     true,
                     true,
                     hotplug_bus,
+                    target_logical_block_size,
                     save_ram_backend.clone(),
                     None,
                 )
@@ -332,6 +341,7 @@ impl QemuVm {
                     stage,
                     qemu_ver,
                     hotplug_bus,
+                    target_logical_block_size,
                 )
                 .await
                 {
@@ -359,6 +369,7 @@ impl QemuVm {
                     &snap_dir,
                     snap_mode,
                     hotplug_bus,
+                    target_logical_block_size,
                 )
                 .await?;
                 Ok((restored, false))
@@ -372,6 +383,7 @@ impl QemuVm {
                     &snap_dir,
                     qemu_ver,
                     hotplug_bus,
+                    target_logical_block_size,
                 )
                 .await
                 {
@@ -399,6 +411,7 @@ impl QemuVm {
                         &snap_dir,
                         snap_mode,
                         hotplug_bus,
+                        target_logical_block_size,
                     )
                     .await?;
                     return Ok((restored, false));
@@ -424,65 +437,6 @@ impl QemuVm {
         }
     }
 
-    /// Cold-boots the VM directly with the target attached (no snapshot save/restore) and waits
-    /// until `anymacfs-agent` and `diskarbitrationd` are ready, so callers expecting the
-    /// `launch_fast_boot` contract can connect immediately with a short timeout.
-    async fn launch_cold_boot_and_wait(
-        cfg: &RuntimeConfig,
-        recovery: &RecoveryArtifacts,
-        boot_img: &BootImgArtifacts,
-    ) -> Result<Self, QemuError> {
-        let hotplug_bus = HotplugBus::selected();
-        let mut vm = Self::launch_internal(
-            cfg,
-            recovery,
-            boot_img,
-            false,
-            false,
-            hotplug_bus,
-            None,
-            None,
-        )
-        .await?;
-
-        let first_wait = vm.wait_for_agent(Duration::from_secs(110)).await;
-        let pool_res = match first_wait {
-            Ok(ok) => Ok(ok),
-            Err(QemuError::AgentRpc(RpcError::Timeout(reason))) => {
-                warn!(
-                    reason = %reason,
-                    "native 4Kn cold-boot agent wait timed out (110s); retrying once"
-                );
-                vm.shutdown(None).await;
-                vm = Self::launch_internal(
-                    cfg,
-                    recovery,
-                    boot_img,
-                    false,
-                    false,
-                    hotplug_bus,
-                    None,
-                    None,
-                )
-                .await?;
-                vm.wait_for_agent(Duration::from_secs(150)).await
-            }
-            Err(e) => Err(e),
-        };
-
-        let (pool, _ping) = match pool_res {
-            Ok(ok) => ok,
-            Err(e) => {
-                vm.shutdown(None).await;
-                return Err(e);
-            }
-        };
-
-        warm_diskarbitrationd(&pool).await;
-        drop(pool);
-        Ok(vm)
-    }
-
     /// Hotplugs `cfg.target` via QMP when using a QMP-hotplug bus (e.g. `usb-storage`).
     /// Idempotent / no-op when `VirtioBlkSwap` already attached the target at restore time.
     pub async fn hotplug_target(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
@@ -499,6 +453,7 @@ impl QemuVm {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_restore_snapshot(
         cfg: &RuntimeConfig,
         recovery: &RecoveryArtifacts,
@@ -507,6 +462,7 @@ impl QemuVm {
         snap_dir: &Path,
         snap_mode: SnapshotMode,
         hotplug_bus: HotplugBus,
+        target_logical_block_size: u32,
     ) -> Result<Self, QemuError> {
         let paths = SnapshotPaths::from_dir(snap_dir);
         let token = read_snapshot_token(&paths.token)?;
@@ -526,6 +482,7 @@ impl QemuVm {
             omit_target,
             true,
             hotplug_bus,
+            target_logical_block_size,
             ram_file,
             Some((tap, &paths.ovmf_vars, *token, incoming_uri)),
         )
@@ -573,6 +530,7 @@ impl QemuVm {
         omit_target: bool,
         fast_boot: bool,
         hotplug_bus: HotplugBus,
+        target_logical_block_size: u32,
         ram_file: Option<RamBackendSpec>,
         restore_ctx: Option<(TapHandle, &Path, [u8; 32], String)>,
     ) -> Result<Self, QemuError> {
@@ -701,6 +659,7 @@ impl QemuVm {
             serial_log: serial_log.clone(),
             net_mode: net_mode.clone(),
             target: target_spec,
+            target_logical_block_size,
             hotplug_bus,
             fast_boot,
             incoming_exec: incoming_exec.clone(),
@@ -1049,6 +1008,7 @@ async fn save_vm_snapshot_shared_ram(
     mut ram_stage: RamStageGuard,
     qemu_version: Option<String>,
     hotplug_bus: HotplugBus,
+    target_logical_block_size: u32,
 ) -> Result<Option<u32>, QemuError> {
     fs::create_dir_all(snap_dir)?;
     set_dir_nocow(snap_dir);
@@ -1096,7 +1056,8 @@ async fn save_vm_snapshot_shared_ram(
         qemu_version,
         hotplug_bus.tag(),
     )
-    .with_snapshot_mode(SnapshotMode::SharedRam);
+    .with_snapshot_mode(SnapshotMode::SharedRam)
+    .with_target_logical_block_size(target_logical_block_size);
     let expected_ram_bytes = expectation.expected_ram_bytes();
     let meta = expectation.to_meta();
 
@@ -1193,6 +1154,7 @@ async fn save_vm_snapshot_zstd(
     snap_dir: &Path,
     qemu_version: Option<String>,
     hotplug_bus: HotplugBus,
+    target_logical_block_size: u32,
 ) -> Result<(), QemuError> {
     fs::create_dir_all(snap_dir)?;
     set_dir_nocow(snap_dir);
@@ -1251,6 +1213,7 @@ async fn save_vm_snapshot_zstd(
         hotplug_bus.tag(),
     )
     .with_snapshot_mode(SnapshotMode::Zstd)
+    .with_target_logical_block_size(target_logical_block_size)
     .to_meta();
     if let Err(e) = write_snapshot_meta_atomic(snap_dir, &meta) {
         let _ = fs::remove_file(&tmp_vmstate);
@@ -1327,7 +1290,7 @@ async fn hotplug_target_on_qmp(
     let target_path = PathBuf::from(target_str);
     let format = detect_disk_format(&target_path).to_string();
     let sector_sizes = probe_block_sector_sizes(&target_path);
-    let (aio, cache_mode) = select_aio_and_cache(&target_path, probes.io_uring_allowed);
+    let (aio, cache_mode) = select_aio_and_cache_with_probes(&target_path, probes);
     let is_blk = is_block_device(&target_path);
     let cache_direct = cache_mode == "none";
 
@@ -1355,14 +1318,13 @@ async fn hotplug_target_on_qmp(
     Ok(())
 }
 
-/// Returns `true` when `FAST_BOOT` snapshot save/restore must be bypassed in favor of a
-/// direct cold boot with passthrough sector geometry.
-///
-/// Only native 4Kn (`logical == 4096`) block devices require bypass, because `VirtioBlkSwap`
-/// snapshots bake a 512B logical sector size on `vblk_target`. Regular image files (`None`),
-/// 512n (`512/512`), and 512e (`512/4096`) drives keep full `FAST_BOOT` active.
-pub fn should_bypass_fast_boot_for_sector_sizes(sector_sizes: Option<SectorSizes>) -> bool {
-    matches!(sector_sizes, Some(SectorSizes { logical: 4096, .. }))
+/// Resolves the snapshot logical sector size (`4096` for native 4Kn block devices, `512` for
+/// image files, 512n, and 512e drives).
+pub fn target_logical_block_size_for_sector_sizes(sector_sizes: Option<SectorSizes>) -> u32 {
+    match sector_sizes {
+        Some(SectorSizes { logical: 4096, .. }) => 4096,
+        _ => 512,
+    }
 }
 
 async fn warm_diskarbitrationd(pool: &AgentPool) {
@@ -1430,8 +1392,8 @@ async fn prepare_guest_snapshot_best_effort(pool: &AgentPool) {
 }
 
 /// Resolves the effective FAST_BOOT hotplug bus, automatically falling back from `VirtioBlkSwap`
-/// to `UsbStorage` if the target is a native 4Kn physical drive (`logical_block_size != 512`) or
-/// exceeds the 64 TiB placeholder capacity.
+/// to `UsbStorage` if the target has an unsupported logical sector size (neither 512B nor 4096B)
+/// or exceeds the 64 TiB placeholder capacity.
 fn effective_hotplug_bus(cfg: &RuntimeConfig) -> HotplugBus {
     let selected = HotplugBus::selected();
     if !selected.is_preattached_swap() {
@@ -1440,11 +1402,11 @@ fn effective_hotplug_bus(cfg: &RuntimeConfig) -> HotplugBus {
     if let Some(ref target_str) = cfg.target {
         let target_path = Path::new(target_str);
         if let Some(sz) = probe_block_sector_sizes(target_path) {
-            if sz.logical != 512 {
+            if sz.logical != 512 && sz.logical != 4096 {
                 warn!(
                     target = %target_str,
                     logical_block_size = sz.logical,
-                    "target has non-512B logical sector size; falling back from virtio-blk-swap to usb-storage hotplug"
+                    "target has unsupported logical sector size; falling back from virtio-blk-swap to usb-storage hotplug"
                 );
                 return HotplugBus::UsbStorage;
             }
@@ -2114,29 +2076,30 @@ mod tests {
     }
 
     #[test]
-    fn should_bypass_fast_boot_only_for_native_4kn_logical_sectors() {
-        // Image files (None) keep full FAST_BOOT active.
-        assert!(!should_bypass_fast_boot_for_sector_sizes(None));
-        // 512n (512/512) physical block devices keep full FAST_BOOT active.
-        assert!(!should_bypass_fast_boot_for_sector_sizes(Some(
-            SectorSizes {
+    fn target_logical_block_size_selects_dedicated_4kn_template() {
+        // Image files (None), 512n, and 512e drives use the standard 512B snapshot template.
+        assert_eq!(target_logical_block_size_for_sector_sizes(None), 512);
+        assert_eq!(
+            target_logical_block_size_for_sector_sizes(Some(SectorSizes {
                 logical: 512,
                 physical: 512,
-            }
-        )));
-        // 512e (512/4096) drives (e.g. modern NVMe/SATA/USB4 enclosures) keep full FAST_BOOT active.
-        assert!(!should_bypass_fast_boot_for_sector_sizes(Some(
-            SectorSizes {
+            })),
+            512
+        );
+        assert_eq!(
+            target_logical_block_size_for_sector_sizes(Some(SectorSizes {
                 logical: 512,
                 physical: 4096,
-            }
-        )));
-        // Native 4Kn (4096/4096) drives MUST bypass 512B snapshot restore for passthrough cold boot.
-        assert!(should_bypass_fast_boot_for_sector_sizes(Some(
-            SectorSizes {
+            })),
+            512
+        );
+        // Native 4Kn (4096/4096) drives select the dedicated 4096B (-4kn) snapshot template.
+        assert_eq!(
+            target_logical_block_size_for_sector_sizes(Some(SectorSizes {
                 logical: 4096,
                 physical: 4096,
-            }
-        )));
+            })),
+            4096
+        );
     }
 }

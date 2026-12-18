@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -111,6 +112,10 @@ pub struct SnapshotMeta {
     /// Expected exact byte size of `ram.bin` when `snapshot_mode == Some(SharedRam)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_bytes: Option<u64>,
+    /// Logical sector size baked into the snapshot's pre-attached target `virtio-blk-pci`
+    /// (`None` / `Some(512)` for standard 512B templates, `Some(4096)` for native 4Kn templates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sector_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +134,7 @@ pub struct SnapshotExpectation {
     pub device_layout: Option<String>,
     pub vsock_cid: Option<u32>,
     pub snapshot_mode: SnapshotMode,
+    pub target_logical_block_size: u32,
 }
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
@@ -176,11 +182,17 @@ impl SnapshotExpectation {
             device_layout: Some(device_layout_tag(net_mode, hotplug_tag)),
             vsock_cid: net_vsock_cid(net_mode),
             snapshot_mode: SnapshotMode::Zstd,
+            target_logical_block_size: 512,
         }
     }
 
     pub fn with_snapshot_mode(mut self, mode: SnapshotMode) -> Self {
         self.snapshot_mode = mode;
+        self
+    }
+
+    pub fn with_target_logical_block_size(mut self, sector_size: u32) -> Self {
+        self.target_logical_block_size = if sector_size > 512 { sector_size } else { 512 };
         self
     }
 
@@ -192,6 +204,11 @@ impl SnapshotExpectation {
         let ram_bytes = match self.snapshot_mode {
             SnapshotMode::SharedRam => Some(self.expected_ram_bytes()),
             SnapshotMode::Zstd => None,
+        };
+        let target_sector_size = if self.target_logical_block_size > 512 {
+            Some(self.target_logical_block_size)
+        } else {
+            None
         };
         SnapshotMeta {
             macos_version: self.macos_version,
@@ -210,6 +227,7 @@ impl SnapshotExpectation {
             vsock_cid: self.vsock_cid,
             snapshot_mode: Some(self.snapshot_mode),
             ram_bytes,
+            target_sector_size,
         }
     }
 }
@@ -286,16 +304,89 @@ pub fn snapshots_root(cache_dir: &Path) -> PathBuf {
     cache_dir.join("snapshots")
 }
 
+#[allow(dead_code)]
 pub fn snapshot_dir(
     cache_dir: &Path,
     macos_version: MacOsVersion,
     cpu_cores: u32,
     ram_mib: u64,
 ) -> PathBuf {
-    snapshots_root(cache_dir).join(format!(
-        "{}-{cpu_cores}c-{ram_mib}m",
-        macos_version.as_str()
-    ))
+    snapshot_dir_for_sector_size(cache_dir, macos_version, cpu_cores, ram_mib, 512)
+}
+
+pub fn snapshot_dir_for_sector_size(
+    cache_dir: &Path,
+    macos_version: MacOsVersion,
+    cpu_cores: u32,
+    ram_mib: u64,
+    target_logical_block_size: u32,
+) -> PathBuf {
+    if target_logical_block_size == 4096 {
+        snapshots_root(cache_dir).join(format!(
+            "{}-{cpu_cores}c-{ram_mib}m-4kn",
+            macos_version.as_str()
+        ))
+    } else {
+        snapshots_root(cache_dir).join(format!(
+            "{}-{cpu_cores}c-{ram_mib}m",
+            macos_version.as_str()
+        ))
+    }
+}
+
+/// Returns `true` unless `ANYMACFS_WEB_PREWARM=0` explicitly disables page-cache pre-warming.
+pub fn web_prewarm_enabled() -> bool {
+    std::env::var("ANYMACFS_WEB_PREWARM")
+        .ok()
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Issues non-blocking `posix_fadvise(POSIX_FADV_WILLNEED)` hints for existing `vmstate.bin` and
+/// `OVMF_VARS.fd` files under `<cache_dir>/snapshots/*` so subsequent `FAST_BOOT` restores hit
+/// warm Linux page cache. Returns the number of files advised.
+pub fn prewarm_snapshot_files(cache_dir: &Path) -> usize {
+    if !web_prewarm_enabled() {
+        return 0;
+    }
+    prewarm_snapshot_files_unconditional(cache_dir)
+}
+
+pub(crate) fn prewarm_snapshot_files_unconditional(cache_dir: &Path) -> usize {
+    let root = snapshots_root(cache_dir);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut advised = 0usize;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let paths = SnapshotPaths::from_dir(&dir);
+        for target in [&paths.vmstate_bin, &paths.ovmf_vars] {
+            let Ok(meta) = fs::metadata(target) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            if let Ok(file) = File::open(target) {
+                let rc = unsafe {
+                    libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        0,
+                        meta.len() as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    )
+                };
+                if rc == 0 {
+                    advised += 1;
+                }
+            }
+        }
+    }
+    advised
 }
 
 pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<SnapshotMeta, String> {
@@ -460,6 +551,17 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
         if a != b {
             return Err(format!("qemu_version mismatch: snapshot={a}, expected={b}"));
         }
+    }
+    let actual_sector_size = meta.target_sector_size.unwrap_or(512);
+    let expected_sector_size = if expected.target_logical_block_size > 512 {
+        expected.target_logical_block_size
+    } else {
+        512
+    };
+    if actual_sector_size != expected_sector_size {
+        return Err(format!(
+            "target_sector_size mismatch: snapshot={actual_sector_size}, expected={expected_sector_size}"
+        ));
     }
 
     Ok(meta)
@@ -989,6 +1091,7 @@ mod tests {
             device_layout: Some("rev2;net=tap(mq=1,vhost=1);hotplug=test".into()),
             vsock_cid: None,
             snapshot_mode: SnapshotMode::Zstd,
+            target_logical_block_size: 512,
         }
     }
 
@@ -1345,6 +1448,71 @@ mod tests {
         assert!(validate_x_ignore_shared_vmstate_size(0, four_gib).is_err());
         assert!(validate_x_ignore_shared_vmstate_size(3_500_000_000, four_gib).is_err());
         assert!(probe_dir_avail_bytes(&tmp).unwrap_or(0) > 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_dir_and_validation_support_dedicated_4kn_template() {
+        let cache = Path::new("/cache");
+        assert_eq!(
+            snapshot_dir_for_sector_size(cache, MacOsVersion::Sequoia, 4, 4096, 512),
+            PathBuf::from("/cache/snapshots/sequoia-4c-4096m")
+        );
+        assert_eq!(
+            snapshot_dir_for_sector_size(cache, MacOsVersion::Sequoia, 4, 4096, 4096),
+            PathBuf::from("/cache/snapshots/sequoia-4c-4096m-4kn")
+        );
+
+        let tmp = test_tmp_dir("4kn-validate");
+        let token = [0x99u8; 32];
+
+        // 512B expectation serializes target_sector_size as None (omitted) for backwards compat.
+        let exp_512 = sample_expectation().with_target_logical_block_size(512);
+        assert_eq!(exp_512.to_meta().target_sector_size, None);
+        let dir_512 = snapshot_dir_for_sector_size(&tmp, exp_512.macos_version, exp_512.cpu_cores, exp_512.ram_mib, 512);
+        write_valid_snapshot(&dir_512, &exp_512, &token);
+        assert!(validate_snapshot(&dir_512, &exp_512).is_ok());
+
+        // 4Kn expectation rejects a 512B snapshot and vice versa.
+        let exp_4kn = sample_expectation().with_target_logical_block_size(4096);
+        assert_eq!(exp_4kn.to_meta().target_sector_size, Some(4096));
+        let err_mismatch = validate_snapshot(&dir_512, &exp_4kn).unwrap_err();
+        assert!(
+            err_mismatch.contains("target_sector_size"),
+            "unexpected error: {err_mismatch}"
+        );
+
+        let dir_4kn = snapshot_dir_for_sector_size(&tmp, exp_4kn.macos_version, exp_4kn.cpu_cores, exp_4kn.ram_mib, 4096);
+        write_valid_snapshot(&dir_4kn, &exp_4kn, &token);
+        assert!(validate_snapshot(&dir_4kn, &exp_4kn).is_ok());
+        assert!(validate_snapshot(&dir_4kn, &exp_512).is_err());
+
+        // clear_snapshots(Some(Sequoia)) removes both 512B and -4kn templates.
+        let removed = clear_snapshots(&tmp, Some(MacOsVersion::Sequoia)).unwrap();
+        assert_eq!(removed, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prewarm_snapshot_files_advises_existing_vmstate_bin_and_ovmf_vars() {
+        let tmp = test_tmp_dir("prewarm");
+        assert_eq!(prewarm_snapshot_files_unconditional(&tmp), 0);
+
+        let dir_512 = snapshot_dir_for_sector_size(&tmp, MacOsVersion::Sequoia, 4, 4096, 512);
+        let dir_4kn = snapshot_dir_for_sector_size(&tmp, MacOsVersion::Sequoia, 4, 4096, 4096);
+        fs::create_dir_all(&dir_512).unwrap();
+        fs::create_dir_all(&dir_4kn).unwrap();
+
+        fs::write(dir_512.join(VMSTATE_BIN_FILENAME), b"vmstate-512").unwrap();
+        fs::write(dir_512.join(OVMF_VARS_FILENAME), b"ovmf-512").unwrap();
+        fs::write(dir_4kn.join(VMSTATE_BIN_FILENAME), b"vmstate-4kn").unwrap();
+        // Empty OVMF_VARS.fd in 4kn dir should be skipped.
+        fs::write(dir_4kn.join(OVMF_VARS_FILENAME), b"").unwrap();
+
+        let advised = prewarm_snapshot_files_unconditional(&tmp);
+        assert_eq!(advised, 3);
 
         let _ = fs::remove_dir_all(&tmp);
     }

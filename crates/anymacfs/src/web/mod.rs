@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::RuntimeConfig;
@@ -1103,6 +1103,7 @@ pub async fn serve_web_with_listener(
 
     let web_mode = state.snapshot.read().await.web_mode;
     let bg_tasks = if web_mode {
+        spawn_prewarm_snapshot_files(state.config.cache_dir.clone(), "web startup");
         Some(spawn_web_background_monitors(state.clone()))
     } else {
         None
@@ -1116,6 +1117,25 @@ pub async fn serve_web_with_listener(
     }
     res?;
     Ok(())
+}
+
+/// Triggers non-blocking `posix_fadvise(POSIX_FADV_WILLNEED)` page-cache pre-warming for cached
+/// `vmstate.bin` and `OVMF_VARS.fd` files unless `ANYMACFS_WEB_PREWARM=0`.
+fn spawn_prewarm_snapshot_files(cache_dir: PathBuf, trigger: &'static str) {
+    if !crate::qemu::snapshot::web_prewarm_enabled() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let advised = crate::qemu::snapshot::prewarm_snapshot_files(&cache_dir);
+        if advised > 0 {
+            debug!(
+                trigger,
+                files = advised,
+                cache_dir = %cache_dir.display(),
+                "prewarmed FAST_BOOT snapshot files into page cache"
+            );
+        }
+    });
 }
 
 /// Scans a `/sys/block`-like directory and returns non-loop/non-ram block device names.
@@ -1283,7 +1303,7 @@ fn spawn_web_background_monitors(
             if let Some(new_dev_name) = added.first() {
                 let dev_path = format!("/dev/{new_dev_name}");
                 info!(device = %dev_path, "热插拔监控检测到新接入块设备，刷新磁盘列表");
-                let _ = hotplug_state.controller.list_disks().await;
+                let disks_res = hotplug_state.controller.list_disks().await;
                 {
                     let mut snap = hotplug_state.snapshot.write().await;
                     snap.recent_hotplug = Some(dev_path.clone());
@@ -1291,6 +1311,17 @@ fn spawn_web_background_monitors(
                 hotplug_state
                     .push_log(format!("检测到新接入块设备: {dev_path}"))
                     .await;
+                let has_new_apple_disk = disks_res.ok().is_some_and(|res| {
+                    res.disks.iter().any(|d| {
+                        d.has_apple_fs && added.iter().any(|name| d.path == format!("/dev/{name}"))
+                    })
+                });
+                if has_new_apple_disk {
+                    spawn_prewarm_snapshot_files(
+                        hotplug_state.config.cache_dir.clone(),
+                        "apple disk hotplug",
+                    );
+                }
             }
         }
     });

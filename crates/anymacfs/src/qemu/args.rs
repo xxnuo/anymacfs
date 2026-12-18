@@ -53,6 +53,43 @@ impl AioBackend {
     }
 }
 
+/// User override for QEMU block AIO backend via `ANYMACFS_QEMU_AIO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AioPreference {
+    Auto,
+    Native,
+    IoUring,
+    Threads,
+}
+
+impl AioPreference {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "native" | "libaio" => Some(Self::Native),
+            "io_uring" | "iouring" | "uring" => Some(Self::IoUring),
+            "threads" | "thread" => Some(Self::Threads),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        match std::env::var("ANYMACFS_QEMU_AIO") {
+            Ok(val) => match Self::parse(&val) {
+                Some(pref) => pref,
+                None => {
+                    warn!(
+                        value = %val,
+                        "ignoring unrecognized ANYMACFS_QEMU_AIO value; using auto"
+                    );
+                    Self::Auto
+                }
+            },
+            Err(_) => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuVendor {
     Intel,
@@ -85,6 +122,7 @@ pub struct HostProbes {
     pub ignore_msrs: Option<bool>,
     pub clocksource: Option<String>,
     pub io_uring_allowed: bool,
+    pub linux_aio_allowed: bool,
     pub hugepages_available: bool,
     pub hugepages_free_mib: u64,
     pub cpu: HostCpuInfo,
@@ -124,6 +162,9 @@ pub struct QemuLaunchSpec {
     pub serial_log: PathBuf,
     pub net_mode: NetMode,
     pub target: Option<TargetDiskSpec>,
+    /// Logical sector size (512 or 4096) for the `VirtioBlkSwap` target device (`vblk_target`).
+    /// Must match between snapshot save and `-incoming` restore. Defaults to `512`.
+    pub target_logical_block_size: u32,
     pub hotplug_bus: HotplugBus,
     pub fast_boot: bool,
     pub incoming_exec: Option<String>,
@@ -158,6 +199,7 @@ pub fn probe_host(ram_mib: u64) -> HostProbes {
     let ignore_msrs = probe_ignore_msrs();
     let clocksource = probe_clocksource();
     let io_uring_allowed = probe_io_uring_setup();
+    let linux_aio_allowed = probe_linux_aio_setup();
     let (hugepages_free_mib, hugepages_available) = probe_hugepages(ram_mib);
     let cpu = probe_proc_cpuinfo();
 
@@ -183,6 +225,7 @@ pub fn probe_host(ram_mib: u64) -> HostProbes {
         ignore_msrs,
         clocksource,
         io_uring_allowed,
+        linux_aio_allowed,
         hugepages_available,
         hugepages_free_mib,
         cpu,
@@ -224,6 +267,21 @@ pub fn probe_io_uring_setup() -> bool {
     allowed
 }
 
+/// Probes whether Linux kernel `io_setup(2)` / `io_destroy(2)` (libaio / QEMU `aio=native`)
+/// is permitted by kernel & container seccomp policy.
+pub fn probe_linux_aio_setup() -> bool {
+    let mut ctx: libc::c_ulong = 0;
+    let ret = unsafe { libc::syscall(libc::SYS_io_setup, 1usize, &mut ctx as *mut libc::c_ulong) };
+    if ret == 0 {
+        let _ = unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
+        debug!("probed io_setup syscall: allowed");
+        return true;
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    debug!(errno, "probed io_setup syscall: unavailable");
+    false
+}
+
 /// Probes whether `O_DIRECT` is supported on `path` (e.g., fails on `tmpfs`).
 pub fn probe_o_direct(path: &Path) -> bool {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
@@ -238,19 +296,66 @@ pub fn probe_o_direct(path: &Path) -> bool {
     }
 }
 
-pub fn select_aio_and_cache(path: &Path, io_uring_allowed: bool) -> (AioBackend, &'static str) {
-    if !probe_o_direct(path) {
+pub(crate) fn select_aio_and_cache_inner(
+    o_direct: bool,
+    linux_aio_allowed: bool,
+    io_uring_allowed: bool,
+    pref: AioPreference,
+) -> (AioBackend, &'static str) {
+    if !o_direct {
+        return (AioBackend::Threads, "writeback");
+    }
+    match pref {
+        AioPreference::Native => (AioBackend::Native, "none"),
+        AioPreference::IoUring => (AioBackend::IoUring, "none"),
+        AioPreference::Threads => (AioBackend::Threads, "none"),
+        AioPreference::Auto => {
+            if linux_aio_allowed {
+                (AioBackend::Native, "none")
+            } else if io_uring_allowed {
+                (AioBackend::IoUring, "none")
+            } else {
+                (AioBackend::Threads, "none")
+            }
+        }
+    }
+}
+
+pub fn select_aio_and_cache_with_probes(
+    path: &Path,
+    probes: &HostProbes,
+) -> (AioBackend, &'static str) {
+    let o_direct = probe_o_direct(path);
+    if !o_direct {
         warn!(
             path = %path.display(),
             "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
         );
-        return (AioBackend::Threads, "writeback");
     }
-    if io_uring_allowed {
-        (AioBackend::IoUring, "none")
-    } else {
-        (AioBackend::Native, "none")
+    select_aio_and_cache_inner(
+        o_direct,
+        probes.linux_aio_allowed,
+        probes.io_uring_allowed,
+        AioPreference::from_env(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn select_aio_and_cache(path: &Path, io_uring_allowed: bool) -> (AioBackend, &'static str) {
+    let o_direct = probe_o_direct(path);
+    if !o_direct {
+        warn!(
+            path = %path.display(),
+            "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
+        );
     }
+    let linux_aio_allowed = probe_linux_aio_setup();
+    select_aio_and_cache_inner(
+        o_direct,
+        linux_aio_allowed,
+        io_uring_allowed,
+        AioPreference::from_env(),
+    )
 }
 
 pub fn probe_hugepages(required_ram_mib: u64) -> (u64, bool) {
@@ -810,12 +915,34 @@ pub fn build_hotplug_device_adds(
     }
 }
 
+fn virtio_blk_swap_sector_props(target_logical_block_size: u32) -> String {
+    if target_logical_block_size > 512 {
+        format!(
+            ",logical_block_size={target_logical_block_size},physical_block_size={target_logical_block_size}"
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// `-device`/`-object`/`-global` arguments that must exist at boot (and therefore in the saved
 /// vmstate) so the target disk can be hot-plugged after a snapshot restore.
+#[allow(dead_code)]
 pub fn hotplug_boot_args(bus: HotplugBus) -> Vec<String> {
+    hotplug_boot_args_with_sector_size(bus, 512)
+}
+
+/// Like [`hotplug_boot_args`], with an explicit logical sector size (`512` or `4096`) for
+/// `HotplugBus::VirtioBlkSwap`. For `<= 512`, extra block-size props are omitted for 100%
+/// backwards compatibility with existing 512B snapshots.
+pub fn hotplug_boot_args_with_sector_size(
+    bus: HotplugBus,
+    target_logical_block_size: u32,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     match bus {
         HotplugBus::VirtioBlkSwap => {
+            let block_props = virtio_blk_swap_sector_props(target_logical_block_size);
             args.push("-object".into());
             args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
             args.push("-blockdev".into());
@@ -824,7 +951,7 @@ pub fn hotplug_boot_args(bus: HotplugBus) -> Vec<String> {
             ));
             args.push("-device".into());
             args.push(format!(
-                "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}"
+                "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}{block_props}"
             ));
         }
         HotplugBus::UsbStorage | HotplugBus::UsbUas => {
@@ -1008,9 +1135,9 @@ pub fn build_qemu_args(
     ));
 
     // Boot image (OpenCore ESP) + BaseSystem.{raw,dmg} (Recovery)
-    let (boot_aio, boot_cache) = select_aio_and_cache(&spec.boot_img, probes.io_uring_allowed);
+    let (boot_aio, boot_cache) = select_aio_and_cache_with_probes(&spec.boot_img, probes);
     let recovery_drive_arg = if let Some(ref raw_path) = spec.recovery_raw {
-        let (rec_aio, rec_cache) = select_aio_and_cache(raw_path, probes.io_uring_allowed);
+        let (rec_aio, rec_cache) = select_aio_and_cache_with_probes(raw_path, probes);
         format!(
             "id=recovery,if=none,file={},format=raw,cache={rec_cache},aio={},readonly=on",
             raw_path.display(),
@@ -1066,7 +1193,7 @@ pub fn build_qemu_args(
         args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
         if spec.incoming_exec.is_some() {
             if let Some(ref target) = spec.target {
-                let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
+                let (t_aio, t_cache) = select_aio_and_cache_with_probes(&target.path, probes);
                 let mut drive_arg = format!(
                     "id={FAST_BOOT_TARGET_DRIVE_ID},if=none,file={},format={},cache={t_cache},aio={}",
                     target.path.display(),
@@ -1092,14 +1219,15 @@ pub fn build_qemu_args(
                 "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
             ));
         }
+        let block_props = virtio_blk_swap_sector_props(spec.target_logical_block_size);
         args.push("-device".into());
         args.push(format!(
-            "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}"
+            "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}{block_props}"
         ));
     } else {
         if spec.incoming_exec.is_none() {
             if let Some(ref target) = spec.target {
-                let (t_aio, t_cache) = select_aio_and_cache(&target.path, probes.io_uring_allowed);
+                let (t_aio, t_cache) = select_aio_and_cache_with_probes(&target.path, probes);
                 let mut drive_arg = format!(
                     "id=target,if=none,file={},format={},cache={t_cache},aio={}",
                     target.path.display(),
@@ -1169,7 +1297,10 @@ pub fn build_qemu_args(
         if is_fast_boot {
             let bus = spec.hotplug_bus;
             if !(bus.uses_xhci() && xhci_attached) {
-                args.extend(hotplug_boot_args(bus));
+                args.extend(hotplug_boot_args_with_sector_size(
+                    bus,
+                    spec.target_logical_block_size,
+                ));
             }
         }
     }
@@ -1426,6 +1557,7 @@ mod tests {
                 }),
             }),
             hotplug_bus: HotplugBus::UsbStorage,
+            target_logical_block_size: 512,
             fast_boot: false,
             incoming_exec: None,
             ram_file: None,
@@ -1438,6 +1570,7 @@ mod tests {
             ignore_msrs: Some(false),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             hugepages_available: false,
             hugepages_free_mib: 0,
             cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
@@ -1493,6 +1626,7 @@ mod tests {
             ignore_msrs: Some(true),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             hugepages_available: false,
             hugepages_free_mib: 0,
             cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
@@ -1522,6 +1656,7 @@ mod tests {
             },
             target: None,
             hotplug_bus: HotplugBus::UsbStorage,
+            target_logical_block_size: 512,
             fast_boot: true,
             incoming_exec: None,
             ram_file: None,
@@ -1730,6 +1865,7 @@ mod tests {
                 sector_sizes: None,
             }),
             hotplug_bus: HotplugBus::QemuXhci,
+            target_logical_block_size: 512,
             fast_boot: false,
             incoming_exec: None,
             ram_file: None,
@@ -1741,6 +1877,7 @@ mod tests {
             ignore_msrs: Some(true),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             hugepages_available: false,
             hugepages_free_mib: 0,
             cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
@@ -1783,6 +1920,7 @@ mod tests {
             ignore_msrs: Some(true),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             hugepages_available: false,
             hugepages_free_mib: 0,
             cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
@@ -1809,6 +1947,7 @@ mod tests {
                 },
                 target: None,
                 hotplug_bus: HotplugBus::VirtioBlkSwap,
+                target_logical_block_size: 512,
                 fast_boot: false,
                 incoming_exec: None,
                 ram_file: None,
@@ -1857,6 +1996,7 @@ mod tests {
             ignore_msrs: Some(true),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             // Even when hugepages are available, memory-backend-file must suppress -mem-path /dev/hugepages.
             hugepages_available: true,
             hugepages_free_mib: 8192,
@@ -1883,6 +2023,7 @@ mod tests {
             },
             target: None,
             hotplug_bus: HotplugBus::VirtioBlkSwap,
+            target_logical_block_size: 512,
             fast_boot: true,
             incoming_exec: None,
             ram_file: Some(RamBackendSpec::FileShare(dir.join("ram-stage.bin"))),
@@ -1979,6 +2120,7 @@ mod tests {
             ignore_msrs: Some(true),
             clocksource: Some("tsc".into()),
             io_uring_allowed: true,
+            linux_aio_allowed: true,
             hugepages_available: false,
             hugepages_free_mib: 0,
             cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
@@ -2013,6 +2155,7 @@ mod tests {
                 }),
             }),
             hotplug_bus: HotplugBus::VirtioBlkSwap,
+            target_logical_block_size: 4096,
             fast_boot: false,
             incoming_exec: None,
             ram_file: None,
@@ -2030,6 +2173,153 @@ mod tests {
         );
         assert!(!joined.contains("driver=null-co"));
         assert!(!joined.contains("id=vblk_target"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aio_preference_and_selection_prefers_native_on_o_direct() {
+        assert_eq!(AioPreference::parse("auto"), Some(AioPreference::Auto));
+        assert_eq!(AioPreference::parse(""), Some(AioPreference::Auto));
+        assert_eq!(AioPreference::parse("native"), Some(AioPreference::Native));
+        assert_eq!(AioPreference::parse("LIBAIO"), Some(AioPreference::Native));
+        assert_eq!(AioPreference::parse("io_uring"), Some(AioPreference::IoUring));
+        assert_eq!(AioPreference::parse("threads"), Some(AioPreference::Threads));
+        assert_eq!(AioPreference::parse("invalid"), None);
+
+        // Non-O_DIRECT backing (e.g. tmpfs) always falls back to threads + writeback.
+        assert_eq!(
+            select_aio_and_cache_inner(false, true, true, AioPreference::Auto),
+            (AioBackend::Threads, "writeback")
+        );
+        assert_eq!(
+            select_aio_and_cache_inner(false, true, true, AioPreference::Native),
+            (AioBackend::Threads, "writeback")
+        );
+
+        // Auto mode on O_DIRECT prefers native -> io_uring -> threads.
+        assert_eq!(
+            select_aio_and_cache_inner(true, true, true, AioPreference::Auto),
+            (AioBackend::Native, "none")
+        );
+        assert_eq!(
+            select_aio_and_cache_inner(true, false, true, AioPreference::Auto),
+            (AioBackend::IoUring, "none")
+        );
+        assert_eq!(
+            select_aio_and_cache_inner(true, false, false, AioPreference::Auto),
+            (AioBackend::Threads, "none")
+        );
+
+        // Explicit overrides on O_DIRECT.
+        assert_eq!(
+            select_aio_and_cache_inner(true, true, true, AioPreference::IoUring),
+            (AioBackend::IoUring, "none")
+        );
+        assert_eq!(
+            select_aio_and_cache_inner(true, true, true, AioPreference::Threads),
+            (AioBackend::Threads, "none")
+        );
+        assert_eq!(
+            select_aio_and_cache_inner(true, false, true, AioPreference::Native),
+            (AioBackend::Native, "none")
+        );
+
+        // Smoke test that probe_linux_aio_setup executes cleanly without panicking.
+        let _ = probe_linux_aio_setup();
+    }
+
+    #[test]
+    fn fast_boot_4kn_virtio_blk_swap_matches_save_and_restore_sector_props() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-4kn-swap")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let raw_rec = dir.join("BaseSystem.raw");
+        let target_img = dir.join("target4kn.img");
+        let ram_bin = dir.join("ram.bin");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &raw_rec, &target_img, &ram_bin] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        // hotplug_boot_args_with_sector_size omits block props for <= 512 and emits 4096 for 4Kn.
+        let boot_512 = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 512).join(" ");
+        assert!(boot_512.contains("serial=ANYMACFS-TGT"));
+        assert!(!boot_512.contains("logical_block_size="));
+
+        let boot_4kn = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 4096).join(" ");
+        assert!(boot_4kn.contains(
+            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
+        ));
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            linux_aio_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        let save_spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dir.join("BaseSystem.dmg"),
+            recovery_raw: Some(raw_rec),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: None,
+            target_logical_block_size: 4096,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: true,
+            incoming_exec: None,
+            ram_file: Some(RamBackendSpec::FileShare(dir.join("ram-stage.bin"))),
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        let save_joined = build_qemu_args(&save_spec, &probes).unwrap().join(" ");
+        assert!(save_joined.contains("driver=null-co,node-name=target"));
+        assert!(save_joined.contains(
+            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
+        ));
+
+        let mut restore_spec = save_spec.clone();
+        restore_spec.incoming_exec = Some("defer".into());
+        restore_spec.ram_file = Some(RamBackendSpec::FileCow(ram_bin));
+        restore_spec.target = Some(TargetDiskSpec {
+            path: target_img,
+            format: "raw".into(),
+            bus: DiskBus::Auto,
+            read_only: false,
+            sector_sizes: Some(SectorSizes {
+                logical: 4096,
+                physical: 4096,
+            }),
+        });
+
+        let restore_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
+        assert!(!restore_joined.contains("driver=null-co"));
+        assert!(restore_joined.contains("id=target,if=none,"));
+        assert!(restore_joined.contains(
+            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
