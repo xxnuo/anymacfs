@@ -18,8 +18,8 @@ pub const BULK_IO_MIN_OP_BYTES: usize = 64 * 1024;
 pub const STREAMING_NOCACHE_THRESHOLD: u64 = 2 * 1024 * 1024;
 /// Cumulative write bytes before toggling `F_NOCACHE=1` right before `close(fd)` (16 MiB).
 pub const RELEASE_NOCACHE_THRESHOLD: u64 = 16 * 1024 * 1024;
-/// Default sliding write-behind flush window in MiB (`0` disables).
-pub const DEFAULT_WRITE_FLUSH_MIB: u64 = 64;
+/// Default sliding write-behind flush window in MiB (`0` disables inline flush during `OP_WRITE`).
+pub const DEFAULT_WRITE_FLUSH_MIB: u64 = 0;
 /// Darwin `fcntl` command for barrier fsync (flushes dirty buffers with ordering barrier).
 #[cfg(target_os = "macos")]
 pub const DARWIN_F_BARRIERFSYNC: libc::c_int = 85;
@@ -127,6 +127,8 @@ pub fn guest_fullfsync_enabled() -> bool {
 pub enum SyncMode {
     /// Data-only sync (`fdatasync` on Linux, `fsync` on macOS).
     DataSync,
+    /// Standard `fsync(2)` without macOS `F_BARRIERFSYNC` / `F_FULLFSYNC` vnode-lock stalls.
+    Standard,
     /// Barrier fsync (`F_BARRIERFSYNC` with fallback to `F_FULLFSYNC` -> `fsync` on macOS).
     Barrier,
     /// Full drive-cache flush (`F_FULLFSYNC` with fallback to `fsync` on macOS).
@@ -337,9 +339,9 @@ impl OpenFile {
         }
     }
 
-    /// Records completed write bytes and triggers a sliding write-behind flush once per
-    /// `ANYMACFS_GUEST_WRITE_FLUSH_MIB` window (default 64 MiB) for bulk writes so dirty
-    /// UBC RAM stays bounded without stalling every 1 MiB `pwrite`.
+    /// Records completed write bytes and, only when `ANYMACFS_GUEST_WRITE_FLUSH_MIB > 0` is
+    /// explicitly configured (default `0`, disabled), triggers a standard `fsync(2)` once per
+    /// window without issuing `F_BARRIERFSYNC` inline on the `OP_WRITE` hot path.
     #[inline]
     pub fn record_write(&self, bytes: usize, is_bulk: bool) {
         let _ = self.record_write_with(
@@ -408,7 +410,7 @@ impl OpenFile {
                 }
             }
             if claimed {
-                let _ = self.sync_fd_mode(SyncMode::Barrier);
+                let _ = self.sync_fd_mode(SyncMode::Standard);
                 return true;
             }
         }
@@ -484,14 +486,14 @@ impl OpenFile {
                             0
                         }
                     }
-                    SyncMode::DataSync => libc::fsync(self.fd),
+                    SyncMode::Standard | SyncMode::DataSync => libc::fsync(self.fd),
                 }
             };
 
             #[cfg(not(target_os = "macos"))]
             let rc = unsafe {
                 match mode {
-                    SyncMode::Full | SyncMode::Barrier => libc::fsync(self.fd),
+                    SyncMode::Full | SyncMode::Barrier | SyncMode::Standard => libc::fsync(self.fd),
                     SyncMode::DataSync => libc::fdatasync(self.fd),
                 }
             };
@@ -1605,6 +1607,46 @@ mod tests {
         // drain_and_sync_all must clear all cached dirfds so unmount never hits EBUSY
         pool.drain_and_sync_all().unwrap();
         assert_eq!(pool.dir_fd_cache.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_record_write_does_not_flush_inline_and_preserves_close_nocache() {
+        assert_eq!(DEFAULT_WRITE_FLUSH_MIB, 0);
+
+        let dir = crate_test_dir("fd_pool_default_write_flush");
+        let path = dir.join("bulk.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let raw_fd = File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .into_raw_fd();
+        let file = OpenFile::new(1, 1, raw_fd, true, false);
+
+        // Simulate 256 MiB of 1 MiB bulk writes under default flush threshold (0 MiB = disabled).
+        let default_threshold = DEFAULT_WRITE_FLUSH_MIB * 1024 * 1024;
+        for _ in 0..256 {
+            assert!(!file.record_write_with(1024 * 1024, true, false, default_threshold));
+        }
+        assert_eq!(file.unflushed_write_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            file.total_write_bytes.load(Ordering::Relaxed),
+            256 * 1024 * 1024
+        );
+        assert!(
+            !file.nocache_set.load(Ordering::Relaxed),
+            "F_NOCACHE must remain OFF during active writes"
+        );
+
+        // At close, prepare_close_nocache still activates for >= 16 MiB written handles.
+        file.prepare_close_nocache();
+        assert!(file.nocache_set.load(Ordering::Relaxed));
+
+        // Explicit SyncMode::Standard succeeds cleanly on an open file descriptor.
+        file.sync_fd_mode(SyncMode::Standard).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

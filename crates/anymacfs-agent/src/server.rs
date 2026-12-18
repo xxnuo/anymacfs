@@ -6,7 +6,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -24,7 +24,8 @@ use anymacfs_proto::fs::{
 };
 use anymacfs_proto::{
     read_frame, read_frame_into, read_payload_into, write_all_vectored, write_frame,
-    BatchReleaseReq, FrameHeader, Opcode, WriteCloseHeader, HEADER_LEN, MAX_PAYLOAD_LEN,
+    BatchOpendirReq, BatchReleaseReq, BatchWriteCloseReq, FrameHeader, Opcode, WriteCloseHeader,
+    HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -667,6 +668,7 @@ impl FrameOut for AgentStream {
 /// Single-shot response slot on a pipelined channel (holds the request's in-flight permit).
 struct ChanOut<'a> {
     tx: &'a mpsc::Sender<Response>,
+    queued_replies: Option<&'a AtomicUsize>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -681,14 +683,26 @@ impl FrameOut for ChanOut<'_> {
         } else {
             RespBody::Bytes(payload.to_vec())
         };
-        self.tx
+        if let Some(q) = self.queued_replies {
+            q.fetch_add(1, Ordering::AcqRel);
+        }
+        match self
+            .tx
             .send(Response {
                 hdr: *hdr,
                 body,
                 _permit: permit,
             })
             .await
-            .map_err(|_| anyhow::anyhow!("response writer closed"))
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                if let Some(q) = self.queued_replies {
+                    q.fetch_sub(1, Ordering::AcqRel);
+                }
+                Err(anyhow::anyhow!("response writer closed"))
+            }
+        }
     }
 
     async fn flush_out(&mut self) -> anyhow::Result<()> {
@@ -1199,6 +1213,10 @@ pub(crate) fn exec_data_op(
             let req = dec!(BatchReleaseReq);
             bytes!(st.fs.batch_release(&req))
         }
+        Opcode::BatchWriteClose => {
+            let req = dec!(BatchWriteCloseReq);
+            bytes!(st.fs.batch_write_close(&req))
+        }
         Opcode::Opendir => {
             const OPENDIR_INITIAL_MAX_BYTES: usize = 256 * 1024;
             let req = dec!(PathTarget);
@@ -1217,6 +1235,10 @@ pub(crate) fn exec_data_op(
         Opcode::Releasedir => {
             let req = dec!(ReleasedirReq);
             unit!(st.fs.releasedir(&req))
+        }
+        Opcode::BatchOpendir => {
+            let req = dec!(BatchOpendirReq);
+            enc!(st.fs.batch_opendir(&st.mounts, &req))
         }
         Opcode::Getxattr => {
             let req = dec!(GetxattrReq);
@@ -1454,6 +1476,95 @@ impl Lanes {
         }
         drop(map);
         t.lane.notify.notify_waiters();
+    }
+
+    fn enter_for_op(&self, op: Opcode, payload: &[u8]) -> LaneTickets {
+        match op {
+            Opcode::BatchWriteClose => {
+                let Ok(req) = BatchWriteCloseReq::decode(payload) else {
+                    return LaneTickets::None;
+                };
+                let mut seen: Vec<(u32, u64)> = Vec::with_capacity(req.items.len());
+                for item in &req.items {
+                    let key = (item.header.vol_id, item.header.fh);
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                    }
+                }
+                match seen.len() {
+                    0 => LaneTickets::None,
+                    1 => LaneTickets::One(self.enter(seen[0], true)),
+                    _ => LaneTickets::Many(seen.into_iter().map(|k| self.enter(k, true)).collect()),
+                }
+            }
+            Opcode::BatchRelease => {
+                let Ok(req) = BatchReleaseReq::decode(payload) else {
+                    return LaneTickets::None;
+                };
+                let mut seen: Vec<(u32, u64)> = Vec::with_capacity(req.handles.len());
+                for h in &req.handles {
+                    let key = (h.vol_id, h.fh);
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                    }
+                }
+                match seen.len() {
+                    0 => LaneTickets::None,
+                    1 => LaneTickets::One(self.enter(seen[0], true)),
+                    _ => LaneTickets::Many(seen.into_iter().map(|k| self.enter(k, true)).collect()),
+                }
+            }
+            _ => match lane_of(op, payload) {
+                Some((k, b)) => LaneTickets::One(self.enter(k, b)),
+                None => LaneTickets::None,
+            },
+        }
+    }
+}
+
+enum LaneTickets {
+    None,
+    One(LaneTicket),
+    Many(Vec<LaneTicket>),
+}
+
+impl LaneTickets {
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::One(t) => t.ready,
+            Self::Many(v) => v.iter().all(|t| t.ready),
+        }
+    }
+
+    fn waiters(&self) -> Vec<(Arc<Lane>, u64, bool)> {
+        match self {
+            Self::None => Vec::new(),
+            Self::One(t) => {
+                if t.ready {
+                    Vec::new()
+                } else {
+                    vec![(Arc::clone(&t.lane), t.ticket, t.barrier)]
+                }
+            }
+            Self::Many(v) => v
+                .iter()
+                .filter(|t| !t.ready)
+                .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier))
+                .collect(),
+        }
+    }
+
+    fn leave(&self, lanes: &Lanes) {
+        match self {
+            Self::None => {}
+            Self::One(t) => lanes.leave(t),
+            Self::Many(v) => {
+                for t in v {
+                    lanes.leave(t);
+                }
+            }
+        }
     }
 }
 
@@ -1699,6 +1810,52 @@ fn write_all_vectored_blocking(
     Ok(())
 }
 
+fn write_single_response_blocking(fd: RawFd, resp: &Response) -> io::Result<()> {
+    let hdr_bytes = resp.hdr.to_bytes();
+    let body = resp.body.as_slice();
+    if body.is_empty() {
+        let mut slices: [&[u8]; 1] = [&hdr_bytes[..]];
+        write_all_vectored_blocking(fd, &mut slices, MAX_VSOCK_WRITE_CHUNK)
+    } else {
+        let mut slices: [&[u8]; 2] = [&hdr_bytes[..], body];
+        write_all_vectored_blocking(fd, &mut slices, MAX_VSOCK_WRITE_CHUNK)
+    }
+}
+
+#[derive(Clone)]
+struct VsockReplyTx {
+    tx: mpsc::Sender<Response>,
+    queued_replies: Arc<AtomicUsize>,
+}
+
+impl VsockReplyTx {
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    fn blocking_send(&self, resp: Response) -> Result<(), mpsc::error::SendError<Response>> {
+        self.queued_replies.fetch_add(1, Ordering::AcqRel);
+        match self.tx.blocking_send(resp) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.queued_replies.fetch_sub(1, Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+
+    async fn send(&self, resp: Response) -> Result<(), mpsc::error::SendError<Response>> {
+        self.queued_replies.fetch_add(1, Ordering::AcqRel);
+        match self.tx.send(resp).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.queued_replies.fetch_sub(1, Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Blocking-thread pipelined data-plane engine for `AF_VSOCK` channels.
 ///
 /// macOS `AppleVirtIOSocket` fails or drops `kqueue` `EVFILT_WRITE` wakeups when a non-blocking
@@ -1713,11 +1870,19 @@ async fn handle_vsock_data_connection(
 ) -> anyhow::Result<()> {
     clear_nonblocking(owned_fd.as_raw_fd())?;
     let fd = Arc::new(owned_fd);
-    let (tx, mut rx) = mpsc::channel::<Response>(MAX_INFLIGHT + 8);
+    let (raw_tx, mut rx) = mpsc::channel::<Response>(MAX_INFLIGHT + 8);
+    let wr_lock = Arc::new(StdMutex::new(()));
+    let queued_replies = Arc::new(AtomicUsize::new(0));
+    let tx = VsockReplyTx {
+        tx: raw_tx,
+        queued_replies: Arc::clone(&queued_replies),
+    };
     let rt = tokio::runtime::Handle::current();
 
     let wr_fd = Arc::clone(&fd);
     let wr_peer = peer.clone();
+    let wr_lock_c = Arc::clone(&wr_lock);
+    let wr_queued = Arc::clone(&queued_replies);
     let wr_handle = std::thread::Builder::new()
         .name("amfs-vsock-wr".to_string())
         .stack_size(256 * 1024)
@@ -1731,9 +1896,11 @@ async fn handle_vsock_data_connection(
                         Err(_) => break,
                     }
                 }
+                let count = batch.len();
                 let hdrs: Vec<[u8; HEADER_LEN]> =
                     batch.iter().map(|r| r.hdr.to_bytes()).collect();
                 let res = {
+                    let _guard = wr_lock_c.lock().expect("vsock wr_lock poisoned");
                     let mut slices: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
                     for (r, h) in batch.iter().zip(hdrs.iter()) {
                         slices.push(&h[..]);
@@ -1749,6 +1916,7 @@ async fn handle_vsock_data_connection(
                     )
                 };
                 batch.clear();
+                wr_queued.fetch_sub(count, Ordering::AcqRel);
                 if let Err(e) = res {
                     warn!("vsock response writer ({}) failed: {}", wr_peer, e);
                     rx.close();
@@ -1821,25 +1989,38 @@ async fn handle_vsock_data_connection(
                 }
 
                 if op.is_data() {
-                    let lane_ticket = lane_of(op, &payload).map(|(k, b)| lanes.enter(k, b));
-                    let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
+                    let lane_tickets = lanes.enter_for_op(op, &payload);
+                    let ready = lane_tickets.is_ready();
+                    let barrier_needed = !ready;
                     if inline_enabled
                         && hdr.payload_len <= GUEST_INLINE_MAX_PAYLOAD
                         && reader.buffered_remaining() == 0
-                        && ready
+                        && !barrier_needed
                     {
                         let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             exec_data_op(&state, op, &payload)
                         }))
                         .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
                         put_req_buf(payload);
-                        if let Some(t) = &lane_ticket {
-                            lanes.leave(t);
-                        }
+                        lane_tickets.leave(&lanes);
+                        let inflight = MAX_INFLIGHT - permits.available_permits();
                         let resp = match op_res {
                             Ok(body) => Response::ok(op, id, body, permit),
                             Err(e) => Response::err(op, id, e, permit),
                         };
+                        if inflight == 1 && queued_replies.load(Ordering::Acquire) == 0 {
+                            if let Ok(_wr_guard) = wr_lock.try_lock() {
+                                if queued_replies.load(Ordering::Acquire) == 0 {
+                                    if let Err(e) =
+                                        write_single_response_blocking(rd_fd.as_raw_fd(), &resp)
+                                    {
+                                        res = Err(e.into());
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if tx.blocking_send(resp).is_err() {
                             break;
                         }
@@ -1848,18 +2029,14 @@ async fn handle_vsock_data_connection(
                     let st = Arc::clone(&state);
                     let txc = tx.clone();
                     let lanes_c = Arc::clone(&lanes);
-                    let lane_wait = lane_ticket
-                        .as_ref()
-                        .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier));
+                    let waiters = lane_tickets.waiters();
                     let job = move || {
                         let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             exec_data_op(&st, op, &payload)
                         }))
                         .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
                         put_req_buf(payload);
-                        if let Some(t) = &lane_ticket {
-                            lanes_c.leave(t);
-                        }
+                        lane_tickets.leave(&lanes_c);
                         let resp = match op_res {
                             Ok(body) => Response::ok(op, id, body, permit),
                             Err(e) => Response::err(op, id, e, permit),
@@ -1868,9 +2045,11 @@ async fn handle_vsock_data_connection(
                     };
                     if ready {
                         pool.submit(job);
-                    } else if let Some((lane, ticket, barrier)) = lane_wait {
+                    } else {
                         rt.spawn(async move {
-                            lane.wait_ready(ticket, barrier).await;
+                            for (lane, ticket, barrier) in waiters {
+                                lane.wait_ready(ticket, barrier).await;
+                            }
                             pool.submit(job);
                         });
                     }
@@ -1899,7 +2078,8 @@ async fn handle_vsock_data_connection(
                         }
                     };
                     let mut out = ChanOut {
-                        tx: &tx,
+                        tx: &tx.tx,
+                        queued_replies: Some(&tx.queued_replies),
                         permit: Some(permit),
                     };
                     let ctrl_res = rt.block_on(handle_control_frame(
@@ -1988,23 +2168,19 @@ async fn handle_data_connection(
         }
 
         if op.is_data() {
-            let lane_ticket = lane_of(op, &payload).map(|(k, b)| lanes.enter(k, b));
+            let lane_tickets = lanes.enter_for_op(op, &payload);
             let st = Arc::clone(&state);
             let txc = tx.clone();
             let lanes_c = Arc::clone(&lanes);
-            let ready = lane_ticket.as_ref().map_or(true, |t| t.ready);
-            let lane_wait = lane_ticket
-                .as_ref()
-                .map(|t| (Arc::clone(&t.lane), t.ticket, t.barrier));
+            let ready = lane_tickets.is_ready();
+            let waiters = lane_tickets.waiters();
             let job = move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     exec_data_op(&st, op, &payload)
                 }))
                 .unwrap_or_else(|_| Err(os_errno_to_linux(libc::EIO)));
                 put_req_buf(payload);
-                if let Some(t) = &lane_ticket {
-                    lanes_c.leave(t);
-                }
+                lane_tickets.leave(&lanes_c);
                 let resp = match res {
                     Ok(body) => Response::ok(op, id, body, permit),
                     Err(e) => Response::err(op, id, e, permit),
@@ -2013,9 +2189,11 @@ async fn handle_data_connection(
             };
             if ready {
                 pool.submit(job);
-            } else if let Some((lane, ticket, barrier)) = lane_wait {
+            } else {
                 tokio::spawn(async move {
-                    lane.wait_ready(ticket, barrier).await;
+                    for (lane, ticket, barrier) in waiters {
+                        lane.wait_ready(ticket, barrier).await;
+                    }
                     pool.submit(job);
                 });
             }
@@ -2040,6 +2218,7 @@ async fn handle_data_connection(
                 .map_err(|_| anyhow::anyhow!("inflight semaphore closed"))?;
             let mut out = ChanOut {
                 tx: &tx,
+                queued_replies: None,
                 permit: Some(permit),
             };
             let should_close =
@@ -3893,5 +4072,242 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         // Clean EOF at frame boundary
         assert!(!reader.read_header(&mut hb).unwrap());
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn batch_write_close_lane_barrier_and_batch_opendir_exec_data_op() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("srv_bwc_bod_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d1")).unwrap();
+        std::fs::create_dir_all(root.join("d2")).unwrap();
+        std::fs::write(root.join("d1/x.txt"), b"x").unwrap();
+        std::fs::write(root.join("d2/y.txt"), b"yy").unwrap();
+
+        let state = AgentState::new(Zeroizing::new([0u8; 32]), "en0".into());
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk99".into(),
+            container_dev: None,
+            dev_id: "disk99s1".into(),
+            name: "SrvTest".into(),
+            uuid: "u".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+            disk_ejectable: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        // Open two files and verify BatchWriteClose enters barrier tickets on both handles
+        // (and deduplicates repeated handles without self-deadlocking).
+        let open_w = |name: &str| {
+            let b = exec_data_op(
+                &state,
+                Opcode::Open,
+                &OpenReq {
+                    vol_id,
+                    flags: anymacfs_proto::fs::PROTO_O_WRONLY
+                        | anymacfs_proto::fs::PROTO_O_CREAT
+                        | anymacfs_proto::fs::PROTO_O_TRUNC,
+                    mode: 0o644,
+                    rel_path: name.into(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            anymacfs_proto::fs::OpenResp::decode(b.as_slice()).unwrap().fh
+        };
+        let fh1 = open_w("f1.txt");
+        let fh2 = open_w("f2.txt");
+
+        let bwc_req = BatchWriteCloseReq {
+            items: vec![
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh1,
+                        offset: 0,
+                        flags: anymacfs_proto::WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"one".to_vec(),
+                },
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh2,
+                        offset: 0,
+                        flags: anymacfs_proto::WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"two".to_vec(),
+                },
+            ],
+        };
+        let bwc_payload = bwc_req.encode().unwrap();
+
+        let lanes = Lanes::default();
+        let w_ticket = lanes.enter((vol_id, fh2), false);
+        assert!(w_ticket.ready);
+        let bwc_tickets = lanes.enter_for_op(Opcode::BatchWriteClose, &bwc_payload);
+        assert!(
+            !bwc_tickets.is_ready(),
+            "BatchWriteClose must wait behind in-flight write on fh2"
+        );
+        lanes.leave(&w_ticket);
+        bwc_tickets.leave(&lanes);
+
+        let bwc_body = exec_data_op(&state, Opcode::BatchWriteClose, &bwc_payload).unwrap();
+        let bwc_resp = anymacfs_proto::BatchWriteCloseResp::decode(bwc_body.as_slice()).unwrap();
+        assert_eq!(bwc_resp.closed, 2);
+        assert_eq!(bwc_resp.first_errno, 0);
+        assert_eq!(std::fs::read(root.join("f1.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(root.join("f2.txt")).unwrap(), b"two");
+        assert_eq!(state.fs.pool.active_fds.len(), 0);
+
+        // Execute BatchOpendir via exec_data_op with partial ENOENT.
+        let bod_req = BatchOpendirReq {
+            vol_id,
+            max_entry_bytes_per_dir: 64 * 1024,
+            rel_paths: vec!["d1".into(), "missing".into(), "d2".into()],
+        };
+        let bod_body = exec_data_op(&state, Opcode::BatchOpendir, &bod_req.encode().unwrap()).unwrap();
+        let bod_resp = anymacfs_proto::BatchOpendirResp::decode(bod_body.as_slice()).unwrap();
+        assert_eq!(bod_resp.dirs.len(), 3);
+        assert_eq!(bod_resp.dirs[0].errno, 0);
+        assert!(bod_resp.dirs[0].listing.eof);
+        assert_ne!(bod_resp.dirs[0].dh & anymacfs_proto::STATELESS_EOF_DH_FLAG, 0);
+        assert_eq!(bod_resp.dirs[1].errno, os_errno_to_linux(libc::ENOENT));
+        assert_eq!(bod_resp.dirs[1].dh, 0);
+        assert_eq!(bod_resp.dirs[2].errno, 0);
+        assert!(bod_resp.dirs[2].listing.eof);
+        assert_ne!(bod_resp.dirs[2].dh & anymacfs_proto::STATELESS_EOF_DH_FLAG, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn vsock_qd1_direct_reply_and_pipelined_ordering() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("srv_vsock_qd1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), b"alpha").unwrap();
+
+        let state = Arc::new(AgentState::new(Zeroizing::new([0u8; 32]), "en0".into()));
+        let vol_id = state.mounts.allocate_vol_id();
+        state.mounts.register(crate::diskutil::ActiveMount {
+            vol_id,
+            disk_id: "disk99".into(),
+            container_dev: None,
+            dev_id: "disk99s1".into(),
+            name: "VsockQd1Test".into(),
+            uuid: "u".into(),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: root.clone(),
+            read_only: false,
+            disk_ejectable: false,
+        });
+        state.fs.sync_volumes(&state.mounts);
+
+        let mut fds = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let srv_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let cli_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = handle_vsock_data_connection(
+                srv_fd,
+                ChannelRole::Meta,
+                "vsock-test".into(),
+                srv_state,
+            )
+            .await;
+        });
+
+        let cli_stream = AsyncVsockStream::from_fd(cli_fd).unwrap();
+        let (mut rd, mut wr) = cli_stream.into_split();
+
+        // Phase 1: 32 sequential QD=1 Lookup requests (exercises direct inline write on amfs-vsock-rd).
+        let lookup_payload = LookupReq {
+            vol_id,
+            rel_path: "sub/a.txt".into(),
+        }
+        .encode()
+        .unwrap();
+        for i in 1..=32u64 {
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Lookup, i, lookup_payload.len() as u32, 0),
+                &lookup_payload,
+            )
+            .await
+            .unwrap();
+            let (rh, rb) = read_frame(&mut rd).await.unwrap();
+            assert!(!rh.is_error());
+            assert_eq!(rh.request_id, i);
+            let attr = anymacfs_proto::fs::StatAttr::decode(&rb).unwrap();
+            assert_eq!(attr.size, 5);
+        }
+
+        // Phase 2: Pipelined burst of 24 concurrent Lookup requests (exercises WorkerPool + amfs-vsock-wr).
+        let collector = tokio::spawn(async move {
+            let mut got = HashMap::new();
+            while got.len() < 24 {
+                let (h, b) = read_frame(&mut rd).await.unwrap();
+                got.insert(h.request_id, (h, b));
+            }
+            (got, rd)
+        });
+        for i in 100..124u64 {
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Lookup, i, lookup_payload.len() as u32, 0),
+                &lookup_payload,
+            )
+            .await
+            .unwrap();
+        }
+        let (got, mut rd) = tokio::time::timeout(Duration::from_secs(10), collector)
+            .await
+            .expect("pipelined burst timed out")
+            .unwrap();
+        for i in 100..124u64 {
+            let (h, b) = &got[&i];
+            assert!(!h.is_error());
+            assert_eq!(anymacfs_proto::fs::StatAttr::decode(b).unwrap().size, 5);
+        }
+
+        // Phase 3: Return to QD=1 sequential requests after pipelined burst to verify wr_lock/queued_replies return to 0 cleanly.
+        for i in 200..216u64 {
+            write_frame(
+                &mut wr,
+                &FrameHeader::request(Opcode::Lookup, i, lookup_payload.len() as u32, 0),
+                &lookup_payload,
+            )
+            .await
+            .unwrap();
+            let (rh, rb) = read_frame(&mut rd).await.unwrap();
+            assert!(!rh.is_error());
+            assert_eq!(rh.request_id, i);
+            assert_eq!(anymacfs_proto::fs::StatAttr::decode(&rb).unwrap().size, 5);
+        }
+
+        drop(wr);
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

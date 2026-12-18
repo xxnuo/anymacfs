@@ -5,8 +5,8 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use anymacfs_proto::fs::{
     proto_to_darwin_rename_flags, proto_to_darwin_xattr_flags, CopyFileRangeReq,
@@ -16,22 +16,22 @@ use anymacfs_proto::fs::{
     ReaddirPlusResp, ReadlinkResp, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq,
     SetattrReq, SetxattrReq, StatAttr, StatFsInfo, StatfsReq, SymlinkReq, WriteHeader, WriteResp,
     PROTO_FALLOC_DEFAULT, PROTO_FALLOC_KEEP_SIZE, PROTO_O_ACCMODE, PROTO_O_APPEND, PROTO_O_CREAT,
-    PROTO_O_RDONLY, PROTO_O_TRUNC, PROTO_O_WRONLY, SETATTR_ATIME, SETATTR_ATIME_NOW, SETATTR_GID,
-    SETATTR_MODE, SETATTR_MTIME, SETATTR_MTIME_NOW, SETATTR_SIZE, SETATTR_UID,
+    PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_TRUNC, PROTO_O_WRONLY, SETATTR_ATIME, SETATTR_ATIME_NOW,
+    SETATTR_GID, SETATTR_MODE, SETATTR_MTIME, SETATTR_MTIME_NOW, SETATTR_SIZE, SETATTR_UID,
 };
 #[cfg(target_os = "macos")]
 use anymacfs_proto::fs::{SETATTR_CRTIME, SETATTR_FLAGS};
 #[cfg(not(target_os = "macos"))]
 use anymacfs_proto::fs::{
-    PROTO_O_DIRECTORY, PROTO_O_EXCL, PROTO_O_NOFOLLOW, PROTO_O_NONBLOCK, PROTO_O_RDWR,
-    PROTO_O_SYNC,
+    PROTO_O_DIRECTORY, PROTO_O_NOFOLLOW, PROTO_O_NONBLOCK, PROTO_O_RDWR, PROTO_O_SYNC,
 };
 #[cfg(any(not(target_os = "macos"), test))]
 use anymacfs_proto::fs::{
     PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, PROTO_XATTR_CREATE, PROTO_XATTR_REPLACE,
 };
 use anymacfs_proto::{
-    BatchReleaseReq, BatchReleaseResp, WriteCloseHeader, WriteCloseResp, MAX_PAYLOAD_LEN,
+    BatchOpendirItem, BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchReleaseResp,
+    BatchWriteCloseReq, BatchWriteCloseResp, WriteCloseHeader, WriteCloseResp, MAX_PAYLOAD_LEN,
     STATELESS_EOF_DH_FLAG, WRITE_CLOSE_DATASYNC, WRITE_CLOSE_FSYNC, WRITE_CLOSE_HAS_DATA,
     WRITE_CLOSE_SET_MTIME,
 };
@@ -39,7 +39,7 @@ use anymacfs_proto::{
 use crate::diskutil::MountRegistry;
 use crate::fd_pool::{
     guest_fullfsync_enabled, last_os_errno_linux, os_errno_to_linux, CachedPathFd, FdPool,
-    PooledBuf, SyncMode, BUFFER_SIZE, BULK_IO_MIN_OP_BYTES,
+    OpenFile, PooledBuf, SyncMode, WorkerPool, BUFFER_SIZE, BULK_IO_MIN_OP_BYTES,
 };
 
 const COPY_FILE_RANGE_FALLBACK_MAX: u64 = 16 * 1024 * 1024;
@@ -485,7 +485,9 @@ impl FsState {
             return Err(os_errno_to_linux(libc::EROFS));
         }
 
-        if (req.flags & (PROTO_O_CREAT | PROTO_O_TRUNC)) != 0 {
+        let is_exclusive_create =
+            (req.flags & (PROTO_O_CREAT | PROTO_O_EXCL)) == (PROTO_O_CREAT | PROTO_O_EXCL);
+        if (req.flags & (PROTO_O_CREAT | PROTO_O_TRUNC)) != 0 && !is_exclusive_create {
             self.pool.lru_pool.invalidate_path(req.vol_id, &norm);
         }
 
@@ -661,7 +663,16 @@ impl FsState {
     /// Always removes and closes `(hdr.vol_id, hdr.fh)` even if write, mtime, or sync fails.
     pub fn write_close(&self, hdr: &WriteCloseHeader, data: &[u8]) -> Result<WriteCloseResp, i32> {
         let file = self.pool.active_fds.remove(hdr.vol_id, hdr.fh)?;
+        self.write_close_open_file(file, hdr, data)
+            .map(|written| WriteCloseResp { written })
+    }
 
+    fn write_close_open_file(
+        &self,
+        file: Arc<OpenFile>,
+        hdr: &WriteCloseHeader,
+        data: &[u8],
+    ) -> Result<u32, i32> {
         let result: Result<u32, i32> = (|| {
             let mut written_u32 = 0u32;
             let has_data = (hdr.flags & WRITE_CLOSE_HAS_DATA) != 0 || !data.is_empty();
@@ -727,7 +738,42 @@ impl FsState {
 
         file.prepare_close_nocache();
         drop(file);
-        result.map(|written| WriteCloseResp { written })
+        result
+    }
+
+    /// Batched fused write + optional mtime + optional fsync + close (`OP_BATCH_WRITE_CLOSE`).
+    /// Continues closing every item in the batch even if an earlier item fails so no FDs leak.
+    pub fn batch_write_close(
+        &self,
+        req: &BatchWriteCloseReq,
+    ) -> Result<BatchWriteCloseResp, i32> {
+        let mut closed: u16 = 0;
+        let mut first_errno: i32 = 0;
+        for item in &req.items {
+            match self
+                .pool
+                .active_fds
+                .remove(item.header.vol_id, item.header.fh)
+            {
+                Ok(file) => {
+                    if let Err(e) = self.write_close_open_file(file, &item.header, &item.data) {
+                        if first_errno == 0 {
+                            first_errno = e;
+                        }
+                    }
+                    closed = closed.saturating_add(1);
+                }
+                Err(e) => {
+                    if first_errno == 0 {
+                        first_errno = e;
+                    }
+                }
+            }
+        }
+        Ok(BatchWriteCloseResp {
+            closed,
+            first_errno,
+        })
     }
 
     /// Batched close of up to 256 file handles (`OP_BATCH_RELEASE`).
@@ -1043,7 +1089,18 @@ impl FsState {
         req: &PathTarget,
         max_initial_bytes: usize,
     ) -> Result<(u64, ReaddirPlusResp), i32> {
-        let entries = self.enumerate_dir(registry, req)?;
+        let vol = self.resolve_volume(registry, req.vol_id)?;
+        self.opendir_with_initial_in_vol(&vol, req.vol_id, &req.rel_path, max_initial_bytes)
+    }
+
+    fn opendir_with_initial_in_vol(
+        &self,
+        vol: &VolumeRoot,
+        vol_id: u32,
+        rel_path: &str,
+        max_initial_bytes: usize,
+    ) -> Result<(u64, ReaddirPlusResp), i32> {
+        let entries = self.enumerate_dir_in_vol(vol, rel_path)?;
         let budget = max_initial_bytes
             .min((MAX_PAYLOAD_LEN as usize).saturating_sub(OpendirResp::ENCODED_LEN));
         let mut used = ReaddirPlusResp::HEADER_OVERHEAD;
@@ -1067,7 +1124,7 @@ impl FsState {
             ));
         }
         let initial_entries = entries[..fit_count].to_vec();
-        let dh = self.pool.open_dirs.insert(req.vol_id, entries);
+        let dh = self.pool.open_dirs.insert(vol_id, entries);
         Ok((
             dh,
             ReaddirPlusResp {
@@ -1077,13 +1134,149 @@ impl FsState {
         ))
     }
 
+    /// Opens up to 32 directories in one RPC (`OP_BATCH_OPENDIR`), dispatching `>= 2` paths in
+    /// parallel across `WorkerPool` while preserving exact input order and per-directory errors.
+    pub fn batch_opendir(
+        self: &Arc<Self>,
+        registry: &MountRegistry,
+        req: &BatchOpendirReq,
+    ) -> Result<BatchOpendirResp, i32> {
+        let n = req.rel_paths.len();
+        if n == 0 {
+            return Ok(BatchOpendirResp { dirs: Vec::new() });
+        }
+
+        let vol = match self.resolve_volume(registry, req.vol_id) {
+            Ok(v) => v,
+            Err(errno) => {
+                let dirs = req
+                    .rel_paths
+                    .iter()
+                    .map(|rel_path| BatchOpendirItem {
+                        rel_path: rel_path.clone(),
+                        errno,
+                        dh: 0,
+                        listing: ReaddirPlusResp::default(),
+                    })
+                    .collect();
+                return Ok(BatchOpendirResp { dirs });
+            }
+        };
+
+        let max_bytes = req.max_entry_bytes_per_dir as usize;
+        let open_one = |fs: &FsState, vol: &VolumeRoot, rel_path: String| -> BatchOpendirItem {
+            match fs.opendir_with_initial_in_vol(vol, req.vol_id, &rel_path, max_bytes) {
+                Ok((dh, listing)) => BatchOpendirItem {
+                    rel_path,
+                    errno: 0,
+                    dh,
+                    listing,
+                },
+                Err(errno) => BatchOpendirItem {
+                    rel_path,
+                    errno,
+                    dh: 0,
+                    listing: ReaddirPlusResp::default(),
+                },
+            }
+        };
+
+        if n == 1 {
+            let item = open_one(self, &vol, req.rel_paths[0].clone());
+            return Ok(BatchOpendirResp { dirs: vec![item] });
+        }
+
+        let paths = Arc::new(req.rel_paths.clone());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let remaining = Arc::new(AtomicUsize::new(n));
+        let results: Arc<Mutex<Vec<Option<BatchOpendirItem>>>> =
+            Arc::new(Mutex::new(vec![None; n]));
+        let done = Arc::new((Mutex::new(()), Condvar::new()));
+        let vol_id = req.vol_id;
+        let pool = WorkerPool::global();
+
+        // Spawn n - 1 helper tasks on WorkerPool while the caller also drains `next_idx`,
+        // guaranteeing parallel execution without any possibility of worker-pool deadlock.
+        for _ in 0..(n - 1) {
+            let fs_c = Arc::clone(self);
+            let vol_c = vol.clone();
+            let paths_c = Arc::clone(&paths);
+            let next_c = Arc::clone(&next_idx);
+            let rem_c = Arc::clone(&remaining);
+            let res_c = Arc::clone(&results);
+            let done_c = Arc::clone(&done);
+            pool.submit(move || loop {
+                let idx = next_c.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let rel_path = paths_c[idx].clone();
+                let item = match fs_c.opendir_with_initial_in_vol(&vol_c, vol_id, &rel_path, max_bytes) {
+                    Ok((dh, listing)) => BatchOpendirItem {
+                        rel_path,
+                        errno: 0,
+                        dh,
+                        listing,
+                    },
+                    Err(errno) => BatchOpendirItem {
+                        rel_path,
+                        errno,
+                        dh: 0,
+                        listing: ReaddirPlusResp::default(),
+                    },
+                };
+                res_c.lock().expect("batch_opendir results lock poisoned")[idx] = Some(item);
+                if rem_c.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = done_c.0.lock().expect("batch_opendir done lock poisoned");
+                    done_c.1.notify_one();
+                }
+            });
+        }
+
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            let item = open_one(self, &vol, paths[idx].clone());
+            results.lock().expect("batch_opendir results lock poisoned")[idx] = Some(item);
+            if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _g = done.0.lock().expect("batch_opendir done lock poisoned");
+                done.1.notify_one();
+            }
+        }
+
+        {
+            let mut guard = done.0.lock().expect("batch_opendir done lock poisoned");
+            while remaining.load(Ordering::Acquire) != 0 {
+                guard = done.1.wait(guard).expect("batch_opendir condvar poisoned");
+            }
+        }
+
+        let dirs = results
+            .lock()
+            .expect("batch_opendir results lock poisoned")
+            .iter_mut()
+            .map(|slot| slot.take().expect("batch_opendir slot populated"))
+            .collect();
+        Ok(BatchOpendirResp { dirs })
+    }
+
     fn enumerate_dir(
         &self,
         registry: &MountRegistry,
         req: &PathTarget,
     ) -> Result<Vec<DirEntryPlus>, i32> {
         let vol = self.resolve_volume(registry, req.vol_id)?;
-        let norm = normalize_rel_path(&req.rel_path)?;
+        self.enumerate_dir_in_vol(&vol, &req.rel_path)
+    }
+
+    fn enumerate_dir_in_vol(
+        &self,
+        vol: &VolumeRoot,
+        rel_path: &str,
+    ) -> Result<Vec<DirEntryPlus>, i32> {
+        let norm = normalize_rel_path(rel_path)?;
         let c_path = resolve_host_cstr(&vol.path, &norm)?;
 
         #[cfg(target_os = "macos")]
@@ -3404,6 +3597,251 @@ mod tests {
         assert!(fs.pool.dir_fd_cache.len() > 0);
         fs.clear_volumes();
         assert_eq!(fs.pool.dir_fd_cache.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_write_close_writes_mtime_syncs_and_closes_all_even_on_partial_error() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_batch_wc", false);
+        std::fs::write(root.join("ro.txt"), b"readonly").unwrap();
+
+        let open_w = |name: &str| {
+            fs.open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT | PROTO_O_TRUNC,
+                    mode: 0o644,
+                    rel_path: name.into(),
+                },
+            )
+            .unwrap()
+            .fh
+        };
+        let fh_a = open_w("a.txt");
+        let fh_b = open_w("b.txt");
+        let fh_c = open_w("c.txt");
+        let fh_ro = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_RDONLY,
+                    mode: 0,
+                    rel_path: "ro.txt".into(),
+                },
+            )
+            .unwrap()
+            .fh;
+        assert_eq!(fs.pool.active_fds.len(), 4);
+
+        let req = BatchWriteCloseReq {
+            items: vec![
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh_a,
+                        offset: 0,
+                        flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_SET_MTIME | WRITE_CLOSE_DATASYNC,
+                        mtime_sec: 1_700_001_234,
+                        mtime_nsec: 0,
+                    },
+                    data: b"alpha".to_vec(),
+                },
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh_ro,
+                        offset: 0,
+                        flags: WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"fail".to_vec(),
+                },
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: 999_999,
+                        offset: 0,
+                        flags: 0,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: Vec::new(),
+                },
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh_b,
+                        offset: 0,
+                        flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_FSYNC,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"bravo".to_vec(),
+                },
+                anymacfs_proto::BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id,
+                        fh: fh_c,
+                        offset: 0,
+                        flags: 0,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: Vec::new(),
+                },
+            ],
+        };
+
+        let resp = fs.batch_write_close(&req).unwrap();
+        assert_eq!(resp.closed, 4, "all 4 valid handles must be closed");
+        assert_eq!(resp.first_errno, os_errno_to_linux(libc::EBADF));
+        assert_eq!(
+            fs.pool.active_fds.len(),
+            0,
+            "no open handles may leak after partial error in batch_write_close"
+        );
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"bravo");
+        assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"");
+        let st_a = fs
+            .lookup(
+                &reg,
+                &LookupReq {
+                    vol_id,
+                    rel_path: "a.txt".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(st_a.mtime_sec, 1_700_001_234);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_opendir_parallel_order_partial_enoent_and_stateless_eof() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_batch_opendir", false);
+        let fs = Arc::new(fs);
+        std::fs::create_dir_all(root.join("dir_a")).unwrap();
+        std::fs::create_dir_all(root.join("dir_b")).unwrap();
+        std::fs::create_dir_all(root.join("dir_big")).unwrap();
+        for i in 0..2 {
+            std::fs::write(root.join(format!("dir_a/a{i}.txt")), b"a").unwrap();
+        }
+        for i in 0..3 {
+            std::fs::write(root.join(format!("dir_b/b{i}.txt")), b"b").unwrap();
+        }
+        for i in 0..60 {
+            std::fs::write(root.join(format!("dir_big/entry_{i:03}.txt")), b"c").unwrap();
+        }
+
+        let req = BatchOpendirReq {
+            vol_id,
+            max_entry_bytes_per_dir: 2048,
+            rel_paths: vec![
+                "dir_a".into(),
+                "dir_missing".into(),
+                "dir_b".into(),
+                "dir_big".into(),
+            ],
+        };
+        let resp = fs.batch_opendir(&reg, &req).unwrap();
+        assert_eq!(resp.dirs.len(), 4);
+
+        // Input order preserved:
+        assert_eq!(resp.dirs[0].rel_path, "dir_a");
+        assert_eq!(resp.dirs[0].errno, 0);
+        assert!(resp.dirs[0].listing.eof);
+        assert_eq!(resp.dirs[0].listing.entries.len(), 2);
+        assert_ne!(resp.dirs[0].dh & STATELESS_EOF_DH_FLAG, 0);
+
+        assert_eq!(resp.dirs[1].rel_path, "dir_missing");
+        assert_eq!(resp.dirs[1].errno, os_errno_to_linux(libc::ENOENT));
+        assert_eq!(resp.dirs[1].dh, 0);
+        assert!(resp.dirs[1].listing.entries.is_empty());
+
+        assert_eq!(resp.dirs[2].rel_path, "dir_b");
+        assert_eq!(resp.dirs[2].errno, 0);
+        assert!(resp.dirs[2].listing.eof);
+        assert_eq!(resp.dirs[2].listing.entries.len(), 3);
+        assert_ne!(resp.dirs[2].dh & STATELESS_EOF_DH_FLAG, 0);
+
+        assert_eq!(resp.dirs[3].rel_path, "dir_big");
+        assert_eq!(resp.dirs[3].errno, 0);
+        assert!(!resp.dirs[3].listing.eof);
+        assert_eq!(resp.dirs[3].dh & STATELESS_EOF_DH_FLAG, 0);
+        assert!(resp.dirs[3].listing.entries.len() < 60);
+
+        // Only dir_big (eof == false) should hold a stateful entry in open_dirs.
+        assert_eq!(fs.pool.open_dirs.len(), 1);
+        fs.releasedir(&ReleasedirReq {
+            vol_id,
+            dh: resp.dirs[3].dh,
+        })
+        .unwrap();
+        assert_eq!(fs.pool.open_dirs.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_creat_excl_skips_lru_invalidation_while_trunc_invalidates() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_excl_lru", false);
+        let dummy_path = root.join("dummy.txt");
+        std::fs::write(&dummy_path, b"d").unwrap();
+        let dummy_fd = std::os::unix::io::IntoRawFd::into_raw_fd(
+            std::fs::File::open(&dummy_path).unwrap(),
+        );
+        fs.pool
+            .lru_pool
+            .insert(vol_id, "new_excl.txt".into(), dummy_fd);
+
+        let opened = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_WRONLY | PROTO_O_CREAT | PROTO_O_EXCL,
+                    mode: 0o644,
+                    rel_path: "new_excl.txt".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            fs.pool.lru_pool.get(vol_id, "new_excl.txt").is_some(),
+            "O_CREAT|O_EXCL must skip lru_pool.invalidate_path"
+        );
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: opened.fh,
+            flags: 0,
+        })
+        .unwrap();
+
+        let opened2 = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_WRONLY | PROTO_O_TRUNC,
+                    mode: 0o644,
+                    rel_path: "new_excl.txt".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            fs.pool.lru_pool.get(vol_id, "new_excl.txt").is_none(),
+            "O_TRUNC without O_CREAT|O_EXCL must still invalidate lru_pool"
+        );
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: opened2.fh,
+            flags: 0,
+        })
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
     }
