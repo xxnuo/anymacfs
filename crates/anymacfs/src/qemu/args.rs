@@ -811,6 +811,100 @@ pub fn is_block_device(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetDiscardOpts {
+    pub discard_unmap: bool,
+    pub detect_zeroes_unmap: bool,
+}
+
+/// Resolves QEMU `discard=unmap` and `detect-zeroes=unmap` options for a target disk.
+///
+/// Controlled by `ANYMACFS_QEMU_DISCARD` (`auto` | `unmap` | `ignore` | `off` | `0`) and
+/// `ANYMACFS_QEMU_DETECT_ZEROES` (`unmap`).
+///
+/// By default (`None` / `auto`):
+/// - Read-only targets and host block devices disable both.
+/// - `qcow2` regular files enable both so sparse images stay compact.
+/// - `raw` regular files disable both to avoid QEMU zero-scan CPU overhead and
+///   host filesystem hole-punch latency spikes.
+pub fn resolve_target_discard_opts(
+    format: &str,
+    read_only: bool,
+    is_block_device: bool,
+    discard_env: Option<&str>,
+    detect_zeroes_env: Option<&str>,
+) -> TargetDiscardOpts {
+    let is_qcow2 = format.trim().eq_ignore_ascii_case("qcow2");
+    let detect_zeroes_unmap_env = detect_zeroes_env
+        .map(|v| v.trim().eq_ignore_ascii_case("unmap"))
+        .unwrap_or(false);
+
+    match discard_env
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ignore") | Some("off") | Some("0") => TargetDiscardOpts {
+            discard_unmap: false,
+            detect_zeroes_unmap: false,
+        },
+        Some("unmap") => TargetDiscardOpts {
+            discard_unmap: !read_only,
+            detect_zeroes_unmap: !read_only && (is_qcow2 || detect_zeroes_unmap_env),
+        },
+        other => {
+            if let Some(val) = other {
+                if !val.is_empty() && val != "auto" {
+                    warn!(
+                        value = %val,
+                        "ignoring unrecognized ANYMACFS_QEMU_DISCARD value; using auto"
+                    );
+                }
+            }
+            if read_only || is_block_device {
+                TargetDiscardOpts {
+                    discard_unmap: false,
+                    detect_zeroes_unmap: false,
+                }
+            } else if is_qcow2 {
+                TargetDiscardOpts {
+                    discard_unmap: true,
+                    detect_zeroes_unmap: true,
+                }
+            } else {
+                TargetDiscardOpts {
+                    discard_unmap: false,
+                    detect_zeroes_unmap: false,
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_target_discard_opts_from_env(
+    format: &str,
+    read_only: bool,
+    is_block_device: bool,
+) -> TargetDiscardOpts {
+    let discard_env = std::env::var("ANYMACFS_QEMU_DISCARD").ok();
+    let detect_zeroes_env = std::env::var("ANYMACFS_QEMU_DETECT_ZEROES").ok();
+    resolve_target_discard_opts(
+        format,
+        read_only,
+        is_block_device,
+        discard_env.as_deref(),
+        detect_zeroes_env.as_deref(),
+    )
+}
+
+fn append_target_discard_drive_opts(drive_arg: &mut String, opts: TargetDiscardOpts) {
+    if opts.discard_unmap {
+        drive_arg.push_str(",discard=unmap");
+    }
+    if opts.detect_zeroes_unmap {
+        drive_arg.push_str(",detect-zeroes=unmap");
+    }
+}
+
 pub fn build_hotplug_blockdev_add(
     path: &Path,
     format: &str,
@@ -838,9 +932,12 @@ pub fn build_hotplug_blockdev_add(
             }
         }
     });
-    if !read_only {
-        if let Some(map) = obj.as_object_mut() {
+    let discard_opts = resolve_target_discard_opts_from_env(format, read_only, is_blk);
+    if let Some(map) = obj.as_object_mut() {
+        if discard_opts.discard_unmap {
             map.insert("discard".to_string(), serde_json::json!("unmap"));
+        }
+        if discard_opts.detect_zeroes_unmap {
             map.insert("detect-zeroes".to_string(), serde_json::json!("unmap"));
         }
     }
@@ -1203,7 +1300,12 @@ pub fn build_qemu_args(
                 if target.read_only {
                     drive_arg.push_str(",readonly=on");
                 } else {
-                    drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+                    let discard_opts = resolve_target_discard_opts_from_env(
+                        &target.format,
+                        target.read_only,
+                        is_block_device(&target.path),
+                    );
+                    append_target_discard_drive_opts(&mut drive_arg, discard_opts);
                 }
                 args.push("-drive".into());
                 args.push(drive_arg);
@@ -1237,7 +1339,12 @@ pub fn build_qemu_args(
                 if target.read_only {
                     drive_arg.push_str(",readonly=on");
                 } else {
-                    drive_arg.push_str(",discard=unmap,detect-zeroes=unmap");
+                    let discard_opts = resolve_target_discard_opts_from_env(
+                        &target.format,
+                        target.read_only,
+                        is_block_device(&target.path),
+                    );
+                    append_target_discard_drive_opts(&mut drive_arg, discard_opts);
                 }
                 args.push("-drive".into());
                 args.push(drive_arg);
@@ -1710,12 +1817,26 @@ mod tests {
         assert_eq!(rw_file["node-name"], "target_blk");
         assert_eq!(rw_file["driver"], "raw");
         assert_eq!(rw_file["read-only"], false);
-        assert_eq!(rw_file["discard"], "unmap");
+        assert!(rw_file.get("discard").is_none());
+        assert!(rw_file.get("detect-zeroes").is_none());
         assert_eq!(rw_file["file"]["driver"], "file");
         assert_eq!(rw_file["file"]["filename"], "/disks/apfs.img");
         assert_eq!(rw_file["file"]["aio"], "io_uring");
         assert_eq!(rw_file["file"]["cache"]["direct"], true);
         assert_eq!(rw_file["file"]["cache"]["no-flush"], false);
+
+        let rw_blk = build_hotplug_blockdev_add(
+            Path::new("/dev/sdb"),
+            "raw",
+            false,
+            AioBackend::Native,
+            true,
+            true,
+        );
+        assert_eq!(rw_blk["read-only"], false);
+        assert!(rw_blk.get("discard").is_none());
+        assert!(rw_blk.get("detect-zeroes").is_none());
+        assert_eq!(rw_blk["file"]["driver"], "host_device");
 
         let ro_blk = build_hotplug_blockdev_add(
             Path::new("/dev/sdb"),
@@ -1727,6 +1848,7 @@ mod tests {
         );
         assert_eq!(ro_blk["read-only"], true);
         assert!(ro_blk.get("discard").is_none());
+        assert!(ro_blk.get("detect-zeroes").is_none());
         assert_eq!(ro_blk["file"]["driver"], "host_device");
         assert_eq!(ro_blk["file"]["aio"], "native");
 
@@ -2074,17 +2196,27 @@ mod tests {
             "id=target,if=none,file={},format=raw,",
             target_img.display()
         )));
-        assert!(restore_joined.contains("discard=unmap,detect-zeroes=unmap"));
+        assert!(!restore_joined.contains("discard=unmap"));
+        assert!(!restore_joined.contains("detect-zeroes=unmap"));
         assert!(restore_joined.contains(
             "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT"
         ));
         assert!(restore_args.windows(2).any(|w| w[0] == "-incoming" && w[1] == "defer"));
+
+        // Writable qcow2 target on restore keeps discard=unmap,detect-zeroes=unmap.
+        let mut qcow2_restore_spec = restore_spec.clone();
+        qcow2_restore_spec.target.as_mut().unwrap().format = "qcow2".into();
+        let qcow2_restore_joined = build_qemu_args(&qcow2_restore_spec, &probes)
+            .unwrap()
+            .join(" ");
+        assert!(qcow2_restore_joined.contains("discard=unmap,detect-zeroes=unmap"));
 
         // Read-only target on restore passes readonly=on without discard=unmap.
         restore_spec.target.as_mut().unwrap().read_only = true;
         let ro_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
         assert!(ro_joined.contains(",readonly=on"));
         assert!(!ro_joined.contains("discard=unmap"));
+        assert!(!ro_joined.contains("detect-zeroes=unmap"));
 
         // Missing ram.bin on restore must fail cleanly.
         restore_spec.ram_file = Some(RamBackendSpec::FileCow(dir.join("missing-ram.bin")));
@@ -2320,6 +2452,189 @@ mod tests {
         assert!(restore_joined.contains(
             "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_discard_opts_matrix() {
+        let disabled = TargetDiscardOpts {
+            discard_unmap: false,
+            detect_zeroes_unmap: false,
+        };
+        let discard_only = TargetDiscardOpts {
+            discard_unmap: true,
+            detect_zeroes_unmap: false,
+        };
+        let both = TargetDiscardOpts {
+            discard_unmap: true,
+            detect_zeroes_unmap: true,
+        };
+
+        // Default (None / auto): raw regular file disables both; qcow2 regular file enables both.
+        assert_eq!(resolve_target_discard_opts("raw", false, false, None, None), disabled);
+        assert_eq!(
+            resolve_target_discard_opts("raw", false, false, Some("auto"), None),
+            disabled
+        );
+        assert_eq!(
+            resolve_target_discard_opts("qcow2", false, false, None, None),
+            both
+        );
+        assert_eq!(
+            resolve_target_discard_opts("qcow2", false, false, Some("auto"), None),
+            both
+        );
+
+        // Block devices and read-only targets disable both by default.
+        assert_eq!(resolve_target_discard_opts("raw", false, true, None, None), disabled);
+        assert_eq!(resolve_target_discard_opts("qcow2", false, true, None, None), disabled);
+        assert_eq!(resolve_target_discard_opts("raw", true, false, None, None), disabled);
+        assert_eq!(resolve_target_discard_opts("qcow2", true, false, None, None), disabled);
+        assert_eq!(resolve_target_discard_opts("raw", true, true, None, None), disabled);
+
+        // Explicit ignore / off / 0 disables both even for writable qcow2.
+        for val in ["ignore", "off", "0", " IGNORE ", "OFF"] {
+            assert_eq!(
+                resolve_target_discard_opts("qcow2", false, false, Some(val), Some("unmap")),
+                disabled
+            );
+            assert_eq!(
+                resolve_target_discard_opts("raw", false, false, Some(val), Some("unmap")),
+                disabled
+            );
+        }
+
+        // Explicit unmap: enables discard for writable targets; detect-zeroes only for qcow2 or explicit detect_zeroes=unmap.
+        assert_eq!(
+            resolve_target_discard_opts("raw", false, false, Some("unmap"), None),
+            discard_only
+        );
+        assert_eq!(
+            resolve_target_discard_opts("raw", false, true, Some("unmap"), None),
+            discard_only
+        );
+        assert_eq!(
+            resolve_target_discard_opts("raw", false, false, Some("unmap"), Some("unmap")),
+            both
+        );
+        assert_eq!(
+            resolve_target_discard_opts("qcow2", false, false, Some("unmap"), None),
+            both
+        );
+        // Read-only never enables discard or detect-zeroes even when forced via env.
+        assert_eq!(
+            resolve_target_discard_opts("raw", true, false, Some("unmap"), Some("unmap")),
+            disabled
+        );
+        assert_eq!(
+            resolve_target_discard_opts("qcow2", true, false, Some("unmap"), Some("unmap")),
+            disabled
+        );
+
+        // Drive arg formatting helper.
+        let mut s_disabled = String::from("id=target,if=none");
+        append_target_discard_drive_opts(&mut s_disabled, disabled);
+        assert_eq!(s_disabled, "id=target,if=none");
+
+        let mut s_discard_only = String::from("id=target,if=none");
+        append_target_discard_drive_opts(&mut s_discard_only, discard_only);
+        assert_eq!(s_discard_only, "id=target,if=none,discard=unmap");
+
+        let mut s_both = String::from("id=target,if=none");
+        append_target_discard_drive_opts(&mut s_both, both);
+        assert_eq!(
+            s_both,
+            "id=target,if=none,discard=unmap,detect-zeroes=unmap"
+        );
+    }
+
+    #[test]
+    fn cold_boot_target_drive_omits_discard_on_raw_and_keeps_on_qcow2() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-discard")
+            .join(format!("{}", std::process::id()));
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let raw_rec = dir.join("BaseSystem.raw");
+        let raw_target = dir.join("target.img");
+        let qcow2_target = dir.join("target.qcow2");
+        for f in [
+            &ovmf_code,
+            &ovmf_vars,
+            &boot_img,
+            &raw_rec,
+            &raw_target,
+            &qcow2_target,
+        ] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: Some(true),
+            clocksource: Some("tsc".into()),
+            io_uring_allowed: true,
+            linux_aio_allowed: true,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: parse_proc_cpuinfo("vendor_id : GenuineIntel\nflags : avx2 nonstop_tsc\n"),
+        };
+
+        let mut spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dir.join("BaseSystem.dmg"),
+            recovery_raw: Some(raw_rec),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock {
+                cid: 100,
+                port: 19999,
+            },
+            target: Some(TargetDiskSpec {
+                path: raw_target,
+                format: "raw".into(),
+                bus: DiskBus::VirtioBlk,
+                read_only: false,
+                sector_sizes: None,
+            }),
+            target_logical_block_size: 512,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: false,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        // Raw regular file: no discard=unmap, no detect-zeroes=unmap.
+        let raw_joined = build_qemu_args(&spec, &probes).unwrap().join(" ");
+        assert!(raw_joined.contains("id=target,if=none,"));
+        assert!(!raw_joined.contains("discard=unmap"));
+        assert!(!raw_joined.contains("detect-zeroes=unmap"));
+
+        // Writable qcow2 regular file: both enabled.
+        spec.target.as_mut().unwrap().path = qcow2_target;
+        spec.target.as_mut().unwrap().format = "qcow2".into();
+        let qcow2_joined = build_qemu_args(&spec, &probes).unwrap().join(" ");
+        assert!(qcow2_joined.contains("discard=unmap,detect-zeroes=unmap"));
+
+        // Read-only qcow2 regular file: readonly=on, neither discard nor detect-zeroes.
+        spec.target.as_mut().unwrap().read_only = true;
+        let qcow2_ro_joined = build_qemu_args(&spec, &probes).unwrap().join(" ");
+        assert!(qcow2_ro_joined.contains(",readonly=on"));
+        assert!(!qcow2_ro_joined.contains("discard=unmap"));
+        assert!(!qcow2_ro_joined.contains("detect-zeroes=unmap"));
 
         let _ = fs::remove_dir_all(&dir);
     }
