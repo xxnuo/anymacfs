@@ -1008,3 +1008,59 @@ async fn round4_hot_opendir_stateless_eof_invalidation_and_sibling_lookahead() {
 
     m.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round4_opendir_then_rename_then_readdir_does_not_poison_dir_cache() {
+    let Some(m) = mount("r4_dir_race", |a| {
+        a.seed("src/new.txt", b"hello");
+        a.seed("dst/old.txt", b"world");
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+    let mp1 = mp.clone();
+    blocking(move || {
+        use std::ffi::{CStr, CString};
+        let dst = mp1.join("dst");
+        let dst_c = CString::new(dst.to_str().unwrap()).unwrap();
+        // 1. Open `dst` (triggers FUSE_OPENDIR without VFS inode_lock).
+        let dirp = unsafe { libc::opendir(dst_c.as_ptr()) };
+        assert!(!dirp.is_null(), "opendir(dst) failed");
+
+        // 2. Rename `src/new.txt` -> `dst/new.txt` BEFORE calling readdir(offset=0) on `dirp`.
+        fs::rename(mp1.join("src/new.txt"), dst.join("new.txt")).unwrap();
+
+        // 3. Read `dirp` from offset 0: must refresh stale OpenDir snapshot and see `new.txt`,
+        //    never poisoning Linux's FOPEN_CACHE_DIR page cache.
+        let mut names = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+        }
+        unsafe {
+            libc::closedir(dirp);
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["new.txt".to_string(), "old.txt".to_string()],
+            "readdir(offset=0) after concurrent rename must include newly renamed file"
+        );
+
+        // 4. Subsequent remove_dir_all must succeed without ENOTEMPTY.
+        fs::remove_dir_all(&dst).unwrap();
+    })
+    .await;
+
+    m.finish().await;
+}

@@ -750,6 +750,8 @@ impl OpenFile {
 struct OpenDir {
     vol_id: u32,
     ino: u64,
+    /// Guest-side directory handle (`0` for host-only `DirSnapshotCache` handles).
+    guest_dh: u64,
     /// `MetadataCache::listing_token()` taken before the guest `OPENDIR`.
     token: u64,
     /// Names seen so far by a contiguous listing starting at offset 0.
@@ -2064,6 +2066,7 @@ impl AnymacFs {
                             OpenDir {
                                 vol_id,
                                 ino: hdr.nodeid,
+                                guest_dh: 0,
                                 token,
                                 names: HashSet::new(),
                                 next_guest_off: 0,
@@ -2120,10 +2123,23 @@ impl AnymacFs {
                 };
                 let offset_after_dots = rd_in.offset.max(2);
                 let guest_offset = offset_after_dots.saturating_sub(2);
+                // When starting a directory read at offset 0 (serialized by VFS inode_lock),
+                // reject stale snapshots if any mutation occurred after FUSE_OPENDIR so we
+                // never poison Linux's FOPEN_CACHE_DIR page cache.
+                let current_token = if rd_in.offset == 0 {
+                    Some(self.cache.read().unwrap().listing_token())
+                } else {
+                    None
+                };
                 // Check EOF hit or prefetched batch hit without mutating open_dirs if miss.
                 let hit = {
                     let guard = self.open_dirs.lock().unwrap();
                     let d = guard.get(&rd_in.fh)?;
+                    if let Some(cur_tok) = current_token {
+                        if d.token != cur_tok {
+                            return None;
+                        }
+                    }
                     if rd_in.offset != 0 && d.eof_fuse_off == Some(offset_after_dots) {
                         Some(None)
                     } else {
@@ -3880,6 +3896,7 @@ impl AnymacFs {
                             OpenDir {
                                 vol_id,
                                 ino,
+                                guest_dh: 0,
                                 token,
                                 names: HashSet::new(),
                                 next_guest_off: 0,
@@ -3938,6 +3955,7 @@ impl AnymacFs {
                     OpenDir {
                         vol_id,
                         ino,
+                        guest_dh: dh,
                         token,
                         names: HashSet::new(),
                         next_guest_off: 0,
@@ -4006,26 +4024,135 @@ impl AnymacFs {
             return Ok(());
         }
 
-        // Serve from the prefetched batch when it covers `guest_offset`. The guest's
-        // `open_dirs` snapshot is immutable for the lifetime of `dh`, so keeping the
-        // host batch for the handle's lifetime never loses freshness relative to the guest.
-        let (cached, dir_token) = {
+        // When starting at offset 0 (serialized by VFS `inode_lock`), verify the handle's
+        // snapshot token is still current. In Linux VFS, `FUSE_OPENDIR` runs without
+        // `inode_lock(dir)`, so a concurrent `RENAME`/`CREATE`/`UNLINK` can complete between
+        // `FUSE_OPENDIR` and the first `FUSE_READDIR(offset=0)`. Serving a pre-mutation
+        // snapshot would poison Linux's `FOPEN_CACHE_DIR` page cache.
+        if rd_in.offset == 0 {
+            let current_token = self.cache.read().unwrap().listing_token();
+            let is_stale = self
+                .open_dirs
+                .lock()
+                .unwrap()
+                .get(&rd_in.fh)
+                .is_some_and(|d| d.token != current_token);
+            if is_stale {
+                let cache_enabled = dir_cache_enabled();
+                let cached_snap = if cache_enabled {
+                    self.cache
+                        .read()
+                        .unwrap()
+                        .get_dir_snapshot(dir_ino, Instant::now())
+                } else {
+                    None
+                };
+                if let Some((pf, snap_token)) = cached_snap {
+                    if let Some(d) = self.open_dirs.lock().unwrap().get_mut(&rd_in.fh) {
+                        d.token = snap_token;
+                        d.prefetch = Some(pf);
+                        d.eof_fuse_off = None;
+                        d.names.clear();
+                        d.next_guest_off = 0;
+                        d.contiguous = true;
+                    }
+                } else {
+                    let req = PathTarget::new(vol_id, &rel_path)
+                        .encode()
+                        .map_err(|_| libc::EINVAL)?;
+                    let fresh_token = self.cache.read().unwrap().listing_token();
+                    self.call_rpc(
+                        self.pool.meta_conn(),
+                        Opcode::Opendir,
+                        0,
+                        &req,
+                        rpc_scratch,
+                    )
+                    .await?;
+                    let (new_dh, initial) = anymacfs_proto::fs::OpendirResp::decode_ext(rpc_scratch)
+                        .map_err(|_| libc::EIO)?;
+                    let new_needs_guest_release = (new_dh & STATELESS_EOF_DH_FLAG) == 0;
+                    let fetched_at = Instant::now();
+                    let new_prefetch = initial.map(|batch| {
+                        Arc::new(DirPrefetch {
+                            start: 0,
+                            entries: batch.entries,
+                            eof: batch.eof,
+                            fetched_at,
+                        })
+                    });
+                    if cache_enabled {
+                        if let Some(ref pf) = new_prefetch {
+                            if pf.start == 0 && pf.eof {
+                                self.cache.write().unwrap().insert_dir_snapshot(
+                                    dir_ino,
+                                    Arc::clone(pf),
+                                    fresh_token,
+                                    fetched_at,
+                                );
+                            }
+                        }
+                    }
+                    let old_guest_to_release = {
+                        let mut guard = self.open_dirs.lock().unwrap();
+                        if let Some(d) = guard.get_mut(&rd_in.fh) {
+                            let old = if d.needs_guest_release {
+                                Some((d.vol_id, d.guest_dh))
+                            } else {
+                                None
+                            };
+                            d.guest_dh = new_dh;
+                            d.needs_guest_release = new_needs_guest_release;
+                            d.token = fresh_token;
+                            d.prefetch = new_prefetch;
+                            d.eof_fuse_off = None;
+                            d.names.clear();
+                            d.next_guest_off = 0;
+                            d.contiguous = true;
+                            old
+                        } else if new_needs_guest_release {
+                            Some((vol_id, new_dh))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((old_vol, old_dh)) = old_guest_to_release {
+                        let rel_req = ReleasedirReq {
+                            vol_id: old_vol,
+                            dh: old_dh,
+                        }
+                        .encode();
+                        let conn = Arc::clone(self.pool.meta_conn());
+                        self.spawn_close(async move {
+                            let mut out = Vec::new();
+                            let _ = call_conn(&conn, Opcode::Releasedir, 0, &[&rel_req], &mut out)
+                                .await;
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+
+        // Serve from the prefetched batch when it covers `guest_offset`.
+        let (cached, dir_token, guest_dh) = {
             let guard = self.open_dirs.lock().unwrap();
             let d = guard.get(&rd_in.fh);
             let token = d.map(|d| d.token);
+            let gdh = d.map(|d| d.guest_dh).unwrap_or(rd_in.fh);
             let hit = d.and_then(|d| d.prefetch.clone()).and_then(|pf| {
                 pf.index_for(guest_offset)
                     .filter(|&i| i < pf.entries.len() || pf.eof)
                     .map(|i| (pf, i))
             });
-            (hit, token)
+            (hit, token, gdh)
         };
         let (pf, first_idx) = match cached {
             Some(hit) => hit,
             None => {
                 let req = ReaddirPlusReq {
                     vol_id,
-                    dh: rd_in.fh,
+                    dh: guest_dh,
                     offset: guest_offset,
                     max_bytes: DIR_PREFETCH_BYTES,
                 }
@@ -4483,7 +4610,7 @@ impl AnymacFs {
         }
         let req = ReleasedirReq {
             vol_id: dir.vol_id,
-            dh: rel_in.fh,
+            dh: dir.guest_dh,
         }
         .encode();
         let conn = Arc::clone(self.pool.meta_conn());
@@ -6041,6 +6168,7 @@ mod tests {
             OpenDir {
                 vol_id: 1,
                 ino: FUSE_ROOT_ID,
+                guest_dh: 777,
                 token: 0,
                 names: HashSet::new(),
                 next_guest_off: 0,
