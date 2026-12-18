@@ -22,15 +22,15 @@
 
 ```mermaid
 flowchart LR
-    A["Linux FUSE3 (/mnt/apfs): 写回缓存 + 预读池"] <--> B["virtio-vsock 内存直连: 绕过网络栈 + 多路复用"]
-    B <--> C["无头 macOS Recovery: 1-2s 共享内存快照 + AES-NI"]
-    C <--> D["原版 APFS 驱动: 并发代理 + 1.9ms 盘内克隆"]
-    D <--> E[("Mac 硬盘 / 镜像: O_DIRECT 零双缓存")]
+    A["Linux 应用 (/mnt/apfs)"] <--> B["anymacfs (Rust 宿主机引擎): 纯 Rust FUSE3 + 写回缓存 / 预读池"]
+    B <--> C["virtio-vsock 零网络栈: 多路复用二进制 RPC"]
+    C <--> D["anymacfs-agent (Rust Guest 代理): 零 GC 并发读写 + 1.9ms 克隆"]
+    D <--> E[("苹果原版 APFS + 硬盘: 1-2s 快照秒启 / AES-NI / O_DIRECT")]
 ```
 
-- **高速传输与缓存**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 免网桥高速通道，配合多路复用二进制 RPC 与 FUSE3 本地缓存，减少跨 VM 往返，并支持 APFS 盘内写时复制（`cp --reflink`）。
-- **原版驱动 + 硬件加速**：无头 Recovery 仅保留苹果原版磁盘驱动并透传硬件加密加速（AES-NI），配合 `FAST_BOOT` 快照约 **1.2 ~ 2 秒**即可热挂载就绪（加密盘约 **1.9 ~ 2.5 秒**）。
-- **零双缓存直通**：底层 `O_DIRECT` 直通目标硬盘，不占双倍空间，退出自动刷盘安全弹出。
+- **全链路纯 Rust 零 GC 加速**：宿主机 `anymacfs`（纯 Rust FUSE3 写回缓存与预读池）与客体 `anymacfs-agent`（零 GC 并发代理、`clonefile` 盘内克隆与批量目录读取）两端全 Rust 实现，消除运行时停顿与多余拷贝。
+- **零网络栈直连 + 多路复用**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 配合多路复用二进制 RPC，绕过 TCP/IP 协议栈，普通用户免 `sudo` 同样满速。
+- **秒级快照 + 原版硬件加速**：无头 Recovery 仅保留苹果原版磁盘驱动并透传 `AES-NI` 硬件加密加速，配合 `FAST_BOOT` 共享内存快照约 **1.2 ~ 2 秒**热挂载（加密盘约 **1.9 ~ 2.5 秒**），底层 `O_DIRECT` 直通硬盘不占双倍空间。
 
 ## 快速开始
 

@@ -22,15 +22,15 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 
 ```mermaid
 flowchart LR
-    A["Linux FUSE3 (/mnt/apfs): Writeback Cache + Prefetch"] <--> B["virtio-vsock Direct Link: No TCP Stack + Multiplexed"]
-    B <--> C["Headless macOS Recovery: 1-2s Shared-Mem Snapshot + AES-NI"]
-    C <--> D["Official APFS Driver: Concurrent Agent + 1.9ms Clone"]
-    D <--> E[("Mac Drive / Image: O_DIRECT Zero Double-Cache")]
+    A["Linux Apps (/mnt/apfs)"] <--> B["anymacfs (Rust Host Engine): Pure-Rust FUSE3 + Cache / Prefetch"]
+    B <--> C["virtio-vsock Zero-TCP Link: Multiplexed Binary RPC"]
+    C <--> D["anymacfs-agent (Rust Guest Agent): Zero-GC Concurrent I/O + 1.9ms Clone"]
+    D <--> E[("Official Apple APFS + Drive: 1-2s Snapshot / AES-NI / O_DIRECT")]
 ```
 
-- **Fast Transport & Caching**: Docker, root, and rootless modes all default to `virtio-vsock`, paired with multiplexed binary RPC and FUSE3 local caching to cut cross-VM round-trips, plus APFS copy-on-write cloning (`cp --reflink`).
-- **Native Drivers + Hardware Acceleration**: Runs stripped headless Recovery with genuine Apple drivers and `AES-NI` encryption passthrough, warm-mounting `FAST_BOOT` snapshots in **~1.2 - 2 s** (**~1.9 - 2.5 s** for FileVault).
-- **Zero Double-Caching**: Accesses the target drive directly via `O_DIRECT` with no double disk usage, and safely flushes and ejects on exit.
+- **End-to-End Pure-Rust Zero-GC Acceleration**: Both the host `anymacfs` engine (pure-Rust FUSE3 writeback cache and prefetch pool) and guest `anymacfs-agent` (zero-GC concurrent proxy, `clonefile` CoW cloning, and bulk directory reads) are written in Rust, eliminating runtime pauses and extra copies.
+- **Zero-TCP Multiplexed Transport**: Docker, root, and rootless modes all default to `virtio-vsock` with multiplexed binary RPC, bypassing the TCP/IP stack so non-root runs at full speed.
+- **1-2s Snapshot + Native Hardware Acceleration**: Stripped headless Recovery keeps only official Apple disk drivers with `AES-NI` passthrough, warm-mounting `FAST_BOOT` shared-memory snapshots in **~1.2 - 2 s** (**~1.9 - 2.5 s** for FileVault) with `O_DIRECT` zero double-caching.
 
 ## Quick Start
 
