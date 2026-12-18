@@ -193,15 +193,14 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
 
     let handle = m.handle.as_ref().unwrap();
     handle.drain_pending().await;
+    let total_write_closes = m.agent.count(Opcode::WriteClose) + m.agent.batch_write_close_items();
     assert_eq!(
-        m.agent.count(Opcode::WriteClose),
+        total_write_closes,
         N,
-        "every created small file must flush via fused OP_WRITE_CLOSE"
+        "every created small file must flush via fused OP_WRITE_CLOSE / OP_BATCH_WRITE_CLOSE"
     );
     assert_eq!(
-        m.agent.count(Opcode::WriteClose)
-            + m.agent.batch_released_handles()
-            + m.agent.count(Opcode::Release),
+        total_write_closes + m.agent.batch_released_handles() + m.agent.count(Opcode::Release),
         2 * N,
         "every close (create + read) reaches the guest (async)"
     );
@@ -427,23 +426,35 @@ async fn concurrent_creates_and_unmount_drains_closes() {
     .await;
 
     // Unmount must wait for every asynchronous guest WRITE_CLOSE / BATCH_RELEASE / RELEASE.
-    let (write_closes, batch_release_rpcs, batch_released_handles, legacy_releases, open_left) = {
+    let (
+        write_closes,
+        batch_wc_rpcs,
+        batch_release_rpcs,
+        batch_released_handles,
+        legacy_releases,
+        open_left,
+    ) = {
         let mut m = m;
         let mut h = m.handle.take().unwrap();
         h.unmount().await.unwrap();
-        let wc = m.agent.count(Opcode::WriteClose);
+        let wc = m.agent.count(Opcode::WriteClose) + m.agent.batch_write_close_items();
+        let bwc_rpcs = m.agent.count(Opcode::BatchWriteClose);
         let br_rpcs = m.agent.count(Opcode::BatchRelease);
         let br_handles = m.agent.batch_released_handles();
         let rel = m.agent.count(Opcode::Release);
         let open = m.agent.open_file_count();
         m.finish().await;
-        (wc, br_rpcs, br_handles, rel, open)
+        (wc, bwc_rpcs, br_rpcs, br_handles, rel, open)
     };
     assert_eq!(open_left, 0, "all guest file handles must be closed before unmount returns");
     assert_eq!(
         write_closes,
         THREADS * PER,
-        "every created small file must flush via fused OP_WRITE_CLOSE"
+        "every created small file must flush via fused OP_WRITE_CLOSE / OP_BATCH_WRITE_CLOSE"
+    );
+    assert!(
+        batch_wc_rpcs > 0 && batch_wc_rpcs < THREADS * PER,
+        "small write closes must coalesce into fewer OP_BATCH_WRITE_CLOSE RPCs (got {batch_wc_rpcs})"
     );
     assert!(
         batch_release_rpcs > 0 && batch_release_rpcs < THREADS * PER,
@@ -947,7 +958,8 @@ async fn round4_small_write_barriers_write_close_batch_release_and_unmount_drain
         Some(b"must-flush-before-fsync".as_slice())
     );
     assert_eq!(m.agent.file_data("over64k.bin").as_deref(), Some(big.as_slice()));
-    assert!(m.agent.count(Opcode::WriteClose) >= 1);
+    assert!(m.agent.count(Opcode::WriteClose) + m.agent.batch_write_close_items() >= 1);
+    assert!(m.agent.count(Opcode::BatchWriteClose) >= 1);
     assert!(m.agent.count(Opcode::BatchRelease) >= 1);
     m.finish().await;
 }
@@ -1062,5 +1074,83 @@ async fn round4_opendir_then_rename_then_readdir_does_not_poison_dir_cache() {
     })
     .await;
 
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round5_fuse_batch_opendir_and_write_close_batcher_coherence() {
+    let Some(m) = mount("r5_batch", |a| {
+        for i in 0..20 {
+            a.seed(&format!("rev/d{i:02}/item.txt"), b"ok");
+        }
+    })
+    .await
+    else {
+        return;
+    };
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    // 1. Reverse-order DFS walk over `rev/d19..=d00` triggers BatchOpendir with 0 Releasedir.
+    let mp1 = mp.clone();
+    blocking(move || {
+        let mut dirs: Vec<String> = fs::read_dir(mp1.join("rev"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        dirs.reverse();
+        assert_eq!(dirs.len(), 20);
+        for d in &dirs {
+            let entries: Vec<String> = fs::read_dir(mp1.join("rev").join(d))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["item.txt".to_string()]);
+        }
+    })
+    .await;
+    assert!(
+        m.agent.count(Opcode::BatchOpendir) >= 1,
+        "sibling directory walk must use OP_BATCH_OPENDIR"
+    );
+    assert_eq!(m.agent.count(Opcode::Releasedir), 0);
+
+    // 2. WriteCloseBatcher instant per-inode coherence: create + write + close + immediate read/rename/unlink.
+    m.agent.reset_counts();
+    let mp2 = mp.clone();
+    blocking(move || {
+        for i in 0..16 {
+            let p = mp2.join(format!("wc_{i}.txt"));
+            let body = format!("payload-{i:02}");
+            fs::write(&p, body.as_bytes()).unwrap();
+            // Immediate read-after-close must never wait 1.5 ms or read stale/empty data.
+            assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        }
+        // Immediate rename + read on freshly closed small file.
+        let src = mp2.join("ren_src.txt");
+        let dst = mp2.join("ren_dst.txt");
+        fs::write(&src, b"rename-coherence").unwrap();
+        fs::rename(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"rename-coherence");
+        // Immediate unlink on freshly closed small file.
+        let del = mp2.join("del_me.txt");
+        fs::write(&del, b"bye").unwrap();
+        fs::remove_file(&del).unwrap();
+        assert!(!del.exists());
+    })
+    .await;
+
+    let handle = m.handle.as_ref().unwrap();
+    handle.drain_pending().await;
+    assert!(
+        m.agent.count(Opcode::BatchWriteClose) >= 1,
+        "small writes must flush via OP_BATCH_WRITE_CLOSE"
+    );
+    assert_eq!(
+        m.agent.file_data("ren_dst.txt").as_deref(),
+        Some(b"rename-coherence".as_slice())
+    );
+    assert_eq!(m.agent.file_data("del_me.txt"), None);
     m.finish().await;
 }

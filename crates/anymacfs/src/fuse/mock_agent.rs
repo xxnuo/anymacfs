@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
 use anymacfs_proto::fs::{
-    BatchReleaseReq, BatchReleaseResp, CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus,
+    BatchOpendirItem, BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchReleaseResp,
+    BatchWriteCloseReq, BatchWriteCloseResp, CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus,
     FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq, OpenResp,
     OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq, ReleasedirReq,
     RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteCloseHeader, WriteCloseResp, WriteHeader,
@@ -57,6 +58,8 @@ pub struct MockFs {
     files: HashMap<u64, String>,
     dirs: HashMap<u64, Vec<(String, Node)>>,
     batch_released_handles: usize,
+    batch_write_close_items: usize,
+    batch_opendir_batches: Vec<Vec<String>>,
 }
 
 impl MockFs {
@@ -215,6 +218,17 @@ impl MockAgent {
 
     pub fn reset_counts(&self) {
         self.counts.lock().unwrap().clear();
+        let mut fs = self.fs.lock().unwrap();
+        fs.batch_opendir_batches.clear();
+        fs.batch_write_close_items = 0;
+    }
+
+    pub fn batch_opendir_batches(&self) -> Vec<Vec<String>> {
+        self.fs.lock().unwrap().batch_opendir_batches.clone()
+    }
+
+    pub fn batch_write_close_items(&self) -> usize {
+        self.fs.lock().unwrap().batch_write_close_items
     }
 
     /// Pre-populates the tree (directories end with `/`).
@@ -573,6 +587,47 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             .encode()
             .to_vec())
         }
+        Opcode::BatchWriteClose => {
+            let req = BatchWriteCloseReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let mut closed = 0u16;
+            let mut first_errno = 0i32;
+            for item in &req.items {
+                let hdr = &item.header;
+                let data = &item.data;
+                let Some(path) = fs.files.remove(&hdr.fh) else {
+                    if first_errno == 0 {
+                        first_errno = libc::EBADF;
+                    }
+                    continue;
+                };
+                let t = fs.tick();
+                let Some(n) = fs.nodes.get_mut(&path) else {
+                    if first_errno == 0 {
+                        first_errno = libc::EBADF;
+                    }
+                    continue;
+                };
+                if (hdr.flags & WRITE_CLOSE_HAS_DATA) != 0 && !data.is_empty() {
+                    let off = hdr.offset as usize;
+                    if n.data.len() < off + data.len() {
+                        n.data.resize(off + data.len(), 0);
+                    }
+                    n.data[off..off + data.len()].copy_from_slice(data);
+                    n.mtime = t;
+                }
+                if (hdr.flags & WRITE_CLOSE_SET_MTIME) != 0 {
+                    n.mtime = hdr.mtime_sec;
+                }
+                closed += 1;
+            }
+            fs.batch_write_close_items += closed as usize;
+            Ok(BatchWriteCloseResp {
+                closed,
+                first_errno,
+            }
+            .encode()
+            .to_vec())
+        }
         Opcode::CopyFileRange => {
             let req = CopyFileRangeReq::decode(payload).map_err(|_| libc::EINVAL)?;
             if req.src_vol_id != req.dst_vol_id {
@@ -679,6 +734,47 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             let req = ReleasedirReq::decode(payload).map_err(|_| libc::EINVAL)?;
             fs.dirs.remove(&req.dh);
             Ok(Vec::new())
+        }
+        Opcode::BatchOpendir => {
+            let req = BatchOpendirReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            fs.batch_opendir_batches.push(req.rel_paths.clone());
+            let budget = (req.max_entry_bytes_per_dir as usize).max(4096);
+            let mut dirs = Vec::with_capacity(req.rel_paths.len());
+            for rel_path in req.rel_paths {
+                match fs.nodes.get(&rel_path) {
+                    Some(n) if n.is_dir() => {
+                        let snapshot = fs.children(&rel_path);
+                        let listing = fs.pack_readdirplus_batch(&snapshot, 0, budget);
+                        let raw_dh = fs.next_fh;
+                        fs.next_fh += 1;
+                        let dh = if listing.eof {
+                            raw_dh | STATELESS_EOF_DH_FLAG
+                        } else {
+                            fs.dirs.insert(raw_dh, snapshot);
+                            raw_dh
+                        };
+                        dirs.push(BatchOpendirItem {
+                            rel_path,
+                            errno: 0,
+                            dh,
+                            listing,
+                        });
+                    }
+                    Some(_) => dirs.push(BatchOpendirItem {
+                        rel_path,
+                        errno: libc::ENOTDIR,
+                        dh: 0,
+                        listing: ReaddirPlusResp::default(),
+                    }),
+                    None => dirs.push(BatchOpendirItem {
+                        rel_path,
+                        errno: libc::ENOENT,
+                        dh: 0,
+                        listing: ReaddirPlusResp::default(),
+                    }),
+                }
+            }
+            BatchOpendirResp { dirs }.encode().map_err(|_| libc::EIO)
         }
         Opcode::Statfs => Ok(StatFsInfo {
             blocks: 1_000_000,

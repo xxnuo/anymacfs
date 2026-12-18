@@ -35,8 +35,8 @@ pub const SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB
 /// Each data channel is fully multiplexed (many in-flight requests per socket); several sockets
 /// per role spread transport/CPU work across cores on both ends.
 pub const DEFAULT_META_CONNS: usize = 4;
-pub const DEFAULT_READ_CONNS: usize = 4;
-pub const DEFAULT_WRITE_CONNS: usize = 4;
+pub const DEFAULT_READ_CONNS: usize = 8;
+pub const DEFAULT_WRITE_CONNS: usize = 8;
 /// Requests at or below this payload size prefer the dedicated eager (low-latency) lane when
 /// callers use `read_conn_for_size` / `write_conn_for_size`, avoiding bulk-frame head-of-line
 /// blocking.
@@ -2008,8 +2008,16 @@ impl AgentPool {
         pick_least_loaded(&self.read, &self.read_idx)
     }
 
+    pub fn next_read_conn(&self) -> &Arc<PooledConn> {
+        self.read_conn()
+    }
+
     pub fn write_conn(&self) -> &Arc<PooledConn> {
         pick_least_loaded(&self.write, &self.write_idx)
+    }
+
+    pub fn write_conn_for_fh(&self, fh: u64) -> &Arc<PooledConn> {
+        &self.write[(fh as usize) % self.write.len()]
     }
 
     /// Size-affinity read channel selection: small eager reads (`<= EAGER_IO_THRESHOLD`) prefer

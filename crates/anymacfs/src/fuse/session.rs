@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -427,6 +427,9 @@ impl FuseSessionHandle {
 
     pub fn set_shutting_down(&self, val: bool) {
         self.shutting_down.store(val, Ordering::Release);
+        if val {
+            self.fs.bdi_tuner().notify_shutdown();
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -505,6 +508,7 @@ impl Drop for FuseSessionHandle {
     fn drop(&mut self) {
         if !self.unmounted {
             self.shutting_down.store(true, Ordering::Release);
+            self.fs.bdi_tuner().notify_shutdown();
             let _ = self.stop_tx.send(true);
             for w in &self.workers {
                 w.abort();
@@ -907,7 +911,12 @@ pub async fn mount_and_serve(
 
                     let mp_tune = cfg.mount_point.clone();
                     let fast_bus = cfg.fast_disk_bus;
-                    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune, fast_bus));
+                    let bdi_tuner = Arc::clone(fs.bdi_tuner());
+                    let bdi_sd = Arc::clone(&shutting_down);
+                    let rt_handle = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        tune_bdi(&mp_tune, fast_bus, bdi_tuner, bdi_sd, &rt_handle)
+                    });
                     return Ok(FuseSessionHandle {
                         mount_point: cfg.mount_point,
                         io_uring_active: true,
@@ -1018,7 +1027,10 @@ pub async fn mount_and_serve(
 
     let mp_tune = cfg.mount_point.clone();
     let fast_bus = cfg.fast_disk_bus;
-    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune, fast_bus));
+    let bdi_tuner = Arc::clone(fs.bdi_tuner());
+    let bdi_sd = Arc::clone(&shutting_down);
+    let rt_handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || tune_bdi(&mp_tune, fast_bus, bdi_tuner, bdi_sd, &rt_handle));
     Ok(FuseSessionHandle {
         mount_point: cfg.mount_point,
         io_uring_active: false,
@@ -1412,6 +1424,177 @@ fn maybe_enable_kernel_uring() {
     }
 }
 
+pub const BDI_RA_LOW_KB: u32 = 128;
+pub const BDI_RA_HIGH_KB: u32 = 2048;
+const BDI_PROMOTE_SEQ_BYTES: u64 = 4 * 1024 * 1024;
+const BDI_PROMOTE_MAX_RAND_OPS: u32 = 4;
+const BDI_DEMOTE_RAND_OPS: u32 = 8;
+const BDI_SMALL_READ_MAX: usize = 64 * 1024;
+const BDI_BULK_READ_MIN: usize = 64 * 1024;
+
+fn pwrite_bdi_kb(raw_fd: RawFd, kb: u32) -> bool {
+    let bytes: &[u8] = if kb >= BDI_RA_HIGH_KB {
+        b"2048\n"
+    } else {
+        b"128\n"
+    };
+    let rc = unsafe { libc::pwrite(raw_fd, bytes.as_ptr().cast(), bytes.len(), 0) };
+    rc == bytes.len() as isize
+}
+
+/// Lock-free adaptive BDI `read_ahead_kb` tuner (`128 KiB <-> 2048 KiB`).
+///
+/// Starts at `128 KiB` so buffered 4K random reads never suffer read amplification. Promotes to
+/// `2048 KiB` once a sustained sequential bulk stream (`>= 4 MiB` with `< 4` random small ops)
+/// is observed, and demotes immediately back to `128 KiB` when `>= 8` non-sequential reads
+/// `<= 64 KiB` occur. When disabled (non-fast bus, explicit `ANYMACFS_BDI_RA_KB`,
+/// `ANYMACFS_DYNAMIC_BDI=0`, or unprivileged `EACCES`), hot-path overhead is 1 relaxed atomic load.
+pub struct BdiReadAheadTuner {
+    enabled: AtomicBool,
+    current_kb: AtomicU32,
+    seq_bulk_bytes: AtomicU64,
+    rand_small_ops: AtomicU32,
+    notify: Notify,
+}
+
+impl BdiReadAheadTuner {
+    pub fn new_inactive() -> Arc<Self> {
+        Arc::new(Self {
+            enabled: AtomicBool::new(false),
+            current_kb: AtomicU32::new(BDI_RA_LOW_KB),
+            seq_bulk_bytes: AtomicU64::new(0),
+            rand_small_ops: AtomicU32::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn current_kb(&self) -> u32 {
+        self.current_kb.load(Ordering::Acquire)
+    }
+
+    pub fn notify_shutdown(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Activates dynamic tuning against an already-opened writable `read_ahead_kb` file descriptor.
+    pub fn activate_with_fd(
+        self: &Arc<Self>,
+        fd: OwnedFd,
+        shutting_down: Arc<AtomicBool>,
+        rt: &tokio::runtime::Handle,
+    ) -> bool {
+        if !pwrite_bdi_kb(fd.as_raw_fd(), BDI_RA_LOW_KB) {
+            return false;
+        }
+        self.current_kb.store(BDI_RA_LOW_KB, Ordering::Release);
+        self.seq_bulk_bytes.store(0, Ordering::Relaxed);
+        self.rand_small_ops.store(0, Ordering::Relaxed);
+        self.enabled.store(true, Ordering::Release);
+
+        let tuner = Arc::clone(self);
+        rt.spawn(async move {
+            let mut last_written = BDI_RA_LOW_KB;
+            loop {
+                let notified = tuner.notify.notified();
+                let target = tuner.current_kb.load(Ordering::Acquire);
+                if target != last_written {
+                    if pwrite_bdi_kb(fd.as_raw_fd(), target) {
+                        last_written = target;
+                    }
+                    if shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                }
+                if shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        });
+        true
+    }
+
+    #[inline]
+    pub fn record_read(&self, size: usize, is_sequential: bool) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        if is_sequential && size >= BDI_BULK_READ_MIN {
+            let seq = self
+                .seq_bulk_bytes
+                .fetch_add(size as u64, Ordering::Relaxed)
+                .saturating_add(size as u64);
+            if self.current_kb.load(Ordering::Relaxed) == BDI_RA_LOW_KB
+                && seq >= BDI_PROMOTE_SEQ_BYTES
+            {
+                if self.rand_small_ops.load(Ordering::Relaxed) < BDI_PROMOTE_MAX_RAND_OPS {
+                    if self
+                        .current_kb
+                        .compare_exchange(
+                            BDI_RA_LOW_KB,
+                            BDI_RA_HIGH_KB,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        self.seq_bulk_bytes.store(0, Ordering::Relaxed);
+                        self.rand_small_ops.store(0, Ordering::Relaxed);
+                        self.notify.notify_one();
+                    }
+                } else {
+                    self.seq_bulk_bytes.store(0, Ordering::Relaxed);
+                    self.rand_small_ops.store(0, Ordering::Relaxed);
+                }
+            }
+        } else if !is_sequential && size <= BDI_SMALL_READ_MAX {
+            let rand = self
+                .rand_small_ops
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if self.current_kb.load(Ordering::Relaxed) == BDI_RA_HIGH_KB
+                && rand >= BDI_DEMOTE_RAND_OPS
+            {
+                if self
+                    .current_kb
+                    .compare_exchange(
+                        BDI_RA_HIGH_KB,
+                        BDI_RA_LOW_KB,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.seq_bulk_bytes.store(0, Ordering::Relaxed);
+                    self.rand_small_ops.store(0, Ordering::Relaxed);
+                    self.notify.notify_one();
+                }
+            }
+        }
+    }
+}
+
+fn dynamic_bdi_enabled(
+    explicit_ra_env: Option<&str>,
+    dynamic_env: Option<&str>,
+    fast_disk_bus: bool,
+) -> bool {
+    if resolve_bdi_ra_kb(explicit_ra_env, fast_disk_bus).is_some() {
+        return false;
+    }
+    if !fast_disk_bus {
+        return false;
+    }
+    dynamic_env.map(str::trim) != Some("0")
+}
+
 fn resolve_bdi_ra_kb(env_val: Option<&str>, _fast_disk_bus: bool) -> Option<String> {
     if let Some(v) = env_val {
         let trimmed = v.trim();
@@ -1422,15 +1605,26 @@ fn resolve_bdi_ra_kb(env_val: Option<&str>, _fast_disk_bus: bool) -> Option<Stri
     None
 }
 
-/// Optional bdi `read_ahead_kb` override (`ANYMACFS_BDI_RA_KB`, needs root).
-/// By default we keep the kernel's default `read_ahead_kb` (128 KiB) even on fast buses so
-/// buffered 4K random reads never suffer 16x-32x read amplification; sequential streams are
-/// coalesced into 1 MiB RPCs by the 8-slot `HandleReadPrefetch` cache across all modes.
-fn tune_bdi(mount_point: &Path, fast_disk_bus: bool) {
+/// Configures bdi `read_ahead_kb` at mount time:
+/// - Explicit `ANYMACFS_BDI_RA_KB` writes a fixed value and disables dynamic tuning.
+/// - Otherwise on `fast_disk_bus` (unless `ANYMACFS_DYNAMIC_BDI=0`), opens
+///   `/sys/class/bdi/<major>:<minor>/read_ahead_kb` for write at `128 KiB` and activates
+///   [`BdiReadAheadTuner`] (`128 <-> 2048 KiB`); if opening fails (e.g. `EACCES` in unprivileged
+///   `native` mode), silently disables dynamic tuning with zero hot-path cost.
+fn tune_bdi(
+    mount_point: &Path,
+    fast_disk_bus: bool,
+    tuner: Arc<BdiReadAheadTuner>,
+    shutting_down: Arc<AtomicBool>,
+    rt: &tokio::runtime::Handle,
+) {
     let env_val = std::env::var("ANYMACFS_BDI_RA_KB").ok();
-    let Some(ra_kb) = resolve_bdi_ra_kb(env_val.as_deref(), fast_disk_bus) else {
+    let dyn_env = std::env::var("ANYMACFS_DYNAMIC_BDI").ok();
+    let explicit_ra = resolve_bdi_ra_kb(env_val.as_deref(), fast_disk_bus);
+    let want_dynamic = dynamic_bdi_enabled(env_val.as_deref(), dyn_env.as_deref(), fast_disk_bus);
+    if explicit_ra.is_none() && !want_dynamic {
         return;
-    };
+    }
     use std::os::unix::fs::MetadataExt;
     let Ok(md) = fs::metadata(mount_point) else {
         return;
@@ -1438,11 +1632,37 @@ fn tune_bdi(mount_point: &Path, fast_disk_bus: bool) {
     let dev = md.dev();
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    let base = format!("/sys/class/bdi/{major}:{minor}");
-    if let Err(e) = fs::write(format!("{base}/read_ahead_kb"), &ra_kb) {
-        debug!(knob = "read_ahead_kb", value = %ra_kb, error = %e, "bdi tuning not applied");
-    } else {
-        debug!(knob = "read_ahead_kb", value = %ra_kb, bdi = %format!("{major}:{minor}"), "applied bdi tuning");
+    let path = format!("/sys/class/bdi/{major}:{minor}/read_ahead_kb");
+
+    if let Some(ra_kb) = explicit_ra {
+        if let Err(e) = fs::write(&path, &ra_kb) {
+            debug!(knob = "read_ahead_kb", value = %ra_kb, error = %e, "bdi tuning not applied");
+        } else {
+            debug!(knob = "read_ahead_kb", value = %ra_kb, bdi = %format!("{major}:{minor}"), "applied bdi tuning");
+        }
+        return;
+    }
+
+    match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(file) => {
+            let owned_fd: OwnedFd = file.into();
+            if tuner.activate_with_fd(owned_fd, shutting_down, rt) {
+                debug!(
+                    bdi = %format!("{major}:{minor}"),
+                    initial_kb = BDI_RA_LOW_KB,
+                    high_kb = BDI_RA_HIGH_KB,
+                    "activated dynamic bdi read_ahead_kb tuner"
+                );
+            }
+        }
+        Err(e) => {
+            debug!(
+                knob = "read_ahead_kb",
+                bdi = %format!("{major}:{minor}"),
+                error = %e,
+                "dynamic bdi tuning disabled"
+            );
+        }
     }
 }
 
@@ -3426,5 +3646,89 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert!(unmount_path(&dir).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bdi_read_ahead_tuner_promotes_and_demotes() {
+        assert!(!dynamic_bdi_enabled(Some("512"), None, true));
+        assert!(!dynamic_bdi_enabled(None, Some("0"), true));
+        assert!(!dynamic_bdi_enabled(None, None, false));
+        assert!(dynamic_bdi_enabled(None, None, true));
+        assert!(dynamic_bdi_enabled(None, Some("1"), true));
+
+        let name = CString::new("bdi_tuner_test").unwrap();
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let dup_fd = unsafe { libc::dup(raw_fd) };
+        assert!(dup_fd >= 0);
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let read_fd = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+
+        let read_cur = |fd: RawFd| -> String {
+            let mut buf = [0u8; 32];
+            let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            assert!(n > 0);
+            String::from_utf8_lossy(&buf[..n as usize]).to_string()
+        };
+
+        let tuner = BdiReadAheadTuner::new_inactive();
+        assert!(!tuner.is_enabled());
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        assert!(tuner.activate_with_fd(
+            owned_fd,
+            Arc::clone(&shutting_down),
+            &tokio::runtime::Handle::current(),
+        ));
+        assert!(tuner.is_enabled());
+        assert_eq!(tuner.current_kb(), BDI_RA_LOW_KB);
+        assert!(read_cur(read_fd.as_raw_fd()).starts_with("128\n"));
+
+        // Mixed workload (>= 4 rand small ops during 4 MiB seq) must NOT promote.
+        for _ in 0..4 {
+            tuner.record_read(4096, false);
+        }
+        for _ in 0..32 {
+            tuner.record_read(128 * 1024, true);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_LOW_KB);
+
+        // Pure 4 MiB sequential bulk stream promotes 128 -> 2048 KiB.
+        for _ in 0..32 {
+            tuner.record_read(128 * 1024, true);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
+        for _ in 0..50 {
+            if read_cur(read_fd.as_raw_fd()).starts_with("2048\n") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            read_cur(read_fd.as_raw_fd()).starts_with("2048\n"),
+            "expected 2048\\n written to bdi fd, got {:?}",
+            read_cur(read_fd.as_raw_fd())
+        );
+
+        // 7 non-sequential small reads do not demote yet; 8th demotes 2048 -> 128 KiB immediately.
+        for _ in 0..7 {
+            tuner.record_read(4096, false);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
+        tuner.record_read(4096, false);
+        assert_eq!(tuner.current_kb(), BDI_RA_LOW_KB);
+        for _ in 0..50 {
+            if read_cur(read_fd.as_raw_fd()).starts_with("128\n") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            read_cur(read_fd.as_raw_fd()).starts_with("128\n"),
+            "expected 128\\n written to bdi fd after demotion, got {:?}",
+            read_cur(read_fd.as_raw_fd())
+        );
+
+        shutting_down.store(true, Ordering::Release);
+        tuner.notify_shutdown();
     }
 }
