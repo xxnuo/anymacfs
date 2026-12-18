@@ -24,14 +24,14 @@
 flowchart TB
     subgraph Host["Linux 宿主机 (anymacfs, Rust)"]
         App["应用 / 文件管理器 (/mnt/apfs)"]
-        Fuse["FUSE3 客户端 (写回缓存 / 热目录直命中)"]
+        Fuse["FUSE3 客户端 (写回缓存 / 预读池 / 盘内克隆)"]
         App <--> Fuse
     end
 
-    Link["高速跨 VM 通道 (virtio-vsock / vhost-net + 多路复用二进制 RPC)"]
+    Link["高速跨 VM 通道 (默认 virtio-vsock + 多路复用二进制 RPC)"]
 
-    subgraph Guest["无头 macOS Recovery (QEMU/KVM + AES-NI 硬件加速)"]
-        Agent["anymacfs-agent (并发文件代理 / 加密卷解锁)"]
+    subgraph Guest["无头 macOS Recovery (QEMU/KVM + 共享内存秒级快照 + AES-NI)"]
+        Agent["anymacfs-agent (并发代理 / 加密解锁 / APFS 快照与克隆)"]
         Apfs["Apple 原版 APFS / HFS+ 驱动 (无桌面干扰)"]
         Agent <--> Apfs
     end

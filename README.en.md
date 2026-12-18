@@ -24,14 +24,14 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 flowchart TB
     subgraph Host["Linux Host (anymacfs, Rust)"]
         App["Apps / File Manager (/mnt/apfs)"]
-        Fuse["FUSE3 Client (Writeback Cache / Direct dcache Hit)"]
+        Fuse["FUSE3 Client (Writeback Cache / Prefetch Pool / CoW Clone)"]
         App <--> Fuse
     end
 
-    Link["High-Speed Cross-VM Channel (virtio-vsock / vhost-net + Multiplexed Binary RPC)"]
+    Link["High-Speed Cross-VM Channel (Default virtio-vsock + Multiplexed Binary RPC)"]
 
-    subgraph Guest["Headless macOS Recovery (QEMU/KVM + AES-NI Acceleration)"]
-        Agent["anymacfs-agent (Concurrent File Proxy / Volume Unlock)"]
+    subgraph Guest["Headless macOS Recovery (QEMU/KVM + Shared-Memory 1-2s Snapshot + AES-NI)"]
+        Agent["anymacfs-agent (Concurrent Proxy / Unlock / APFS Snapshots & Clone)"]
         Apfs["Apple Official APFS / HFS+ Drivers (No Desktop Overhead)"]
         Agent <--> Apfs
     end
