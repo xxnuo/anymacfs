@@ -47,6 +47,7 @@ pub const OP_RMDIR: u8 = 0x28;
 pub const OP_RENAME: u8 = 0x29;
 pub const OP_LINK: u8 = 0x2A;
 pub const OP_STATFS: u8 = 0x2B;
+pub const OP_BATCH_UNLINK: u8 = 0x2C;
 
 // Data-plane file I/O opcodes (0x30..=0x3F)
 pub const OP_OPEN: u8 = 0x30;
@@ -60,6 +61,7 @@ pub const OP_COPY_FILE_RANGE: u8 = 0x37;
 pub const OP_WRITE_CLOSE: u8 = 0x38;
 pub const OP_BATCH_RELEASE: u8 = 0x39;
 pub const OP_BATCH_WRITE_CLOSE: u8 = 0x3A;
+pub const OP_BATCH_CREATE_WRITE_CLOSE: u8 = 0x3B;
 
 // Data-plane directory opcodes (0x40..=0x47)
 pub const OP_OPENDIR: u8 = 0x40;
@@ -132,6 +134,7 @@ pub enum Opcode {
     Rename = OP_RENAME,
     Link = OP_LINK,
     Statfs = OP_STATFS,
+    BatchUnlink = OP_BATCH_UNLINK,
 
     Open = OP_OPEN,
     Read = OP_READ,
@@ -144,6 +147,7 @@ pub enum Opcode {
     WriteClose = OP_WRITE_CLOSE,
     BatchRelease = OP_BATCH_RELEASE,
     BatchWriteClose = OP_BATCH_WRITE_CLOSE,
+    BatchCreateWriteClose = OP_BATCH_CREATE_WRITE_CLOSE,
 
     Opendir = OP_OPENDIR,
     Readdirplus = OP_READDIRPLUS,
@@ -171,6 +175,66 @@ impl Opcode {
     pub const fn is_data(self) -> bool {
         let v = self as u8;
         v >= 0x20 && v <= 0x4F
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auth => "AUTH",
+            Self::Ping => "PING",
+            Self::ListDisks => "LIST_DISKS",
+            Self::UnlockVolume => "UNLOCK_VOLUME",
+            Self::MountVolumes => "MOUNT_VOLUMES",
+            Self::UnmountAll => "UNMOUNT_ALL",
+            Self::FsckCheck => "FSCK_CHECK",
+            Self::ShellPty => "SHELL_PTY",
+            Self::SyncAll => "SYNC_ALL",
+            Self::ShellResize => "SHELL_RESIZE",
+            Self::ShellExit => "SHELL_EXIT",
+            Self::RescanDisks => "RESCAN_DISKS",
+            Self::ListSnapshots => "LIST_SNAPSHOTS",
+            Self::MountSnapshot => "MOUNT_SNAPSHOT",
+            Self::Shutdown => "SHUTDOWN",
+            Self::PrepareSnapshot => "PREPARE_SNAPSHOT",
+            Self::CreateSnapshot => "CREATE_SNAPSHOT",
+
+            Self::Lookup => "LOOKUP",
+            Self::Getattr => "GETATTR",
+            Self::Setattr => "SETATTR",
+            Self::Readlink => "READLINK",
+            Self::Symlink => "SYMLINK",
+            Self::Mknod => "MKNOD",
+            Self::Mkdir => "MKDIR",
+            Self::Unlink => "UNLINK",
+            Self::Rmdir => "RMDIR",
+            Self::Rename => "RENAME",
+            Self::Link => "LINK",
+            Self::Statfs => "STATFS",
+            Self::BatchUnlink => "BATCH_UNLINK",
+
+            Self::Open => "OPEN",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+            Self::Flush => "FLUSH",
+            Self::Release => "RELEASE",
+            Self::Fsync => "FSYNC",
+            Self::Fallocate => "FALLOCATE",
+            Self::CopyFileRange => "COPY_FILE_RANGE",
+            Self::WriteClose => "WRITE_CLOSE",
+            Self::BatchRelease => "BATCH_RELEASE",
+            Self::BatchWriteClose => "BATCH_WRITE_CLOSE",
+            Self::BatchCreateWriteClose => "BATCH_CREATE_WRITE_CLOSE",
+
+            Self::Opendir => "OPENDIR",
+            Self::Readdirplus => "READDIRPLUS",
+            Self::Releasedir => "RELEASEDIR",
+            Self::BatchOpendir => "BATCH_OPENDIR",
+
+            Self::Getxattr => "GETXATTR",
+            Self::Listxattr => "LISTXATTR",
+            Self::Setxattr => "SETXATTR",
+            Self::Removexattr => "REMOVEXATTR",
+        }
     }
 }
 
@@ -217,6 +281,7 @@ impl TryFrom<u8> for Opcode {
             OP_RENAME => Ok(Self::Rename),
             OP_LINK => Ok(Self::Link),
             OP_STATFS => Ok(Self::Statfs),
+            OP_BATCH_UNLINK => Ok(Self::BatchUnlink),
 
             OP_OPEN => Ok(Self::Open),
             OP_READ => Ok(Self::Read),
@@ -229,6 +294,7 @@ impl TryFrom<u8> for Opcode {
             OP_WRITE_CLOSE => Ok(Self::WriteClose),
             OP_BATCH_RELEASE => Ok(Self::BatchRelease),
             OP_BATCH_WRITE_CLOSE => Ok(Self::BatchWriteClose),
+            OP_BATCH_CREATE_WRITE_CLOSE => Ok(Self::BatchCreateWriteClose),
 
             OP_OPENDIR => Ok(Self::Opendir),
             OP_READDIRPLUS => Ok(Self::Readdirplus),
@@ -723,6 +789,7 @@ mod tests {
             OP_RENAME,
             OP_LINK,
             OP_STATFS,
+            OP_BATCH_UNLINK,
             OP_OPEN,
             OP_READ,
             OP_WRITE,
@@ -734,6 +801,7 @@ mod tests {
             OP_WRITE_CLOSE,
             OP_BATCH_RELEASE,
             OP_BATCH_WRITE_CLOSE,
+            OP_BATCH_CREATE_WRITE_CLOSE,
             OP_OPENDIR,
             OP_READDIRPLUS,
             OP_RELEASEDIR,
@@ -746,6 +814,7 @@ mod tests {
         for raw in opcodes {
             let op = Opcode::try_from(raw).expect("opcode should decode");
             assert_eq!(op.as_u8(), raw);
+            assert!(!op.name().is_empty());
             assert_ne!(op.is_control(), op.is_data());
         }
 
@@ -785,6 +854,20 @@ mod tests {
         assert_eq!(bod.as_u8(), 0x43);
         assert!(bod.is_data());
         assert!(!bod.is_control());
+
+        let bu = Opcode::try_from(OP_BATCH_UNLINK).unwrap();
+        assert_eq!(bu, Opcode::BatchUnlink);
+        assert_eq!(bu.as_u8(), 0x2C);
+        assert_eq!(bu.name(), "BATCH_UNLINK");
+        assert!(bu.is_data());
+        assert!(!bu.is_control());
+
+        let bcwc = Opcode::try_from(OP_BATCH_CREATE_WRITE_CLOSE).unwrap();
+        assert_eq!(bcwc, Opcode::BatchCreateWriteClose);
+        assert_eq!(bcwc.as_u8(), 0x3B);
+        assert_eq!(bcwc.name(), "BATCH_CREATE_WRITE_CLOSE");
+        assert!(bcwc.is_data());
+        assert!(!bcwc.is_control());
     }
 
     #[tokio::test]
