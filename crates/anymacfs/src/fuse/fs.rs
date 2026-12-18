@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::{
     linux_to_proto_open_flags, linux_to_proto_rename_flags, linux_to_proto_xattr_flags,
-    BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchWriteCloseReq, CopyFileRangeReq,
-    CopyFileRangeResp, FallocateReq, FileKind, FsyncReq, GetattrReq, GetxattrReq, GetxattrResp,
-    HandleTarget, LinkReq, ListxattrReq, ListxattrResp, MkdirReq, MknodReq, NodeTarget, OpenReq,
-    OpenResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReadlinkResp, ReleaseReq,
-    ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq, StatAttr, StatFsInfo,
-    StatfsReq, SymlinkReq, WriteCloseHeader, WriteHeader, WriteResp, BATCH_RELEASE_MAX_HANDLES,
+    BatchCreateWriteCloseReq, BatchCreateWriteCloseResp, BatchCreateWriteCloseSlice,
+    BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchUnlinkReq, BatchWriteCloseReq,
+    CopyFileRangeReq, CopyFileRangeResp, FallocateReq, FileKind, FsyncReq, GetattrReq,
+    GetxattrReq, GetxattrResp, HandleTarget, LinkReq, ListxattrReq, ListxattrResp, MkdirReq,
+    MknodReq, NodeTarget, OpenReq, OpenResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp,
+    ReadlinkResp, ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq,
+    StatAttr, StatFsInfo, StatfsReq, SymlinkReq, WriteCloseHeader, WriteHeader, WriteResp,
+    BATCH_CREATE_WRITE_CLOSE_MAX_ITEMS, BATCH_RELEASE_MAX_HANDLES, BATCH_UNLINK_MAX_PATHS,
     BATCH_WRITE_CLOSE_MAX_ITEMS, PROTO_FALLOC_DEFAULT, PROTO_FALLOC_KEEP_SIZE, PROTO_O_APPEND,
     PROTO_O_CREAT, PROTO_O_RDWR, PROTO_O_TRUNC, PROTO_O_WRONLY, PROTO_RENAME_EXCHANGE,
     SETATTR_ATIME, SETATTR_ATIME_NOW, SETATTR_GID, SETATTR_MODE, SETATTR_MTIME, SETATTR_MTIME_NOW,
@@ -145,12 +147,32 @@ const DEFAULT_BULK_READ_QD: usize = 1;
 const DEFAULT_BULK_WRITE_QD: usize = 1;
 /// Multi-queue bulk read overlap (`virtio-blk` / `nvme`) matching proactive `N+1..N+6` prefetching.
 const FAST_BUS_BULK_READ_QD: usize = 8;
-/// Per-inode sharded bulk write pipeline depth (`virtio-blk` / `nvme`), overlapping 3 in-flight
+/// Per-inode sharded bulk write pipeline depth (`virtio-blk` / `nvme`), overlapping 8 in-flight
 /// 1 MiB vsock writes with the guest's per-handle ordered `pwrite` gate.
-const FAST_BUS_BULK_WRITE_QD: usize = 3;
+const FAST_BUS_BULK_WRITE_QD: usize = 8;
 /// Number of independent per-inode `OrderedBulkGate` write shards (`(ino as usize) & 15`).
 const BULK_WRITE_GATE_SHARDS: usize = 16;
+/// Number of independent `RwLock` shards for `ShardedOpenFiles` (`(fh as usize) & 15`).
+const OPEN_FILES_SHARDS: usize = 16;
 const INODE_EPOCH_BUCKETS: usize = 256;
+/// High-bit flag marking host-allocated virtual file handles for deferred `op_create`.
+const VIRTUAL_CREATE_FH_FLAG: u64 = 1u64 << 62;
+/// Minimum cached free space (`64 MiB`) required to allow deferred `op_create`.
+const DEFERRED_CREATE_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
+/// Back-pressure cap on queued deferred creates in `CreateWriteCloseBatcher`.
+const DEFERRED_CREATE_MAX_PENDING: usize = 4096;
+/// Flush item threshold for `CreateWriteCloseBatcher` (`OP_BATCH_CREATE_WRITE_CLOSE`).
+const CREATE_WRITE_CLOSE_BATCH_MAX_ITEMS: usize = 32;
+/// Flush byte threshold for `CreateWriteCloseBatcher` (`512 KiB`).
+const CREATE_WRITE_CLOSE_BATCH_MAX_BYTES: usize = 512 * 1024;
+/// Max coalescing delay for `CreateWriteCloseBatcher`.
+const CREATE_WRITE_CLOSE_BATCH_FLUSH_INTERVAL: Duration = Duration::from_micros(1500);
+/// Back-pressure cap on queued deferred unlinks in `UnlinkBatcher`.
+const DEFERRED_UNLINK_MAX_PENDING: usize = 4096;
+/// Flush path threshold for `UnlinkBatcher` (`OP_BATCH_UNLINK`).
+const UNLINK_BATCH_MAX_PATHS: usize = BATCH_UNLINK_MAX_PATHS;
+/// Max coalescing delay for `UnlinkBatcher`.
+const UNLINK_BATCH_FLUSH_INTERVAL: Duration = Duration::from_micros(1500);
 /// Max length passed to guest on partial (non-clone) `copy_file_range` calls (`16 MiB`).
 const COPY_FILE_RANGE_PARTIAL_MAX: u64 = 16 * 1024 * 1024;
 /// Max length passed on `FUSE_COPY_FILE_RANGE` (32-bit `FuseWriteOut.size`) for whole-file
@@ -678,24 +700,118 @@ impl Drop for PendingSmallWrite {
 // AnymacFs Core Filesystem Handler
 // ============================================================================
 
+/// Specification for a host-deferred `op_create` that has not yet been materialized on the guest.
+struct DeferredCreateSpec {
+    vol_id: u32,
+    parent_ino: u64,
+    child_ino: u64,
+    rel_path: String,
+    mode: u32,
+    proto_flags: u32,
+}
+
+/// 16-shard `RwLock`-backed open file table (`fh -> Arc<OpenFile>`).
+struct ShardedOpenFiles {
+    shards: [RwLock<HashMap<u64, Arc<OpenFile>>>; OPEN_FILES_SHARDS],
+}
+
+impl ShardedOpenFiles {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(fh: u64) -> usize {
+        (fh as usize) & (OPEN_FILES_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(&self, fh: u64) -> Option<Arc<OpenFile>> {
+        self.shards[Self::shard_idx(fh)]
+            .read()
+            .unwrap()
+            .get(&fh)
+            .cloned()
+    }
+
+    #[inline]
+    fn insert(&self, fh: u64, file: Arc<OpenFile>) -> Option<Arc<OpenFile>> {
+        self.shards[Self::shard_idx(fh)]
+            .write()
+            .unwrap()
+            .insert(fh, file)
+    }
+
+    #[inline]
+    fn remove(&self, fh: u64) -> Option<Arc<OpenFile>> {
+        self.shards[Self::shard_idx(fh)]
+            .write()
+            .unwrap()
+            .remove(&fh)
+    }
+
+    fn collect_matching<F, T>(&self, mut pred: F) -> Vec<T>
+    where
+        F: FnMut(u64, &Arc<OpenFile>) -> Option<T>,
+    {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let g = shard.read().unwrap();
+            for (&fh, f) in g.iter() {
+                if let Some(v) = pred(fh, f) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    fn any_matching<F>(&self, mut pred: F) -> bool
+    where
+        F: FnMut(u64, &Arc<OpenFile>) -> bool,
+    {
+        for shard in &self.shards {
+            let g = shard.read().unwrap();
+            if g.iter().any(|(&fh, f)| pred(fh, f)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Per-open-file state (`fh`).
 struct OpenFile {
     vol_id: u32,
     ino: u64,
+    /// Real guest file handle (`== fh` for normal opens; `0` until materialized for virtual creates).
+    guest_fh: AtomicU64,
     /// `true` if opened with `O_DIRECT` (never use or populate host-RAM sequential read prefetch).
     direct_io: bool,
     /// `true` for newly created (`op_create`) non-O_DIRECT writable handles eligible for
-    /// host-RAM small-write buffering + `OP_WRITE_CLOSE`.
+    /// host-RAM small-write buffering + `OP_WRITE_CLOSE` / `OP_BATCH_CREATE_WRITE_CLOSE`.
     small_write_eligible: bool,
     /// Fast lock-free flag indicating whether `pending_write` currently holds buffered data/mtime.
     has_pending_write: AtomicBool,
     /// Per-handle small-write buffer + flush serialization lock.
     pending_write: tokio::sync::Mutex<Option<PendingSmallWrite>>,
+    /// Fast lock-free flag indicating whether `deferred_create` is still `Some(...)`.
+    has_deferred_create: AtomicBool,
+    /// Parent directory inode for a deferred create (`0` for normal handles).
+    deferred_parent_ino: u64,
+    /// Unmaterialized host-deferred `op_create` spec (`None` once materialized or normal open).
+    deferred_create: tokio::sync::Mutex<Option<DeferredCreateSpec>>,
     /// Set to `true` after `op_write` invalidates the parent `DirSnapshotCache` once on this
     /// handle (reset on `op_flush`/`op_fsync`) so repeated writes skip redundant write-locks.
     dir_snap_invalidated: AtomicBool,
-    /// Last read end offset on this handle for lock-free sequential vs random BDI classification.
+    /// Last read end offset on this handle for lock-free sequential vs random BDI classification
+    /// (`u64::MAX` means no read has occurred yet on this handle).
     last_read_end: AtomicU64,
+    /// Last `1 MiB` stripe index for which proactive ahead prefetch was triggered in inline `FUSE_READ`
+    /// (`u64::MAX` initially and after invalidation).
+    last_prefetched_stripe: AtomicU64,
     /// Set to `true` by `FUSE_RELEASE` so in-flight background prefetch tasks bail out promptly.
     released: AtomicBool,
     /// Sticky errno of a failed `WRITE` on this handle, surfaced (once) by `FLUSH`/`FSYNC`.
@@ -715,8 +831,10 @@ impl OpenFile {
     fn new(
         vol_id: u32,
         ino: u64,
+        guest_fh: u64,
         direct_io: bool,
         small_write_eligible: bool,
+        deferred_create: Option<DeferredCreateSpec>,
         enable_read_prefetch: bool,
         active_prefetch_buffers: Arc<AtomicUsize>,
         prefetch_buf_pool: Arc<PrefetchBufPool>,
@@ -729,15 +847,22 @@ impl OpenFile {
         } else {
             None
         };
+        let has_deferred_create = deferred_create.is_some();
+        let deferred_parent_ino = deferred_create.as_ref().map_or(0, |s| s.parent_ino);
         Arc::new(Self {
             vol_id,
             ino,
+            guest_fh: AtomicU64::new(guest_fh),
             direct_io,
             small_write_eligible,
             has_pending_write: AtomicBool::new(false),
             pending_write: tokio::sync::Mutex::new(None),
+            has_deferred_create: AtomicBool::new(has_deferred_create),
+            deferred_parent_ino,
+            deferred_create: tokio::sync::Mutex::new(deferred_create),
             dir_snap_invalidated: AtomicBool::new(false),
-            last_read_end: AtomicU64::new(0),
+            last_read_end: AtomicU64::new(u64::MAX),
+            last_prefetched_stripe: AtomicU64::new(u64::MAX),
             released: AtomicBool::new(false),
             write_err: AtomicI32::new(0),
             attr_pending: AtomicUsize::new(0),
@@ -746,6 +871,11 @@ impl OpenFile {
             prefetch_notify: Notify::new(),
             read_prefetch,
         })
+    }
+
+    #[inline]
+    fn guest_fh(&self) -> u64 {
+        self.guest_fh.load(Ordering::Acquire)
     }
 
     /// Waits until every write-behind time update of this handle reached the guest.
@@ -835,6 +965,7 @@ impl ReleaseBatcher {
             let mut g = self.pending.lock().unwrap();
             g.push(target);
             if g.len() >= RELEASE_BATCH_MAX {
+                self.closes.pending.fetch_add(1, Ordering::AcqRel);
                 Some(std::mem::take(&mut *g))
             } else {
                 None
@@ -854,6 +985,7 @@ impl ReleaseBatcher {
                     if g.is_empty() {
                         return;
                     }
+                    batcher.closes.pending.fetch_add(1, Ordering::AcqRel);
                     std::mem::take(&mut *g)
                 };
                 batcher.dispatch_batch(batch);
@@ -883,6 +1015,9 @@ impl ReleaseBatcher {
                     tracker.notify.notify_waiters();
                 }
             });
+        }
+        if self.closes.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.closes.notify.notify_waiters();
         }
     }
 
@@ -916,10 +1051,11 @@ fn inode_bucket(ino: u64) -> usize {
     (ino as usize) & (INODE_EPOCH_BUCKETS - 1)
 }
 
-/// Tracks in-flight async `OP_WRITE_CLOSE` / `OP_BATCH_WRITE_CLOSE` RPCs per inode so subsequent
-/// `OPEN`/`READ`/`GETATTR`/`SETATTR`/`FALLOCATE`/`COPY_FILE_RANGE`/`UNLINK`/`RENAME`/`LINK` on
-/// the same inode wait for the write-close to land on the guest first (strict POSIX coherence).
+/// Tracks in-flight async per-inode operations (`OP_WRITE_CLOSE`, `OP_BATCH_WRITE_CLOSE`,
+/// `OP_BATCH_CREATE_WRITE_CLOSE`, `OP_BATCH_UNLINK`) so subsequent operations on the same inode or
+/// parent directory wait for them to land on the guest first (strict POSIX coherence).
 struct InflightWriteCloses {
+    total_inflight: AtomicUsize,
     inflight_by_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
     counts: Mutex<HashMap<u64, usize>>,
     notify: Notify,
@@ -941,6 +1077,7 @@ impl Drop for InflightWriteCloseGuard {
             }
         }
         self.tracker.inflight_by_bucket[inode_bucket(self.ino)].fetch_sub(1, Ordering::AcqRel);
+        self.tracker.total_inflight.fetch_sub(1, Ordering::AcqRel);
         drop(g);
         self.tracker.notify.notify_waiters();
     }
@@ -949,6 +1086,7 @@ impl Drop for InflightWriteCloseGuard {
 impl InflightWriteCloses {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            total_inflight: AtomicUsize::new(0),
             inflight_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             counts: Mutex::new(HashMap::new()),
             notify: Notify::new(),
@@ -959,6 +1097,7 @@ impl InflightWriteCloses {
         let mut g = self.counts.lock().unwrap();
         *g.entry(ino).or_insert(0) += 1;
         self.inflight_by_bucket[inode_bucket(ino)].fetch_add(1, Ordering::AcqRel);
+        self.total_inflight.fetch_add(1, Ordering::AcqRel);
         InflightWriteCloseGuard {
             tracker: Arc::clone(self),
             ino,
@@ -980,6 +1119,19 @@ impl InflightWriteCloses {
                 if !g.contains_key(&ino) {
                     return;
                 }
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_all(&self) {
+        if self.total_inflight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        loop {
+            let notified = self.notify.notified();
+            if self.total_inflight.load(Ordering::Acquire) == 0 {
+                return;
             }
             notified.await;
         }
@@ -1049,6 +1201,7 @@ impl WriteCloseBatcher {
             if g.items.len() >= WRITE_CLOSE_BATCH_MAX_ITEMS
                 || g.queued_bytes >= WRITE_CLOSE_BATCH_MAX_BYTES
             {
+                self.closes.pending.fetch_add(1, Ordering::AcqRel);
                 Some(self.take_all_locked(&mut g))
             } else {
                 None
@@ -1068,6 +1221,7 @@ impl WriteCloseBatcher {
                     if g.items.is_empty() {
                         return;
                     }
+                    batcher.closes.pending.fetch_add(1, Ordering::AcqRel);
                     batcher.take_all_locked(&mut g)
                 };
                 batcher.dispatch_batch(batch);
@@ -1140,11 +1294,13 @@ impl WriteCloseBatcher {
 
     fn dispatch_batch(&self, batch: Vec<PendingWriteCloseItem>) {
         if batch.is_empty() {
+            if self.closes.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.closes.notify.notify_waiters();
+            }
             return;
         }
         let pool = Arc::clone(&self.pool);
         let tracker = Arc::clone(&self.closes);
-        tracker.pending.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(async move {
             let permit = Arc::clone(&tracker.permits).acquire_owned().await.ok();
             Self::send_batch(&pool, batch).await;
@@ -1174,6 +1330,628 @@ impl WriteCloseBatcher {
         let batch = {
             let mut g = self.state.lock().unwrap();
             if g.items.is_empty() {
+                return;
+            }
+            self.take_all_locked(&mut g)
+        };
+        Self::send_batch(&self.pool, batch).await;
+    }
+}
+
+struct PendingCreateWriteCloseItem {
+    vol_id: u32,
+    parent_ino: u64,
+    child_ino: u64,
+    rel_path: String,
+    mode: u32,
+    proto_flags: u32,
+    write_close_flags: u32,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    pw: Option<PendingSmallWrite>,
+    enqueue_epoch: u64,
+    _wc_guard: InflightWriteCloseGuard,
+    _parent_guard: InflightWriteCloseGuard,
+}
+
+struct CreateWriteCloseBatchState {
+    items: Vec<PendingCreateWriteCloseItem>,
+    queued_bytes: usize,
+}
+
+/// Per-mount background batcher for coalesced deferred `Create -> Write -> Close`
+/// (`OP_BATCH_CREATE_WRITE_CLOSE = 0x3B`).
+///
+/// Coalesces up to `32` items, `512 KiB` queued payload, or `1.5 ms` timer expiration into one
+/// `Opcode::BatchCreateWriteClose` RPC while holding both per-inode and per-parent inflight
+/// guards. On completion, binds the authentic guest inode in `InodeTable` and refreshes
+/// `MetadataCache` if the inode's mutation epoch is unchanged.
+struct CreateWriteCloseBatcher {
+    state: Mutex<CreateWriteCloseBatchState>,
+    pending_count: AtomicUsize,
+    queued_by_inode_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    queued_by_parent_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    timer_armed: AtomicBool,
+    pool: Arc<AgentPool>,
+    closes: Arc<CloseTracker>,
+    inodes: Arc<RwLock<InodeTable>>,
+    cache: Arc<RwLock<MetadataCache>>,
+    inode_mutation_epochs: Arc<[AtomicU64; INODE_EPOCH_BUCKETS]>,
+}
+
+impl CreateWriteCloseBatcher {
+    fn new(
+        pool: Arc<AgentPool>,
+        closes: Arc<CloseTracker>,
+        inodes: Arc<RwLock<InodeTable>>,
+        cache: Arc<RwLock<MetadataCache>>,
+        inode_mutation_epochs: Arc<[AtomicU64; INODE_EPOCH_BUCKETS]>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CreateWriteCloseBatchState {
+                items: Vec::with_capacity(CREATE_WRITE_CLOSE_BATCH_MAX_ITEMS),
+                queued_bytes: 0,
+            }),
+            pending_count: AtomicUsize::new(0),
+            queued_by_inode_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            queued_by_parent_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            timer_armed: AtomicBool::new(false),
+            pool,
+            closes,
+            inodes,
+            cache,
+            inode_mutation_epochs,
+        })
+    }
+
+    #[inline]
+    fn pending_count(&self) -> usize {
+        self.pending_count.load(Ordering::Relaxed)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) == 0
+    }
+
+    fn take_all_locked(
+        &self,
+        g: &mut CreateWriteCloseBatchState,
+    ) -> Vec<PendingCreateWriteCloseItem> {
+        let batch = std::mem::take(&mut g.items);
+        g.queued_bytes = 0;
+        self.pending_count.fetch_sub(batch.len(), Ordering::AcqRel);
+        for it in &batch {
+            self.queued_by_inode_bucket[inode_bucket(it.child_ino)].fetch_sub(1, Ordering::AcqRel);
+            self.queued_by_parent_bucket[inode_bucket(it.parent_ino)]
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        batch
+    }
+
+    fn enqueue(self: &Arc<Self>, item: PendingCreateWriteCloseItem) {
+        let data_len = item.pw.as_ref().map_or(0, |p| p.data.len());
+        let full_batch = {
+            let mut g = self.state.lock().unwrap();
+            self.pending_count.fetch_add(1, Ordering::AcqRel);
+            self.queued_by_inode_bucket[inode_bucket(item.child_ino)]
+                .fetch_add(1, Ordering::AcqRel);
+            self.queued_by_parent_bucket[inode_bucket(item.parent_ino)]
+                .fetch_add(1, Ordering::AcqRel);
+            g.queued_bytes = g.queued_bytes.saturating_add(data_len);
+            g.items.push(item);
+            if g.items.len() >= CREATE_WRITE_CLOSE_BATCH_MAX_ITEMS
+                || g.queued_bytes >= CREATE_WRITE_CLOSE_BATCH_MAX_BYTES
+            {
+                self.closes.pending.fetch_add(1, Ordering::AcqRel);
+                Some(self.take_all_locked(&mut g))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = full_batch {
+            self.dispatch_batch(batch);
+            return;
+        }
+        if !self.timer_armed.swap(true, Ordering::AcqRel) {
+            let batcher = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(CREATE_WRITE_CLOSE_BATCH_FLUSH_INTERVAL).await;
+                batcher.timer_armed.store(false, Ordering::Release);
+                let batch = {
+                    let mut g = batcher.state.lock().unwrap();
+                    if g.items.is_empty() {
+                        return;
+                    }
+                    batcher.closes.pending.fetch_add(1, Ordering::AcqRel);
+                    batcher.take_all_locked(&mut g)
+                };
+                batcher.dispatch_batch(batch);
+            });
+        }
+    }
+
+    fn apply_created_attr(
+        inodes: &RwLock<InodeTable>,
+        cache: &RwLock<MetadataCache>,
+        inode_mutation_epochs: &[AtomicU64; INODE_EPOCH_BUCKETS],
+        item: &PendingCreateWriteCloseItem,
+        attr: StatAttr,
+    ) {
+        if attr.ino != 0 {
+            let mut ino_tbl = inodes.write().unwrap();
+            if ino_tbl.ino_for_path(item.vol_id, &item.rel_path) == Some(item.child_ino) {
+                ino_tbl.lookup_or_insert_with_guest(item.vol_id, &item.rel_path, attr.ino, false);
+            }
+        }
+        if inode_mutation_epochs[inode_bucket(item.child_ino)].load(Ordering::Acquire)
+            == item.enqueue_epoch
+        {
+            cache
+                .write()
+                .unwrap()
+                .insert_attr(item.child_ino, attr, Instant::now());
+        }
+    }
+
+    async fn send_batch(
+        pool: &AgentPool,
+        inodes: &RwLock<InodeTable>,
+        cache: &RwLock<MetadataCache>,
+        inode_mutation_epochs: &[AtomicU64; INODE_EPOCH_BUCKETS],
+        batch: Vec<PendingCreateWriteCloseItem>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < batch.len() {
+            let vol_id = batch[idx].vol_id;
+            let mut end = idx + 1;
+            while end < batch.len()
+                && end - idx < BATCH_CREATE_WRITE_CLOSE_MAX_ITEMS
+                && batch[end].vol_id == vol_id
+            {
+                end += 1;
+            }
+            let chunk = &batch[idx..end];
+            idx = end;
+
+            let total_bytes: usize = chunk
+                .iter()
+                .map(|it| it.pw.as_ref().map_or(0, |p| p.data.len()))
+                .sum();
+            let slices: Vec<BatchCreateWriteCloseSlice<'_>> = chunk
+                .iter()
+                .map(|it| BatchCreateWriteCloseSlice {
+                    rel_path: &it.rel_path,
+                    mode: it.mode,
+                    flags: it.proto_flags,
+                    write_close_flags: it.write_close_flags,
+                    mtime_sec: it.mtime_sec,
+                    mtime_nsec: it.mtime_nsec,
+                    data: it.pw.as_ref().map_or(&[], |p| p.data.as_slice()),
+                })
+                .collect();
+            let Ok(req) = BatchCreateWriteCloseReq::encode_slices(vol_id, &slices) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            match call_conn(
+                pool.write_conn_for_size(total_bytes),
+                Opcode::BatchCreateWriteClose,
+                0,
+                &[&req],
+                &mut out,
+            )
+            .await
+            {
+                Ok(()) => match BatchCreateWriteCloseResp::decode(&out) {
+                    Ok(resp) => {
+                        for (it, res) in chunk.iter().zip(resp.results.into_iter()) {
+                            if res.errno == 0 {
+                                if let Some(attr) = res.attr {
+                                    Self::apply_created_attr(
+                                        inodes,
+                                        cache,
+                                        inode_mutation_epochs,
+                                        it,
+                                        attr,
+                                    );
+                                }
+                            } else {
+                                tracing::warn!(
+                                    path = %it.rel_path,
+                                    errno = res.errno,
+                                    "deferred BATCH_CREATE_WRITE_CLOSE item failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to decode guest BATCH_CREATE_WRITE_CLOSE response"
+                        );
+                    }
+                },
+                Err(e) if e == libc::ENOSYS || e == libc::EINVAL => {
+                    for it in chunk {
+                        let Ok(open_req) = (OpenReq {
+                            vol_id: it.vol_id,
+                            rel_path: it.rel_path.clone(),
+                            flags: it.proto_flags | PROTO_O_CREAT,
+                            mode: it.mode,
+                        })
+                        .encode() else {
+                            continue;
+                        };
+                        let mut open_out = Vec::new();
+                        let Ok(()) = call_conn(
+                            pool.meta_conn(),
+                            Opcode::Open,
+                            0,
+                            &[&open_req],
+                            &mut open_out,
+                        )
+                        .await
+                        else {
+                            tracing::warn!(
+                                path = %it.rel_path,
+                                "fallback OPEN failed after BATCH_CREATE_WRITE_CLOSE ENOSYS/EINVAL"
+                            );
+                            continue;
+                        };
+                        let Ok(open_resp) = OpenResp::decode(&open_out) else {
+                            continue;
+                        };
+                        let data: &[u8] = it.pw.as_ref().map_or(&[], |p| p.data.as_slice());
+                        if !data.is_empty() || (it.write_close_flags & WRITE_CLOSE_SET_MTIME) != 0 {
+                            let wc_hdr = WriteCloseHeader {
+                                vol_id: it.vol_id,
+                                fh: open_resp.fh,
+                                offset: 0,
+                                flags: it.write_close_flags,
+                                mtime_sec: it.mtime_sec,
+                                mtime_nsec: it.mtime_nsec,
+                            }
+                            .encode();
+                            let mut wc_out = Vec::new();
+                            let res = if data.is_empty() {
+                                call_conn(
+                                    pool.write_conn_for_fh(open_resp.fh),
+                                    Opcode::WriteClose,
+                                    0,
+                                    &[&wc_hdr],
+                                    &mut wc_out,
+                                )
+                                .await
+                            } else {
+                                call_conn(
+                                    pool.write_conn_for_fh(open_resp.fh),
+                                    Opcode::WriteClose,
+                                    0,
+                                    &[&wc_hdr, data],
+                                    &mut wc_out,
+                                )
+                                .await
+                            };
+                            if let Err(fe) = res {
+                                tracing::warn!(
+                                    errno = fe,
+                                    "fallback WRITE_CLOSE failed after BATCH_CREATE_WRITE_CLOSE ENOSYS/EINVAL"
+                                );
+                            }
+                        } else {
+                            let rel_req = ReleaseReq {
+                                vol_id: it.vol_id,
+                                fh: open_resp.fh,
+                                flags: 0,
+                            }
+                            .encode();
+                            let mut rel_out = Vec::new();
+                            let _ = call_conn(
+                                pool.meta_conn(),
+                                Opcode::Release,
+                                0,
+                                &[&rel_req],
+                                &mut rel_out,
+                            )
+                            .await;
+                        }
+                        let mut attr = open_resp.attr;
+                        if !data.is_empty() {
+                            attr.size = data.len() as u64;
+                            attr.blocks = (data.len() as u64).div_ceil(512);
+                        }
+                        Self::apply_created_attr(inodes, cache, inode_mutation_epochs, it, attr);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        errno = e,
+                        "asynchronous guest BATCH_CREATE_WRITE_CLOSE failed"
+                    );
+                }
+            }
+        }
+        // `batch` (including every item's `_wc_guard`, `_parent_guard`, and `pw`) drops here.
+    }
+
+    fn dispatch_batch(&self, batch: Vec<PendingCreateWriteCloseItem>) {
+        if batch.is_empty() {
+            if self.closes.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.closes.notify.notify_waiters();
+            }
+            return;
+        }
+        let pool = Arc::clone(&self.pool);
+        let inodes = Arc::clone(&self.inodes);
+        let cache = Arc::clone(&self.cache);
+        let epochs = Arc::clone(&self.inode_mutation_epochs);
+        let tracker = Arc::clone(&self.closes);
+        tokio::spawn(async move {
+            let permit = Arc::clone(&tracker.permits).acquire_owned().await.ok();
+            Self::send_batch(&pool, &inodes, &cache, &epochs, batch).await;
+            drop(permit);
+            if tracker.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                tracker.notify.notify_waiters();
+            }
+        });
+    }
+
+    async fn flush_inode_now(&self, ino: u64) {
+        if self.queued_by_inode_bucket[inode_bucket(ino)].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let batch = {
+            let mut g = self.state.lock().unwrap();
+            if !g.items.iter().any(|it| it.child_ino == ino) {
+                return;
+            }
+            self.take_all_locked(&mut g)
+        };
+        Self::send_batch(
+            &self.pool,
+            &self.inodes,
+            &self.cache,
+            &self.inode_mutation_epochs,
+            batch,
+        )
+        .await;
+    }
+
+    async fn flush_parent_now(&self, parent_ino: u64) {
+        if self.queued_by_parent_bucket[inode_bucket(parent_ino)].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let batch = {
+            let mut g = self.state.lock().unwrap();
+            if !g.items.iter().any(|it| it.parent_ino == parent_ino) {
+                return;
+            }
+            self.take_all_locked(&mut g)
+        };
+        Self::send_batch(
+            &self.pool,
+            &self.inodes,
+            &self.cache,
+            &self.inode_mutation_epochs,
+            batch,
+        )
+        .await;
+    }
+
+    async fn flush_all_now(&self) {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let batch = {
+            let mut g = self.state.lock().unwrap();
+            if g.items.is_empty() {
+                return;
+            }
+            self.take_all_locked(&mut g)
+        };
+        Self::send_batch(
+            &self.pool,
+            &self.inodes,
+            &self.cache,
+            &self.inode_mutation_epochs,
+            batch,
+        )
+        .await;
+    }
+}
+
+struct PendingUnlinkItem {
+    vol_id: u32,
+    parent_ino: u64,
+    rel_path: String,
+    _parent_guard: InflightWriteCloseGuard,
+}
+
+/// Per-mount background batcher for coalesced deferred `op_unlink` (`OP_BATCH_UNLINK = 0x2C`).
+///
+/// Coalesces up to `64` paths or `1.5 ms` timer expiration into one `Opcode::BatchUnlink` RPC on
+/// `meta_conn` while holding each item's per-parent inflight guard.
+struct UnlinkBatcher {
+    items: Mutex<Vec<PendingUnlinkItem>>,
+    pending_count: AtomicUsize,
+    queued_by_parent_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    timer_armed: AtomicBool,
+    pool: Arc<AgentPool>,
+    closes: Arc<CloseTracker>,
+}
+
+impl UnlinkBatcher {
+    fn new(pool: Arc<AgentPool>, closes: Arc<CloseTracker>) -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(Vec::with_capacity(UNLINK_BATCH_MAX_PATHS)),
+            pending_count: AtomicUsize::new(0),
+            queued_by_parent_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            timer_armed: AtomicBool::new(false),
+            pool,
+            closes,
+        })
+    }
+
+    #[inline]
+    fn pending_count(&self) -> usize {
+        self.pending_count.load(Ordering::Relaxed)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) == 0
+    }
+
+    fn take_all_locked(&self, g: &mut Vec<PendingUnlinkItem>) -> Vec<PendingUnlinkItem> {
+        let batch = std::mem::take(g);
+        self.pending_count.fetch_sub(batch.len(), Ordering::AcqRel);
+        for it in &batch {
+            self.queued_by_parent_bucket[inode_bucket(it.parent_ino)]
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        batch
+    }
+
+    fn enqueue(self: &Arc<Self>, item: PendingUnlinkItem) {
+        let full_batch = {
+            let mut g = self.items.lock().unwrap();
+            self.pending_count.fetch_add(1, Ordering::AcqRel);
+            self.queued_by_parent_bucket[inode_bucket(item.parent_ino)]
+                .fetch_add(1, Ordering::AcqRel);
+            g.push(item);
+            if g.len() >= UNLINK_BATCH_MAX_PATHS {
+                self.closes.pending.fetch_add(1, Ordering::AcqRel);
+                Some(self.take_all_locked(&mut g))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = full_batch {
+            self.dispatch_batch(batch);
+            return;
+        }
+        if !self.timer_armed.swap(true, Ordering::AcqRel) {
+            let batcher = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(UNLINK_BATCH_FLUSH_INTERVAL).await;
+                batcher.timer_armed.store(false, Ordering::Release);
+                let batch = {
+                    let mut g = batcher.items.lock().unwrap();
+                    if g.is_empty() {
+                        return;
+                    }
+                    batcher.closes.pending.fetch_add(1, Ordering::AcqRel);
+                    batcher.take_all_locked(&mut g)
+                };
+                batcher.dispatch_batch(batch);
+            });
+        }
+    }
+
+    async fn send_batch(pool: &AgentPool, batch: Vec<PendingUnlinkItem>) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < batch.len() {
+            let vol_id = batch[idx].vol_id;
+            let mut end = idx + 1;
+            while end < batch.len()
+                && end - idx < BATCH_UNLINK_MAX_PATHS
+                && batch[end].vol_id == vol_id
+            {
+                end += 1;
+            }
+            let chunk = &batch[idx..end];
+            idx = end;
+
+            let req = match (BatchUnlinkReq {
+                vol_id,
+                rel_paths: chunk.iter().map(|it| it.rel_path.clone()).collect(),
+            })
+            .encode()
+            {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let mut out = Vec::new();
+            match call_conn(pool.meta_conn(), Opcode::BatchUnlink, 0, &[&req], &mut out).await {
+                Ok(()) => {}
+                Err(e) if e == libc::ENOSYS || e == libc::EINVAL => {
+                    for it in chunk {
+                        let Ok(fb_req) = PathTarget::new(it.vol_id, &it.rel_path).encode() else {
+                            continue;
+                        };
+                        let mut fb_out = Vec::new();
+                        if let Err(fe) = call_conn(
+                            pool.meta_conn(),
+                            Opcode::Unlink,
+                            0,
+                            &[&fb_req],
+                            &mut fb_out,
+                        )
+                        .await
+                        {
+                            if fe != libc::ENOENT {
+                                tracing::warn!(
+                                    path = %it.rel_path,
+                                    errno = fe,
+                                    "fallback UNLINK failed after BATCH_UNLINK ENOSYS/EINVAL"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(errno = e, "asynchronous guest BATCH_UNLINK failed");
+                }
+            }
+        }
+        // `batch` (including every item's `_parent_guard`) drops here after the RPC completes.
+    }
+
+    fn dispatch_batch(&self, batch: Vec<PendingUnlinkItem>) {
+        if batch.is_empty() {
+            if self.closes.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.closes.notify.notify_waiters();
+            }
+            return;
+        }
+        let pool = Arc::clone(&self.pool);
+        let tracker = Arc::clone(&self.closes);
+        tokio::spawn(async move {
+            let permit = Arc::clone(&tracker.permits).acquire_owned().await.ok();
+            Self::send_batch(&pool, batch).await;
+            drop(permit);
+            if tracker.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                tracker.notify.notify_waiters();
+            }
+        });
+    }
+
+    async fn flush_parent_now(&self, parent_ino: u64) {
+        if self.queued_by_parent_bucket[inode_bucket(parent_ino)].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let batch = {
+            let mut g = self.items.lock().unwrap();
+            if !g.iter().any(|it| it.parent_ino == parent_ino) {
+                return;
+            }
+            self.take_all_locked(&mut g)
+        };
+        Self::send_batch(&self.pool, batch).await;
+    }
+
+    async fn flush_all_now(&self) {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let batch = {
+            let mut g = self.items.lock().unwrap();
+            if g.is_empty() {
                 return;
             }
             self.take_all_locked(&mut g)
@@ -1220,13 +1998,24 @@ pub struct AnymacFs {
     shutting_down: Arc<AtomicBool>,
     next_virtual_dh: AtomicU64,
     next_local_dh: AtomicU64,
+    next_virtual_fh: AtomicU64,
     virtual_dirs: Mutex<HashMap<u64, ()>>,
-    /// Tracks open file handles (`fh -> OpenFile`).
-    open_files: Mutex<HashMap<u64, Arc<OpenFile>>>,
+    /// 16-shard `RwLock`-backed open file table (`fh -> OpenFile`).
+    open_files: ShardedOpenFiles,
+    /// Striped count of all open file handles per inode bucket.
+    open_handles_by_inode_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
     /// Striped count of open handles with `read_prefetch.is_some()` per inode bucket.
     prefetch_handles_by_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
     /// Striped count of open handles currently holding a buffered `PendingSmallWrite`.
     pending_small_writes_by_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    /// Striped count of open handles currently holding an unmaterialized `DeferredCreateSpec`.
+    deferred_creates_by_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    /// Striped count of open deferred-create handles indexed by parent directory inode bucket.
+    open_deferred_creates_by_parent_bucket: [AtomicU32; INODE_EPOCH_BUCKETS],
+    /// Total open handles currently holding an unmaterialized `DeferredCreateSpec`.
+    total_open_deferred_creates: AtomicUsize,
+    /// Cached free bytes on the target volume (`u64::MAX` until first `op_statfs`).
+    cached_free_bytes: AtomicU64,
     /// Tracks open guest directory handles (`dh -> OpenDir`).
     open_dirs: Mutex<HashMap<u64, OpenDir>>,
     closes: Arc<CloseTracker>,
@@ -1234,6 +2023,10 @@ pub struct AnymacFs {
     release_batcher: Arc<ReleaseBatcher>,
     /// Coalesces small (`<= 16 KiB`) `FUSE_RELEASE` write-closes into `OP_BATCH_WRITE_CLOSE`.
     write_close_batcher: Arc<WriteCloseBatcher>,
+    /// Coalesces deferred `Create -> Write -> Close` into `OP_BATCH_CREATE_WRITE_CLOSE`.
+    create_write_close_batcher: Arc<CreateWriteCloseBatcher>,
+    /// Coalesces deferred `op_unlink` calls into `OP_BATCH_UNLINK`.
+    unlink_batcher: Arc<UnlinkBatcher>,
     /// Count of in-flight directory mutations (checked before speculative `OP_BATCH_OPENDIR` commits).
     inflight_dir_mutations: Arc<AtomicUsize>,
     /// Lock-free adaptive BDI `read_ahead_kb` tuner shared with `FuseSessionHandle`.
@@ -1247,7 +2040,7 @@ pub struct AnymacFs {
     /// sequential readahead intact without throttling 4K random reads).
     bulk_read_gate: Arc<OrderedBulkGate>,
     /// 16-way per-inode sharded offset-ordered concurrency gates for bulk (`>= 64 KiB`) writes
-    /// (indexed by `(ino as usize) & 15`, overlapping up to `QD=3` vsock writes per file on fast
+    /// (indexed by `(ino as usize) & 15`, overlapping up to `QD=8` vsock writes per file on fast
     /// buses while keeping 4K random writes unthrottled).
     bulk_write_gates: [Arc<OrderedBulkGate>; BULK_WRITE_GATE_SHARDS],
     /// Enables per-handle host-RAM sequential read prefetch (opt-out via `ANYMACFS_FUSE_PREFETCH=0`).
@@ -1258,10 +2051,18 @@ pub struct AnymacFs {
     dir_lookahead: Mutex<HashMap<u64, DirLookaheadState>>,
     /// Enables host-RAM small-write buffering + `OP_WRITE_CLOSE` (opt-out via `ANYMACFS_SMALL_WRITE_BUF=0`).
     small_write_buf_enabled: bool,
+    /// Enables coalesced deferred `op_create` (opt-out via `ANYMACFS_DEFERRED_CREATE=0`).
+    deferred_create_enabled: bool,
+    /// Enables coalesced deferred `op_unlink` (opt-out via `ANYMACFS_DEFERRED_UNLINK=0`).
+    deferred_unlink_enabled: bool,
     /// Active host-RAM bytes buffered across all `PendingSmallWrite` handles (capped at 32 MiB).
     active_write_buf_bytes: Arc<AtomicUsize>,
-    /// In-flight async `OP_WRITE_CLOSE` tracker for per-inode read-after-close ordering.
+    /// In-flight async `OP_WRITE_CLOSE` / `OP_BATCH_CREATE_WRITE_CLOSE` tracker per child inode.
     inflight_write_closes: Arc<InflightWriteCloses>,
+    /// In-flight async `OP_BATCH_CREATE_WRITE_CLOSE` tracker per parent directory inode.
+    inflight_parent_creates: Arc<InflightWriteCloses>,
+    /// In-flight async `OP_BATCH_UNLINK` tracker per parent directory inode.
+    inflight_parent_unlinks: Arc<InflightWriteCloses>,
     /// Active count of allocated per-handle prefetch buffers across this mount.
     active_prefetch_buffers: Arc<AtomicUsize>,
     /// Recycled `1 MiB` buffer pool shared across all open handles on this mount.
@@ -1301,7 +2102,10 @@ impl AnymacFs {
         shutting_down: Arc<AtomicBool>,
         active_tasks: Arc<ActiveTasks>,
     ) -> Result<Self, FuseError> {
-        let inodes = InodeTable::new(volumes)?;
+        let inodes = Arc::new(RwLock::new(InodeTable::new(volumes)?));
+        let cache = Arc::new(RwLock::new(MetadataCache::new()));
+        let inode_mutation_epochs: Arc<[AtomicU64; INODE_EPOCH_BUCKETS]> =
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         let default_read_qd = if config.fast_disk_bus {
             FAST_BUS_BULK_READ_QD
         } else {
@@ -1319,23 +2123,39 @@ impl AnymacFs {
         let closes = Arc::new(CloseTracker::new());
         let release_batcher = ReleaseBatcher::new(Arc::clone(&pool), Arc::clone(&closes));
         let write_close_batcher = WriteCloseBatcher::new(Arc::clone(&pool), Arc::clone(&closes));
+        let create_write_close_batcher = CreateWriteCloseBatcher::new(
+            Arc::clone(&pool),
+            Arc::clone(&closes),
+            Arc::clone(&inodes),
+            Arc::clone(&cache),
+            Arc::clone(&inode_mutation_epochs),
+        );
+        let unlink_batcher = UnlinkBatcher::new(Arc::clone(&pool), Arc::clone(&closes));
         Ok(Self {
             pool,
             config,
-            inodes: Arc::new(RwLock::new(inodes)),
-            cache: Arc::new(RwLock::new(MetadataCache::new())),
+            inodes,
+            cache,
             counters,
             shutting_down,
             next_virtual_dh: AtomicU64::new(0x8000_0000_0000_0001),
             next_local_dh: AtomicU64::new(0x2000_0000_0000_0001),
+            next_virtual_fh: AtomicU64::new(1),
             virtual_dirs: Mutex::new(HashMap::new()),
-            open_files: Mutex::new(HashMap::new()),
+            open_files: ShardedOpenFiles::new(),
+            open_handles_by_inode_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             prefetch_handles_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             pending_small_writes_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            deferred_creates_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            open_deferred_creates_by_parent_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
+            total_open_deferred_creates: AtomicUsize::new(0),
+            cached_free_bytes: AtomicU64::new(u64::MAX),
             open_dirs: Mutex::new(HashMap::new()),
             closes,
             release_batcher,
             write_close_batcher,
+            create_write_close_batcher,
+            unlink_batcher,
             inflight_dir_mutations: Arc::new(AtomicUsize::new(0)),
             bdi_tuner: BdiReadAheadTuner::new_inactive(),
             max_write: AtomicU32::new(FUSE_MAX_WRITE),
@@ -1346,11 +2166,15 @@ impl AnymacFs {
             dir_prefetch_enabled: dir_prefetch_enabled_from_env(),
             dir_lookahead: Mutex::new(HashMap::new()),
             small_write_buf_enabled: small_write_buf_enabled_from_env(),
+            deferred_create_enabled: deferred_create_enabled_from_env(),
+            deferred_unlink_enabled: deferred_unlink_enabled_from_env(),
             active_write_buf_bytes: Arc::new(AtomicUsize::new(0)),
             inflight_write_closes: InflightWriteCloses::new(),
+            inflight_parent_creates: InflightWriteCloses::new(),
+            inflight_parent_unlinks: InflightWriteCloses::new(),
             active_prefetch_buffers: Arc::new(AtomicUsize::new(0)),
             prefetch_buf_pool: Arc::new(PrefetchBufPool::new()),
-            inode_mutation_epochs: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            inode_mutation_epochs,
             active_tasks,
         })
     }
@@ -1369,29 +2193,79 @@ impl AnymacFs {
     fn insert_open_file(&self, fh: u64, file: Arc<OpenFile>) {
         let has_pf = file.read_prefetch.is_some();
         let ino = file.ino;
+        let bucket = inode_bucket(ino);
+        self.open_handles_by_inode_bucket[bucket].fetch_add(1, Ordering::AcqRel);
         if has_pf {
-            self.prefetch_handles_by_bucket[inode_bucket(ino)].fetch_add(1, Ordering::AcqRel);
+            self.prefetch_handles_by_bucket[bucket].fetch_add(1, Ordering::AcqRel);
         }
-        let prev = self.open_files.lock().unwrap().insert(fh, file);
+        if file.has_deferred_create.load(Ordering::Acquire) {
+            self.deferred_creates_by_bucket[bucket].fetch_add(1, Ordering::AcqRel);
+            self.open_deferred_creates_by_parent_bucket[inode_bucket(file.deferred_parent_ino)]
+                .fetch_add(1, Ordering::AcqRel);
+            self.total_open_deferred_creates
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        let prev = self.open_files.insert(fh, file);
         if let Some(old) = prev {
+            let old_bucket = inode_bucket(old.ino);
+            self.open_handles_by_inode_bucket[old_bucket].fetch_sub(1, Ordering::AcqRel);
             if old.read_prefetch.is_some() {
-                self.prefetch_handles_by_bucket[inode_bucket(old.ino)]
-                    .fetch_sub(1, Ordering::AcqRel);
+                self.prefetch_handles_by_bucket[old_bucket].fetch_sub(1, Ordering::AcqRel);
             }
             if old.has_pending_write.swap(false, Ordering::AcqRel) {
-                self.pending_small_writes_by_bucket[inode_bucket(old.ino)]
-                    .fetch_sub(1, Ordering::AcqRel);
+                self.pending_small_writes_by_bucket[old_bucket].fetch_sub(1, Ordering::AcqRel);
             }
+            self.clear_handle_deferred_create_flag(&old);
         }
     }
 
     fn remove_open_file(&self, fh: u64) -> Option<Arc<OpenFile>> {
-        let file = self.open_files.lock().unwrap().remove(&fh)?;
+        let file = self.open_files.remove(fh)?;
+        let bucket = inode_bucket(file.ino);
+        self.open_handles_by_inode_bucket[bucket].fetch_sub(1, Ordering::AcqRel);
         if file.read_prefetch.is_some() {
-            self.prefetch_handles_by_bucket[inode_bucket(file.ino)]
-                .fetch_sub(1, Ordering::AcqRel);
+            self.prefetch_handles_by_bucket[bucket].fetch_sub(1, Ordering::AcqRel);
         }
         Some(file)
+    }
+
+    #[inline]
+    fn has_open_handle_for_inode(&self, ino: u64) -> bool {
+        if self.open_handles_by_inode_bucket[inode_bucket(ino)].load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.open_files.any_matching(|_, f| f.ino == ino)
+    }
+
+    #[inline]
+    fn clear_handle_deferred_create_flag(&self, file: &OpenFile) {
+        if file.has_deferred_create.swap(false, Ordering::AcqRel) {
+            self.deferred_creates_by_bucket[inode_bucket(file.ino)].fetch_sub(1, Ordering::AcqRel);
+            self.open_deferred_creates_by_parent_bucket[inode_bucket(file.deferred_parent_ino)]
+                .fetch_sub(1, Ordering::AcqRel);
+            self.total_open_deferred_creates
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn note_written_bytes_for_free_space(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut cur = self.cached_free_bytes.load(Ordering::Relaxed);
+        while cur != u64::MAX && cur > 0 {
+            let next = cur.saturating_sub(n);
+            match self.cached_free_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[inline]
@@ -1424,14 +2298,11 @@ impl AnymacFs {
         if self.prefetch_handles_by_bucket[bucket].load(Ordering::Acquire) == 0 {
             return;
         }
-        let handles: Vec<Arc<OpenFile>> = {
-            let open = self.open_files.lock().unwrap();
-            open.values()
-                .filter(|f| f.ino == ino && f.read_prefetch.is_some())
-                .cloned()
-                .collect()
-        };
+        let handles: Vec<Arc<OpenFile>> = self
+            .open_files
+            .collect_matching(|_, f| (f.ino == ino && f.read_prefetch.is_some()).then(|| Arc::clone(f)));
         for f in handles {
+            f.last_prefetched_stripe.store(u64::MAX, Ordering::Relaxed);
             if let Some(ref pf) = f.read_prefetch {
                 pf.invalidate();
             }
@@ -1595,9 +2466,85 @@ impl AnymacFs {
         }
     }
 
-    /// Synchronously flushes any buffered small write (and pending mtime) on `fh` via
-    /// `Opcode::Write` (+ `Opcode::Setattr`), propagating any errno.
-    async fn flush_pending_write_for_handle(&self, fh: u64, file: &OpenFile) -> Result<(), i32> {
+    /// Materializes a host-deferred `op_create` handle on the guest via `Opcode::Open` (`O_CREAT`),
+    /// stores the real `guest_fh`, binds `resp.attr.ino` in `InodeTable`, and clears `deferred_create`.
+    /// Returns `Ok(0)` if `op_release` concurrently took ownership of the deferred create and
+    /// enqueued it into `CreateWriteCloseBatcher` (callers flushing by inode then flush/await the
+    /// batcher and `inflight_write_closes`).
+    async fn materialize_deferred_create(&self, file: &OpenFile) -> Result<u64, i32> {
+        let gfh = file.guest_fh();
+        if gfh != 0 {
+            return Ok(gfh);
+        }
+        let mut dc_guard = file.deferred_create.lock().await;
+        let gfh = file.guest_fh();
+        if gfh != 0 {
+            return Ok(gfh);
+        }
+        let Some(ref spec) = *dc_guard else {
+            if file.released.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            return Err(libc::EBADF);
+        };
+        let req = OpenReq {
+            vol_id: spec.vol_id,
+            rel_path: spec.rel_path.clone(),
+            flags: spec.proto_flags | PROTO_O_CREAT,
+            mode: spec.mode,
+        }
+        .encode()
+        .map_err(|_| libc::EINVAL)?;
+        let mut scratch = Vec::new();
+        self.call_rpc(self.pool.meta_conn(), Opcode::Open, 0, &req, &mut scratch)
+            .await?;
+        let resp = OpenResp::decode(&scratch).map_err(|_| libc::EIO)?;
+        file.guest_fh.store(resp.fh, Ordering::Release);
+        if resp.attr.ino != 0 {
+            let mut inodes = self.inodes.write().unwrap();
+            if inodes.ino_for_path(spec.vol_id, &spec.rel_path) == Some(spec.child_ino) {
+                inodes.lookup_or_insert_with_guest(
+                    spec.vol_id,
+                    &spec.rel_path,
+                    resp.attr.ino,
+                    false,
+                );
+            }
+        }
+        *dc_guard = None;
+        self.clear_handle_deferred_create_flag(file);
+        drop(dc_guard);
+        Ok(resp.fh)
+    }
+
+    /// Resolves a FUSE file handle (`fh`) to its real guest handle, materializing a virtual
+    /// deferred-create handle first if necessary.
+    #[inline]
+    async fn resolve_guest_fh(&self, fh: u64) -> Result<u64, i32> {
+        if (fh & VIRTUAL_CREATE_FH_FLAG) == 0 {
+            return Ok(fh);
+        }
+        let file = self.open_files.get(fh).ok_or(libc::EBADF)?;
+        let gfh = self.materialize_deferred_create(&file).await?;
+        if gfh == 0 {
+            return Err(libc::EBADF);
+        }
+        Ok(gfh)
+    }
+
+    /// Synchronously materializes any deferred create and flushes any buffered small write (and
+    /// pending mtime) on `file` via `Opcode::Write` (+ `Opcode::Setattr`), propagating any errno.
+    async fn flush_pending_write_for_handle(&self, file: &OpenFile) -> Result<(), i32> {
+        let guest_fh = if file.has_deferred_create.load(Ordering::Acquire) {
+            self.materialize_deferred_create(file).await?
+        } else {
+            file.guest_fh()
+        };
+        if guest_fh == 0 && file.released.load(Ordering::Acquire) {
+            // `op_release` already took ownership of `deferred_create` + `pending_write` and
+            // enqueued them into `CreateWriteCloseBatcher` under `inflight_write_closes`.
+            return Ok(());
+        }
         if !file.has_pending_write.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1605,6 +2552,16 @@ impl AnymacFs {
         let Some(pw) = pw_guard.take() else {
             self.clear_handle_pending_write_flag(file);
             return Ok(());
+        };
+        let guest_fh = if guest_fh != 0 {
+            guest_fh
+        } else {
+            let gfh = self.materialize_deferred_create(file).await?;
+            if gfh == 0 {
+                // Handle was released concurrently; put nothing back since release owns it.
+                return Ok(());
+            }
+            gfh
         };
 
         struct ClearPendingFlagGuard<'a> {
@@ -1622,7 +2579,7 @@ impl AnymacFs {
         if !pw.data.is_empty() {
             let wr_hdr = WriteHeader {
                 vol_id: file.vol_id,
-                fh,
+                fh: guest_fh,
                 offset: pw.offset,
                 write_flags: 0,
             }
@@ -1651,7 +2608,7 @@ impl AnymacFs {
         }
         if let Some((mtime_sec, mtime_nsec)) = pw.pending_mtime {
             let req = SetattrReq {
-                target: NodeTarget::Handle(HandleTarget::new(file.vol_id, fh)),
+                target: NodeTarget::Handle(HandleTarget::new(file.vol_id, guest_fh)),
                 valid: SETATTR_MTIME,
                 mode: 0,
                 uid: 0,
@@ -1682,30 +2639,70 @@ impl AnymacFs {
         Ok(())
     }
 
-    /// Flushes any pending small writes across all open handles referencing `ino`, immediately
-    /// dispatches any queued `WriteCloseBatcher` entry for `ino`, and waits for any in-flight
-    /// async `OP_WRITE_CLOSE` / `OP_BATCH_WRITE_CLOSE` on `ino` to finish on the guest.
+    /// Materializes/flushes any open deferred creates or pending small writes referencing `ino`,
+    /// immediately dispatches any queued `CreateWriteCloseBatcher` / `WriteCloseBatcher` entries
+    /// for `ino`, and waits for any in-flight async write-close / create-write-close on `ino`.
     async fn flush_pending_writes_for_inode(&self, ino: u64) -> Result<(), i32> {
-        self.write_close_batcher.flush_inode_now(ino).await;
-        self.inflight_write_closes.wait_inode(ino).await;
-        if self.pending_small_writes_by_bucket[inode_bucket(ino)].load(Ordering::Acquire) == 0 {
-            return Ok(());
+        let bucket = inode_bucket(ino);
+        if self.pending_small_writes_by_bucket[bucket].load(Ordering::Acquire) != 0
+            || self.deferred_creates_by_bucket[bucket].load(Ordering::Acquire) != 0
+        {
+            let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
+                (f.ino == ino
+                    && (f.has_pending_write.load(Ordering::Acquire)
+                        || f.has_deferred_create.load(Ordering::Acquire)))
+                .then(|| Arc::clone(f))
+            });
+            for file in handles {
+                self.flush_pending_write_for_handle(&file).await?;
+            }
         }
-        let handles: Vec<(u64, Arc<OpenFile>)> = {
-            let open = self.open_files.lock().unwrap();
-            open.iter()
-                .filter(|(_, f)| f.ino == ino && f.has_pending_write.load(Ordering::Acquire))
-                .map(|(&fh, f)| (fh, Arc::clone(f)))
-                .collect()
-        };
-        for (fh, file) in handles {
-            self.flush_pending_write_for_handle(fh, &file).await?;
-        }
-        // Re-check in case a concurrent `op_release` moved a handle from `open_files` into
-        // `write_close_batcher` / `inflight_write_closes` while we were scanning.
+        self.create_write_close_batcher.flush_inode_now(ino).await;
         self.write_close_batcher.flush_inode_now(ino).await;
         self.inflight_write_closes.wait_inode(ino).await;
         Ok(())
+    }
+
+    /// Flushes all pending deferred creates (including open unmaterialized handles in `dir_ino`)
+    /// and deferred unlinks for parent directory `dir_ino` and awaits their in-flight completions.
+    async fn flush_pending_dir_ops(&self, dir_ino: u64) {
+        let bucket = inode_bucket(dir_ino);
+        if self.open_deferred_creates_by_parent_bucket[bucket].load(Ordering::Acquire) != 0 {
+            let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
+                (f.deferred_parent_ino == dir_ino && f.has_deferred_create.load(Ordering::Acquire))
+                    .then(|| Arc::clone(f))
+            });
+            for file in handles {
+                let _ = self.materialize_deferred_create(&file).await;
+            }
+        }
+        self.create_write_close_batcher
+            .flush_parent_now(dir_ino)
+            .await;
+        self.unlink_batcher.flush_parent_now(dir_ino).await;
+        self.inflight_parent_creates.wait_inode(dir_ino).await;
+        self.inflight_parent_unlinks.wait_inode(dir_ino).await;
+    }
+
+    /// Flushes ALL open deferred creates, queued `CreateWriteCloseBatcher`, `WriteCloseBatcher`,
+    /// and `UnlinkBatcher` items and awaits all in-flight completions.
+    async fn flush_all_deferred_meta(&self) {
+        if self.total_open_deferred_creates.load(Ordering::Acquire) != 0 {
+            let handles: Vec<Arc<OpenFile>> = self.open_files.collect_matching(|_, f| {
+                f.has_deferred_create
+                    .load(Ordering::Acquire)
+                    .then(|| Arc::clone(f))
+            });
+            for file in handles {
+                let _ = self.materialize_deferred_create(&file).await;
+            }
+        }
+        self.create_write_close_batcher.flush_all_now().await;
+        self.write_close_batcher.flush_all_now().await;
+        self.unlink_batcher.flush_all_now().await;
+        self.inflight_parent_creates.wait_all().await;
+        self.inflight_parent_unlinks.wait_all().await;
+        self.inflight_write_closes.wait_all().await;
     }
 
     /// Bidirectional (`+/-1` stride) speculative sibling subdirectory lookahead: when `op_opendir`
@@ -2082,18 +3079,21 @@ impl AnymacFs {
     }
 
     /// Waits until every asynchronous guest `RELEASE` / `RELEASEDIR` / `WRITE_CLOSE` /
-    /// `BATCH_WRITE_CLOSE` / `BATCH_RELEASE` has completed (or `timeout` elapsed).
-    /// Returns the number of closes still pending.
+    /// `BATCH_WRITE_CLOSE` / `BATCH_CREATE_WRITE_CLOSE` / `BATCH_UNLINK` / `BATCH_RELEASE`
+    /// has completed (or `timeout` elapsed). Returns the number of closes still pending.
     pub async fn drain_closes(&self, timeout: std::time::Duration) -> usize {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if !self.write_close_batcher.is_empty() {
+            if !self.create_write_close_batcher.is_empty()
+                || !self.write_close_batcher.is_empty()
+                || !self.unlink_batcher.is_empty()
+                || self.total_open_deferred_creates.load(Ordering::Acquire) != 0
+            {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return self.closes.pending.load(Ordering::Acquire) + 1;
                 }
-                let _ =
-                    tokio::time::timeout(remaining, self.write_close_batcher.flush_all_now()).await;
+                let _ = tokio::time::timeout(remaining, self.flush_all_deferred_meta()).await;
             }
             if !self.release_batcher.is_empty() {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2105,7 +3105,9 @@ impl AnymacFs {
             let notified = self.closes.notify.notified();
             let pending = self.closes.pending.load(Ordering::Acquire);
             if pending == 0
+                && self.create_write_close_batcher.is_empty()
                 && self.write_close_batcher.is_empty()
+                && self.unlink_batcher.is_empty()
                 && self.release_batcher.is_empty()
             {
                 return 0;
@@ -2752,20 +3754,12 @@ impl AnymacFs {
                 if (rd_in.flags as i32 & libc::O_DIRECT) != 0 {
                     return None;
                 }
-                let Ok(vol_id) = self.resolve_vol_id(hdr.nodeid) else {
-                    return None;
-                };
-                let file = self
-                    .open_files
-                    .lock()
-                    .unwrap()
-                    .get(&rd_in.fh)
-                    .filter(|f| {
-                        !f.direct_io
-                            && f.read_prefetch.is_some()
-                            && !f.has_pending_write.load(Ordering::Acquire)
-                    })
-                    .cloned()?;
+                let file = self.open_files.get(rd_in.fh).filter(|f| {
+                    !f.direct_io
+                        && f.read_prefetch.is_some()
+                        && !f.has_pending_write.load(Ordering::Acquire)
+                        && !f.has_deferred_create.load(Ordering::Acquire)
+                })?;
                 let slice = file
                     .read_prefetch
                     .as_ref()?
@@ -2778,21 +3772,30 @@ impl AnymacFs {
                 self.counters.inc_ops();
                 self.counters.inc_cache_hits();
                 self.counters.add_read_bytes(slice.len as u64);
-                let known_size = self
-                    .cache
-                    .read()
-                    .unwrap()
-                    .peek_attr_any(hdr.nodeid)
-                    .map(|a| a.size);
                 let cur_stripe = rd_in.offset / READ_PREFETCH_WINDOW as u64;
-                self.maybe_spawn_next_stripe_prefetch(
-                    hdr.nodeid,
-                    vol_id,
-                    rd_in.fh,
-                    &file,
-                    cur_stripe,
-                    known_size,
-                );
+                if file
+                    .last_prefetched_stripe
+                    .swap(cur_stripe, Ordering::Relaxed)
+                    != cur_stripe
+                {
+                    let guest_fh = file.guest_fh();
+                    if guest_fh != 0 {
+                        let known_size = self
+                            .cache
+                            .read()
+                            .unwrap()
+                            .peek_attr_any(hdr.nodeid)
+                            .map(|a| a.size);
+                        self.maybe_spawn_next_stripe_prefetch(
+                            hdr.nodeid,
+                            file.vol_id,
+                            guest_fh,
+                            &file,
+                            cur_stripe,
+                            known_size,
+                        );
+                    }
+                }
                 Some(InlineFuseReply::Slice(slice))
             }
             _ => None,
@@ -2880,7 +3883,7 @@ impl AnymacFs {
             FUSE_SYMLINK => self.op_symlink(hdr.nodeid, body, resp_buf, rpc_scratch).await,
             FUSE_MKNOD => self.op_mknod(hdr.nodeid, body, resp_buf, rpc_scratch).await,
             FUSE_MKDIR => self.op_mkdir(hdr.nodeid, body, resp_buf, rpc_scratch).await,
-            FUSE_UNLINK => self.op_unlink(hdr.nodeid, body, rpc_scratch).await,
+            FUSE_UNLINK => self.op_unlink(hdr.nodeid, hdr.uid, body, rpc_scratch).await,
             FUSE_RMDIR => self.op_rmdir(hdr.nodeid, body, rpc_scratch).await,
             FUSE_RENAME => self.op_rename(hdr.nodeid, body, false, rpc_scratch).await,
             FUSE_RENAME2 => self.op_rename(hdr.nodeid, body, true, rpc_scratch).await,
@@ -2899,9 +3902,15 @@ impl AnymacFs {
             FUSE_READDIR => self.op_readdir(hdr.nodeid, body, false, resp_buf, rpc_scratch).await,
             FUSE_READDIRPLUS => self.op_readdir(hdr.nodeid, body, true, resp_buf, rpc_scratch).await,
             FUSE_RELEASEDIR => self.op_releasedir(body, rpc_scratch).await,
-            FUSE_FSYNCDIR => Ok(()),
+            FUSE_FSYNCDIR => {
+                self.flush_all_deferred_meta().await;
+                Ok(())
+            }
             FUSE_ACCESS => self.op_access(hdr.nodeid, body, rpc_scratch).await,
-            FUSE_CREATE => self.op_create(hdr.nodeid, body, resp_buf, rpc_scratch).await,
+            FUSE_CREATE => {
+                self.op_create(hdr.nodeid, hdr.uid, hdr.gid, body, resp_buf, rpc_scratch)
+                    .await
+            }
             FUSE_FALLOCATE => self.op_fallocate(hdr.nodeid, body, rpc_scratch).await,
             FUSE_COPY_FILE_RANGE => {
                 self.op_copy_file_range(hdr.nodeid, body, false, resp_buf, rpc_scratch)
@@ -3025,6 +4034,7 @@ impl AnymacFs {
             }
         }
 
+        self.flush_pending_dir_ops(parent_ino).await;
         let child_rel = join_rel_path(&rel_path, name)?;
         let req = PathTarget::new(vol_id, &child_rel)
             .encode()
@@ -3094,7 +4104,8 @@ impl AnymacFs {
         self.flush_pending_writes_for_inode(ino).await?;
 
         let target = if (ga_in.getattr_flags & FUSE_GETATTR_FH) != 0 && ga_in.fh != 0 {
-            NodeTarget::Handle(HandleTarget::new(vol_id, ga_in.fh))
+            let guest_fh = self.resolve_guest_fh(ga_in.fh).await?;
+            NodeTarget::Handle(HandleTarget::new(vol_id, guest_fh))
         } else {
             NodeTarget::Path(PathTarget::new(vol_id, rel_path))
         };
@@ -3127,12 +4138,15 @@ impl AnymacFs {
             && sa_in.fh != 0
             && !self.shutting_down.load(Ordering::Acquire)
         {
-            let file = self.open_files.lock().unwrap().get(&sa_in.fh).cloned();
+            let file = self.open_files.get(sa_in.fh);
             let last = self.cache.read().unwrap().peek_attr_any(ino);
             if let (Some(file), Some(mut attr)) = (file, last) {
-                // If this handle has a PendingSmallWrite buffer, fold mtime into it (0 OP_SETATTR
-                // RPC; OP_WRITE_CLOSE will apply data + mtime + close in a single frame).
-                if file.has_pending_write.load(Ordering::Acquire) {
+                // If this handle has a PendingSmallWrite buffer or is a deferred create, fold
+                // mtime into it (0 OP_SETATTR RPC; OP_WRITE_CLOSE / OP_BATCH_CREATE_WRITE_CLOSE
+                // will apply data + mtime + close in a single frame).
+                if file.has_pending_write.load(Ordering::Acquire)
+                    || file.has_deferred_create.load(Ordering::Acquire)
+                {
                     let mut pw_guard = file.pending_write.lock().await;
                     if let Some(ref mut pw) = *pw_guard {
                         pw.pending_mtime = Some((sa_in.mtime as i64, sa_in.mtimensec));
@@ -3152,54 +4166,83 @@ impl AnymacFs {
                             },
                         );
                         return Ok(());
+                    } else if file.has_deferred_create.load(Ordering::Acquire) {
+                        *pw_guard = Some(PendingSmallWrite {
+                            offset: 0,
+                            data: Vec::new(),
+                            pending_mtime: Some((sa_in.mtime as i64, sa_in.mtimensec)),
+                            active_bytes: Arc::clone(&self.active_write_buf_bytes),
+                            reserved: 0,
+                        });
+                        self.set_handle_pending_write_flag(&file);
+                        drop(pw_guard);
+                        self.invalidate_dir_snapshot_for_child(ino);
+                        attr.mtime_sec = sa_in.mtime as i64;
+                        attr.mtime_nsec = sa_in.mtimensec;
+                        attr.ctime_sec = sa_in.ctime as i64;
+                        attr.ctime_nsec = sa_in.ctimensec;
+                        push_pod(
+                            resp_buf,
+                            &FuseAttrOut {
+                                attr_valid: 0,
+                                attr_valid_nsec: 0,
+                                dummy: 0,
+                                attr: self.to_fuse_attr(attr, ino),
+                            },
+                        );
+                        return Ok(());
                     }
                 }
-                let req = SetattrReq {
-                    target: NodeTarget::Handle(HandleTarget::new(vol_id, sa_in.fh)),
-                    valid: SETATTR_MTIME,
-                    mode: 0,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    atime_sec: 0,
-                    atime_nsec: 0,
-                    mtime_sec: sa_in.mtime as i64,
-                    mtime_nsec: sa_in.mtimensec,
-                    crtime_sec: 0,
-                    crtime_nsec: 0,
-                    flags: 0,
+                let guest_fh = file.guest_fh();
+                if guest_fh != 0 {
+                    let req = SetattrReq {
+                        target: NodeTarget::Handle(HandleTarget::new(vol_id, guest_fh)),
+                        valid: SETATTR_MTIME,
+                        mode: 0,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                        atime_sec: 0,
+                        atime_nsec: 0,
+                        mtime_sec: sa_in.mtime as i64,
+                        mtime_nsec: sa_in.mtimensec,
+                        crtime_sec: 0,
+                        crtime_nsec: 0,
+                        flags: 0,
+                    }
+                    .encode()
+                    .map_err(|_| libc::EINVAL)?;
+                    file.attr_pending.fetch_add(1, Ordering::AcqRel);
+                    let conn = Arc::clone(self.pool.meta_conn());
+                    let f = Arc::clone(&file);
+                    self.spawn_close(async move {
+                        let mut out = Vec::new();
+                        if let Err(e) = call_conn(&conn, Opcode::Setattr, 0, &[&req], &mut out).await
+                        {
+                            f.write_err.store(e, Ordering::Release);
+                        }
+                        if f.attr_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            f.attr_notify.notify_waiters();
+                        }
+                    })
+                    .await;
+                    attr.mtime_sec = sa_in.mtime as i64;
+                    attr.mtime_nsec = sa_in.mtimensec;
+                    attr.ctime_sec = sa_in.ctime as i64;
+                    attr.ctime_nsec = sa_in.ctimensec;
+                    // `fuse_flush_times` ignores the returned attributes, and setting `attr_valid = 0`
+                    // ensures no caller caches synthetic `blocks`/timestamps from this fast path.
+                    push_pod(
+                        resp_buf,
+                        &FuseAttrOut {
+                            attr_valid: 0,
+                            attr_valid_nsec: 0,
+                            dummy: 0,
+                            attr: self.to_fuse_attr(attr, ino),
+                        },
+                    );
+                    return Ok(());
                 }
-                .encode()
-                .map_err(|_| libc::EINVAL)?;
-                file.attr_pending.fetch_add(1, Ordering::AcqRel);
-                let conn = Arc::clone(self.pool.meta_conn());
-                let f = Arc::clone(&file);
-                self.spawn_close(async move {
-                    let mut out = Vec::new();
-                    if let Err(e) = call_conn(&conn, Opcode::Setattr, 0, &[&req], &mut out).await {
-                        f.write_err.store(e, Ordering::Release);
-                    }
-                    if f.attr_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        f.attr_notify.notify_waiters();
-                    }
-                })
-                .await;
-                attr.mtime_sec = sa_in.mtime as i64;
-                attr.mtime_nsec = sa_in.mtimensec;
-                attr.ctime_sec = sa_in.ctime as i64;
-                attr.ctime_nsec = sa_in.ctimensec;
-                // `fuse_flush_times` ignores the returned attributes, and setting `attr_valid = 0`
-                // ensures no caller caches synthetic `blocks`/timestamps from this fast path.
-                push_pod(
-                    resp_buf,
-                    &FuseAttrOut {
-                        attr_valid: 0,
-                        attr_valid_nsec: 0,
-                        dummy: 0,
-                        attr: self.to_fuse_attr(attr, ino),
-                    },
-                );
-                return Ok(());
             }
         }
 
@@ -3207,7 +4250,8 @@ impl AnymacFs {
         self.flush_pending_writes_for_inode(ino).await?;
 
         let target = if (sa_in.valid & FATTR_FH) != 0 && sa_in.fh != 0 {
-            NodeTarget::Handle(HandleTarget::new(vol_id, sa_in.fh))
+            let guest_fh = self.resolve_guest_fh(sa_in.fh).await?;
+            NodeTarget::Handle(HandleTarget::new(vol_id, guest_fh))
         } else {
             NodeTarget::Path(PathTarget::new(vol_id, rel_path))
         };
@@ -3314,6 +4358,7 @@ impl AnymacFs {
         let (name, rest) = parse_cstr(body)?;
         let (target, _) = parse_cstr(rest)?;
         let (vol_id, link_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.flush_pending_dir_ops(parent_ino).await;
 
         let req = SymlinkReq {
             vol_id,
@@ -3361,6 +4406,7 @@ impl AnymacFs {
         };
         let (name, _) = parse_cstr(name_bytes)?;
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.flush_pending_dir_ops(parent_ino).await;
 
         let req = MknodReq {
             vol_id,
@@ -3401,6 +4447,7 @@ impl AnymacFs {
         let mk_in = read_pod::<FuseMkdirIn>(body)?;
         let (name, _) = parse_cstr(&body[size_of::<FuseMkdirIn>()..])?;
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.flush_pending_dir_ops(parent_ino).await;
 
         let req = MkdirReq {
             vol_id,
@@ -3431,6 +4478,7 @@ impl AnymacFs {
     async fn op_unlink(
         &self,
         parent_ino: u64,
+        caller_uid: u32,
         body: &[u8],
         rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
@@ -3442,6 +4490,64 @@ impl AnymacFs {
             return Err(libc::EOPNOTSUPP);
         }
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+
+        // Default-ON coalesced deferred unlink (`UnlinkBatcher`, `OP_BATCH_UNLINK = 0x2C`).
+        if self.deferred_unlink_enabled
+            && !self.config.read_only
+            && !self.shutting_down.load(Ordering::Acquire)
+            && self.unlink_batcher.pending_count() < DEFERRED_UNLINK_MAX_PENDING
+        {
+            let now = Instant::now();
+            let candidate_child = {
+                let cache = self.cache.read().unwrap();
+                let perm_ok = self.config.ignore_permissions
+                    || caller_uid == 0
+                    || cache.get_parent_perm_attr(parent_ino, now).is_some_and(|pa| {
+                        pa.uid == caller_uid
+                            && (pa.mode & 0o300) == 0o300
+                            && (pa.mode & 0o1000) == 0
+                            && pa.flags == 0
+                    });
+                if perm_ok {
+                    cache.get_dentry(parent_ino, name, now).and_then(|(c_ino, c_attr)| {
+                        let is_dir = (c_attr.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32);
+                        if !is_dir && c_attr.nlink == 1 && c_attr.flags == 0 {
+                            Some(c_ino)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(child_ino) = candidate_child {
+                if !self.has_open_handle_for_inode(child_ino) {
+                    self.flush_pending_writes_for_inode(child_ino).await?;
+                    if !self.has_open_handle_for_inode(child_ino) {
+                        let removed_ino = {
+                            let mut inodes = self.inodes.write().unwrap();
+                            let mut cache = self.cache.write().unwrap();
+                            let rem = inodes.unlink_path(vol_id, &child_rel);
+                            cache.record_removed(parent_ino, name, rem.or(Some(child_ino)), false);
+                            cache.insert_negative(parent_ino, name, Instant::now());
+                            rem
+                        };
+                        let _ = removed_ino;
+                        let parent_guard = self.inflight_parent_unlinks.enter(parent_ino);
+                        self.unlink_batcher.enqueue(PendingUnlinkItem {
+                            vol_id,
+                            parent_ino,
+                            rel_path: child_rel,
+                            _parent_guard: parent_guard,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        self.flush_pending_dir_ops(parent_ino).await;
         let child_ino = self.inodes.read().unwrap().ino_for_path(vol_id, &child_rel);
         if let Some(child_ino) = child_ino {
             self.flush_pending_writes_for_inode(child_ino).await?;
@@ -3471,6 +4577,7 @@ impl AnymacFs {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
         let _dir_mut_guard = self.enter_dir_mutation();
+        self.flush_all_deferred_meta().await;
         let (name, _) = parse_cstr(body)?;
         if is_virtual_apple_xattr(name) {
             return Err(libc::EOPNOTSUPP);
@@ -3502,6 +4609,7 @@ impl AnymacFs {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
         let _dir_mut_guard = self.enter_dir_mutation();
+        self.flush_all_deferred_meta().await;
 
         let (newdir_ino, linux_flags, rest) = if is_rename2 {
             let r = read_pod::<FuseRename2In>(body)?;
@@ -3592,6 +4700,7 @@ impl AnymacFs {
         if old_vol != new_vol {
             return Err(libc::EXDEV);
         }
+        self.flush_pending_dir_ops(new_parent_ino).await;
         self.flush_pending_writes_for_inode(link_in.oldnodeid).await?;
 
         let req = LinkReq {
@@ -3674,8 +4783,10 @@ impl AnymacFs {
             OpenFile::new(
                 vol_id,
                 ino,
+                resp.fh,
                 direct_io,
                 false,
+                None,
                 enable_read_prefetch,
                 Arc::clone(&self.active_prefetch_buffers),
                 Arc::clone(&self.prefetch_buf_pool),
@@ -3712,6 +4823,8 @@ impl AnymacFs {
     async fn op_create(
         &self,
         parent_ino: u64,
+        caller_uid: u32,
+        caller_gid: u32,
         body: &[u8],
         resp_buf: &mut Vec<u8>,
         rpc_scratch: &mut Vec<u8>,
@@ -3724,6 +4837,119 @@ impl AnymacFs {
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
 
         let proto_flags = linux_to_proto_open_flags(create_in.flags as i32) | PROTO_O_CREAT;
+        let direct_io = (create_in.flags as i32 & libc::O_DIRECT) != 0;
+
+        // Default-ON coalesced deferred create (`CreateWriteCloseBatcher`,
+        // `OP_BATCH_CREATE_WRITE_CLOSE = 0x3B`): 0 foreground RPCs when parent dir is provably
+        // complete and lacks `name` (case-insensitively).
+        let eligible_basic = self.deferred_create_enabled
+            && !self.config.read_only
+            && !self.shutting_down.load(Ordering::Acquire)
+            && (create_in.flags as i32 & (libc::O_DIRECT | libc::O_DIRECTORY)) == 0
+            && !is_virtual_apple_xattr(name)
+            && name.is_ascii()
+            && !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && name.len() <= 255
+            && self.cached_free_bytes.load(Ordering::Relaxed) >= DEFERRED_CREATE_MIN_FREE_BYTES
+            && self.create_write_close_batcher.pending_count() < DEFERRED_CREATE_MAX_PENDING;
+
+        if eligible_basic {
+            self.unlink_batcher.flush_parent_now(parent_ino).await;
+            self.inflight_parent_unlinks.wait_inode(parent_ino).await;
+
+            let now = Instant::now();
+            let perm_ok = self.config.ignore_permissions
+                || caller_uid == 0
+                || self
+                    .cache
+                    .read()
+                    .unwrap()
+                    .get_parent_perm_attr(parent_ino, now)
+                    .is_some_and(|pa| {
+                        pa.uid == caller_uid && (pa.mode & 0o300) == 0o300 && pa.flags == 0
+                    });
+
+            if perm_ok {
+                let effective_mode = (libc::S_IFREG as u32)
+                    | ((create_in.mode & 0o7777) & !(create_in.umask & 0o777));
+                let (now_sec, now_nsec) = wall_clock_now();
+                let deferred_alloc = {
+                    let mut inodes = self.inodes.write().unwrap();
+                    let mut cache = self.cache.write().unwrap();
+                    if cache.dir_lacks(parent_ino, name, now) {
+                        let (child_ino, gen) = inodes.lookup_or_insert(vol_id, &child_rel, true);
+                        let synth_attr = StatAttr {
+                            ino: child_ino,
+                            size: 0,
+                            blocks: 0,
+                            atime_sec: now_sec,
+                            atime_nsec: now_nsec,
+                            mtime_sec: now_sec,
+                            mtime_nsec: now_nsec,
+                            ctime_sec: now_sec,
+                            ctime_nsec: now_nsec,
+                            crtime_sec: now_sec,
+                            crtime_nsec: now_nsec,
+                            mode: effective_mode,
+                            nlink: 1,
+                            uid: caller_uid,
+                            gid: caller_gid,
+                            rdev: 0,
+                            blksize: 4096,
+                            flags: 0,
+                        };
+                        cache.record_created(parent_ino, name, child_ino, synth_attr, now);
+                        Some((child_ino, gen, synth_attr))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((child_ino, gen, synth_attr)) = deferred_alloc {
+                    let vh = VIRTUAL_CREATE_FH_FLAG
+                        | self.next_virtual_fh.fetch_add(1, Ordering::Relaxed);
+                    let enable_read_prefetch =
+                        self.read_prefetch_enabled && (proto_flags & 3) != PROTO_O_WRONLY;
+                    self.insert_open_file(
+                        vh,
+                        OpenFile::new(
+                            vol_id,
+                            child_ino,
+                            0,
+                            false,
+                            true,
+                            Some(DeferredCreateSpec {
+                                vol_id,
+                                parent_ino,
+                                child_ino,
+                                rel_path: child_rel,
+                                mode: effective_mode & 0o7777,
+                                proto_flags,
+                            }),
+                            enable_read_prefetch,
+                            Arc::clone(&self.active_prefetch_buffers),
+                            Arc::clone(&self.prefetch_buf_pool),
+                        ),
+                    );
+                    push_pod(resp_buf, &self.to_entry_out(child_ino, gen, synth_attr));
+                    push_pod(
+                        resp_buf,
+                        &FuseOpenOut {
+                            fh: vh,
+                            open_flags: FOPEN_KEEP_CACHE,
+                            backing_id: 0,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        self.flush_pending_dir_ops(parent_ino).await;
+
         let req = OpenReq {
             vol_id,
             rel_path: child_rel.clone(),
@@ -3742,7 +4968,6 @@ impl AnymacFs {
                 .write()
                 .unwrap()
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
-        let direct_io = (create_in.flags as i32 & libc::O_DIRECT) != 0;
         let small_write_eligible =
             !direct_io && !self.config.read_only && self.small_write_buf_enabled;
         let enable_read_prefetch =
@@ -3755,8 +4980,10 @@ impl AnymacFs {
             OpenFile::new(
                 vol_id,
                 child_ino,
+                resp.fh,
                 direct_io,
                 small_write_eligible,
+                None,
                 enable_read_prefetch,
                 Arc::clone(&self.active_prefetch_buffers),
                 Arc::clone(&self.prefetch_buf_pool),
@@ -3795,17 +5022,14 @@ impl AnymacFs {
         let vol_id = self.resolve_vol_id(ino)?;
         let size = rd_in.size as usize;
 
-        // Strict flush barrier: read-after-write coherence for any buffered small writes on `ino`.
+        // Strict flush barrier: read-after-write coherence for any buffered small writes or
+        // unmaterialized deferred creates on `ino`.
         self.flush_pending_writes_for_inode(ino).await?;
+        let guest_fh = self.resolve_guest_fh(rd_in.fh).await?;
 
         let read_direct = (rd_in.flags as i32 & libc::O_DIRECT) != 0;
         let open_file = if !read_direct {
-            self.open_files
-                .lock()
-                .unwrap()
-                .get(&rd_in.fh)
-                .filter(|f| !f.direct_io)
-                .cloned()
+            self.open_files.get(rd_in.fh).filter(|f| !f.direct_io)
         } else {
             None
         };
@@ -3835,7 +5059,7 @@ impl AnymacFs {
                                 self.maybe_spawn_next_stripe_prefetch(
                                     ino,
                                     vol_id,
-                                    rd_in.fh,
+                                    guest_fh,
                                     file,
                                     cur_stripe,
                                     known_size,
@@ -3886,14 +5110,14 @@ impl AnymacFs {
                                 self.maybe_spawn_next_stripe_prefetch(
                                     ino,
                                     vol_id,
-                                    rd_in.fh,
+                                    guest_fh,
                                     file,
                                     cur_stripe,
                                     known_size,
                                 );
                                 let req = ReadReq {
                                     vol_id,
-                                    fh: rd_in.fh,
+                                    fh: guest_fh,
                                     offset: fetch_off,
                                     size: fetch_len as u32,
                                 }
@@ -3946,13 +5170,16 @@ impl AnymacFs {
         };
 
         // Sequential aligned 1 MiB kernel reads arm `HandleReadPrefetch` on miss and trigger
-        // proactive `N+1..=N+6` ahead stripes so subsequent 1 MiB reads hit host RAM directly.
+        // proactive `N+1..=N+6` ahead stripes ONLY when `prev_end == rd_in.offset` (2nd or later
+        // contiguous stripe; never on a lone single-shot `offset == 0` read or random 1 MiB jump).
         if self.read_prefetch_enabled
             && size == READ_PREFETCH_WINDOW
             && (rd_in.offset & (READ_PREFETCH_WINDOW as u64 - 1)) == 0
         {
             if let Some(ref file) = open_file {
-                if file.read_prefetch.is_some() {
+                if file.read_prefetch.is_some()
+                    && file.last_read_end.load(Ordering::Relaxed) == rd_in.offset
+                {
                     let known_size = known_size_cached.unwrap_or_else(|| {
                         self.cache.read().unwrap().peek_attr_any(ino).map(|a| a.size)
                     });
@@ -3960,7 +5187,7 @@ impl AnymacFs {
                     self.maybe_spawn_next_stripe_prefetch(
                         ino,
                         vol_id,
-                        rd_in.fh,
+                        guest_fh,
                         file,
                         cur_stripe,
                         known_size,
@@ -3971,7 +5198,7 @@ impl AnymacFs {
 
         let req = ReadReq {
             vol_id,
-            fh: rd_in.fh,
+            fh: guest_fh,
             offset: rd_in.offset,
             size: rd_in.size,
         }
@@ -3991,7 +5218,11 @@ impl AnymacFs {
                 rd_in.offset.saturating_add(got as u64),
                 Ordering::Relaxed,
             );
-            let is_sequential = prev_end == rd_in.offset;
+            let is_sequential = if prev_end == u64::MAX {
+                rd_in.offset == 0
+            } else {
+                prev_end == rd_in.offset
+            };
             self.bdi_tuner.record_read(got, is_sequential);
         }
         self.counters.add_read_bytes(got as u64);
@@ -4021,15 +5252,22 @@ impl AnymacFs {
         // Bounded host-RAM small-write buffer for newly created (`op_create`) non-O_DIRECT
         // handles: contiguous writes up to 64 KiB (within 32 MiB global cap) reply immediately
         // with 0 foreground RPC and are flushed in one `OP_WRITE_CLOSE` on `RELEASE`.
-        let handle_file = self.open_files.lock().unwrap().get(&wr_in.fh).cloned();
+        let handle_file = self.open_files.get(wr_in.fh);
         if let Some(ref file) = handle_file {
             if file.small_write_eligible && !self.shutting_down.load(Ordering::Acquire) {
                 let mut pw_guard = file.pending_write.lock().await;
+                let is_deferred_create = file.has_deferred_create.load(Ordering::Acquire);
                 let can_buffer = match pw_guard.as_ref() {
-                    None => data.len() <= MAX_SMALL_WRITE_BUF_PER_HANDLE,
+                    None => {
+                        (!is_deferred_create || wr_in.offset == 0)
+                            && data.len() <= MAX_SMALL_WRITE_BUF_PER_HANDLE
+                    }
                     Some(pw) => {
-                        let contiguous = pw.data.is_empty()
-                            || wr_in.offset == pw.offset.saturating_add(pw.data.len() as u64);
+                        let contiguous = if pw.data.is_empty() {
+                            !is_deferred_create || wr_in.offset == 0
+                        } else {
+                            wr_in.offset == pw.offset.saturating_add(pw.data.len() as u64)
+                        };
                         contiguous
                             && pw.data.len().saturating_add(data.len())
                                 <= MAX_SMALL_WRITE_BUF_PER_HANDLE
@@ -4056,6 +5294,7 @@ impl AnymacFs {
                     }
                     self.set_handle_pending_write_flag(file);
                     drop(pw_guard);
+                    self.note_written_bytes_for_free_space(data.len() as u64);
                     self.counters.add_write_bytes(data.len() as u64);
                     self.record_write_attr_update(
                         ino,
@@ -4078,8 +5317,9 @@ impl AnymacFs {
         }
 
         // Strict flush barrier: non-contiguous, >64 KiB, cap-limited, or non-buffered writes flush
-        // any pending small writes on `ino` before sending the synchronous `Opcode::Write`.
+        // any pending small writes / deferred creates on `ino` before sending `Opcode::Write`.
         self.flush_pending_writes_for_inode(ino).await?;
+        let guest_fh = self.resolve_guest_fh(wr_in.fh).await?;
 
         // Order and bound concurrent bulk (>= 64 KiB) writes per-inode shard by offset so
         // sequential writes pipeline cleanly without blocking unrelated inodes; 4K random writes
@@ -4096,7 +5336,7 @@ impl AnymacFs {
 
         let wr_hdr = WriteHeader {
             vol_id,
-            fh: wr_in.fh,
+            fh: guest_fh,
             offset: wr_in.offset,
             write_flags: wr_in.write_flags,
         }
@@ -4122,7 +5362,7 @@ impl AnymacFs {
             Ok(w) => w,
             Err(e) => {
                 // Remember the failure on the handle so FLUSH/FSYNC can still surface it.
-                if let Some(f) = self.open_files.lock().unwrap().get(&wr_in.fh) {
+                if let Some(f) = self.open_files.get(wr_in.fh) {
                     f.write_err.store(e, Ordering::Release);
                 }
                 // Guest state of the range is unknown now.
@@ -4130,6 +5370,7 @@ impl AnymacFs {
                 return Err(e);
             }
         };
+        self.note_written_bytes_for_free_space(written as u64);
         self.counters.add_write_bytes(written as u64);
         self.record_write_attr_update(ino, wr_in.offset.saturating_add(written as u64));
         if let Some(ref file) = handle_file {
@@ -4155,7 +5396,7 @@ impl AnymacFs {
             return Ok(());
         }
         let fl_in = read_pod::<FuseFlushIn>(body)?;
-        let file = self.open_files.lock().unwrap().get(&fl_in.fh).cloned();
+        let file = self.open_files.get(fl_in.fh);
         match file {
             Some(f) => {
                 f.dir_snap_invalidated.store(false, Ordering::Relaxed);
@@ -4185,17 +5426,26 @@ impl AnymacFs {
         _rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let rel_in = read_pod::<FuseReleaseIn>(body)?;
-        // If this handle has a pending small write, enter `inflight_write_closes` BEFORE removing
-        // from `open_files` so no concurrent per-inode barrier can slip between removal and enqueue.
-        let early_wc_guard = {
-            let open = self.open_files.lock().unwrap();
-            open.get(&rel_in.fh).and_then(|f| {
-                if f.has_pending_write.load(Ordering::Acquire) {
+        // If this handle has a deferred create or pending small write, enter inflight trackers
+        // BEFORE removing from `open_files` so no concurrent barrier can slip between removal
+        // and batcher enqueue.
+        let (early_wc_guard, early_parent_guard) = match self.open_files.get(rel_in.fh) {
+            Some(f) => {
+                let is_dc = f.has_deferred_create.load(Ordering::Acquire);
+                let has_pw = f.has_pending_write.load(Ordering::Acquire);
+                let wc = if is_dc || has_pw {
                     Some(self.inflight_write_closes.enter(f.ino))
                 } else {
                     None
-                }
-            })
+                };
+                let parent = if is_dc {
+                    Some(self.inflight_parent_creates.enter(f.deferred_parent_ino))
+                } else {
+                    None
+                };
+                (wc, parent)
+            }
+            None => (None, None),
         };
         let Some(file) = self.remove_open_file(rel_in.fh) else {
             return Ok(());
@@ -4205,6 +5455,67 @@ impl AnymacFs {
         file.released.store(true, Ordering::Release);
         if let Some(ref pf) = file.read_prefetch {
             pf.invalidate();
+        }
+
+        // Coalesced deferred create (`CreateWriteCloseBatcher`, `OP_BATCH_CREATE_WRITE_CLOSE`):
+        // if `deferred_create` is still `Some(spec)`, enqueue create + optional small write + close
+        // in ONE batched RPC with 0 foreground latency. Hold `dc_guard` across `enqueue` so any
+        // concurrent `materialize_deferred_create` sees the item already in the batcher.
+        if file.has_deferred_create.load(Ordering::Acquire) {
+            let mut dc_guard = file.deferred_create.lock().await;
+            let spec_opt = dc_guard.take();
+            self.clear_handle_deferred_create_flag(&file);
+            if let Some(spec) = spec_opt {
+                let pending = if file.has_pending_write.load(Ordering::Acquire) {
+                    let pw = file.pending_write.lock().await.take();
+                    self.clear_handle_pending_write_flag(&file);
+                    pw
+                } else {
+                    None
+                };
+                let mut write_close_flags = 0u32;
+                if pending.as_ref().is_some_and(|p| !p.data.is_empty()) {
+                    write_close_flags |= WRITE_CLOSE_HAS_DATA;
+                }
+                let (mtime_sec, mtime_nsec) = match pending.as_ref().and_then(|p| p.pending_mtime) {
+                    Some((s, ns)) => {
+                        write_close_flags |= WRITE_CLOSE_SET_MTIME;
+                        (s, ns)
+                    }
+                    None => (0, 0),
+                };
+                let wc_guard = early_wc_guard
+                    .unwrap_or_else(|| self.inflight_write_closes.enter(spec.child_ino));
+                let parent_guard = early_parent_guard
+                    .unwrap_or_else(|| self.inflight_parent_creates.enter(spec.parent_ino));
+                let enqueue_epoch = self.inode_mutation_epoch(spec.child_ino);
+                self.create_write_close_batcher
+                    .enqueue(PendingCreateWriteCloseItem {
+                        vol_id: spec.vol_id,
+                        parent_ino: spec.parent_ino,
+                        child_ino: spec.child_ino,
+                        rel_path: spec.rel_path,
+                        mode: spec.mode,
+                        proto_flags: spec.proto_flags,
+                        write_close_flags,
+                        mtime_sec,
+                        mtime_nsec,
+                        pw: pending,
+                        enqueue_epoch,
+                        _wc_guard: wc_guard,
+                        _parent_guard: parent_guard,
+                    });
+                drop(dc_guard);
+                return Ok(());
+            }
+            drop(dc_guard);
+        }
+        drop(early_parent_guard);
+
+        let guest_fh = file.guest_fh();
+        if guest_fh == 0 {
+            self.clear_handle_pending_write_flag(&file);
+            return Ok(());
         }
 
         // Compound `OP_WRITE_CLOSE` / `OP_BATCH_WRITE_CLOSE` fast-path: if this handle has a
@@ -4226,7 +5537,7 @@ impl AnymacFs {
                     };
                     let header = WriteCloseHeader {
                         vol_id: file.vol_id,
-                        fh: rel_in.fh,
+                        fh: guest_fh,
                         offset: pw.offset,
                         flags,
                         mtime_sec,
@@ -4250,7 +5561,7 @@ impl AnymacFs {
                     }
 
                     let hdr = header.encode();
-                    let conn = Arc::clone(self.pool.write_conn_for_fh(rel_in.fh));
+                    let conn = Arc::clone(self.pool.write_conn_for_fh(guest_fh));
                     self.spawn_close(async move {
                         let _wc_guard = wc_guard;
                         file.wait_attr_idle().await;
@@ -4281,15 +5592,15 @@ impl AnymacFs {
             && file.prefetch_pending.load(Ordering::Acquire) == 0
         {
             self.release_batcher
-                .enqueue(HandleTarget::new(file.vol_id, rel_in.fh));
+                .enqueue(HandleTarget::new(file.vol_id, guest_fh));
             return Ok(());
         }
 
-        // Otherwise wait for in-flight attr/prefetch tasks to finish, then enqueue into
-        // `ReleaseBatcher` (or release directly) inside a tracked `spawn_close` task.
+        // Otherwise wait for in-flight attr/prefetch tasks to finish, then release directly
+        // inside a tracked `spawn_close` task.
         let req = ReleaseReq {
             vol_id: file.vol_id,
-            fh: rel_in.fh,
+            fh: guest_fh,
             flags: rel_in.flags,
         }
         .encode();
@@ -4315,23 +5626,30 @@ impl AnymacFs {
             return Ok(());
         }
         let fs_in = read_pod::<FuseFsyncIn>(body)?;
-        let Some(file) = self.open_files.lock().unwrap().get(&fs_in.fh).cloned() else {
+        let Some(file) = self.open_files.get(fs_in.fh) else {
             return Ok(());
         };
-        // Strict flush barrier: push any buffered small write (and mtime) and any batched
-        // WriteClose on this inode before fsync!
+        // Strict flush barrier: materialize deferred create, push any buffered small write (and
+        // mtime) and any batched WriteClose/CreateWriteClose on this inode before fsync!
+        self.flush_pending_write_for_handle(&file).await?;
+        self.create_write_close_batcher
+            .flush_inode_now(file.ino)
+            .await;
         self.write_close_batcher.flush_inode_now(file.ino).await;
         self.inflight_write_closes.wait_inode(file.ino).await;
-        self.flush_pending_write_for_handle(fs_in.fh, &file).await?;
         file.dir_snap_invalidated.store(false, Ordering::Relaxed);
         file.wait_attr_idle().await;
         let pending_err = file.write_err.swap(0, Ordering::AcqRel);
         if pending_err != 0 {
             return Err(pending_err);
         }
+        let guest_fh = file.guest_fh();
+        if guest_fh == 0 {
+            return Ok(());
+        }
         let req = FsyncReq {
             vol_id: file.vol_id,
-            fh: fs_in.fh,
+            fh: guest_fh,
             datasync: (fs_in.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0,
         }
         .encode();
@@ -4356,10 +5674,11 @@ impl AnymacFs {
         let (vol_id, _) = self.resolve_volume_path(ino)?;
         // Strict flush barrier before fallocate.
         self.flush_pending_writes_for_inode(ino).await?;
+        let guest_fh = self.resolve_guest_fh(fa_in.fh).await?;
         self.invalidate_read_prefetch(ino);
         let req = FallocateReq {
             vol_id,
-            fh: fa_in.fh,
+            fh: guest_fh,
             mode: proto_mode,
             offset: fa_in.offset,
             len: fa_in.length,
@@ -4415,19 +5734,21 @@ impl AnymacFs {
             cfr_in.len.min(COPY_FILE_RANGE_PARTIAL_MAX)
         };
 
-        // Strict flush barrier: flush any pending small writes on src and dst before copy/clone.
+        // Strict flush barrier: flush any pending small writes / deferred creates on src and dst.
         self.flush_pending_writes_for_inode(src_ino).await?;
         if cfr_in.nodeid_out != src_ino {
             self.flush_pending_writes_for_inode(cfr_in.nodeid_out).await?;
         }
+        let src_guest_fh = self.resolve_guest_fh(cfr_in.fh_in).await?;
+        let dst_guest_fh = self.resolve_guest_fh(cfr_in.fh_out).await?;
 
         self.invalidate_read_prefetch(cfr_in.nodeid_out);
         let req = CopyFileRangeReq {
             src_vol_id,
-            src_fh: cfr_in.fh_in,
+            src_fh: src_guest_fh,
             src_off: cfr_in.off_in,
             dst_vol_id,
-            dst_fh: cfr_in.fh_out,
+            dst_fh: dst_guest_fh,
             dst_off: cfr_in.off_out,
             len: clamped_len,
             flags: cfr_in.flags,
@@ -4484,6 +5805,7 @@ impl AnymacFs {
         resp_buf: &mut Vec<u8>,
         rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
+        self.flush_all_deferred_meta().await;
         let node = self
             .inodes
             .read()
@@ -4530,6 +5852,14 @@ impl AnymacFs {
                         }
                     }
                 }
+                let unit = if total.frsize > 0 {
+                    total.frsize
+                } else {
+                    total.bsize
+                }
+                .max(4096) as u64;
+                self.cached_free_bytes
+                    .store(total.bavail.saturating_mul(unit), Ordering::Relaxed);
                 push_pod(resp_buf, &to_fuse_kstatfs(total));
                 Ok(())
             }
@@ -4538,6 +5868,9 @@ impl AnymacFs {
                 self.call_rpc(self.pool.meta_conn(), Opcode::Statfs, 0, &req, rpc_scratch)
                     .await?;
                 let sf = StatFsInfo::decode(rpc_scratch).map_err(|_| libc::EIO)?;
+                let unit = if sf.frsize > 0 { sf.frsize } else { sf.bsize }.max(4096) as u64;
+                self.cached_free_bytes
+                    .store(sf.bavail.saturating_mul(unit), Ordering::Relaxed);
                 push_pod(resp_buf, &to_fuse_kstatfs(sf));
                 Ok(())
             }
@@ -4601,6 +5934,7 @@ impl AnymacFs {
                     }
                 }
 
+                self.flush_pending_dir_ops(ino).await;
                 let req = PathTarget::new(vol_id, &rel_path)
                     .encode()
                     .map_err(|_| libc::EINVAL)?;
@@ -5356,6 +6690,7 @@ impl AnymacFs {
                 self.counters.inc_cache_hits();
                 cached
             } else {
+                self.flush_pending_writes_for_inode(ino).await?;
                 let req = GetattrReq {
                     target: NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
                 }
@@ -5395,6 +6730,7 @@ impl AnymacFs {
             return Ok(());
         }
 
+        self.flush_pending_writes_for_inode(ino).await?;
         let req = GetxattrReq {
             vol_id,
             rel_path,
@@ -5443,6 +6779,7 @@ impl AnymacFs {
             NodeIdentity::VolumePath { vol_id, rel_path } => (vol_id, rel_path),
         };
 
+        self.flush_pending_writes_for_inode(ino).await?;
         let req = ListxattrReq {
             vol_id,
             rel_path,
@@ -5500,6 +6837,7 @@ impl AnymacFs {
         let value = val_bytes[..val_len].to_vec();
         let proto_flags = linux_to_proto_xattr_flags(sx_in.flags as i32)?;
         let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+        self.flush_pending_writes_for_inode(ino).await?;
 
         let req = SetxattrReq {
             vol_id,
@@ -5533,6 +6871,7 @@ impl AnymacFs {
             return Err(libc::EOPNOTSUPP);
         }
         let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+        self.flush_pending_writes_for_inode(ino).await?;
 
         let req = RemovexattrReq {
             vol_id,
@@ -5776,6 +7115,32 @@ fn small_write_buf_enabled_from_env() -> bool {
             .map(str::trim),
         Ok("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
     )
+}
+
+fn deferred_create_enabled_from_env() -> bool {
+    !matches!(
+        std::env::var("ANYMACFS_DEFERRED_CREATE")
+            .as_deref()
+            .map(str::trim),
+        Ok("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    )
+}
+
+fn deferred_unlink_enabled_from_env() -> bool {
+    !matches!(
+        std::env::var("ANYMACFS_DEFERRED_UNLINK")
+            .as_deref()
+            .map(str::trim),
+        Ok("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    )
+}
+
+#[inline]
+fn wall_clock_now() -> (i64, u32) {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
 }
 
 /// Bytes requested from the guest per directory batch (the agent caps it at 16 MiB).
@@ -6839,8 +8204,10 @@ mod tests {
             OpenFile::new(
                 1,
                 FUSE_ROOT_ID,
+                777,
                 false,
                 false,
+                None,
                 true,
                 Arc::clone(&fs.active_prefetch_buffers),
                 Arc::clone(&fs.prefetch_buf_pool),
@@ -6879,7 +8246,7 @@ mod tests {
             FuseReply::Ok
         ));
         assert!(fs.open_dirs.lock().unwrap().get(&777).is_none());
-        assert!(fs.open_files.lock().unwrap().get(&777).is_some());
+        assert!(fs.open_files.get(777).is_some());
 
         // Releasing file handle 777 removes it cleanly.
         hdr.opcode = FUSE_RELEASE;
@@ -6896,7 +8263,7 @@ mod tests {
             .await,
             FuseReply::Ok
         ));
-        assert!(fs.open_files.lock().unwrap().get(&777).is_none());
+        assert!(fs.open_files.get(777).is_none());
 
         // Plain FUSE_READDIR must NOT insert nlookup=0 entries into InodeTable.
         let initial_inodes = fs.inodes.read().unwrap().len();
@@ -6962,8 +8329,10 @@ mod tests {
         let fh_entry = OpenFile::new(
             1,
             FUSE_ROOT_ID,
+            999,
             false,
             false,
+            None,
             true,
             Arc::clone(&fs.active_prefetch_buffers),
             Arc::clone(&fs.prefetch_buf_pool),
@@ -7150,7 +8519,7 @@ mod tests {
         assert_eq!(usb_out.max_readahead, FUSE_MAX_READAHEAD);
         assert_eq!(usb_caps.max_readahead, 2 * 1024 * 1024);
 
-        // Multi-queue fast bus (`virtio-blk`/`nvme`): QD=8 read / QD=3 sharded write, 2 MiB readahead.
+        // Multi-queue fast bus (`virtio-blk`/`nvme`): QD=8 read / QD=8 sharded write, 2 MiB readahead.
         let fast_cfg = FuseMountConfig::default().with_fast_disk_bus(true);
         let fast_fs = AnymacFs::new(
             pool,
@@ -7160,7 +8529,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        assert_eq!(fast_fs.bulk_gate_limits(), (8, 3));
+        assert_eq!(fast_fs.bulk_gate_limits(), (8, 8));
         let (fast_out, fast_caps) = fast_fs.negotiate_init_with_limit(&init_in, 256).unwrap();
         assert_eq!(fast_out.max_readahead, FUSE_MAX_READAHEAD_FAST);
         assert_eq!(fast_caps.max_readahead, 2 * 1024 * 1024);
@@ -8788,5 +10157,293 @@ mod tests {
             assert_eq!(s.as_slice(), &orig[off as usize..off as usize + READ_PREFETCH_WINDOW]);
         }
         assert_eq!(agent.count(Opcode::Read), 8);
+    }
+
+    #[tokio::test]
+    async fn round6_random_1mib_aligned_reads_never_amplify_prefetch() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let orig: Vec<u8> = (0..(12 * 1024 * 1024))
+            .map(|i| ((i / 4096) ^ (i & 0xff)) as u8)
+            .collect();
+        agent.seed("rand1m.bin", &orig);
+
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let active_tasks = Arc::new(ActiveTasks::new());
+        let fs = AnymacFs::new_with_tasks(
+            Arc::new(pool),
+            FuseMountConfig::default().with_fast_disk_bus(true),
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&active_tasks),
+        )
+        .unwrap();
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1),
+                b"rand1m.bin\0",
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, ino, 2),
+                as_bytes(&FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        agent.reset_counts();
+        // Random 1 MiB-aligned jumps (including non-zero initial offset and non-contiguous jumps)
+        // must NEVER trigger background ahead prefetching: exactly 1 Read RPC per read!
+        for (i, stripe) in [4u64, 0, 8, 2, 10, 6].into_iter().enumerate() {
+            let off = stripe * READ_PREFETCH_WINDOW as u64;
+            assert!(matches!(
+                fs.dispatch(
+                    &make_hdr(FUSE_READ, ino, 10 + i as u64),
+                    as_bytes(&FuseReadIn {
+                        fh,
+                        offset: off,
+                        size: READ_PREFETCH_WINDOW as u32,
+                        ..Default::default()
+                    }),
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+                FuseReply::Ok
+            ));
+            assert_eq!(active_tasks.wait_idle(Duration::from_secs(2)).await, 0);
+            assert_eq!(agent.count(Opcode::Read), i + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn round6_deferred_create_unlink_stat_refresh_excl_case_and_barriers() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let fs = AnymacFs::new(
+            Arc::new(pool),
+            FuseMountConfig::default().with_fast_disk_bus(true),
+            &[test_volume()],
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            uid: 501,
+            gid: 20,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Create a known-empty directory `work`.
+        let mut mk_body = Vec::new();
+        push_pod(
+            &mut mk_body,
+            &FuseMkdirIn {
+                mode: 0o755,
+                umask: 0,
+            },
+        );
+        mk_body.extend_from_slice(b"work\0");
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_MKDIR, FUSE_ROOT_ID, 1),
+                &mk_body,
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let dir_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        agent.reset_counts();
+
+        // 1. Deferred Create("Foo.txt") -> Write("hello") -> Close: 0 foreground OP_OPEN/OP_WRITE!
+        let make_create = |name: &str, flags: i32| {
+            let mut b = Vec::new();
+            push_pod(
+                &mut b,
+                &FuseCreateIn {
+                    flags: flags as u32,
+                    mode: 0o100644,
+                    umask: 0,
+                    open_flags: 0,
+                },
+            );
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+            b
+        };
+        let c1 = make_create("Foo.txt", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, dir_ino, 2), &c1, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let e1 = read_pod::<FuseEntryOut>(&resp).unwrap();
+        let o1 = read_pod::<FuseOpenOut>(&resp[size_of::<FuseEntryOut>()..]).unwrap();
+        assert_ne!(o1.fh & VIRTUAL_CREATE_FH_FLAG, 0);
+        assert_eq!(agent.count(Opcode::Open), 0);
+
+        let mut wr_body = Vec::new();
+        push_pod(
+            &mut wr_body,
+            &FuseWriteIn {
+                fh: o1.fh,
+                offset: 0,
+                size: 5,
+                ..Default::default()
+            },
+        );
+        wr_body.extend_from_slice(b"hello");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_WRITE, e1.nodeid, 3), &wr_body, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.count(Opcode::Open), 0);
+        assert_eq!(agent.count(Opcode::Write), 0);
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_RELEASE, e1.nodeid, 4),
+                as_bytes(&FuseReleaseIn {
+                    fh: o1.fh,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        // Drain so OP_BATCH_CREATE_WRITE_CLOSE completes and refreshes StatAttr in RAM!
+        assert_eq!(fs.drain_closes(Duration::from_secs(2)).await, 0);
+        assert_eq!(agent.count(Opcode::Open), 0);
+        assert_eq!(agent.count(Opcode::BatchCreateWriteClose), 1);
+        assert_eq!(agent.batch_create_write_close_items(), 1);
+        assert_eq!(agent.file_data("work/Foo.txt").as_deref(), Some(b"hello".as_slice()));
+
+        // Authentic StatAttr refresh: cached attr now has guest uid=501, gid=20, size=5!
+        let cached_attr = fs
+            .cache
+            .read()
+            .unwrap()
+            .get_attr(e1.nodeid, Instant::now())
+            .expect("cached attr must be refreshed after BatchCreateWriteClose");
+        assert_eq!(cached_attr.uid, 501);
+        assert_eq!(cached_attr.gid, 20);
+        assert_eq!(cached_attr.size, 5);
+
+        // 2. Double O_CREAT|O_EXCL -> EEXIST (falls back to sync OP_OPEN because dir_lacks == false).
+        let c1_dup = make_create("Foo.txt", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, dir_ino, 5), &c1_dup, &mut resp, &mut scratch).await,
+            FuseReply::Errno(e) if e == libc::EEXIST
+        ));
+        assert_eq!(agent.count(Opcode::Open), 1);
+
+        // 3. Case-insensitive fallback: "foo.txt" collides case-insensitively with "Foo.txt"
+        //    so dir_lacks("foo.txt") == false and it falls back to sync OP_OPEN.
+        let c_ci = make_create("foo.txt", libc::O_WRONLY | libc::O_CREAT);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, dir_ino, 6), &c_ci, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let o_ci = read_pod::<FuseOpenOut>(&resp[size_of::<FuseEntryOut>()..]).unwrap();
+        assert_eq!(o_ci.fh & VIRTUAL_CREATE_FH_FLAG, 0);
+        assert_eq!(agent.count(Opcode::Open), 2);
+        let _ = fs
+            .dispatch(
+                &make_hdr(FUSE_RELEASE, 0, 7),
+                as_bytes(&FuseReleaseIn {
+                    fh: o_ci.fh,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await;
+
+        // 4. Double O_CREAT|O_EXCL while 1st deferred handle is STILL OPEN must still return EEXIST!
+        let c_open = make_create("live.txt", libc::O_RDWR | libc::O_CREAT | libc::O_EXCL);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, dir_ino, 8), &c_open, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let e_live = read_pod::<FuseEntryOut>(&resp).unwrap();
+        let o_live = read_pod::<FuseOpenOut>(&resp[size_of::<FuseEntryOut>()..]).unwrap();
+        assert_ne!(o_live.fh & VIRTUAL_CREATE_FH_FLAG, 0);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, dir_ino, 9), &c_open, &mut resp, &mut scratch).await,
+            FuseReply::Errno(e) if e == libc::EEXIST
+        ));
+        let _ = fs
+            .dispatch(
+                &make_hdr(FUSE_RELEASE, e_live.nodeid, 10),
+                as_bytes(&FuseReleaseIn {
+                    fh: o_live.fh,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await;
+
+        // 5. Deferred Unlink: unlink "Foo.txt" (closed, nlink=1) uses 0 foreground OP_UNLINK
+        //    and batches into OP_BATCH_UNLINK!
+        agent.reset_counts();
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_UNLINK, dir_ino, 11), b"Foo.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.count(Opcode::Unlink), 0);
+        assert_eq!(fs.drain_closes(Duration::from_secs(2)).await, 0);
+        assert_eq!(agent.count(Opcode::BatchUnlink), 1);
+        assert_eq!(agent.batch_unlink_paths(), 1);
+        assert_eq!(agent.file_data("work/Foo.txt"), None);
     }
 }

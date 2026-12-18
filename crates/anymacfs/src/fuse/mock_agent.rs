@@ -11,14 +11,16 @@ use std::sync::{Arc, Mutex};
 
 use anymacfs_proto::control::{encode_json, AuthRequest, AuthResponse, PingResponse};
 use anymacfs_proto::fs::{
+    BatchCreateWriteCloseReq, BatchCreateWriteCloseResp, BatchCreateWriteCloseResult,
     BatchOpendirItem, BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchReleaseResp,
-    BatchWriteCloseReq, BatchWriteCloseResp, CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus,
-    FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq, NodeTarget, OpenReq, OpenResp,
-    OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReleaseReq, ReleasedirReq,
-    RenameReq, SetattrReq, StatAttr, StatFsInfo, WriteCloseHeader, WriteCloseResp, WriteHeader,
-    WriteResp, PROTO_FALLOC_KEEP_SIZE, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC,
-    PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
-    STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
+    BatchUnlinkReq, BatchUnlinkResp, BatchWriteCloseReq, BatchWriteCloseResp, CopyFileRangeReq,
+    CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq,
+    NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
+    ReaddirPlusResp, ReleaseReq, ReleasedirReq, RenameReq, SetattrReq, StatAttr, StatFsInfo,
+    WriteCloseHeader, WriteCloseResp, WriteHeader, WriteResp, PROTO_FALLOC_KEEP_SIZE,
+    PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE,
+    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA,
+    WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
@@ -59,6 +61,8 @@ pub struct MockFs {
     dirs: HashMap<u64, Vec<(String, Node)>>,
     batch_released_handles: usize,
     batch_write_close_items: usize,
+    batch_create_write_close_items: usize,
+    batch_unlink_paths: usize,
     batch_opendir_batches: Vec<Vec<String>>,
 }
 
@@ -91,7 +95,15 @@ impl MockFs {
     }
 
     fn attr(&self, n: &Node) -> StatAttr {
-        let children = if n.is_dir() { 2 } else { 1 };
+        let nlink = if n.is_dir() {
+            2
+        } else {
+            self.nodes
+                .values()
+                .filter(|v| v.ino == n.ino)
+                .count()
+                .max(1) as u32
+        };
         StatAttr {
             ino: n.ino,
             size: if n.is_dir() { 64 } else { n.data.len() as u64 },
@@ -102,7 +114,7 @@ impl MockFs {
             crtime_sec: n.crtime_sec,
             crtime_nsec: n.crtime_nsec,
             mode: n.mode,
-            nlink: children,
+            nlink,
             uid: 501,
             gid: 20,
             blksize: 4096,
@@ -221,6 +233,8 @@ impl MockAgent {
         let mut fs = self.fs.lock().unwrap();
         fs.batch_opendir_batches.clear();
         fs.batch_write_close_items = 0;
+        fs.batch_create_write_close_items = 0;
+        fs.batch_unlink_paths = 0;
     }
 
     pub fn batch_opendir_batches(&self) -> Vec<Vec<String>> {
@@ -229,6 +243,14 @@ impl MockAgent {
 
     pub fn batch_write_close_items(&self) -> usize {
         self.fs.lock().unwrap().batch_write_close_items
+    }
+
+    pub fn batch_create_write_close_items(&self) -> usize {
+        self.fs.lock().unwrap().batch_create_write_close_items
+    }
+
+    pub fn batch_unlink_paths(&self) -> usize {
+        self.fs.lock().unwrap().batch_unlink_paths
     }
 
     /// Pre-populates the tree (directories end with `/`).
@@ -443,6 +465,36 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             fs.nodes.remove(&pt.rel_path);
             Ok(Vec::new())
         }
+        Opcode::BatchUnlink => {
+            let req = BatchUnlinkReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let mut unlinked = 0u16;
+            let mut first_errno = 0i32;
+            for rel_path in &req.rel_paths {
+                match fs.nodes.get(rel_path) {
+                    Some(n) if n.is_dir() => {
+                        if first_errno == 0 {
+                            first_errno = libc::EISDIR;
+                        }
+                    }
+                    Some(_) => {
+                        fs.nodes.remove(rel_path);
+                        unlinked += 1;
+                    }
+                    None => {
+                        if first_errno == 0 {
+                            first_errno = libc::ENOENT;
+                        }
+                    }
+                }
+            }
+            fs.batch_unlink_paths += unlinked as usize;
+            Ok(BatchUnlinkResp {
+                unlinked,
+                first_errno,
+            }
+            .encode()
+            .to_vec())
+        }
         Opcode::Rename => {
             let req = RenameReq::decode(payload).map_err(|_| libc::EINVAL)?;
             if !fs.nodes.contains_key(&req.old_path) {
@@ -627,6 +679,50 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             }
             .encode()
             .to_vec())
+        }
+        Opcode::BatchCreateWriteClose => {
+            let req = BatchCreateWriteCloseReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let mut results = Vec::with_capacity(req.items.len());
+            let mut created = 0usize;
+            for item in req.items {
+                let exclusive = (item.flags & PROTO_O_EXCL) != 0;
+                match fs.create(&item.rel_path, 0o100000 | (item.mode & 0o7777), exclusive) {
+                    Ok(_) => {
+                        let t = fs.tick();
+                        if let Some(n) = fs.nodes.get_mut(&item.rel_path) {
+                            if (item.flags & PROTO_O_TRUNC) != 0 {
+                                n.data.clear();
+                                n.mtime = t;
+                            }
+                            if (item.write_close_flags & WRITE_CLOSE_HAS_DATA) != 0
+                                && !item.data.is_empty()
+                            {
+                                n.data = item.data;
+                                n.mtime = t;
+                            }
+                            if (item.write_close_flags & WRITE_CLOSE_SET_MTIME) != 0 {
+                                n.mtime = item.mtime_sec;
+                            }
+                        }
+                        let attr = fs.attr(fs.nodes.get(&item.rel_path).unwrap());
+                        created += 1;
+                        results.push(BatchCreateWriteCloseResult {
+                            errno: 0,
+                            attr: Some(attr),
+                        });
+                    }
+                    Err(e) => {
+                        results.push(BatchCreateWriteCloseResult {
+                            errno: e,
+                            attr: None,
+                        });
+                    }
+                }
+            }
+            fs.batch_create_write_close_items += created;
+            BatchCreateWriteCloseResp { results }
+                .encode()
+                .map_err(|_| libc::EIO)
         }
         Opcode::CopyFileRange => {
             let req = CopyFileRangeReq::decode(payload).map_err(|_| libc::EINVAL)?;

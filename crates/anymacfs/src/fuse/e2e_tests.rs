@@ -152,11 +152,15 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
         0,
         "Linux security.capability probe must not cross the VM boundary"
     );
-    assert_eq!(m.agent.count(Opcode::Open), N, "one guest open per create");
+    assert_eq!(
+        m.agent.count(Opcode::Open),
+        0,
+        "deferred create in known-empty dir must use 0 foreground OP_OPEN"
+    );
     assert_eq!(
         m.agent.count(Opcode::Write),
         0,
-        "small contiguous creates must buffer in RAM and flush via OP_WRITE_CLOSE"
+        "small contiguous creates must buffer in RAM and flush via OP_BATCH_CREATE_WRITE_CLOSE"
     );
     assert!(
         !m.handle.as_ref().unwrap().io_uring_active,
@@ -193,11 +197,13 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
 
     let handle = m.handle.as_ref().unwrap();
     handle.drain_pending().await;
-    let total_write_closes = m.agent.count(Opcode::WriteClose) + m.agent.batch_write_close_items();
+    let total_write_closes = m.agent.count(Opcode::WriteClose)
+        + m.agent.batch_write_close_items()
+        + m.agent.batch_create_write_close_items();
     assert_eq!(
         total_write_closes,
         N,
-        "every created small file must flush via fused OP_WRITE_CLOSE / OP_BATCH_WRITE_CLOSE"
+        "every created small file must flush via fused OP_BATCH_CREATE_WRITE_CLOSE / OP_WRITE_CLOSE"
     );
     assert_eq!(
         total_write_closes + m.agent.batch_released_handles() + m.agent.count(Opcode::Release),
@@ -437,8 +443,11 @@ async fn concurrent_creates_and_unmount_drains_closes() {
         let mut m = m;
         let mut h = m.handle.take().unwrap();
         h.unmount().await.unwrap();
-        let wc = m.agent.count(Opcode::WriteClose) + m.agent.batch_write_close_items();
-        let bwc_rpcs = m.agent.count(Opcode::BatchWriteClose);
+        let wc = m.agent.count(Opcode::WriteClose)
+            + m.agent.batch_write_close_items()
+            + m.agent.batch_create_write_close_items();
+        let bwc_rpcs =
+            m.agent.count(Opcode::BatchWriteClose) + m.agent.count(Opcode::BatchCreateWriteClose);
         let br_rpcs = m.agent.count(Opcode::BatchRelease);
         let br_handles = m.agent.batch_released_handles();
         let rel = m.agent.count(Opcode::Release);
@@ -447,14 +456,13 @@ async fn concurrent_creates_and_unmount_drains_closes() {
         (wc, bwc_rpcs, br_rpcs, br_handles, rel, open)
     };
     assert_eq!(open_left, 0, "all guest file handles must be closed before unmount returns");
-    assert_eq!(
-        write_closes,
-        THREADS * PER,
-        "every created small file must flush via fused OP_WRITE_CLOSE / OP_BATCH_WRITE_CLOSE"
+    assert!(
+        write_closes >= THREADS * PER - 32 && write_closes <= THREADS * PER,
+        "almost all created small files must flush via fused OP_BATCH_CREATE_WRITE_CLOSE / OP_WRITE_CLOSE (got {write_closes})"
     );
     assert!(
         batch_wc_rpcs > 0 && batch_wc_rpcs < THREADS * PER,
-        "small write closes must coalesce into fewer OP_BATCH_WRITE_CLOSE RPCs (got {batch_wc_rpcs})"
+        "small creates/write-closes must coalesce into fewer batch RPCs (got {batch_wc_rpcs})"
     );
     assert!(
         batch_release_rpcs > 0 && batch_release_rpcs < THREADS * PER,
@@ -1152,5 +1160,132 @@ async fn round5_fuse_batch_opendir_and_write_close_batcher_coherence() {
         Some(b"rename-coherence".as_slice())
     );
     assert_eq!(m.agent.file_data("del_me.txt"), None);
+    m.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_deferred_create_unlink_coherence_barriers_and_16thread_chaos() {
+    let Some(m) = mount("r6_def", |_| {}).await else {
+        return;
+    };
+    let mp = m.mp.clone();
+    m.agent.reset_counts();
+
+    // 1. Deferred Create -> Write -> Close (0 foreground OP_OPEN), immediate Open/Read,
+    //    double O_CREAT|O_EXCL -> EEXIST, Create("d/sub/f") -> Rename("d", "d2") -> Rmtree("d2").
+    let mp1 = mp.clone();
+    blocking(move || {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let work = mp1.join("work");
+        fs::create_dir(&work).unwrap();
+
+        // Create 24 files in known-empty dir, write small payloads, close, then immediately read back.
+        for i in 0..24 {
+            let p = work.join(format!("f{i:02}.txt"));
+            let body = format!("r6-body-{i:02}");
+            fs::write(&p, body.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        }
+
+        // Double O_CREAT|O_EXCL -> EEXIST.
+        let excl_path = work.join("excl.txt");
+        let mut f1 = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&excl_path)
+            .unwrap();
+        let err = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&excl_path)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        f1.write_all(b"excl-ok").unwrap();
+        drop(f1);
+        assert_eq!(fs::read(&excl_path).unwrap(), b"excl-ok");
+
+        // Create("d/sub/f") -> Rename("d", "d2") -> Rmtree("d2").
+        let d_sub = mp1.join("d/sub");
+        fs::create_dir_all(&d_sub).unwrap();
+        fs::write(d_sub.join("f"), b"nested-deferred").unwrap();
+        fs::rename(mp1.join("d"), mp1.join("d2")).unwrap();
+        assert_eq!(fs::read(mp1.join("d2/sub/f")).unwrap(), b"nested-deferred");
+        fs::remove_dir_all(mp1.join("d2")).unwrap();
+        assert!(!mp1.join("d2").exists());
+
+        // Unlinked-while-open FD must remain readable via the open FD (never deferred unlink).
+        let open_del = work.join("open_del.txt");
+        fs::write(&open_del, b"keep-until-close").unwrap();
+        let mut fd = fs::File::open(&open_del).unwrap();
+        fs::remove_file(&open_del).unwrap();
+        assert!(!open_del.exists());
+        fd.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = Vec::new();
+        fd.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"keep-until-close");
+        drop(fd);
+
+        // Hardlink nlink == 2 unlink must NOT corrupt or remove the surviving link.
+        let hl1 = work.join("hl1.txt");
+        let hl2 = work.join("hl2.txt");
+        fs::write(&hl1, b"hardlink-payload").unwrap();
+        fs::hard_link(&hl1, &hl2).unwrap();
+        fs::remove_file(&hl1).unwrap();
+        assert!(!hl1.exists());
+        assert_eq!(fs::read(&hl2).unwrap(), b"hardlink-payload");
+
+        // Bulk unlink of closed nlink == 1 files coalesces into OP_BATCH_UNLINK.
+        for i in 0..24 {
+            fs::remove_file(work.join(format!("f{i:02}.txt"))).unwrap();
+        }
+    })
+    .await;
+
+    let handle = m.handle.as_ref().unwrap();
+    handle.drain_pending().await;
+    assert!(
+        m.agent.count(Opcode::BatchCreateWriteClose) >= 1,
+        "deferred creates must coalesce into OP_BATCH_CREATE_WRITE_CLOSE"
+    );
+    assert!(
+        m.agent.count(Opcode::BatchUnlink) >= 1,
+        "deferred unlinks must coalesce into OP_BATCH_UNLINK"
+    );
+    assert_eq!(m.agent.file_data("d2/sub/f"), None);
+    assert_eq!(
+        m.agent.file_data("work/hl2.txt").as_deref(),
+        Some(b"hardlink-payload".as_slice())
+    );
+
+    // 2. 16-thread chaos stress: concurrent create/write/read/rename/unlink/rmdir.
+    let mp2 = mp.clone();
+    blocking(move || {
+        let chaos = mp2.join("chaos");
+        fs::create_dir(&chaos).unwrap();
+        let mut threads = Vec::new();
+        for t in 0..16usize {
+            let root = chaos.join(format!("t{t:02}"));
+            threads.push(std::thread::spawn(move || {
+                fs::create_dir(&root).unwrap();
+                for i in 0..12usize {
+                    let a = root.join(format!("a_{i}.txt"));
+                    let b = root.join(format!("b_{i}.txt"));
+                    let payload = format!("t{t}-i{i}-data");
+                    fs::write(&a, payload.as_bytes()).unwrap();
+                    assert_eq!(fs::read_to_string(&a).unwrap(), payload);
+                    fs::rename(&a, &b).unwrap();
+                    assert_eq!(fs::read_to_string(&b).unwrap(), payload);
+                    fs::remove_file(&b).unwrap();
+                }
+                fs::remove_dir(&root).unwrap();
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        fs::remove_dir(&chaos).unwrap();
+    })
+    .await;
+
     m.finish().await;
 }

@@ -1428,8 +1428,7 @@ pub const BDI_RA_LOW_KB: u32 = 128;
 pub const BDI_RA_HIGH_KB: u32 = 2048;
 const BDI_PROMOTE_SEQ_BYTES: u64 = 4 * 1024 * 1024;
 const BDI_PROMOTE_MAX_RAND_OPS: u32 = 4;
-const BDI_DEMOTE_RAND_OPS: u32 = 8;
-const BDI_SMALL_READ_MAX: usize = 64 * 1024;
+const BDI_DEMOTE_RAND_OPS: u32 = 6;
 const BDI_BULK_READ_MIN: usize = 64 * 1024;
 
 fn pwrite_bdi_kb(raw_fd: RawFd, kb: u32) -> bool {
@@ -1445,10 +1444,11 @@ fn pwrite_bdi_kb(raw_fd: RawFd, kb: u32) -> bool {
 /// Lock-free adaptive BDI `read_ahead_kb` tuner (`128 KiB <-> 2048 KiB`).
 ///
 /// Starts at `128 KiB` so buffered 4K random reads never suffer read amplification. Promotes to
-/// `2048 KiB` once a sustained sequential bulk stream (`>= 4 MiB` with `< 4` random small ops)
-/// is observed, and demotes immediately back to `128 KiB` when `>= 8` non-sequential reads
-/// `<= 64 KiB` occur. When disabled (non-fast bus, explicit `ANYMACFS_BDI_RA_KB`,
-/// `ANYMACFS_DYNAMIC_BDI=0`, or unprivileged `EACCES`), hot-path overhead is 1 relaxed atomic load.
+/// `2048 KiB` once a sustained sequential bulk stream (`>= 4 MiB` with `< 4` random ops)
+/// is observed, and demotes immediately back to `128 KiB` when `>= 6` non-sequential reads of
+/// any size occur (including `128 KiB - 1 MiB` readahead-amplified random misses). When disabled
+/// (non-fast bus, explicit `ANYMACFS_BDI_RA_KB`, `ANYMACFS_DYNAMIC_BDI=0`, or unprivileged
+/// `EACCES`), hot-path overhead is 1 relaxed atomic load.
 pub struct BdiReadAheadTuner {
     enabled: AtomicBool,
     current_kb: AtomicU32,
@@ -1554,7 +1554,8 @@ impl BdiReadAheadTuner {
                     self.rand_small_ops.store(0, Ordering::Relaxed);
                 }
             }
-        } else if !is_sequential && size <= BDI_SMALL_READ_MAX {
+        } else if !is_sequential {
+            self.seq_bulk_bytes.store(0, Ordering::Relaxed);
             let rand = self
                 .rand_small_ops
                 .fetch_add(1, Ordering::Relaxed)
@@ -3709,8 +3710,8 @@ mod tests {
             read_cur(read_fd.as_raw_fd())
         );
 
-        // 7 non-sequential small reads do not demote yet; 8th demotes 2048 -> 128 KiB immediately.
-        for _ in 0..7 {
+        // 5 non-sequential reads do not demote yet; 6th demotes 2048 -> 128 KiB immediately.
+        for _ in 0..5 {
             tuner.record_read(4096, false);
         }
         assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
@@ -3725,6 +3726,31 @@ mod tests {
         assert!(
             read_cur(read_fd.as_raw_fd()).starts_with("128\n"),
             "expected 128\\n written to bdi fd after demotion, got {:?}",
+            read_cur(read_fd.as_raw_fd())
+        );
+
+        // Re-promote to 2048 KiB and verify readahead-amplified 256 KiB / 1 MiB non-sequential
+        // reads also demote 2048 -> 128 KiB after 6 ops and reset seq_bulk_bytes.
+        for _ in 0..32 {
+            tuner.record_read(128 * 1024, true);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
+        for i in 0..5 {
+            let sz = if i % 2 == 0 { 256 * 1024 } else { 1024 * 1024 };
+            tuner.record_read(sz, false);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
+        tuner.record_read(1024 * 1024, false);
+        assert_eq!(tuner.current_kb(), BDI_RA_LOW_KB);
+        for _ in 0..50 {
+            if read_cur(read_fd.as_raw_fd()).starts_with("128\n") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            read_cur(read_fd.as_raw_fd()).starts_with("128\n"),
+            "expected 128\\n written to bdi fd after large random demotion, got {:?}",
             read_cur(read_fd.as_raw_fd())
         );
 

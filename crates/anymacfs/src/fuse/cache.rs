@@ -797,9 +797,12 @@ pub struct CachedDentry {
 struct CachedAttr {
     attr: StatAttr,
     expires_at: Instant,
-    /// Invalidated (e.g. by a write): never served, but the last known value stays available
-    /// through `peek_attr_any` for write-behind time updates.
+    /// Invalidated (e.g. by a write or child create/unlink): never served by `get_attr`, but the
+    /// last known value stays available through `peek_attr_any` for write-behind time updates.
     stale: bool,
+    /// `true` while `uid`/`mode`/`flags` are still authoritative within `expires_at` (preserved
+    /// across child create/remove which only bump dir mtime, cleared on `invalidate_inode`).
+    perm_valid: bool,
 }
 
 /// Authoritative child-name set of a directory whose full listing is known
@@ -963,6 +966,17 @@ impl MetadataCache {
         }
     }
 
+    /// Returns unexpired parent directory attributes for permission checks (`uid`/`mode`/`flags`),
+    /// tolerating `stale` from child create/remove while respecting `invalidate_inode`.
+    pub fn get_parent_perm_attr(&self, parent_ino: u64, now: Instant) -> Option<StatAttr> {
+        let entry = self.attr_cache.get(&parent_ino)?;
+        if entry.perm_valid && now < entry.expires_at {
+            Some(entry.attr)
+        } else {
+            None
+        }
+    }
+
     fn clear_negative(&mut self, parent_ino: u64, name: &str) {
         if name.is_ascii() {
             self.negative_cache
@@ -996,6 +1010,7 @@ impl MetadataCache {
                 attr,
                 expires_at: now + ATTR_TTL,
                 stale: false,
+                perm_valid: true,
             },
         );
     }
@@ -1008,6 +1023,7 @@ impl MetadataCache {
                 attr,
                 expires_at: now + ATTR_TTL,
                 stale: false,
+                perm_valid: true,
             },
         );
     }
@@ -1155,7 +1171,9 @@ impl MetadataCache {
         now: Instant,
     ) {
         self.mutation_seq += 1;
-        self.attr_cache.remove(&parent_ino);
+        if let Some(e) = self.attr_cache.get_mut(&parent_ino) {
+            e.stale = true;
+        }
         self.dir_snapshots.invalidate(parent_ino);
         self.complete_add(parent_ino, name, now);
         self.insert_dentry(parent_ino, name, ino, attr, now);
@@ -1230,6 +1248,7 @@ impl MetadataCache {
     pub fn invalidate_inode(&mut self, ino: u64) {
         if let Some(e) = self.attr_cache.get_mut(&ino) {
             e.stale = true;
+            e.perm_valid = false;
         }
     }
 
@@ -1240,7 +1259,9 @@ impl MetadataCache {
             self.attr_cache.remove(&removed.ino);
         }
         self.clear_negative(parent_ino, name);
-        self.attr_cache.remove(&parent_ino);
+        if let Some(e) = self.attr_cache.get_mut(&parent_ino) {
+            e.stale = true;
+        }
         if let Some(c) = child_ino {
             self.invalidate_inode(c);
         }
@@ -1662,6 +1683,7 @@ impl HandleReadPrefetch {
 
             // 4. Full-window (1 MiB) aligned kernel reads: sequential misses arm ahead prefetching
             // (`N+1..=N+6`) so subsequent 1 MiB reads hit host RAM directly without extra copy.
+            // Lone or non-sequential 1 MiB reads never arm prefetching.
             if size >= READ_PREFETCH_WINDOW {
                 if size == READ_PREFETCH_WINDOW
                     && (offset & (READ_PREFETCH_WINDOW as u64 - 1)) == 0
@@ -1675,6 +1697,10 @@ impl HandleReadPrefetch {
                         inner.completed_stripes = 0;
                     }
                     inner.last_read_end = Some(end);
+                } else {
+                    inner.armed = false;
+                    inner.completed_stripes = 0;
+                    inner.last_read_end = None;
                 }
                 return PrefetchLookup::PassThrough;
             }
@@ -2776,7 +2802,14 @@ mod tests {
         assert!(slice.as_slice().iter().all(|&b| b == 0x7A));
         drop(slice);
 
-        // Random 4 KiB read disarms immediately; no further ahead reservations occur.
+        // Random 1 MiB jump disarms immediately; no ahead reservations occur.
+        assert!(matches!(
+            pf.lookup_or_plan(10 * READ_PREFETCH_WINDOW as u64, READ_PREFETCH_WINDOW, Some(file_size)),
+            PrefetchLookup::PassThrough
+        ));
+        assert!(pf.reserve_ahead_stripes(10, true, Some(file_size)).is_empty());
+
+        // Random 4 KiB read also keeps it disarmed.
         assert!(matches!(
             pf.lookup_or_plan(4096 * 7, 4096, Some(file_size)),
             PrefetchLookup::PassThrough
