@@ -57,6 +57,8 @@ pub const OP_RELEASE: u8 = 0x34;
 pub const OP_FSYNC: u8 = 0x35;
 pub const OP_FALLOCATE: u8 = 0x36;
 pub const OP_COPY_FILE_RANGE: u8 = 0x37;
+pub const OP_WRITE_CLOSE: u8 = 0x38;
+pub const OP_BATCH_RELEASE: u8 = 0x39;
 
 // Data-plane directory opcodes (0x40..=0x47)
 pub const OP_OPENDIR: u8 = 0x40;
@@ -137,6 +139,8 @@ pub enum Opcode {
     Fsync = OP_FSYNC,
     Fallocate = OP_FALLOCATE,
     CopyFileRange = OP_COPY_FILE_RANGE,
+    WriteClose = OP_WRITE_CLOSE,
+    BatchRelease = OP_BATCH_RELEASE,
 
     Opendir = OP_OPENDIR,
     Readdirplus = OP_READDIRPLUS,
@@ -218,6 +222,8 @@ impl TryFrom<u8> for Opcode {
             OP_FSYNC => Ok(Self::Fsync),
             OP_FALLOCATE => Ok(Self::Fallocate),
             OP_COPY_FILE_RANGE => Ok(Self::CopyFileRange),
+            OP_WRITE_CLOSE => Ok(Self::WriteClose),
+            OP_BATCH_RELEASE => Ok(Self::BatchRelease),
 
             OP_OPENDIR => Ok(Self::Opendir),
             OP_READDIRPLUS => Ok(Self::Readdirplus),
@@ -719,6 +725,8 @@ mod tests {
             OP_FSYNC,
             OP_FALLOCATE,
             OP_COPY_FILE_RANGE,
+            OP_WRITE_CLOSE,
+            OP_BATCH_RELEASE,
             OP_OPENDIR,
             OP_READDIRPLUS,
             OP_RELEASEDIR,
@@ -747,6 +755,16 @@ mod tests {
         assert_eq!(cfr, Opcode::CopyFileRange);
         assert!(cfr.is_data());
         assert!(!cfr.is_control());
+
+        let wc = Opcode::try_from(OP_WRITE_CLOSE).unwrap();
+        assert_eq!(wc, Opcode::WriteClose);
+        assert!(wc.is_data());
+        assert!(!wc.is_control());
+
+        let br = Opcode::try_from(OP_BATCH_RELEASE).unwrap();
+        assert_eq!(br, Opcode::BatchRelease);
+        assert!(br.is_data());
+        assert!(!br.is_control());
     }
 
     #[tokio::test]

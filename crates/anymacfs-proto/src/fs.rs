@@ -43,6 +43,18 @@ pub const PROTO_O_NOFOLLOW: u32 = 1 << 8;
 pub const PROTO_O_DIRECTORY: u32 = 1 << 9;
 pub const PROTO_O_DIRECT: u32 = 1 << 10;
 
+// Stateless EOF directory handle flag (bit 62, disjoint from guest DIR_HANDLE_FLAG bit 63)
+pub const STATELESS_EOF_DH_FLAG: u64 = 0x4000_0000_0000_0000;
+
+// Fused write+close (`OP_WRITE_CLOSE`) flags
+pub const WRITE_CLOSE_HAS_DATA: u32 = 1 << 0;
+pub const WRITE_CLOSE_SET_MTIME: u32 = 1 << 1;
+pub const WRITE_CLOSE_FSYNC: u32 = 1 << 2;
+pub const WRITE_CLOSE_DATASYNC: u32 = 1 << 3;
+
+// Maximum handles in a single `OP_BATCH_RELEASE` frame
+pub const BATCH_RELEASE_MAX_HANDLES: usize = 256;
+
 // ============================================================================
 // Binary cursor helpers
 // ============================================================================
@@ -88,6 +100,12 @@ impl<'a> Cursor<'a> {
     fn get_u32(&mut self) -> Result<u32, ProtoError> {
         let s = self.read_exact(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    fn get_i32(&mut self) -> Result<i32, ProtoError> {
+        let s = self.read_exact(4)?;
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     #[inline]
@@ -723,7 +741,7 @@ impl StatfsReq {
 }
 
 // ============================================================================
-// File I/O Opcodes (0x30..=0x37)
+// File I/O Opcodes (0x30..=0x39)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1064,6 +1082,149 @@ impl CopyFileRangeResp {
             copied: c.get_u64()?,
             cloned: c.get_u8()? != 0,
             dst_attr: StatAttr::decode_from(&mut c)?,
+        })
+    }
+}
+
+/// Fixed 36-byte prefix inside `OP_WRITE_CLOSE` payload, immediately followed by raw write bytes
+/// (`&payload[WriteCloseHeader::ENCODED_LEN..]`) when `WRITE_CLOSE_HAS_DATA` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteCloseHeader {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub offset: u64,
+    pub flags: u32,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+}
+
+impl WriteCloseHeader {
+    pub const ENCODED_LEN: usize = 36;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.vol_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.fh.to_le_bytes());
+        out[12..20].copy_from_slice(&self.offset.to_le_bytes());
+        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        out[24..32].copy_from_slice(&self.mtime_sec.to_le_bytes());
+        out[32..36].copy_from_slice(&self.mtime_nsec.to_le_bytes());
+        out
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.encode());
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::MalformedPayload(
+                "OP_WRITE_CLOSE header shorter than 36 bytes",
+            ));
+        }
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            vol_id: c.get_u32()?,
+            fh: c.get_u64()?,
+            offset: c.get_u64()?,
+            flags: c.get_u32()?,
+            mtime_sec: c.get_i64()?,
+            mtime_nsec: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteCloseResp {
+    pub written: u32,
+}
+
+impl WriteCloseResp {
+    pub const ENCODED_LEN: usize = 4;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        self.written.to_le_bytes()
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            written: c.get_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchReleaseReq {
+    pub handles: Vec<HandleTarget>,
+}
+
+impl BatchReleaseReq {
+    pub const MAX_HANDLES: usize = BATCH_RELEASE_MAX_HANDLES;
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        if self.handles.len() > Self::MAX_HANDLES {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_RELEASE handle count exceeds 256",
+            ));
+        }
+        let count = self.handles.len() as u16;
+        let mut out = Vec::with_capacity(2 + self.handles.len() * HandleTarget::ENCODED_LEN);
+        out.extend_from_slice(&count.to_le_bytes());
+        for handle in &self.handles {
+            handle.encode_into(&mut out);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        let mut c = Cursor::new(src);
+        let count = c.get_u16()? as usize;
+        if count > Self::MAX_HANDLES {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_RELEASE handle count exceeds 256",
+            ));
+        }
+        let needed = count * HandleTarget::ENCODED_LEN;
+        if c.remaining() < needed {
+            return Err(ProtoError::MalformedPayload(
+                "OP_BATCH_RELEASE payload shorter than handle count",
+            ));
+        }
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            handles.push(HandleTarget::decode_from(&mut c)?);
+        }
+        Ok(Self { handles })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BatchReleaseResp {
+    pub closed: u16,
+    pub first_errno: i32,
+}
+
+impl BatchReleaseResp {
+    pub const ENCODED_LEN: usize = 6;
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..2].copy_from_slice(&self.closed.to_le_bytes());
+        out[2..6].copy_from_slice(&self.first_errno.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::MalformedPayload(
+                "BatchReleaseResp shorter than 6 bytes",
+            ));
+        }
+        let mut c = Cursor::new(src);
+        Ok(Self {
+            closed: c.get_u16()?,
+            first_errno: c.get_i32()?,
         })
     }
 }
@@ -2098,6 +2259,122 @@ mod tests {
         assert!(matches!(
             FileKind::try_from(0),
             Err(ProtoError::InvalidFileKind(0))
+        ));
+    }
+
+    #[test]
+    fn round4_write_close_batch_release_and_stateless_eof_dh() {
+        // STATELESS_EOF_DH_FLAG is bit 62, disjoint from guest DIR_HANDLE_FLAG (bit 63)
+        assert_eq!(STATELESS_EOF_DH_FLAG, 1u64 << 62);
+        assert_eq!(STATELESS_EOF_DH_FLAG & 0x8000_0000_0000_0000, 0);
+
+        // WriteClose flags are distinct bits 0..=3
+        assert_eq!(WRITE_CLOSE_HAS_DATA, 1 << 0);
+        assert_eq!(WRITE_CLOSE_SET_MTIME, 1 << 1);
+        assert_eq!(WRITE_CLOSE_FSYNC, 1 << 2);
+        assert_eq!(WRITE_CLOSE_DATASYNC, 1 << 3);
+
+        // WriteCloseHeader encode / encode_into / decode + trailing data slice
+        let wc_hdr = WriteCloseHeader {
+            vol_id: 7,
+            fh: 0x1122_3344_5566_7788,
+            offset: 65536,
+            flags: WRITE_CLOSE_HAS_DATA | WRITE_CLOSE_SET_MTIME | WRITE_CLOSE_DATASYNC,
+            mtime_sec: -12345,
+            mtime_nsec: 987_654_321,
+        };
+        let wc_bytes = wc_hdr.encode();
+        assert_eq!(wc_bytes.len(), WriteCloseHeader::ENCODED_LEN);
+        assert_eq!(WriteCloseHeader::decode(&wc_bytes).unwrap(), wc_hdr);
+
+        let mut wc_payload = Vec::new();
+        wc_hdr.encode_into(&mut wc_payload);
+        wc_payload.extend_from_slice(b"hello-world");
+        assert_eq!(WriteCloseHeader::decode(&wc_payload).unwrap(), wc_hdr);
+        assert_eq!(&wc_payload[WriteCloseHeader::ENCODED_LEN..], b"hello-world");
+
+        assert!(matches!(
+            WriteCloseHeader::decode(&wc_bytes[..WriteCloseHeader::ENCODED_LEN - 1]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // WriteCloseResp roundtrip + truncation check
+        let wc_resp = WriteCloseResp { written: 4096 };
+        let wc_resp_bytes = wc_resp.encode();
+        assert_eq!(wc_resp_bytes.len(), WriteCloseResp::ENCODED_LEN);
+        assert_eq!(WriteCloseResp::decode(&wc_resp_bytes).unwrap(), wc_resp);
+        assert!(matches!(
+            WriteCloseResp::decode(&wc_resp_bytes[..3]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // BatchReleaseReq empty, normal, max (256), over-max (257), and truncated
+        let br_empty = BatchReleaseReq { handles: vec![] };
+        let br_empty_bytes = br_empty.encode().unwrap();
+        assert_eq!(br_empty_bytes.len(), 2);
+        assert_eq!(BatchReleaseReq::decode(&br_empty_bytes).unwrap(), br_empty);
+
+        let br_req = BatchReleaseReq {
+            handles: vec![
+                HandleTarget::new(1, 10),
+                HandleTarget::new(2, 20),
+                HandleTarget::new(3, 30),
+            ],
+        };
+        let br_bytes = br_req.encode().unwrap();
+        assert_eq!(br_bytes.len(), 2 + 3 * HandleTarget::ENCODED_LEN);
+        assert_eq!(BatchReleaseReq::decode(&br_bytes).unwrap(), br_req);
+
+        let br_max = BatchReleaseReq {
+            handles: (0..BATCH_RELEASE_MAX_HANDLES as u64)
+                .map(|i| HandleTarget::new(1, i + 1))
+                .collect(),
+        };
+        let br_max_bytes = br_max.encode().unwrap();
+        assert_eq!(
+            br_max_bytes.len(),
+            2 + BATCH_RELEASE_MAX_HANDLES * HandleTarget::ENCODED_LEN
+        );
+        assert_eq!(BatchReleaseReq::decode(&br_max_bytes).unwrap(), br_max);
+
+        let br_over = BatchReleaseReq {
+            handles: (0..=BATCH_RELEASE_MAX_HANDLES as u64)
+                .map(|i| HandleTarget::new(1, i + 1))
+                .collect(),
+        };
+        assert!(matches!(
+            br_over.encode(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Wire count = 257 rejected on decode
+        let mut bad_count = Vec::new();
+        bad_count.extend_from_slice(&257u16.to_le_bytes());
+        assert!(matches!(
+            BatchReleaseReq::decode(&bad_count),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // Wire count = 2 with only 1 handle worth of bytes rejected on decode
+        let mut trunc_br = Vec::new();
+        trunc_br.extend_from_slice(&2u16.to_le_bytes());
+        HandleTarget::new(1, 42).encode_into(&mut trunc_br);
+        assert!(matches!(
+            BatchReleaseReq::decode(&trunc_br),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        // BatchReleaseResp roundtrip + negative errno + truncation check
+        let br_resp = BatchReleaseResp {
+            closed: 3,
+            first_errno: -5,
+        };
+        let br_resp_bytes = br_resp.encode();
+        assert_eq!(br_resp_bytes.len(), BatchReleaseResp::ENCODED_LEN);
+        assert_eq!(BatchReleaseResp::decode(&br_resp_bytes).unwrap(), br_resp);
+        assert!(matches!(
+            BatchReleaseResp::decode(&br_resp_bytes[..BatchReleaseResp::ENCODED_LEN - 1]),
+            Err(ProtoError::MalformedPayload(_))
         ));
     }
 }
