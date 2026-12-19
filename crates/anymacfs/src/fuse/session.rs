@@ -709,6 +709,7 @@ pub async fn mount_and_serve(
     pool: Arc<AgentPool>,
     volumes: &[MountedVolume],
 ) -> Result<FuseSessionHandle, FuseError> {
+    let mp_existed = cfg.mount_point.exists();
     let mp_for_heal = cfg.mount_point.clone();
     tokio::task::spawn_blocking(move || heal_stale_mount(&mp_for_heal))
         .await
@@ -716,6 +717,11 @@ pub async fn mount_and_serve(
             path: cfg.mount_point.clone(),
             reason: format!("stale-mount heal task panicked: {e}"),
         })??;
+    if !mp_existed && unsafe { libc::geteuid() } == 0 && cfg.puid != 0 {
+        if let Some(c_mp) = path_to_cstring(&cfg.mount_point) {
+            let _ = unsafe { libc::chown(c_mp.as_ptr(), cfg.puid, cfg.pgid) };
+        }
+    }
 
     maybe_enable_kernel_uring();
 

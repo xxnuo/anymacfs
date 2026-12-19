@@ -983,6 +983,158 @@ fn unescape_proc_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Process currently holding an open file descriptor or working directory inside a mount point.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BusyProcessInfo {
+    pub pid: u32,
+    pub comm: String,
+    pub kind: String,
+}
+
+fn is_system_mountpoint(mp: &str) -> bool {
+    matches!(
+        mp,
+        "/" | "/boot" | "/boot/efi" | "/efi" | "/home" | "/usr" | "/var" | "/nix" | "/opt"
+    )
+}
+
+fn source_belongs_to_disk(source: &str, disk_path: &str) -> bool {
+    let src = source.trim();
+    let disk = disk_path.trim();
+    if src == disk {
+        return true;
+    }
+    if let Some(rest) = src.strip_prefix(disk) {
+        if rest.is_empty() {
+            return false;
+        }
+        let disk_ends_with_digit = disk.as_bytes().last().is_some_and(|b| b.is_ascii_digit());
+        if disk_ends_with_digit {
+            if let Some(part_num) = rest.strip_prefix('p') {
+                return !part_num.is_empty() && part_num.bytes().all(|b| b.is_ascii_digit());
+            }
+            return false;
+        }
+        return rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Checks whether a block device (e.g. `/dev/nvme0n1` or `/dev/sda`) backs the Linux host OS
+/// root/boot/home/var/swap partitions so the consumer UI can protect it by default.
+pub fn is_host_system_disk(disk_path: &str) -> bool {
+    if !disk_path.starts_with("/dev/") {
+        return false;
+    }
+    let canon_disk = fs::canonicalize(disk_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| disk_path.to_string());
+
+    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        for entry in parse_mountinfo_entries(&mountinfo) {
+            if !is_system_mountpoint(&entry.mount_point) {
+                continue;
+            }
+            if source_belongs_to_disk(&entry.source, disk_path)
+                || source_belongs_to_disk(&entry.source, &canon_disk)
+            {
+                return true;
+            }
+            if entry.source.starts_with("/dev/") {
+                if let Ok(canon_src) = fs::canonicalize(&entry.source) {
+                    let s = canon_src.to_string_lossy();
+                    if source_belongs_to_disk(&s, disk_path)
+                        || source_belongs_to_disk(&s, &canon_disk)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(swaps) = fs::read_to_string("/proc/swaps") {
+        for line in swaps.lines().skip(1) {
+            if let Some(src) = line.split_whitespace().next() {
+                if source_belongs_to_disk(src, disk_path) || source_belongs_to_disk(src, &canon_disk)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Scans `/proc/<pid>/cwd` and `/proc/<pid>/fd/*` in pure Rust (zero external `lsof`/`fuser`
+/// dependency) to identify processes currently occupying `mount_point`.
+pub fn detect_mount_busy_processes(mount_point: &Path) -> Vec<BusyProcessInfo> {
+    let canon_mp = fs::canonicalize(mount_point).unwrap_or_else(|_| mount_point.to_path_buf());
+    let self_pid = std::process::id();
+    let mut found = Vec::new();
+    let mut seen_pids = HashSet::new();
+
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+
+    for entry in proc_entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || seen_pids.contains(&pid) {
+            continue;
+        }
+
+        let proc_dir = entry.path();
+        let mut hit_kind: Option<&'static str> = None;
+
+        if let Ok(cwd) = fs::read_link(proc_dir.join("cwd")) {
+            if cwd == canon_mp || cwd.starts_with(&canon_mp) {
+                hit_kind = Some("cwd");
+            }
+        }
+
+        if hit_kind.is_none() {
+            if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
+                for fd_entry in fds.flatten() {
+                    if let Ok(target) = fs::read_link(fd_entry.path()) {
+                        if target == canon_mp || target.starts_with(&canon_mp) {
+                            hit_kind = Some("fd");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(kind) = hit_kind {
+            let comm = fs::read_to_string(proc_dir.join("comm"))
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("pid-{pid}"));
+            seen_pids.insert(pid);
+            found.push(BusyProcessInfo {
+                pid,
+                comm,
+                kind: kind.to_string(),
+            });
+            if found.len() >= 16 {
+                break;
+            }
+        }
+    }
+
+    found.sort_by_key(|p| p.pid);
+    found
+}
+
 // Keep `Read` imported cleanly if used in future extensions.
 #[allow(dead_code)]
 fn _read_trait_check<R: Read>(_: R) {}
@@ -999,6 +1151,37 @@ mod tests {
         let dir = PathBuf::from(".tmp").join(format!("anymacfs-test-lock-{label}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn source_belongs_to_disk_matches_partitions_cleanly() {
+        assert!(source_belongs_to_disk("/dev/nvme0n1p2", "/dev/nvme0n1"));
+        assert!(source_belongs_to_disk("/dev/sda1", "/dev/sda"));
+        assert!(source_belongs_to_disk("/dev/sdb", "/dev/sdb"));
+        assert!(!source_belongs_to_disk("/dev/sda10", "/dev/sdb"));
+        assert!(!source_belongs_to_disk("/dev/sdab", "/dev/sda"));
+        assert!(!source_belongs_to_disk("/dev/nvme0n10p1", "/dev/nvme0n1"));
+    }
+
+    #[test]
+    fn detect_mount_busy_processes_finds_child_holding_cwd() {
+        let dir = make_temp_dir("busy_proc");
+        let mut child = Command::new("sleep")
+            .arg("15")
+            .current_dir(&dir)
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+
+        let busy = detect_mount_busy_processes(&dir);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            busy.iter().any(|p| p.pid == child_pid && p.kind == "cwd"),
+            "expected busy processes to include child pid {child_pid}, got {busy:?}"
+        );
     }
 
     #[test]

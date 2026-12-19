@@ -89,6 +89,9 @@ pub async fn post_mount(
         }
 
         snap.set_phase(SessionPhase::Booting);
+        snap.stage = Some("checking_safety".to_string());
+        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
+        snap.stage_pct = Some(5);
         snap.target = Some(target.clone());
         snap.last_target = Some(target.clone());
         snap.auto_slept = false;
@@ -205,6 +208,28 @@ pub async fn post_unlock(
     }
 }
 
+pub async fn get_mount_busy(State(state): State<WebAppState>) -> impl IntoResponse {
+    let (phase, mp) = {
+        let snap = state.snapshot.read().await;
+        (snap.phase, snap.mount_point.clone())
+    };
+    if phase != SessionPhase::Mounted {
+        return Json(serde_json::json!({
+            "ok": true,
+            "busy": false,
+            "processes": [],
+        }));
+    }
+    let procs = tokio::task::spawn_blocking(move || crate::disk::detect_mount_busy_processes(&mp))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "ok": true,
+        "busy": !procs.is_empty(),
+        "processes": procs,
+    }))
+}
+
 pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Response {
     let params: UnmountParams = if body.is_empty() {
         UnmountParams::default()
@@ -221,6 +246,48 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
         }
     };
 
+    // Safe-eject busy-process guard: when force=false and currently mounted, check whether
+    // external processes hold open files or CWD inside the mount point before detaching.
+    if !params.force {
+        let check_mp = {
+            let snap = state.snapshot.read().await;
+            if snap.phase == SessionPhase::Mounted {
+                Some(snap.mount_point.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(mp) = check_mp {
+            let busy_procs = tokio::task::spawn_blocking(move || {
+                crate::disk::detect_mount_busy_processes(&mp)
+            })
+            .await
+            .unwrap_or_default();
+            if !busy_procs.is_empty() {
+                let summary: Vec<String> = busy_procs
+                    .iter()
+                    .map(|p| format!("{} (PID {})", p.comm, p.pid))
+                    .collect();
+                state
+                    .push_log(format!(
+                        "安全弹出暂停：挂载目录正被程序占用 ({})",
+                        summary.join(", ")
+                    ))
+                    .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "mount_busy",
+                        "message": "有程序正在使用该硬盘中的文件，为防止数据损坏已暂停弹出。请先关闭相关程序后再重试。",
+                        "busy_processes": busy_procs,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     {
         let mut snap = state.snapshot.write().await;
         snap.auto_slept = false;
@@ -229,6 +296,9 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
             SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
         ) {
             snap.set_phase(SessionPhase::Unmounting);
+            snap.stage = Some("syncing_cache".to_string());
+            snap.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
+            snap.stage_pct = Some(25);
         }
     }
 
@@ -630,6 +700,9 @@ pub async fn post_snapshots_mount(
     {
         let mut snap = state.snapshot.write().await;
         snap.set_phase(SessionPhase::Booting);
+        snap.stage = Some("checking_safety".to_string());
+        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
+        snap.stage_pct = Some(5);
         snap.target = Some(target.clone());
         snap.last_target = Some(target.clone());
         snap.auto_slept = false;
@@ -764,6 +837,9 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
     {
         let mut snap = state.snapshot.write().await;
         snap.set_phase(SessionPhase::Booting);
+        snap.stage = Some("checking_safety".to_string());
+        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
+        snap.stage_pct = Some(5);
         snap.target = Some(target.clone());
         snap.last_target = Some(target.clone());
         snap.auto_slept = false;

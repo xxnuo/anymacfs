@@ -101,6 +101,8 @@ pub struct HostDiskInfo {
     pub removable: bool,
     pub read_only: bool,
     pub mounted_on_host: bool,
+    #[serde(default)]
+    pub is_system_disk: bool,
     pub has_apple_fs: bool,
     #[serde(default)]
     pub is_4kn: bool,
@@ -402,6 +404,16 @@ pub struct WebSessionSnapshot {
     pub last_target: Option<String>,
     #[serde(default)]
     pub recent_hotplug: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub stage_detail: Option<String>,
+    #[serde(default)]
+    pub stage_pct: Option<u8>,
+    #[serde(default)]
+    pub desktop_gui: bool,
+    #[serde(default)]
+    pub snapshot_cached: bool,
     pub volumes: Vec<MountedVolumeStatus>,
     pub stats: IoStatsSnapshot,
     pub error: Option<String>,
@@ -420,6 +432,10 @@ impl WebSessionSnapshot {
     ) -> Self {
         let runtime_mode = detect_runtime_mode();
         let kvm_available = crate::config::probe_kvm_rw();
+        let desktop_gui = crate::config::has_desktop_gui_session();
+        let snapshot_cached = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
+            .ok()
+            .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
         let host_usage_hint = format_host_usage_hint(&runtime_mode, &cfg.mount_point);
         Self {
             state: initial_phase,
@@ -446,6 +462,11 @@ impl WebSessionSnapshot {
             auto_slept: false,
             last_target: cfg.target.clone(),
             recent_hotplug: None,
+            stage: None,
+            stage_detail: None,
+            stage_pct: None,
+            desktop_gui,
+            snapshot_cached,
             volumes: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
@@ -481,8 +502,12 @@ impl WebSessionSnapshot {
         self.mtu = st.mtu;
         self.fast_boot = st.fast_boot;
         self.active_snapshot = st.active_snapshot;
+        self.stage = st.stage;
+        self.stage_detail = st.stage_detail;
+        self.stage_pct = st.stage_pct;
         if st.phase == SessionPhase::Mounted {
             self.auto_slept = false;
+            self.snapshot_cached = true;
         }
         self.volumes = st.volumes;
         self.stats = st.stats;
@@ -505,6 +530,13 @@ impl WebSessionSnapshot {
         self.mtu = cfg.agent_mtu;
         self.fast_boot = cfg.fast_boot;
         self.active_snapshot = None;
+        self.stage = None;
+        self.stage_detail = None;
+        self.stage_pct = None;
+        self.desktop_gui = crate::config::has_desktop_gui_session();
+        self.snapshot_cached = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
+            .ok()
+            .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
         self.volumes.clear();
         self.stats = IoStatsSnapshot::default();
         self.error = None;
@@ -1037,6 +1069,7 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/unlock", post(api::post_unlock))
         .route("/api/v1/unmount", post(api::post_unmount))
         .route("/api/v1/eject", post(api::post_unmount))
+        .route("/api/v1/mount/busy", get(api::get_mount_busy))
         .route("/api/v1/snapshots", get(api::get_snapshots))
         .route("/api/v1/snapshots/create", post(api::post_snapshots_create))
         .route("/api/v1/snapshots/mount", post(api::post_snapshots_mount))
@@ -1377,6 +1410,7 @@ mod tests {
             web_bind: bind,
             web_token: token.map(SecretString::new),
             web_no_auth: no_auth,
+            web_no_open: false,
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,
@@ -1419,6 +1453,7 @@ mod tests {
                         removable: true,
                         read_only: false,
                         mounted_on_host: false,
+                        is_system_disk: false,
                         has_apple_fs: true,
                         is_4kn: false,
                         usb_external: true,

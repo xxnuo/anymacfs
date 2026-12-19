@@ -159,6 +159,12 @@ pub struct CtrlStatusResponse {
     pub fast_boot: bool,
     #[serde(default)]
     pub active_snapshot: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub stage_detail: Option<String>,
+    #[serde(default)]
+    pub stage_pct: Option<u8>,
     pub volumes: Vec<MountedVolumeStatus>,
     pub stats: IoStatsSnapshot,
     #[serde(default)]
@@ -1185,6 +1191,9 @@ impl ShutdownCoordinator {
             mtu: cfg.agent_mtu,
             fast_boot: cfg.fast_boot,
             active_snapshot: cfg.snapshot.clone(),
+            stage: Some("checking_safety".to_string()),
+            stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
+            stage_pct: Some(5),
             volumes: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
@@ -1264,6 +1273,18 @@ impl ShutdownCoordinator {
     pub fn set_phase(&self, phase: SessionPhase) {
         let mut guard = self.status.write().expect("status lock poisoned");
         guard.phase = phase;
+        if phase == SessionPhase::Mounted || phase == SessionPhase::Idle {
+            guard.stage = None;
+            guard.stage_detail = None;
+            guard.stage_pct = None;
+        }
+    }
+
+    pub fn set_stage(&self, stage: impl Into<String>, detail: impl Into<String>, pct: u8) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.stage = Some(stage.into());
+        guard.stage_detail = Some(detail.into());
+        guard.stage_pct = Some(pct.min(100));
     }
 
     pub fn set_error(&self, msg: impl Into<String>) {
@@ -1862,6 +1883,11 @@ impl MountSession {
 
         // 2. Flush dirty guest UBC / FDs before detaching FUSE.
         if let Some(ref pool) = self.pool {
+            self.coordinator
+                .set_stage("syncing_cache", "正在将缓存数据安全刷入物理硬盘...", 30);
+            if let Some(ref obs) = self.observer {
+                obs.on_status_changed(self.coordinator.snapshot_status());
+            }
             debug!("步骤 2/6: 发送 OP_SYNC_ALL 刷新 Guest 缓存");
             match tokio::time::timeout(GUEST_SYNC_TIMEOUT, pool.sync_all()).await {
                 Ok(Ok(())) => {}
@@ -1878,6 +1904,11 @@ impl MountSession {
 
         // 3. Unmount Linux FUSE mount point.
         if let Some(mut handle) = self.fuse_handle.take() {
+            self.coordinator
+                .set_stage("unmounting_fuse", "正在断开本地挂载目录...", 55);
+            if let Some(ref obs) = self.observer {
+                obs.on_status_changed(self.coordinator.snapshot_status());
+            }
             debug!("步骤 3/6: 卸载 Linux FUSE 挂载点");
             if let Err(e) = handle.unmount().await {
                 warn!(error = %e, "FUSE 挂载点卸载返回错误，尝试兜底卸载");
@@ -1893,6 +1924,11 @@ impl MountSession {
         // 4. Guest OP_UNMOUNT_ALL (only if volumes were mounted or target disk was selected).
         if let Some(ref pool) = self.pool {
             if !self.volumes.is_empty() {
+                self.coordinator
+                    .set_stage("ejecting_apfs", "正在安全卸载 APFS 卷...", 75);
+                if let Some(ref obs) = self.observer {
+                    obs.on_status_changed(self.coordinator.snapshot_status());
+                }
                 debug!("步骤 4/6: 发送 OP_UNMOUNT_ALL 执行 diskutil unmount/unmountDisk/eject");
                 let req = UnmountAllRequest {
                     force: false,
@@ -1951,6 +1987,11 @@ impl MountSession {
         }
 
         // 5. Shut down macOS Recovery VM cleanly (`OP_SHUTDOWN` -> QMP `system_powerdown` -> `quit`).
+        self.coordinator
+            .set_stage("stopping_vm", "正在关闭存储引擎并断电保护...", 90);
+        if let Some(ref obs) = self.observer {
+            obs.on_status_changed(self.coordinator.snapshot_status());
+        }
         debug!("步骤 5/6: 关闭 QEMU/KVM 虚拟机");
         self.coordinator.clear_agent_endpoint();
         if let Some(ref obs) = self.observer {
@@ -2131,7 +2172,27 @@ where
         None
     };
 
+    let ver_dir = cfg.cache_dir.join(cfg.macos_version.as_str());
+    let has_recovery_cache = ver_dir.join(anymacfs_dmg::RAW_OK_FILENAME).is_file()
+        || ver_dir.join("BaseSystem.dmg").is_file();
+    if has_recovery_cache {
+        coordinator.set_stage("preparing_recovery", "已命中本地 Apple 原版驱动缓存...", 22);
+    } else {
+        coordinator.set_stage(
+            "downloading_recovery",
+            "正在从 Apple 官方获取原版驱动镜像（仅首次需要，约 850 MB）...",
+            18,
+        );
+    }
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
     let recovery = ensure_recovery_dmg(&cfg.cache_dir, cfg.macos_version).await?;
+
+    coordinator.set_stage("preparing_boot_image", "正在准备启动引导镜像...", 32);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
     let boot_img = ensure_boot_img(&BootImgOptions {
         cache_dir: cfg.cache_dir.clone(),
         opencore_dir: cfg.opencore_dir(),
@@ -2139,6 +2200,28 @@ where
         model: Some(cfg.macos_version.default_model().to_string()),
         debug: cfg.debug,
     })?;
+
+    let has_snapshot = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
+        .ok()
+        .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
+    if cfg.fast_boot && has_snapshot {
+        coordinator.set_stage(
+            "restoring_snapshot",
+            "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
+            52,
+        );
+    } else if cfg.fast_boot {
+        coordinator.set_stage(
+            "building_snapshot",
+            "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
+            48,
+        );
+    } else {
+        coordinator.set_stage("booting_vm", "正在冷启动 macOS 原版存储引擎...", 48);
+    }
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
 
     let (mut vm_opt, first_timeout) = if cfg.fast_boot {
         let (vm, used_snapshot) = match QemuVm::launch_fast_boot(cfg, &recovery, &boot_img).await {
@@ -2291,6 +2374,7 @@ where
         coordinator.set_agent_endpoint(vm_ref.agent_endpoint(), vm_ref.agent_token());
     }
     session.pool = Some(Arc::clone(&pool));
+    coordinator.set_stage("discovering_volumes", "正在识别 Mac 分区与 APFS 容器...", 72);
     if let Some(ref obs) = opts.observer {
         obs.on_agent_pool_ready(Arc::clone(&pool));
         obs.on_status_changed(coordinator.snapshot_status());
@@ -2347,6 +2431,11 @@ where
     let mut unlocked_via_web = false;
     if !locked_vols.is_empty() {
         coordinator.set_phase(SessionPhase::Locked);
+        coordinator.set_stage(
+            "waiting_unlock",
+            "检测到 FileVault 加密保护，请输入密码解锁",
+            80,
+        );
         let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
             .iter()
             .map(|v| MountedVolumeStatus {
@@ -2465,6 +2554,10 @@ where
     };
 
     // Pre-heal any stale FUSE mountpoint concurrently while the guest mounts APFS/HFS+ volumes.
+    coordinator.set_stage("mounting_volumes", "正在通过苹果原版驱动挂载数据卷...", 88);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
     let pre_heal_mp = cfg.mount_point.clone();
     let pre_heal_task = tokio::task::spawn_blocking(move || {
         crate::fuse::session::heal_stale_mount(&pre_heal_mp)
@@ -2543,6 +2636,10 @@ where
         fast_disk_bus,
     };
 
+    coordinator.set_stage("starting_fuse", "正在接入本地文件目录...", 95);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
     let handle = match start_fuse(fuse_ctx).await {
         Ok(h) => h,
         Err(e) => {
@@ -2800,6 +2897,7 @@ mod tests {
             web_bind: IpAddr::from([127, 0, 0, 1]),
             web_token: None,
             web_no_auth: false,
+            web_no_open: false,
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,

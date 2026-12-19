@@ -59,7 +59,7 @@ services:
       VOLUME: ${VOLUME:-}
       KEY_FILE: ${KEY_FILE:-}
       PASSPHRASE: ${PASSPHRASE:-}
-      FAST_BOOT: ${FAST_BOOT:-false}
+      FAST_BOOT: ${FAST_BOOT:-true}
       DISK_BUS: ${DISK_BUS:-auto}
       RECOVERY_BUS: ${RECOVERY_BUS:-virtio-blk}
       CPU_CORES: ${CPU_CORES:-4}
@@ -68,7 +68,9 @@ services:
       WEB_BIND: ${WEB_BIND:-0.0.0.0}
       WEB_PORT: ${WEB_PORT:-8080}
       WEB_TOKEN: ${WEB_TOKEN:-}
-      WEB_NO_AUTH: ${WEB_NO_AUTH:-false}
+      # 因上方 ports 仅绑定宿主机回环 127.0.0.1，默认本机免输 Token 开箱即用；
+      # 若将 ports 改为对外网或局域网暴露 (如 0.0.0.0:8080:8080)，请将 WEB_NO_AUTH 设为 false 或设置 WEB_TOKEN
+      WEB_NO_AUTH: ${WEB_NO_AUTH:-true}
       DEBUG: ${DEBUG:-false}
 
 volumes:

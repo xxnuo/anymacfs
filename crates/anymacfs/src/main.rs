@@ -1,5 +1,6 @@
 mod bench;
 mod config;
+mod desktop;
 mod disk;
 mod embedded;
 mod fuse;
@@ -134,10 +135,13 @@ async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Cache(cache_args)) => handle_cache(&cfg, cache_args.action).await,
         Some(Command::Probe(_)) => run_m1_probe(&cfg).await,
-        Some(Command::Mount(_)) => {
+        Some(Command::Mount(ref mount_args)) => {
             if cfg.probe_only {
                 run_m1_probe(&cfg).await
             } else {
+                if cfg.target.is_none() && mount_args.auto {
+                    cfg.target = Some(resolve_auto_apple_disk()?);
+                }
                 handle_mount(&cfg).await
             }
         }
@@ -145,6 +149,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             if cfg.probe_only {
                 run_m1_probe(&cfg).await
             } else if cfg.target.is_some() {
+                handle_mount(&cfg).await
+            } else if cli.default_mount.auto {
+                cfg.target = Some(resolve_auto_apple_disk()?);
                 handle_mount(&cfg).await
             } else {
                 handle_web(&mut cfg, &WebArgs::default()).await
@@ -448,8 +455,32 @@ fn collect_scan_extra_paths(base_cfg: &RuntimeConfig) -> Vec<PathBuf> {
     paths
 }
 
+fn resolve_auto_apple_disk() -> Result<String> {
+    let disks = list_disks(&[]).context("自动扫描外置 Mac 硬盘失败")?;
+    let candidates: Vec<&DiscoveredDisk> = disks
+        .iter()
+        .filter(|d| d.has_apple_fs && !disk::is_host_system_disk(&d.path))
+        .collect();
+    match candidates.as_slice() {
+        [] => bail!("未检测到外置 Mac (APFS/HFS+) 硬盘，请先插入硬盘或运行 `anymacfs` 打开图形控制台"),
+        [single] => {
+            info!(target = %single.path, "自动匹配到唯一外置 Mac 硬盘");
+            Ok(single.path.clone())
+        }
+        many => {
+            let list = many
+                .iter()
+                .map(|d| format!("{} ({})", d.path, d.model.as_deref().unwrap_or(&d.name)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("检测到多块外置 Mac 硬盘 ({list})，请指定目标路径或运行 `anymacfs` 在网页中选择");
+        }
+    }
+}
+
 fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     let mounted_on_host = check_host_mount_conflicts(&d.path, false, false).is_err();
+    let is_system_disk = disk::is_host_system_disk(&d.path);
     let kind = match d.kind {
         disk::DiskKind::BlockDevice => "block",
         disk::DiskKind::RawImage => "raw",
@@ -504,6 +535,7 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         removable: d.removable,
         read_only: d.read_only,
         mounted_on_host,
+        is_system_disk,
         has_apple_fs: d.has_apple_fs,
         is_4kn,
         usb_external,
@@ -782,6 +814,10 @@ impl MountController for LiveWebController {
 }
 
 async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
+    let explicit_port = args.port.is_some()
+        || std::env::var("WEB_PORT")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
     if let Some(bind) = args.bind {
         cfg.web_bind = bind;
     }
@@ -794,6 +830,9 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
     if args.no_auth {
         cfg.web_no_auth = true;
     }
+    if args.no_open {
+        cfg.web_no_open = true;
+    }
 
     cfg.ensure_runtime_ready()
         .context("准备内置运行时组件失败")?;
@@ -804,23 +843,33 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
         "native"
     };
 
-    let addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("绑定 WebUI 监听地址 {addr} 失败"))?;
-
-    println!("=== anymacfs Web 应用已启动 ===");
-    println!("  运行模式: {mode_label}");
-    println!("  WebUI 地址: http://{addr}");
-    println!("  缓存目录 (CACHE_DIR): {}", cfg.cache_dir.display());
-    println!("  运行目录 (RUN_DIR): {}", cfg.run_dir.display());
-    println!("  默认挂载点 (MOUNT_POINT): {}", cfg.mount_point.display());
-    println!("  默认映射属主 (PUID/PGID): {}/{}", cfg.puid, cfg.pgid);
-    if kvm_available {
-        println!("  KVM 硬件加速: 可用 (/dev/kvm 读写正常)");
-    } else {
-        println!("  KVM 硬件加速: 不可用 (/dev/kvm 无读写权限或未启用；请检查 `ls -l /dev/kvm` 或执行 `sudo usermod -aG kvm $USER` / `sudo chmod 666 /dev/kvm`)");
-    }
+    let (listener, addr) = {
+        let initial_addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
+        match TcpListener::bind(initial_addr).await {
+            Ok(l) => (l, initial_addr),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !explicit_port => {
+                let mut bound = None;
+                for p in cfg.web_port.saturating_add(1)..=cfg.web_port.saturating_add(10) {
+                    let try_addr = SocketAddr::new(cfg.web_bind, p);
+                    if let Ok(l) = TcpListener::bind(try_addr).await {
+                        cfg.web_port = p;
+                        bound = Some((l, try_addr));
+                        break;
+                    }
+                }
+                bound.with_context(|| {
+                    format!(
+                        "端口 {} 及后续 10 个端口均已被占用，请通过 --port 指定空闲端口",
+                        initial_addr.port()
+                    )
+                })?
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("绑定 WebUI 监听地址 {initial_addr} 失败"));
+            }
+        }
+    };
 
     let controller = LiveWebController::new(cfg.clone(), true);
     let state = WebAppState::new(
@@ -830,6 +879,38 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
         Arc::clone(&controller) as Arc<dyn MountController>,
     );
     controller.bind_web_state(state.clone());
+
+    let display_host = if addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    let base_url = format!("http://{display_host}:{}", addr.port());
+    let launch_url = if let Some(ref tok) = state.auth.expected_token {
+        if state.auth.auto_generated {
+            format!("{base_url}/?token={}", tok.as_str())
+        } else {
+            base_url.clone()
+        }
+    } else {
+        base_url.clone()
+    };
+
+    println!("=== anymacfs 控制台已就绪 ===");
+    println!("  运行平台: {mode_label}");
+    println!("  打开控制台: {launch_url}");
+    println!("  默认挂载目录: {}", cfg.mount_point.display());
+    println!("  极速启动 (FAST_BOOT): {}", if cfg.fast_boot { "已开启" } else { "已关闭" });
+    if kvm_available {
+        println!("  KVM 硬件加速: 可用 (/dev/kvm 读写正常)");
+    } else {
+        println!("  KVM 硬件加速: 不可用 (/dev/kvm 无读写权限或未启用；请检查 `ls -l /dev/kvm` 或执行 `sudo usermod -aG kvm $USER` / `sudo chmod 666 /dev/kvm`)");
+    }
+
+    if config::has_desktop_gui_session() && !cfg.web_no_open {
+        let url_to_open = launch_url.clone();
+        let _ = desktop::open_in_desktop_session(&url_to_open);
+    }
 
     let mut web_task = tokio::spawn(async move { serve_web_with_listener(listener, state).await });
 

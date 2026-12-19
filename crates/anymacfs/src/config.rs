@@ -320,9 +320,17 @@ pub struct MountArgs {
     #[arg(long, value_enum)]
     pub recovery_bus: Option<RecoveryBus>,
 
-    /// Enable FAST_BOOT QMP snapshot restore + USB hotplug
+    /// Automatically pick the single connected external Apple disk when TARGET is omitted
+    #[arg(long)]
+    pub auto: bool,
+
+    /// Enable FAST_BOOT QMP snapshot restore + hotplug (enabled by default)
     #[arg(long)]
     pub fast_boot: bool,
+
+    /// Disable FAST_BOOT snapshot restore and force cold boot
+    #[arg(long = "no-fast-boot")]
+    pub no_fast_boot: bool,
 
     /// Disable embedded WebUI server
     #[arg(long)]
@@ -378,6 +386,10 @@ pub struct WebArgs {
     /// Disable bearer token authentication (env: WEB_NO_AUTH)
     #[arg(long)]
     pub no_auth: bool,
+
+    /// Do not automatically open the desktop browser on startup (env: WEB_NO_OPEN)
+    #[arg(long = "no-open")]
+    pub no_open: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -500,6 +512,7 @@ pub struct RuntimeConfig {
     pub web_bind: IpAddr,
     pub web_token: Option<SecretString>,
     pub web_no_auth: bool,
+    pub web_no_open: bool,
     pub agent_mtu: u32,
     pub agent_port: u16,
     pub allow_shared_ro: bool,
@@ -632,7 +645,13 @@ impl RuntimeConfig {
             RecoveryBus::VirtioBlk
         };
 
-        let fast_boot = mount.fast_boot || parse_env_bool("FAST_BOOT", false)?;
+        let fast_boot = if mount.no_fast_boot {
+            false
+        } else if mount.fast_boot {
+            true
+        } else {
+            parse_env_bool("FAST_BOOT", true)?
+        };
 
         let debug = cli.debug || parse_env_bool("DEBUG", false)?;
 
@@ -663,6 +682,7 @@ impl RuntimeConfig {
 
         let web_token = env_nonempty_raw("WEB_TOKEN").map(SecretString::new);
         let web_no_auth = parse_env_bool("WEB_NO_AUTH", false)?;
+        let web_no_open = parse_env_bool("WEB_NO_OPEN", false)?;
 
         let agent_mtu = parse_env_u32("AGENT_MTU", 9000)?;
         if !(576..=9000).contains(&agent_mtu) {
@@ -709,6 +729,7 @@ impl RuntimeConfig {
             web_bind,
             web_token,
             web_no_auth,
+            web_no_open,
             agent_mtu,
             agent_port,
             allow_shared_ro,
@@ -926,6 +947,12 @@ pub fn probe_kvm_rw() -> bool {
         .is_ok()
 }
 
+/// Returns `true` when running on a native Linux desktop GUI session (X11 or Wayland).
+pub fn has_desktop_gui_session() -> bool {
+    !is_container_env()
+        && (env_nonempty("WAYLAND_DISPLAY").is_some() || env_nonempty("DISPLAY").is_some())
+}
+
 fn resolve_default_id(
     primary_env: &'static str,
     sudo_env: &'static str,
@@ -987,20 +1014,85 @@ where
     cache_dir.join("run")
 }
 
-fn resolve_default_mount_point<F>(container_mode: bool, euid: u32, get_env: F) -> PathBuf
+fn lookup_passwd_home(username: &str, passwd_content: &str) -> Option<PathBuf> {
+    for line in passwd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        if name != username {
+            continue;
+        }
+        let home = fields.nth(4)?.trim();
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
+fn lookup_system_user_home(username: &str) -> Option<PathBuf> {
+    if let Ok(content) = std::fs::read_to_string("/etc/passwd") {
+        if let Some(dir) = lookup_passwd_home(username, &content) {
+            return Some(dir);
+        }
+    }
+    let fallback = PathBuf::from("/home").join(username);
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn resolve_desktop_user_home<F, L>(euid: u32, get_env: &F, lookup_home: L) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
+    L: Fn(&str) -> Option<PathBuf>,
 {
-    if container_mode || euid == 0 {
+    if euid == 0 {
+        let sudo_user = get_env("SUDO_USER")?;
+        let trimmed = sudo_user.trim();
+        if trimmed.is_empty() || trimmed == "root" {
+            return None;
+        }
+        return lookup_home(trimmed);
+    }
+    get_env("HOME").map(PathBuf::from)
+}
+
+fn resolve_default_mount_point_with<F, L>(
+    container_mode: bool,
+    euid: u32,
+    get_env: F,
+    lookup_home: L,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+    L: Fn(&str) -> Option<PathBuf>,
+{
+    if container_mode {
+        return PathBuf::from("/mnt/apfs");
+    }
+    if let Some(home) = resolve_desktop_user_home(euid, &get_env, lookup_home) {
+        return home.join("MacDrives");
+    }
+    if euid == 0 {
         return PathBuf::from("/mnt/apfs");
     }
     if let Some(xdg_rt) = get_env("XDG_RUNTIME_DIR") {
         return PathBuf::from(xdg_rt).join("anymacfs").join("mnt");
     }
-    if let Some(home) = get_env("HOME") {
-        return PathBuf::from(home).join("anymacfs-mnt");
-    }
-    PathBuf::from("./anymacfs-mnt")
+    PathBuf::from("./MacDrives")
+}
+
+fn resolve_default_mount_point<F>(container_mode: bool, euid: u32, get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_default_mount_point_with(container_mode, euid, get_env, lookup_system_user_home)
 }
 
 pub fn parse_ram_size_mib(raw: &str) -> Result<u64, ConfigError> {
@@ -1271,7 +1363,7 @@ mod tests {
             default_run_dir()
         );
 
-        // Native non-root with XDG
+        // Native non-root with XDG & HOME => ~/MacDrives
         let native_cache = resolve_default_cache_dir(false, env_full);
         assert_eq!(native_cache, PathBuf::from("/home/u/.xdg-cache/anymacfs"));
         assert_eq!(
@@ -1280,10 +1372,10 @@ mod tests {
         );
         assert_eq!(
             resolve_default_mount_point(false, 1000, env_full),
-            PathBuf::from("/run/user/1000/anymacfs/mnt")
+            PathBuf::from("/home/u/MacDrives")
         );
 
-        // Native non-root without XDG (HOME fallback)
+        // Native non-root without XDG (HOME fallback) => ~/MacDrives
         let home_cache = resolve_default_cache_dir(false, env_home_only);
         assert_eq!(home_cache, PathBuf::from("/home/u/.cache/anymacfs"));
         assert_eq!(
@@ -1292,7 +1384,7 @@ mod tests {
         );
         assert_eq!(
             resolve_default_mount_point(false, 1000, env_home_only),
-            PathBuf::from("/home/u/anymacfs-mnt")
+            PathBuf::from("/home/u/MacDrives")
         );
 
         // Native non-root without XDG or HOME
@@ -1304,10 +1396,25 @@ mod tests {
         );
         assert_eq!(
             resolve_default_mount_point(false, 1000, env_none),
-            PathBuf::from("./anymacfs-mnt")
+            PathBuf::from("./MacDrives")
         );
 
-        // Native root
+        // Native sudo desktop user (euid=0, SUDO_USER=alice) => /home/alice/MacDrives
+        let env_sudo = |k: &str| -> Option<String> {
+            match k {
+                "SUDO_USER" => Some("alice".into()),
+                "HOME" => Some("/root".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            resolve_default_mount_point_with(false, 0, env_sudo, |u| {
+                lookup_passwd_home(u, "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/zsh\n")
+            }),
+            PathBuf::from("/home/alice/MacDrives")
+        );
+
+        // Native pure root without SUDO_USER => /mnt/apfs
         assert_eq!(
             resolve_default_run_dir(false, 0, &native_cache, env_full),
             PathBuf::from("/run/anymacfs")
@@ -1316,6 +1423,41 @@ mod tests {
             resolve_default_mount_point(false, 0, env_full),
             PathBuf::from("/mnt/apfs")
         );
+    }
+
+    #[test]
+    fn fast_boot_defaults_true_and_respects_no_fast_boot_flag() {
+        let cli_default = Cli::try_parse_from(["anymacfs"]).unwrap();
+        let cfg_default = RuntimeConfig::from_env_and_cli(&cli_default, None).unwrap();
+        if env_nonempty("FAST_BOOT").is_none() {
+            assert!(cfg_default.fast_boot);
+        }
+
+        let cli_off = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--no-fast-boot",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m_off)) = cli_off.command else {
+            panic!("expected mount");
+        };
+        let cfg_off = RuntimeConfig::from_env_and_cli(&cli_off, Some(m_off)).unwrap();
+        assert!(!cfg_off.fast_boot);
+
+        let cli_auto = Cli::try_parse_from(["anymacfs", "mount", "--auto"]).unwrap();
+        let Some(Command::Mount(ref m_auto)) = cli_auto.command else {
+            panic!("expected mount");
+        };
+        assert!(m_auto.auto);
+
+        let cli_no_open = Cli::try_parse_from(["anymacfs", "web", "--no-open"]).unwrap();
+        let Some(Command::Web(ref w)) = cli_no_open.command else {
+            panic!("expected web");
+        };
+        assert!(w.no_open);
     }
 
     #[test]

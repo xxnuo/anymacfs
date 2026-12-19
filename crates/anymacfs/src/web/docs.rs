@@ -269,7 +269,7 @@ pub fn build_openapi_spec() -> serde_json::Value {
                     "snapshot": { "type": ["string", "null"], "description": "Optional APFS local snapshot name to mount read-only" },
                     "passphrase": { "type": ["string", "null"], "writeOnly": true },
                     "key_file": { "type": ["string", "null"] },
-                    "fast_boot": { "type": "boolean", "default": false },
+                    "fast_boot": { "type": "boolean", "default": true },
                     "macos_version": { "type": "string", "enum": ["sequoia", "sonoma", "ventura"] },
                     "disk_bus": { "type": "string", "enum": ["auto", "nvme", "virtio-blk", "sata", "usb"] }
                 }
@@ -618,7 +618,7 @@ pub fn build_llm_guide_json(base_url: &str, auth_required: bool) -> serde_json::
                             "volume": { "type": "string", "description": "Optional specific volume name or UUID" },
                             "passphrase": { "type": "string", "description": "Optional FileVault passphrase (never persisted)" },
                             "key_file": { "type": "string", "description": "Optional FileVault passphrase file path inside container" },
-                            "fast_boot": { "type": "boolean", "default": false },
+                            "fast_boot": { "type": "boolean", "default": true },
                             "macos_version": { "type": "string", "enum": ["sequoia", "sonoma", "ventura"], "default": "sequoia" },
                             "disk_bus": { "type": "string", "enum": ["auto", "nvme", "virtio-blk", "sata", "usb"], "default": "auto" }
                         },
