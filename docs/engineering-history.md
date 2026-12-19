@@ -1,0 +1,101 @@
+# anymacfs 工程演进与性能基准记录（Baseline B0 -> Round 6）
+
+- **当前验证基线提交**：`aaba56e03ad2ee9e3a5366e3a733198703ec140b`（`DEVICE_LAYOUT_REV = 10`）
+- **交付产物**：
+  - 单文件静态程序：`dist/anymacfs`（`17.3 MiB`，`x86_64` `musl` `static-pie`，`0 NEEDED`）
+  - 最小权限容器镜像：`anymacfs:latest`（`~96 MB`）
+- **核心目标**：在 Linux（Docker / 本地非 root / 本地 root）上基于 Apple 原版 macOS Recovery 驱动实现免内核模块、安全可靠、接近原生硬件上限的 APFS / FileVault / HFS+ 完整读写挂载。
+
+---
+
+## 1. 总体架构与兼容性基石
+
+### 1.1 全链路纯 Rust 架构
+
+- **宿主机引擎（`crates/anymacfs`）**：纯 Rust FUSE3 文件系统实现（写回缓存、16 分片句柄表、目录快照与兄弟目录预取、批量创建/写入/删除微批合并器、32 槽条带预读与动态 BDI 调优）、QEMU/QMP 生命周期编排、宿主机挂载冲突检测与 Axum WebUI/API 服务。
+- **纯 Rust 镜像解析（`crates/anymacfs-dmg`）**：从 Apple 官方按需拉取 `BaseSystem.dmg` 并在本地稀疏解包为 `BaseSystem.raw`，不分发任何 Apple 版权文件。
+- **二进制多路复用协议（`crates/anymacfs-proto`）**：运行在 `virtio-vsock` 零网络栈之上的多路复用二进制帧协议，支持批量目录、批量写关闭、批量创建、批量删除及控制面 RPC。
+- **客体代理（`crates/anymacfs-agent`）**：运行在无头 macOS Sequoia 15.6.1 Recovery 中的零 GC 并发 Rust 代理，直接调用原版 `apfs.kext`、`AES-NI` 硬件加密、`getattrlistbulk(2)`、`clonefile(2)` 与 `fs_snapshot_create(2)`。
+
+### 1.2 双交付形态与 Linux 兼容性矩阵
+
+- **零外部依赖单文件**：`dist/anymacfs` 内置静态 `qemu-system-x86_64`、OpenCore、OVMF、`anymacfs-agent` 及前端静态资源，仅依赖宿主机 `/dev/kvm` 与 `/dev/fuse`。
+- **内核适配范围**：适配 `x86_64` Linux `4.19+`（推荐 `5.4+`），不绑定具体发行版或内核源码树。所有高阶特性在启动时自动探测并优雅回退：
+  - 传输通道：`vhost-vsock` -> `TAP + vhost-net` -> `SLIRP`
+  - 块设备 I/O：物理块设备（`S_IFBLK`）使用 `cache=none,aio=native`（`O_DIRECT`）；可写镜像文件（`S_IFREG`）使用 `cache=writeback` + `aio=io_uring`（回退 `aio=threads`，保持 `no-flush=false` 刷盘语义）
+  - FUSE 能力：`FUSE_MAX_PAGES`、`FOPEN_CACHE_DIR`、动态 BDI `read_ahead_kb`（`128 <-> 2048 KiB`）
+
+---
+
+## 2. 分阶段工程演进里程碑（B0 -> Round 6）
+
+| 阶段 | 基线提交 | 核心架构与优化内容 | 关键量化收益 |
+|---|---|---|---|
+| **Baseline B0** | `9e734ed` | 打通 Docker 与本地双形态、Apple Recovery 自动拉取、OpenCore 无头引导、FileVault 解锁、WebUI 管理台与安全弹出；完成单文件嵌入式运行时打包 | 全链路端到端可用；`FAST_BOOT` 热恢复 `15.4 ~ 18.8 s`，QEMU 私有匿名内存 `RssAnon ~4.0 GiB` |
+| **Round 1** | `135ca0c` | Docker / 本地非 root / 本地 root 三场景全面统一至 `virtio-vsock` 零网络栈多路复用二进制 RPC + FUSE3 属性与目录缓存，彻底绕过 TCP/IP 与 SLIRP | 4K 随机写由 `6.6k~8.8k IOPS` 提升至 **`77k~79k IOPS`**（`9x~12x`）；5k 创建由 `353~1.1k/s` 提升至 `3.3k~3.5k/s` |
+| **Round 2** | `2c3a4c9` | 纯 Rust 稀疏预解包 `BaseSystem.raw`；以 `virtio-blk-swap`（64 TiB `null-co` 占位盘 + `-incoming` 后端热替换多队列 `virtio-blk-pci num-queues=4,queue-size=256`）取代单队列 USB BOT；通过 `tmpfs` + QMP `x-ignore-shared` 生成 `2.34 MiB` `vmstate.bin` 与 `0444` 只读稀疏 `ram.bin`，恢复期走 `MAP_PRIVATE` CoW + 空闲 30s `process_madvise(MADV_COLD)`；Guest 侧用 `ioreg` + `/sbin/mount_apfs` 替代串行 `diskutil` | 热恢复耗时从 `15~18 s` 压降至 **`1.30 ~ 2.21 s`**（提速 `8x~13x`）；QEMU 私有匿名内存 `RssAnon` 下降 `70%~78%` 至 `881~1,207 MiB`；顺序读翻倍至 `553~590 MB/s` |
+| **Round 3** | `5124a18` | 打通 `copy_file_range -> clonefile(2)` 盘内零拷贝写时复制；引入 `getattrlistbulk(2)` + `OP_OPENDIR` 256 KiB 首包捎带；支持虚拟 Apple xattr 与 APFS 本地快照（创建/列表/只读挂载，Guest 启动脚本通过 `/usr/bin/codesign` 注入 `com.apple.developer.vfs.snapshot` 修复 `apfs.kext` `EPERM`）；大流式 I/O 启用 `F_NOCACHE` 控内存；新增空闲自动休眠（`0 MiB` 占存）与 `1.21 s` 热唤醒；快照就绪后自动裁剪 `847 MiB` `BaseSystem.dmg` | 256 MiB 盘内克隆仅 **`1.93 ms`**；外置 USB4 顺序读达 `400~427 MB/s`、4K 随机读 `12.0k~13.0k IOPS`、5k 冷遍历 `36k~39.5k files/s` |
+| **Round 4** | `2d4e691` | `S_IFBLK` `O_DIRECT` 优先 `aio=native`；新增原生 `4Kn`（4096B 扇区）独立 `FAST_BOOT` 快照模板；协议新增 `OP_WRITE_CLOSE`、`OP_BATCH_RELEASE` 与无状态 EOF 目录标志；FUSE 侧落地 `DirSnapshotCache`、内联同步快路径、`N+4` 条带预读，并修复并发 `rename` 导致的 `FOPEN_CACHE_DIR` 目录缓存陈旧问题（`2d4e691`） | 原生 `4Kn` 二次热挂载从 `52.8 s` 降至 **`1.26 ~ 1.57 s`**（提速 `33.7x`）；5k 冷遍历压至 `55~78 ms`，热遍历达 `8.1~8.7 ms`（`~612k files/s`） |
+| **Round 5** | `01f3caa` | 移除 `OP_WRITE` 热路径每 `64 MiB` 的前台 `F_BARRIERFSYNC` 阻塞与 `raw` 镜像默认 `detect-zeroes=unmap` 扫零开销；新增 `OP_BATCH_WRITE_CLOSE`（`0x3A`）与 `OP_BATCH_OPENDIR`（`0x43`）；实现 `±1` 双向兄弟目录预取、`WriteCloseBatcher`、Guest `QD=1` 零线程跳转直回 vsock、8 读 + 8 写多通道 `AgentPool`、32 槽 `N+1..N+6` 预读及动态 BDI `read_ahead_kb`（`128 <-> 2048 KiB`） | USB4 4K 随机读升至 `14.5k~16.0k IOPS`，冷遍历压至 `47~55 ms`；NVMe 顺序读突破 `820~1,080 MiB/s`；单轮 16 线程压测 `488,857` 次操作 0 错误 |
+| **Round 6** | `aaba56e` | 修复动态 BDI 顺序读后切 4K 随机读的降档盲区（取消 `<= 64 KiB` 尺寸限制，`BDI_DEMOTE_RAND_OPS = 6`，且严格门控 `1 MiB` 预读偏移）；分离目标盘缓存（`S_IFBLK` 保持 `cache=none,aio=native`，可写 `S_IFREG` 切换 `cache=writeback` + `aio=io_uring/threads` 且 `no-flush=false`）；`open_files` 升级为 16 分片 `ShardedOpenFiles`；默认开启 `OP_BATCH_CREATE_WRITE_CLOSE`（`0x3B`）与 `OP_BATCH_UNLINK`（`0x2C`）微批合并器与全操作屏障矩阵，并闭环 3 个微秒级并发竞态窗口（`aaba56e`） | 彻底消除 R5 随机读 `1.6k IOPS` 断崖（NVMe 回升至 **`18.3k~20.3k IOPS`**，USB4 达 **`20.7k~21.7k IOPS`**）；USB4 顺序写回升 `+51%~+67%` 至 **`261~265 MiB/s`**；5k 创建提速 `2.2x~2.4x` 至 **`341~368 ms`**（`~14.5k/s`），5k 删除提速至 **`553~630 ms`**（`~9.0k/s`）；5 轮 16 线程混沌压测累计 **`2,559,321` 次操作 0 错误** |
+
+---
+
+## 3. 实证排除的技术方案与内核安全红线
+
+以下路线均经过真机实测验证并明确否决，后续迭代不应重复尝试：
+
+1. **`ivshmem-plain` PCI BAR2 共享内存数据面（NO-GO）**
+   - 实测现象：在 macOS Sequoia 15.6.1 Recovery（`Darwin 24.6.0`）下 PCI 枚举与 `x-ignore-shared` 快照均可跑通，但 Recovery 无 `sysextd`、无 `/dev/mem`、`task_for_pid(0)` 拒绝，用户态无论未签名、ad-hoc 签名或注入 DriverKit/IOKit 权限，`IOServiceOpen` 均返回 `kIOReturnUnsupported (0xe00002c7)`。
+   - 结论：不引入第三方 `.kext` 的前提下无法在用户态映射 BAR2，数据面继续坚持 `vhost-vsock`。
+2. **`vblk-shm`（`MAP_SHARED` 文件 + 第二块 `virtio-blk-pci` `/dev/rdisk0` + 24B vsock 门铃，NO-GO）**
+   - 实测现象：虽然 64/64 轮 SHA-256 一致性与 `69.1 ms` 快照恢复全部通过，但 Guest -> Host 写入仅 `194 ~ 664 MiB/s`（`cache=unsafe` 亦仅 `1.38 ~ 1.70 GiB/s`），比 `vhost-vsock`（`G->H 3.86 ~ 5.60 GiB/s`、`H->G 6.78 ~ 7.30 GiB/s`）慢 `3x ~ 20x`；4K RTT 达 `50 ~ 73 us`，慢于 `vhost-vsock` 的 `22 ~ 31 us`。
+   - 结论：无任何吞吐或延迟优势，直接放弃。
+3. **Linux `7.3.8` `FUSE-over-io_uring` 内核死锁红线**
+   - 实测现象：开启 `/sys/module/fuse/parameters/enable_uring=Y` 时，Linux `7.3.8` `fs/fuse/dev_uring.c` 在 `FRRS_FUSE_REQ (state=3)` 下会触发不可中断 D 态内核级死锁，持续刷屏 `ent-req-queue ... state=3` 且导致调用终端永久冻结，仅重启宿主机可恢复。
+   - 结论：永久保持 `ANYMACFS_FUSE_IO_URING=0` 默认关闭，且程序绝不自动修改 `/sys/module/fuse/parameters/enable_uring`（维持 `N`）。
+4. **可写 `.img` 文件强制 `O_DIRECT`（`cache=none`）与热路径内联 `64 MiB` `F_BARRIERFSYNC`**
+   - 实测现象：对普通文件强制 `cache=none` 在宿主机 `btrfs` / `exFAT` 上触发排他 `inode_lock` 串行化，顺序写跌至 `38 ~ 164 MiB/s` 且 `p99` 延迟飙升至秒级；写热路径每 `64 MiB` 强制 `F_BARRIERFSYNC` 亦人为制造刷盘停顿。
+   - 结论：`S_IFBLK` 裸物理盘保留 `cache=none,aio=native`，可写 `S_IFREG` 镜像使用 `cache=writeback`（保留 `no-flush=false`）；刷盘屏障仅在显式 `FUSE_FLUSH` / `FUSE_FSYNC` / 安全卸载时执行。
+5. **压低 Guest `RAM_SIZE` 至 `2048 MiB`**
+   - 实测现象：触发 Sequoia Recovery `memorystatus_vm_pressure_level=2`，引发 XNU UBC 缓存剧烈驱逐，APFS 读吞吐暴跌 `6x ~ 13x`。
+   - 结论：维持 `4096 MiB` 虚拟内存配额，通过 `0444` 只读 `ram.bin` `MAP_PRIVATE` CoW + 流式 `16 MiB` `F_NOCACHE` 将真实私有脏内存 `RssAnon` 稳定控制在 `~0.9 ~ 1.1 GiB`。
+6. **Alpine `musl` 容器底座替换为标准 glibc Linux**
+   - 实测结论：`anymacfs` 与内置 `qemu-system-x86_64` 均为零依赖静态二进制，I/O 通道直走宿主机内核 `kvm`/`fuse`/`vhost-vsock`，更换基础镜像性能差异 `< 1%`，无实质收益。
+
+---
+
+## 4. Round 6（`aaba56e`）最终稳定性验证与双硬件基准
+
+### 4.1 稳定性与一致性门禁汇总
+
+- **单元测试**：`cargo test --workspace` **`318 / 318` 全部通过**（`anymacfs` 205、`anymacfs-agent` 65、`anymacfs-dmg` 27、`anymacfs-proto` 21）。
+- **高并发混沌压测**：连续 5 轮 16 线程混合并发压测（覆盖默认开启的延迟创建/删除微批、`rename`、`link`、`symlink`、`xattr`、正/逆序 `scandir`、`fsync`、`copy_file_range`/`clonefile`、`truncate`、`shutil.rmtree`），累计 **`2,559,321` 次并发操作 0 错误**（0 `ENOENT` / 0 `ENOTEMPTY` / 0 `EIO`），`12,050 / 12,050` 文件 SHA-256 校验通过，`fsck_apfs -n rc=0`。
+- **内存与快照不可变性**：`256 MiB` 顺序写 + `256 MiB` 顺序读期间，QEMU `RssAnon` 峰值 **`1,088.5 MiB`**（`< 1,350 MiB` 上限）；`ram.bin` 全程保持 `0444` 只读权限且 SHA-256 零变化；全部 12 组物理盘/NVMe 压测后 `fsck_apfs` 均返回 `rc=0`。
+- **冷读真实性口径**：在可写 `.img` 镜像场景下，阶段间显式执行 `os.fsync` + `POSIX_FADV_DONTNEED` 驱逐宿主机页缓存，确保 `256M Seq Read`、`4K Rand Read` 与 `5k Cold Walk` 均为 100% 真实物理闪存冷读。
+
+### 4.2 外接物理 USB4 移动硬盘（`ASM246X`, `5000M UAS`, 对比 Linux 原生 `100%`）
+
+| 场景 / 卷类型 | 热挂载 (ms) | 256M 顺序写 (MiB/s) | 256M 顺序读冷 (MiB/s) | 4K 随机写 (MiB/s) | 4K 随机读冷 (IOPS) | 5k 创建 (ms) | 5k 冷遍历 (ms) | 5k 热遍历 (ms) | 5k 删除 (ms) | `fsck_apfs` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Linux 原生 ext4 (100%)** | 130 | 390.84 | 442.14 | 427.78 | 7,524 | 44.4 | 26.8 | 7.2 | - | - |
+| **Linux 原生 LUKS2 (100%)** | 560 | 405.71 | 441.38 | 2,255.14* | 6,855 | 48.6 | 30.1 | 7.2 | - | - |
+| `docker` / Plain | 1,675.3 | 260.96 (`66.8%`) | 429.53 (`97.1%`) | 311.39 (`72.8%`) | 21,363 (`283.9%`) | 352.1 | 64.7 | 9.6 | 565.8 | `rc=0` |
+| `docker` / FileVault | 2,296.1 | 262.56 (`64.7%`) | 432.43 (`98.0%`) | 305.29 | 21,718 (`316.8%`) | 347.1 | 59.0 | 7.8 | 559.8 | `rc=0` |
+| `native` / Plain | 1,397.5 | 261.76 (`67.0%`) | **435.37 (`98.5%`)** | **316.00 (`73.9%`)** | 21,455 (`285.2%`) | 352.9 | 64.4 | 8.5 | 630.4 | `rc=0` |
+| `native` / FileVault | 2,018.1 | 248.30 (`61.2%`) | 427.38 (`96.8%`) | 315.63 | 21,523 (`314.0%`) | **343.8** | 64.1 | 9.4 | **553.4** | `rc=0` |
+| `native_root` / Plain | 2,036.5 | 223.97 (`57.3%`) | 433.16 (`98.0%`) | 291.58 (`68.2%`) | 20,904 (`277.8%`) | 367.9 | **58.7** | 8.3 | 597.3 | `rc=0` |
+| `native_root` / FileVault | 1,967.7 | **264.74 (`65.3%`)** | 429.53 (`97.3%`) | 312.50 | 20,659 (`301.4%`) | 366.8 | 67.8 | 8.2 | 599.1 | `rc=0` |
+
+> 注：外置盘 `S_IFBLK` 整盘 GPT、裸 APFS 分区与原生 `4Kn`（4096B 扇区）热挂载均在 **`1.26 ~ 1.41 s`**；`5k Stat` 稳定在 `5.6 ~ 6.6 ms`（`755k ~ 886k files/s`，零跨 VM RPC）。Linux 原生 LUKS2 4K 随机写因宿主机页缓存聚合呈现 `2,255 MiB/s`。
+
+### 4.3 内置高速 PCIe NVMe（`chattr +C`, 严格冷读与动态 BDI 实测）
+
+| 指标 | Linux 原生 btrfs (100%) | anymacfs Round 6 (`aaba56e`) | 说明 |
+|---|---:|---:|---|
+| 动态 BDI 顺序读 #1（冷读） | 1,610.06 MiB/s | `861.95 MiB/s`（`native_root` FV 达 `930.91 MiB/s`） | 严格 `POSIX_FADV_DONTNEED` 物理闪存冷读，自动由 `128 KiB` 升档至 `2048 KiB` |
+| 顺序读后立即 4K 随机读（冷读） | 3,251 IOPS (`12.7 MiB/s`) | **`18,312 ~ 20,318 IOPS`**（`71.5 ~ 79.4 MiB/s`） | 6 次非顺序读自动降档回 `128 KiB`，彻底消除 R5 `1.6k IOPS` 断崖 |
+| 动态 BDI 顺序读 #2（温升档） | 1,610.06 MiB/s | **`1,662.34 MiB/s`** | 自动重升 `2048 KiB`，跑满原生单流上限 |
+| 4K 随机写 | 73.5k IOPS (`287.1 MiB/s`) | **`73.0k ~ 78.8k IOPS`**（`285 ~ 308 MiB/s`） | 达原生 `99% ~ 107%` |
+| 5k 创建 / 冷遍历 / 热遍历 / 删除 | 57.2 / 68.3 / 6.8 / - ms | **`341~400` / `60~85` / `8.1~9.1` / `597~672` ms** | 延迟创建/删除微批默认开启，冷遍历接近或超越原生 `btrfs` |
+| 256 MiB 盘内克隆（`cp --reflink`） | 2.01 ms | **`1.93 ms`** | 原生 APFS `clonefile(2)` 写时复制（`104%`） |

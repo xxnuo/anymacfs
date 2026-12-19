@@ -4,7 +4,7 @@
 
 > A lightweight Rust tool for plug-and-play, full R/W mounting of APFS and any macOS-supported filesystem via microVM using macOS built-in support.
 
-Plug and play Mac drives (both standard and encrypted) on Linux with full read/write support, just like an ordinary USB drive. It silently uses Apple's genuine built-in drivers in the background so your data stays safe. The standalone app is only ~16 MB and ships no copyrighted Apple files (the official recovery image is fetched from Apple on first run and cached locally).
+Plug and play Mac drives (both standard and encrypted) on Linux with full read/write support, just like an ordinary USB drive. It silently uses Apple's genuine built-in drivers in the background so your data stays safe. The standalone app is only ~18 MB and ships no copyrighted Apple files (the official recovery image is fetched from Apple on first run and cached locally).
 
 ## Why anymacfs vs. Alternatives
 
@@ -44,31 +44,31 @@ TARGET=/dev/sdb HOST_MOUNT_POINT=/mnt/apfs FAST_BOOT=true docker compose -f dock
 
 ## Performance Benchmarks
 
-Measured with identical parameters (`256 MiB` sequential, `64 MiB / 8s` 4K random, `5,000` small files, full unmount & cache drop between phases) against native Linux filesystems (`100%` baseline) on the exact same drives:
+Measured with identical parameters (`256 MiB` sequential, `64 MiB / 8s` 4K random, `5,000` small files, full unmount plus `POSIX_FADV_DONTNEED` page-cache eviction between phases for 100% physical cold reads) against native Linux filesystems (`100%` baseline) on the exact same drives:
 
 ### 1. External USB4 NVMe Drive (Everyday Plug-and-Play)
 
-| Benchmark | Native Linux ext4 / exFAT | anymacfs Plain APFS (Native / Docker) | anymacfs FileVault Encrypted | vs. Native |
+| Benchmark | Native Linux ext4 / LUKS2 | anymacfs Plain APFS (Native / Docker) | anymacfs FileVault Encrypted | vs. Native |
 |---|---|---|---|---|
-| Warm Mount Time | 0.13 s (LUKS2 0.56 s) | **1.16 - 1.82 s** | **1.87 - 2.50 s** | 1-2s plug-and-play |
-| Large File Read (Seq) | 442 / 435 MB/s | **404 - 427 MB/s** | **399 - 402 MB/s** | **91% - 98%** (near drive limit) |
-| Large File Write (Seq) | 391 / 371 MB/s | **243 MB/s** | **239 - 242 MB/s** | **59% - 66%** (no encryption drop) |
-| 4K Random Write | 109.5k / 97.7k IOPS | **81.6k - 84.4k IOPS** | **81.3k - 85.0k IOPS** | **75% - 86%** (no encryption drop) |
-| 4K Random Read | 7.5k / 6.4k IOPS | **12.0k - 13.0k IOPS** | **12.4k - 12.9k IOPS** | **160% - 202%** *(avoids read-ahead bloat)* |
-| 5k Small Files (Create / Cold / Hot) | exFAT: 22.5k / 79.0k / 290.5k /s | 3.9k-4.3k / 38.2k-39.5k / 183k-201k /s | 4.1k-4.2k / 36.1k-39.4k / 171k-205k /s | **~18% / 49% / 66%** of exFAT |
+| Warm Mount Time | 0.13 s / 0.56 s | **1.26 - 2.04 s** *(native 4Kn: 1.26 s)* | **1.97 - 2.30 s** | 1-2s plug-and-play |
+| Large File Read (Seq, cold) | 442 / 441 MiB/s | **430 - 435 MiB/s** | **427 - 432 MiB/s** | **97% - 98.5%** (near drive limit) |
+| Large File Write (Seq) | 391 / 406 MiB/s | **224 - 262 MiB/s** | **248 - 265 MiB/s** | **57% - 67%** (zero encryption penalty) |
+| 4K Random Write | 109.5k IOPS (ext4) | **74.6k - 80.9k IOPS** | **78.1k - 80.8k IOPS** | **68% - 74%** (zero encryption drop) |
+| 4K Random Read (cold) | 7.5k / 6.9k IOPS | **20.9k - 21.5k IOPS** | **20.7k - 21.7k IOPS** | **278% - 317%** *(adaptive BDI avoids read-ahead bloat)* |
+| 5k Small Files (Create / Cold / Hot / Unlink) | ext4: 113k / 187k / 694k / - /s | **13.6k-14.2k / 77.3k-85.2k / 520k-601k / 7.9k-8.8k /s** | **13.6k-14.5k / 73.8k-84.8k / 533k-641k / 8.3k-9.0k /s** | Hot walk **75% - 92%** of ext4; `stat` **850k-886k /s** |
 
-### 2. Internal PCIe NVMe Image (Peak Bandwidth & APFS Cloning)
+### 2. Internal PCIe NVMe Image (Dynamic BDI Ceiling & APFS Cloning)
 
 | Benchmark | Native Linux btrfs (100%) | anymacfs (Native / Docker) | vs. Native |
 |---|---|---|---|
-| Large File Write (Seq) | 397 MB/s | 237 - 383 MB/s | **60% - 97%** (Docker near native) |
-| Large File Read (Seq) | 1,610 MB/s | 629 - 662 MB/s | **39% - 41%** |
-| 4K Random Write | 73.5k IOPS | 73.7k - 78.7k IOPS | **100% - 107%** |
-| 256 MB In-Volume Clone (`cp --reflink`) | 2.01 ms | **1.93 ms** | **104%** (native APFS CoW) |
+| Large File Read (Seq) | 1,610 MiB/s | **853 - 931 MiB/s** *(cold)* / **1,662 MiB/s** *(warm BDI)* | **53% - 58%** *(cold)* / **103%** *(warm)* |
+| 4K Random Read (cold) | 3.3k IOPS | **13.9k - 20.3k IOPS** *(auto-demotes after Seq Read)* | **428% - 625%** |
+| 4K Random Write | 73.5k IOPS | **73.0k - 78.8k IOPS** | **99% - 107%** |
+| 256 MiB In-Volume Clone (`cp --reflink`) | 2.01 ms | **1.93 ms** | **104%** (native APFS CoW) |
 
-- **Near-Native External Drive Reads**: Reaches **91% - 98%** (`400-427 MB/s`) on USB4 external NVMe for both plain and FileVault volumes, with **1.93 ms** 256 MB copy-on-write clones.
-- **Rootless Matches Root & Docker**: All three modes run over `virtio-vsock`, delivering essentially identical throughput (rootless warm mount takes only **1.16 s**).
-- **Remaining Cross-VM Gaps**: High-frequency synchronous small-file creation (~18% of exFAT / ~4% of ext4) and single-stream sequential reads on 1.6 GB/s internal NVMe (~650 MB/s ceiling).
+- **Near-Native External Drive Reads**: Physical cold sequential reads reach **97% - 98.5%** (`427-435 MiB/s`) on USB4 external NVMe for both plain and FileVault volumes, with **20.7k - 21.7k IOPS** 4K random reads and **1.93 ms** 256 MiB copy-on-write clones.
+- **Rootless Matches Root & Docker**: All three modes share an 8-lane `virtio-vsock` data plane, native `4Kn` drives warm-mount in **1.26 s**, and QEMU private anonymous RAM stays around **~0.9 - 1.1 GiB** under streaming I/O.
+- **Full Engineering History**: See [docs/engineering-history.md](docs/engineering-history.md) for the complete Rounds 1-6 optimization log, empirically rejected dead-ends, and 5-run **2.56M-op** 16-thread chaos stress verification.
 
 ## License
 
