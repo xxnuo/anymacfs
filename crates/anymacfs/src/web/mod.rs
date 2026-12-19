@@ -1,6 +1,7 @@
 pub mod api;
 pub mod assets;
 pub mod docs;
+pub mod finder;
 pub mod terminal;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use anymacfs_proto::control::{
     CreateSnapshotResponse, ListDisksResponse, ListSnapshotsResponse, UnlockVolumeResponse,
 };
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -1080,6 +1081,18 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/wake", post(api::post_wake))
         .route("/api/v1/usage", get(api::get_usage))
         .route("/api/v1/logs", get(api::get_logs))
+        .route("/api/v1/fs/list", get(finder::get_fs_list))
+        .route("/api/v1/fs/preview", get(finder::get_fs_preview))
+        .route("/api/v1/fs/download", get(finder::get_fs_download))
+        .route("/api/v1/fs/mkdir", post(finder::post_fs_mkdir))
+        .route("/api/v1/fs/rename", post(finder::post_fs_rename))
+        .route("/api/v1/fs/copy", post(finder::post_fs_copy))
+        .route("/api/v1/fs/delete", post(finder::post_fs_delete))
+        .route(
+            "/api/v1/fs/upload",
+            post(finder::post_fs_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/v1/system/open-folder", post(finder::post_system_open_folder))
         .route("/ws/terminal", get(terminal::ws_terminal))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
