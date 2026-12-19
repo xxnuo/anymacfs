@@ -8,12 +8,30 @@ import {
   setStoredToken,
 } from './api';
 import { AuthModal } from './components/AuthModal';
+import { FinderPanel } from './components/FinderPanel';
 import { IconAlert, IconKey } from './components/Icons';
 import { LlmDocsPanel } from './components/LlmDocsPanel';
 import { StoragePanel } from './components/StoragePanel';
 import { TerminalPanel } from './components/TerminalPanel';
 import { TopBar, type ActiveTab, type ThemeMode } from './components/TopBar';
 import type { StatusResponse } from './types';
+
+function consumeUrlTokenOnce(): string {
+  try {
+    const url = new URL(window.location.href);
+    const tok = url.searchParams.get('token')?.trim();
+    if (tok) {
+      setStoredToken(tok);
+      url.searchParams.delete('token');
+      const clean = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState({}, '', clean);
+      return tok;
+    }
+  } catch {
+    // ignore
+  }
+  return getStoredToken();
+}
 
 function getInitialTheme(): ThemeMode {
   try {
@@ -28,16 +46,26 @@ function getInitialTheme(): ThemeMode {
   return 'dark';
 }
 
+function getInitialAdvancedMode(): boolean {
+  try {
+    return window.localStorage.getItem('anymacfs_advanced_mode') === '1';
+  } catch {
+    return false;
+  }
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('storage');
+  const [finderInitialPath, setFinderInitialPath] = useState<string>('/');
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [advancedMode, setAdvancedMode] = useState<boolean>(getInitialAdvancedMode);
 
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [ioRate, setIoRate] = useState({ readBps: 0, writeBps: 0 });
 
-  const [token, setToken] = useState<string>(() => getStoredToken());
+  const [token, setToken] = useState<string>(() => consumeUrlTokenOnce());
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authRequiredFlag, setAuthRequiredFlag] = useState(false);
   const autoPromptedRef = useRef(false);
@@ -56,6 +84,17 @@ export const App: React.FC = () => {
       // ignore
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('anymacfs_advanced_mode', advancedMode ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    if (!advancedMode && (activeTab === 'terminal' || activeTab === 'docs')) {
+      setActiveTab('storage');
+    }
+  }, [advancedMode, activeTab]);
 
   useEffect(() => {
     if (activeTab === 'terminal') {
@@ -106,21 +145,23 @@ export const App: React.FC = () => {
       prevStatsRef.current = { readBytes, writeBytes, ts: now };
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setStatusError('访问受限：需要配置有效的 Bearer Token');
+        setStatusError('需要输入访问口令以继续操作');
         setAuthRequiredFlag(true);
       } else {
-        setStatusError(err instanceof Error ? err.message : '无法连接到 anymacfs 后端');
+        setStatusError(err instanceof Error ? err.message : '无法连接到 anymacfs 后台服务');
       }
     }
   }, []);
 
   useEffect(() => {
     void refreshStatus();
+    const stateLow = (status?.state || 'idle').toLowerCase();
+    const intervalMs = stateLow === 'booting' || stateLow === 'unmounting' ? 800 : 2000;
     const timer = window.setInterval(() => {
       void refreshStatus();
-    }, 2000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [refreshStatus]);
+  }, [refreshStatus, status?.state]);
 
   const handleSaveToken = (nextToken: string) => {
     setStoredToken(nextToken);
@@ -137,9 +178,24 @@ export const App: React.FC = () => {
     void refreshStatus();
   };
 
+  const handleOpenFinder = useCallback((subpath?: string) => {
+    if (subpath) {
+      setFinderInitialPath(subpath);
+    } else {
+      setFinderInitialPath('/');
+    }
+    setActiveTab('finder');
+  }, []);
+
   const stateLower = (status?.state || 'idle').toLowerCase();
   const guestAvailable =
     stateLower === 'mounted' || stateLower === 'locked' || stateLower === 'booting';
+  const platformLabel =
+    status?.runtime_mode === 'container'
+      ? 'Docker 容器环境'
+      : status?.desktop_gui
+        ? 'Linux 桌面环境'
+        : 'Linux 本机环境';
 
   return (
     <div className="app-shell">
@@ -149,25 +205,26 @@ export const App: React.FC = () => {
         status={status}
         ioRate={ioRate}
         hasToken={Boolean(token)}
+        authRequired={Boolean(status?.auth_required)}
         authPromptActive={authRequiredFlag && !token}
         onOpenAuth={() => setAuthModalOpen(true)}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        advancedMode={advancedMode}
+        onToggleAdvanced={() => setAdvancedMode((v) => !v)}
       />
 
       <main className="main-container">
         {authRequiredFlag && !token && (
           <div className="alert alert-warn auth-banner">
             <IconKey size={16} />
-            <span>
-              后端已启用 Token 鉴权（<code>WEB_TOKEN</code>）。请点击右侧按钮填入访问令牌后继续操作。
-            </span>
+            <span>当前服务已启用访问口令保护，请点击右侧按钮填入令牌后继续。</span>
             <button
               type="button"
               className="btn btn-primary btn-xs alert-close"
               onClick={() => setAuthModalOpen(true)}
             >
-              填写 Token
+              填写口令
             </button>
           </div>
         )}
@@ -180,28 +237,46 @@ export const App: React.FC = () => {
         )}
 
         <div className={activeTab === 'storage' ? '' : 'tab-hidden'}>
-          <StoragePanel status={status} onRefreshStatus={refreshStatus} />
+          <StoragePanel
+            status={status}
+            onRefreshStatus={refreshStatus}
+            onOpenFinder={handleOpenFinder}
+            advancedMode={advancedMode}
+          />
         </div>
 
-        {terminalMounted && (
+        <div className={activeTab === 'finder' ? '' : 'tab-hidden'}>
+          <FinderPanel
+            status={status}
+            initialPath={finderInitialPath}
+            active={activeTab === 'finder'}
+            onGoToStorage={() => setActiveTab('storage')}
+          />
+        </div>
+
+        {advancedMode && terminalMounted && (
           <div className={activeTab === 'terminal' ? '' : 'tab-hidden'}>
             <TerminalPanel guestAvailable={guestAvailable} runtimeMode={status?.runtime_mode} />
           </div>
         )}
 
-        <div className={activeTab === 'docs' ? '' : 'tab-hidden'}>
-          <LlmDocsPanel />
-        </div>
+        {advancedMode && (
+          <div className={activeTab === 'docs' ? '' : 'tab-hidden'}>
+            <LlmDocsPanel />
+          </div>
+        )}
       </main>
 
       <footer className="app-footer">
         <div className="footer-inner">
-          <span>anymacfs WebUI · macOS 原版 APFS / HFS+ 存储挂载网关</span>
-          <span className="mono muted-text">
-            {status?.pid ? `PID ${status.pid}` : '未挂载'}
-            {status?.macos_version ? ` · macOS ${status.macos_version}` : ''}
-            {status?.network_mode ? ` · ${status.network_mode}` : ''}
-            {status?.mtu ? ` · MTU ${status.mtu}` : ''}
+          <span>anymacfs · 苹果原版驱动安全读写 · 拔下数据线前请先点击「安全弹出」</span>
+          <span className="muted-text">
+            {platformLabel}
+            {advancedMode && status?.pid ? ` · PID ${status.pid}` : ''}
+            {advancedMode && status?.network_mode && status.network_mode !== 'idle'
+              ? ` · ${status.network_mode}`
+              : ''}
+            {advancedMode && status?.mtu ? ` · MTU ${status.mtu}` : ''}
           </span>
         </div>
       </footer>

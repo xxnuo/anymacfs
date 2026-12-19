@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../api';
 import type {
   ApfsSnapshotInfo,
+  BusyProcessInfo,
   DiskEntry,
   DisksResponse,
   MountRequest,
   StatusResponse,
-  UsageCommand,
   UsageResponse,
 } from '../types';
 import { formatBytes, normalizeFsLabel } from '../utils';
@@ -14,13 +14,16 @@ import { CopyButton } from './CopyButton';
 import {
   IconAlert,
   IconCamera,
+  IconCheck,
   IconClock,
   IconDisk,
   IconEject,
+  IconExternal,
   IconFolder,
   IconLock,
   IconRefresh,
   IconShield,
+  IconSliders,
   IconUnlock,
   IconZap,
 } from './Icons';
@@ -28,26 +31,42 @@ import {
 interface StoragePanelProps {
   status: StatusResponse | null;
   onRefreshStatus: () => Promise<void>;
+  onOpenFinder: (subpath?: string) => void;
+  advancedMode: boolean;
 }
 
-export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshStatus }) => {
+export const StoragePanel: React.FC<StoragePanelProps> = ({
+  status,
+  onRefreshStatus,
+  onOpenFinder,
+  advancedMode,
+}) => {
   const [disksData, setDisksData] = useState<DisksResponse | null>(null);
   const [disksLoading, setDisksLoading] = useState(false);
   const [disksError, setDisksError] = useState<string | null>(null);
+  const [showSystemDisks, setShowSystemDisks] = useState(false);
+  const [showImagePicker, setShowImagePicker] = useState(false);
 
   const [usage, setUsage] = useState<UsageResponse | null>(null);
 
-  // Mount form state
-  const [target, setTarget] = useState('');
-  const [mountPoint, setMountPoint] = useState('/mnt/apfs');
+  // Quick consumer options
   const [readOnly, setReadOnly] = useState(false);
+  const [imagePathInput, setImagePathInput] = useState('');
+
+  // Inline FileVault unlock prompt on a specific disk card before mounting
+  const [inlineUnlockTarget, setInlineUnlockTarget] = useState<string | null>(null);
+  const [inlinePassphrase, setInlinePassphrase] = useState('');
+
+  // Advanced form state (hidden unless advancedMode is toggled)
+  const [target, setTarget] = useState('');
+  const [mountPoint, setMountPoint] = useState('');
   const [ignorePermissions, setIgnorePermissions] = useState(true);
   const [puid, setPuid] = useState('0');
   const [pgid, setPgid] = useState('0');
   const [volume, setVolume] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [keyFile, setKeyFile] = useState('');
-  const [fastBoot, setFastBoot] = useState(false);
+  const [fastBoot, setFastBoot] = useState(true);
   const [macosVersion, setMacosVersion] = useState('sequoia');
   const [diskBus, setDiskBus] = useState('auto');
 
@@ -56,16 +75,18 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
 
   const [mountBusy, setMountBusy] = useState(false);
   const [unmountBusy, setUnmountBusy] = useState(false);
+  const [busyProcesses, setBusyProcesses] = useState<BusyProcessInfo[]>([]);
+  const [safeEjectedBanner, setSafeEjectedBanner] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err' | 'warn'; text: string } | null>(
     null
   );
 
-  // Separate FileVault unlock form for Locked state (passphrase never persisted)
+  // Locked state FileVault unlock form (passphrase never persisted)
   const [unlockDevice, setUnlockDevice] = useState('');
   const [unlockPassphrase, setUnlockPassphrase] = useState('');
   const [unlockBusy, setUnlockBusy] = useState(false);
 
-  // Logs drawer
+  // Logs drawer (advanced)
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
@@ -78,7 +99,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   // Hotplug banner dismissal
   const [dismissedHotplug, setDismissedHotplug] = useState<string | null>(null);
 
-  // APFS local snapshots
+  // APFS local snapshots (advanced)
   const [selectedSnapDev, setSelectedSnapDev] = useState('');
   const [snapshots, setSnapshots] = useState<ApfsSnapshotInfo[]>([]);
   const [snapshotsLoading, setSnapshotsLoading] = useState(false);
@@ -90,7 +111,9 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   const stateLower = (status?.state || 'idle').toLowerCase();
   const isMounted = stateLower === 'mounted';
   const isLocked = stateLower === 'locked';
-  const isBooting = stateLower === 'booting' || stateLower === 'unmounting';
+  const isBooting = stateLower === 'booting';
+  const isUnmounting = stateLower === 'unmounting';
+  const isBusyTransition = isBooting || isUnmounting;
   const canMount = stateLower === 'idle' || stateLower === 'error';
   const isNative = status?.runtime_mode === 'native';
 
@@ -123,7 +146,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
       const res = await api.getUsage();
       setUsage(res);
     } catch {
-      // Usage may be unavailable when unauthenticated before token entry
+      // ignore
     }
   }, []);
 
@@ -146,13 +169,13 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
 
   useEffect(() => {
     void fetchUsage();
-  }, [status?.state, status?.mount_point, status?.read_only, status?.puid, status?.pgid, fetchUsage]);
+  }, [status?.state, status?.mount_point, status?.read_only, fetchUsage]);
 
   useEffect(() => {
-    if (showLogs) {
+    if (showLogs && advancedMode) {
       void fetchLogs();
     }
-  }, [showLogs, status?.state, fetchLogs]);
+  }, [showLogs, advancedMode, status?.state, fetchLogs]);
 
   useEffect(() => {
     if (typeof status?.idle_timeout_secs === 'number') {
@@ -165,6 +188,13 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
       void scanDisks();
     }
   }, [status?.recent_hotplug, dismissedHotplug, scanDisks]);
+
+  useEffect(() => {
+    if (isMounted) {
+      setSafeEjectedBanner(false);
+      setBusyProcesses([]);
+    }
+  }, [isMounted]);
 
   const apfsVolumes = useMemo(
     () =>
@@ -202,10 +232,191 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
   }, []);
 
   useEffect(() => {
-    if (isMounted && selectedSnapDev) {
+    if (advancedMode && isMounted && selectedSnapDev) {
       void fetchSnapshots(selectedSnapDev);
     }
-  }, [isMounted, selectedSnapDev, status?.active_snapshot, fetchSnapshots]);
+  }, [advancedMode, isMounted, selectedSnapDev, status?.active_snapshot, fetchSnapshots]);
+
+  const lockedVolumes = useMemo(
+    () => (status?.volumes ?? []).filter((v) => v.locked),
+    [status?.volumes]
+  );
+
+  useEffect(() => {
+    if (lockedVolumes.length > 0 && !lockedVolumes.some((v) => v.dev === unlockDevice)) {
+      setUnlockDevice(lockedVolumes[0].dev);
+    }
+  }, [lockedVolumes, unlockDevice]);
+
+  // Sort & filter disks: hide Linux system disks by default, prioritize Apple & USB drives
+  const { visibleDisks, hiddenSystemCount } = useMemo(() => {
+    const all = disksData?.disks ?? [];
+    const sysCount = all.filter((d) => d.is_system_disk).length;
+    const filtered = showSystemDisks ? all : all.filter((d) => !d.is_system_disk);
+    const sorted = [...filtered].sort((a, b) => {
+      const score = (d: DiskEntry) =>
+        (d.has_apple_fs ? 100 : 0) +
+        (d.usb_external ? 30 : 0) +
+        (d.removable ? 15 : 0) -
+        (d.is_system_disk ? 200 : 0);
+      return score(b) - score(a);
+    });
+    return { visibleDisks: sorted, hiddenSystemCount: sysCount };
+  }, [disksData?.disks, showSystemDisks]);
+
+  const startMount = async (
+    targetPath: string,
+    opts?: {
+      readOnlyOverride?: boolean;
+      passphraseOverride?: string | null;
+      advancedOverrides?: boolean;
+    }
+  ) => {
+    const trimmedTarget = targetPath.trim();
+    if (!trimmedTarget) {
+      setActionMsg({ type: 'err', text: '请先选择要挂载的硬盘或镜像路径。' });
+      return;
+    }
+
+    setMountBusy(true);
+    setActionMsg(null);
+    setSafeEjectedBanner(false);
+    setBusyProcesses([]);
+
+    try {
+      const payload: MountRequest = {
+        target: trimmedTarget,
+        read_only: opts?.readOnlyOverride ?? readOnly,
+        fast_boot: opts?.advancedOverrides ? fastBoot : true,
+      };
+      if (opts?.passphraseOverride) {
+        payload.passphrase = opts.passphraseOverride;
+      }
+      if (opts?.advancedOverrides) {
+        const parsedPuid = Number.parseInt(puid, 10);
+        const parsedPgid = Number.parseInt(pgid, 10);
+        if (mountPoint.trim()) payload.mount_point = mountPoint.trim();
+        payload.ignore_permissions = ignorePermissions;
+        if (Number.isFinite(parsedPuid)) payload.puid = parsedPuid;
+        if (Number.isFinite(parsedPgid)) payload.pgid = parsedPgid;
+        if (volume.trim()) payload.volume = volume.trim();
+        if (keyFile.trim()) payload.key_file = keyFile.trim();
+        payload.macos_version = macosVersion;
+        payload.disk_bus = diskBus;
+      }
+
+      await api.mount(payload);
+      setInlineUnlockTarget(null);
+      setInlinePassphrase('');
+      await onRefreshStatus();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : '挂载请求失败';
+      setActionMsg({ type: 'err', text: msg });
+    } finally {
+      setMountBusy(false);
+    }
+  };
+
+  const handleQuickDiskClick = (disk: DiskEntry) => {
+    const hasEncrypted = disk.partitions?.some((p) => p.encrypted);
+    if (hasEncrypted && inlineUnlockTarget !== disk.path) {
+      setInlineUnlockTarget(disk.path);
+      setInlinePassphrase('');
+      return;
+    }
+    const secret = inlinePassphrase;
+    setInlinePassphrase('');
+    void startMount(disk.path, {
+      readOnlyOverride: readOnly || Boolean(disk.read_only),
+      passphraseOverride: secret || null,
+    });
+  };
+
+  const handleAdvancedMountSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const secret = passphrase;
+    setPassphrase('');
+    await startMount(target, {
+      readOnlyOverride: readOnly,
+      passphraseOverride: secret || null,
+      advancedOverrides: true,
+    });
+  };
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const dev = (unlockDevice || lockedVolumes[0]?.dev || '').trim();
+    const secret = unlockPassphrase;
+    setUnlockPassphrase('');
+
+    if (!dev || !secret) {
+      setActionMsg({ type: 'err', text: '请输入 FileVault 解锁密码。' });
+      return;
+    }
+
+    setUnlockBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await api.unlock({ device: dev, passphrase: secret });
+      setActionMsg({
+        type: 'ok',
+        text: res.message || '密码验证通过，正在打开加密硬盘...',
+      });
+      await onRefreshStatus();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '密码错误或解锁失败，请重试',
+      });
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  const handleUnmount = async (force: boolean) => {
+    setUnmountBusy(true);
+    setActionMsg(null);
+    setBusyProcesses([]);
+    try {
+      const res = await api.unmount({ force, stop_vm: true });
+      if (res.ok) {
+        setSafeEjectedBanner(true);
+        if (res.warnings && res.warnings.length > 0) {
+          setActionMsg({ type: 'warn', text: `提示：${res.warnings.join('；')}` });
+        }
+      }
+      await onRefreshStatus();
+      await scanDisks();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'mount_busy' && err.busyProcesses?.length) {
+        setBusyProcesses(err.busyProcesses);
+      } else {
+        setActionMsg({
+          type: 'err',
+          text: err instanceof Error ? err.message : '安全弹出失败',
+        });
+      }
+    } finally {
+      setUnmountBusy(false);
+    }
+  };
+
+  const handleOpenSystemFolder = async (subpath?: string) => {
+    setActionMsg(null);
+    try {
+      await api.openSystemFolder(subpath);
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '无法打开系统文件管理器',
+      });
+    }
+  };
 
   const handleIdleTimeoutChange = async (nextSecs: number) => {
     setIdleSaving(true);
@@ -218,9 +429,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         text:
           res.idle_timeout_secs === 0
             ? '已关闭空闲自动休眠'
-            : `已将空闲自动休眠设为 ${Math.round(res.idle_timeout_secs / 60) || res.idle_timeout_secs}${
-                res.idle_timeout_secs >= 60 && res.idle_timeout_secs % 60 === 0 ? ' 分钟' : ' 秒'
-              }`,
+            : `已将空闲自动休眠设为 ${Math.round(res.idle_timeout_secs / 60)} 分钟`,
       });
       await onRefreshStatus();
     } catch (err) {
@@ -237,11 +446,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
     setWakeBusy(true);
     setActionMsg(null);
     try {
-      const res = await api.wake();
-      setActionMsg({
-        type: 'ok',
-        text: res.message || '正在热唤醒挂载，请稍候...',
-      });
+      await api.wake();
       await onRefreshStatus();
     } catch (err) {
       setActionMsg({
@@ -257,24 +462,18 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
     e.preventDefault();
     const dev = selectedSnapDev || apfsVolumes[0]?.dev || '';
     const name = newSnapName.trim();
-    if (!dev || !name) {
-      setActionMsg({ type: 'err', text: '请选择 APFS 卷并输入快照名称。' });
-      return;
-    }
+    if (!dev || !name) return;
     setSnapCreateBusy(true);
     setActionMsg(null);
     try {
       const res = await api.createSnapshot({ device: dev, snapshot_name: name });
       setNewSnapName('');
-      setActionMsg({
-        type: 'ok',
-        text: `已创建 APFS 本地快照：${res.snapshot_name} (${res.dev_id})`,
-      });
+      setActionMsg({ type: 'ok', text: `已创建本地快照：${res.snapshot_name}` });
       await fetchSnapshots(dev);
     } catch (err) {
       setActionMsg({
         type: 'err',
-        text: err instanceof Error ? err.message : '创建 APFS 快照失败',
+        text: err instanceof Error ? err.message : '创建快照失败',
       });
     } finally {
       setSnapCreateBusy(false);
@@ -286,217 +485,36 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
     setActionMsg(null);
     try {
       const dev = selectedSnapDev || apfsVolumes[0]?.dev || null;
-      const res = await api.mountSnapshot({
-        device: dev,
-        snapshot_name: snapshotName,
-      });
-      setActionMsg({
-        type: 'ok',
-        text:
-          res.message ||
-          (snapshotName
-            ? `正在以只读模式重新挂载快照 ${snapshotName}`
-            : '正在切回实时可读写卷'),
-      });
+      await api.mountSnapshot({ device: dev, snapshot_name: snapshotName });
       await onRefreshStatus();
     } catch (err) {
       setActionMsg({
         type: 'err',
-        text: err instanceof Error ? err.message : '切换快照/实时卷失败',
+        text: err instanceof Error ? err.message : '切换快照视图失败',
       });
     } finally {
       setSnapMountBusy(false);
     }
   };
 
-  // Pre-fill locked device if status reports a locked volume
-  useEffect(() => {
-    const lockedVol = status?.volumes?.find((v) => v.locked);
-    if (lockedVol?.dev && !unlockDevice) {
-      setUnlockDevice(lockedVol.dev);
-    }
-  }, [status?.volumes, unlockDevice]);
-
-  const handleSelectDisk = (disk: DiskEntry, partName?: string | null) => {
-    setTarget(disk.path);
-    if (partName && !['Customer', 'Apple_APFS', 'Untitled'].includes(partName)) {
-      // Only auto-hint volume if user clicked a specific named partition
-      setVolume(partName);
-    }
-  };
-
-  const handleMountSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedTarget = target.trim();
-    if (!trimmedTarget) {
-      setActionMsg({ type: 'err', text: '请先选择或输入目标磁盘/镜像路径。' });
-      return;
-    }
-
-    // Snapshot sensitive passphrase locally and wipe component state immediately
-    const secretPassphrase = passphrase;
-    setPassphrase('');
-
-    setMountBusy(true);
-    setActionMsg(null);
-
-    try {
-      const parsedPuid = Number.parseInt(puid, 10);
-      const parsedPgid = Number.parseInt(pgid, 10);
-
-      const payload: MountRequest = {
-        target: trimmedTarget,
-        mount_point: mountPoint.trim() || status?.mount_point || '/mnt/apfs',
-        read_only: readOnly,
-        ignore_permissions: ignorePermissions,
-        puid: Number.isFinite(parsedPuid) ? parsedPuid : (status?.puid ?? 0),
-        pgid: Number.isFinite(parsedPgid) ? parsedPgid : (status?.pgid ?? 0),
-        volume: volume.trim() ? volume.trim() : null,
-        passphrase: secretPassphrase ? secretPassphrase : null,
-        key_file: keyFile.trim() ? keyFile.trim() : null,
-        fast_boot: fastBoot,
-        macos_version: macosVersion,
-        disk_bus: diskBus,
-      };
-
-      const res = await api.mount(payload);
-      setActionMsg({
-        type: 'ok',
-        text: res.message || `已提交挂载任务（当前状态：${res.state || 'booting'}）`,
-      });
-      await onRefreshStatus();
-    } catch (err) {
-      const msg =
-        err instanceof ApiError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : '挂载请求失败';
-      setActionMsg({ type: 'err', text: msg });
-    } finally {
-      setMountBusy(false);
-    }
-  };
-
-  const handleUnlockSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const dev = unlockDevice.trim();
-    const secret = unlockPassphrase;
-    setUnlockPassphrase('');
-
-    if (!dev || !secret) {
-      setActionMsg({ type: 'err', text: '请输入待解锁设备标识（如 disk2s1）与 FileVault 密码。' });
-      return;
-    }
-
-    setUnlockBusy(true);
-    setActionMsg(null);
-    try {
-      const res = await api.unlock({ device: dev, passphrase: secret });
-      setActionMsg({
-        type: 'ok',
-        text: res.message || `卷 ${dev} 解锁成功`,
-      });
-      await onRefreshStatus();
-    } catch (err) {
-      setActionMsg({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'FileVault 解锁失败，请重试',
-      });
-    } finally {
-      setUnlockBusy(false);
-    }
-  };
-
-  const handleUnmount = async (force: boolean) => {
-    setUnmountBusy(true);
-    setActionMsg(null);
-    try {
-      const res = await api.unmount({ force, stop_vm: true });
-      const warnSuffix =
-        res.warnings && res.warnings.length > 0 ? `（提示：${res.warnings.join('；')}）` : '';
-      setActionMsg({
-        type: res.warnings && res.warnings.length > 0 ? 'warn' : 'ok',
-        text: (res.message || '安全弹出完成，可安全拔出硬盘') + warnSuffix,
-      });
-      await onRefreshStatus();
-      await scanDisks();
-    } catch (err) {
-      setActionMsg({
-        type: 'err',
-        text: err instanceof Error ? err.message : '安全弹出失败',
-      });
-    } finally {
-      setUnmountBusy(false);
-    }
-  };
-
-  // Compute effective host mount paths & commands combining status + usage
-  const effectiveMountPoint = status?.mount_point || usage?.mount_point || mountPoint || '/mnt/apfs';
-  const effectiveReadOnly = status?.read_only ?? usage?.read_only ?? readOnly;
-  const effectiveIgnorePerms =
-    status?.ignore_permissions ?? usage?.ignore_permissions ?? ignorePermissions;
-  const effectivePuid = status?.puid ?? usage?.puid ?? Number(puid || 0);
-  const effectivePgid = status?.pgid ?? usage?.pgid ?? Number(pgid || 0);
+  const effectiveMountPoint = status?.mount_point || usage?.mount_point || mountPoint || '~/MacDrives';
+  const effectiveReadOnly = status?.read_only ?? readOnly;
   const effectiveVolumes = status?.volumes ?? [];
 
-  const volumeHostPaths = useMemo(() => {
-    const base = effectiveMountPoint.replace(/\/+$/, '') || status?.mount_point || '/mnt/apfs';
-    if (effectiveVolumes.length === 0) {
-      return [{ name: '默认挂载根目录', path: base, readOnly: effectiveReadOnly }];
-    }
-    return effectiveVolumes.map((vol) => {
-      const sub = (vol.mount_subpath || '/').trim();
-      const fullPath =
-        sub === '/' || sub === ''
-          ? base
-          : `${base}${sub.startsWith('/') ? sub : `/${sub}`}`;
-      return {
-        name: vol.name || vol.dev,
-        path: fullPath,
-        readOnly: effectiveReadOnly,
-      };
-    });
-  }, [effectiveMountPoint, effectiveVolumes, effectiveReadOnly, status?.mount_point]);
+  const stagePct = status?.stage_pct ?? (isUnmounting ? 45 : 35);
+  const stageDetail =
+    status?.stage_detail ||
+    (isUnmounting
+      ? '正在将缓存数据安全刷入物理硬盘并断电保护，请勿拔出数据线...'
+      : status?.snapshot_cached
+        ? '正在通过极速快照连接 Mac 硬盘（约 1~2 秒）...'
+        : '正在初始化苹果原版驱动引擎，请稍候...');
 
-  const primaryHostPath = volumeHostPaths[0]?.path || effectiveMountPoint;
-
-  const hostCommands = useMemo<UsageCommand[]>(() => {
-    if (usage?.commands && usage.commands.length > 0) {
-      return usage.commands;
-    }
-    const base = effectiveMountPoint.replace(/\/+$/, '') || status?.mount_point || '/mnt/apfs';
-    const common = [
-      {
-        label_zh: '查看挂载目录与权限',
-        command: `ls -la ${primaryHostPath}`,
-      },
-      {
-        label_zh: '查看所有已挂载卷与剩余容量',
-        command: `df -hT ${base}`,
-      },
-      {
-        label_zh: '使用 rsync 安全同步文件',
-        command: `rsync -avh --progress ./data/ ${primaryHostPath}/`,
-      },
-    ];
-    if (isNative) {
-      return [
-        ...common,
-        {
-          label_zh: '安全卸载并退出 VM',
-          command: 'anymacfs unmount',
-        },
-      ];
-    }
-    return [
-      ...common,
-      {
-        label_zh: 'Docker 宿主机目录传播 (:rshared)',
-        command: `docker run --rm -it --device /dev/kvm --device /dev/fuse --device /dev/net/tun --cap-add SYS_ADMIN --cap-add NET_ADMIN -v ${base}:${base}:rshared -v /cache:/cache anymacfs`,
-      },
-    ];
-  }, [usage?.commands, effectiveMountPoint, primaryHostPath, isNative, status?.mount_point]);
+  const isFirstTimeSetup =
+    isBooting &&
+    (!status?.snapshot_cached ||
+      status?.stage === 'downloading_recovery' ||
+      status?.stage === 'building_snapshot');
 
   return (
     <div className="page-stack">
@@ -504,14 +522,29 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         <div className="alert alert-warn">
           <IconAlert size={16} />
           <div>
-            <strong>/dev/kvm 不可用或当前用户无读写权限</strong>
+            <strong>当前环境未启用 KVM 硬件加速（/dev/kvm 不可访问）</strong>
             <div>
-              无法启用 KVM 硬件加速。请检查设备权限 <code>ls -l /dev/kvm</code>，将当前用户加入{' '}
-              <code>kvm</code> 组 <code>sudo usermod -aG kvm $USER</code>（重新登录后生效）或临时授权{' '}
-              <code>sudo chmod 666 /dev/kvm</code>，并确认 BIOS/UEFI 已开启 <code>VT-x</code> /{' '}
-              <code>AMD-V</code> 虚拟化。
+              请在终端执行 <code>sudo usermod -aG kvm $USER</code> 并重新登录，或使用{' '}
+              <code>sudo ./anymacfs</code> 运行。
             </div>
           </div>
+        </div>
+      )}
+
+      {safeEjectedBanner && stateLower === 'idle' && (
+        <div className="alert alert-success safe-eject-banner">
+          <IconCheck size={18} />
+          <div>
+            <strong>硬盘已安全弹出，现在可以放心拔下数据线</strong>
+            <div className="muted-text">所有文件缓存已完整写入物理硬盘并完成断电保护。</div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs alert-close"
+            onClick={() => setSafeEjectedBanner(false)}
+          >
+            知道了
+          </button>
         </div>
       )}
 
@@ -537,22 +570,67 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         </div>
       )}
 
-      {status?.recent_hotplug && status.recent_hotplug !== dismissedHotplug && (
+      {/* Safe-Eject Busy Process Guard Alert */}
+      {busyProcesses.length > 0 && (
+        <section className="card card-warn">
+          <div className="card-header">
+            <div className="title-with-icon">
+              <IconAlert size={18} />
+              <div>
+                <h2 className="card-title">硬盘正在被其他程序使用，已暂停安全弹出</h2>
+                <p className="card-subtitle">
+                  为防止文件损坏，请先关闭下方正在访问硬盘目录的窗口或程序，再点击重试弹出。
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="busy-proc-list">
+            {busyProcesses.map((p) => (
+              <span key={p.pid} className="pill pill-warn mono">
+                {p.comm} (PID {p.pid})
+              </span>
+            ))}
+          </div>
+          <div className="btn-row" style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={unmountBusy}
+              onClick={() => void handleUnmount(false)}
+            >
+              我已关闭程序，重试安全弹出
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-outline btn-xs"
+              disabled={unmountBusy}
+              onClick={() => void handleUnmount(true)}
+            >
+              仍要强制断开（可能导致未保存修改丢失）
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setBusyProcesses([])}
+            >
+              取消
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Hotplug Notification */}
+      {status?.recent_hotplug && status.recent_hotplug !== dismissedHotplug && canMount && (
         <div className="alert alert-info">
           <IconDisk size={16} />
-          <span>
-            检测到新接入外部磁盘：<code className="mono">{status.recent_hotplug}</code>
-          </span>
+          <span>检测到新接入的外部硬盘，已自动刷新设备列表。</span>
           <div className="btn-row alert-close">
             <button
               type="button"
               className="btn btn-primary btn-xs"
-              onClick={() => {
-                setTarget(status.recent_hotplug || '');
-                void scanDisks();
-              }}
+              onClick={() => void scanDisks()}
             >
-              一键选择
+              刷新列表
             </button>
             <button
               type="button"
@@ -565,14 +643,14 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
         </div>
       )}
 
+      {/* Idle Auto-Sleep Hot Wake Card */}
       {status?.auto_slept && stateLower === 'idle' && (
         <div className="alert alert-info">
           <IconZap size={16} />
           <div>
-            <strong>已休眠释放内存</strong>
-            <div>
-              上次目标 <code className="mono">{status.last_target || '-'}</code>{' '}
-              因空闲超时已安全卸载并停止 QEMU，点击右侧按钮可快速热唤醒恢复挂载。
+            <strong>已自动休眠省电并释放内存</strong>
+            <div className="muted-text">
+              长时间未读写已自动安全卸载硬盘，点击右侧按钮 1~2 秒即可快速唤醒恢复。
             </div>
           </div>
           <button
@@ -582,7 +660,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
             disabled={wakeBusy}
           >
             <IconZap size={14} />
-            <span>{wakeBusy ? '正在热唤醒...' : '热唤醒挂载'}</span>
+            <span>{wakeBusy ? '正在唤醒...' : '一键唤醒硬盘'}</span>
           </button>
         </div>
       )}
@@ -590,53 +668,182 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
       {status?.error && (
         <div className="alert alert-danger">
           <IconAlert size={16} />
-          <span>实例状态异常：{status.error}</span>
+          <span>{status.error}</span>
         </div>
       )}
 
-      {/* Active Mounted Volumes & Safe Eject Banner */}
-      {(isMounted || effectiveVolumes.length > 0 || stateLower === 'unmounting') && (
+      {/* Live Boot / First-Time Setup / Unmount Progress Card */}
+      {isBusyTransition && (
+        <section className="card progress-hero-card">
+          <div className="card-header">
+            <div className="title-with-icon">
+              <IconRefresh size={18} className="spin" />
+              <div>
+                <h2 className="card-title">
+                  {isUnmounting
+                    ? '正在安全弹出硬盘...'
+                    : isFirstTimeSetup
+                      ? '首次初始化苹果原版驱动引擎'
+                      : '正在极速连接 Mac 硬盘...'}
+                </h2>
+                <p className="card-subtitle">{stageDetail}</p>
+              </div>
+            </div>
+            <span className="mono muted-text">{stagePct}%</span>
+          </div>
+
+          <div className="progress-track progress-track-lg">
+            <div className="progress-fill" style={{ width: `${stagePct}%` }} />
+          </div>
+
+          {isFirstTimeSetup && (
+            <div className="setup-steps-row">
+              <span className={`setup-step ${stagePct >= 18 ? 'active' : ''}`}>
+                1. 获取苹果官方驱动镜像
+              </span>
+              <span className={`setup-step ${stagePct >= 48 ? 'active' : ''}`}>
+                2. 构建 1 秒极速启动快照
+              </span>
+              <span className={`setup-step ${stagePct >= 88 ? 'active' : ''}`}>
+                3. 挂载 Mac 硬盘
+              </span>
+            </div>
+          )}
+          {isFirstTimeSetup && (
+            <p className="muted-text" style={{ margin: '10px 0 0' }}>
+              仅首次使用需要约 1 分钟完成初始化与本地缓存，今后每次插盘仅需 1~2 秒即可打开。
+            </p>
+          )}
+        </section>
+      )}
+
+      {/* Pure FileVault Unlock Card */}
+      {isLocked && (
+        <section className="card card-warn">
+          <div className="card-header">
+            <div className="title-with-icon">
+              <IconLock size={18} />
+              <div>
+                <h2 className="card-title">该 Mac 硬盘已开启 FileVault 加密保护</h2>
+                <p className="card-subtitle">
+                  请输入您在 macOS 中设置的磁盘密码进行解锁（密码仅用于本次解锁，绝不保存或记录）。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={unmountBusy}
+              onClick={() => void handleUnmount(true)}
+            >
+              取消并弹出
+            </button>
+          </div>
+
+          <form onSubmit={handleUnlockSubmit} className="unlock-inline-form">
+            {(lockedVolumes.length > 1 || advancedMode) && (
+              <div className="field">
+                <label htmlFor="unlock-device">加密卷</label>
+                {lockedVolumes.length > 0 ? (
+                  <select
+                    id="unlock-device"
+                    className="input"
+                    value={unlockDevice}
+                    onChange={(e) => setUnlockDevice(e.target.value)}
+                  >
+                    {lockedVolumes.map((v) => (
+                      <option key={v.dev} value={v.dev}>
+                        {v.name || '加密卷'}
+                        {v.capacity_bytes ? ` (${formatBytes(v.capacity_bytes)})` : ''}
+                        {advancedMode ? ` · ${v.dev}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="unlock-device"
+                    className="input mono"
+                    value={unlockDevice}
+                    onChange={(e) => setUnlockDevice(e.target.value)}
+                    placeholder="disk2s1"
+                    required
+                  />
+                )}
+              </div>
+            )}
+            <div className="field field-grow">
+              <label htmlFor="unlock-passphrase">
+                {lockedVolumes.length === 1 && lockedVolumes[0].name
+                  ? `「${lockedVolumes[0].name}」解锁密码`
+                  : 'FileVault 密码'}
+              </label>
+              <input
+                id="unlock-passphrase"
+                type="password"
+                className="input"
+                value={unlockPassphrase}
+                onChange={(e) => setUnlockPassphrase(e.target.value)}
+                placeholder="输入密码后按回车解锁"
+                autoComplete="off"
+                autoFocus
+                required
+              />
+            </div>
+            <div className="field field-btn">
+              <button type="submit" className="btn btn-primary" disabled={unlockBusy}>
+                <IconUnlock size={15} />
+                <span>{unlockBusy ? '正在解锁...' : '解锁并打开硬盘'}</span>
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {/* Active Mounted Drive Hero Card */}
+      {isMounted && (
         <section className="card card-highlight">
           <div className="card-header">
-            <div>
-              <h2 className="card-title">当前已挂载卷与安全弹出</h2>
-              <p className="card-subtitle">
-                目标：<code className="mono">{status?.target || '-'}</code> · 挂载点：
-                <code className="mono">{effectiveMountPoint}</code>
-                {status?.network_mode ? ` · 传输：${status.network_mode}` : ''}
-                {status?.mtu ? ` (MTU ${status.mtu})` : ''}
-                {status?.disk_bus ? ` · 总线：${status.disk_bus}` : ''}
-              </p>
+            <div className="title-with-icon">
+              <IconDisk size={20} />
+              <div>
+                <h2 className="card-title">Mac 硬盘已就绪</h2>
+                <p className="card-subtitle">
+                  {effectiveReadOnly
+                    ? '当前处于只读保护模式（仅可浏览与拷出资料，原盘绝对安全）'
+                    : '已通过苹果原版驱动连接，可安全读写文件。拔出数据线前请务必点击「安全弹出」。'}
+                </p>
+              </div>
             </div>
 
             <div className="btn-row">
-              {status?.active_snapshot && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onOpenFinder('/')}
+              >
+                <IconFolder size={16} />
+                <span>浏览与管理文件 (Finder)</span>
+              </button>
+
+              {status?.desktop_gui && (
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={snapMountBusy || unmountBusy}
-                  onClick={() => handleMountSnapshot(null)}
+                  className="btn btn-secondary"
+                  onClick={() => void handleOpenSystemFolder('/')}
                 >
-                  {snapMountBusy ? '切换中...' : '切回实时卷'}
+                  <IconExternal size={15} />
+                  <span>在系统文件管理器中打开</span>
                 </button>
               )}
+
               <button
                 type="button"
                 className="btn btn-danger"
-                disabled={unmountBusy || stateLower === 'unmounting'}
-                onClick={() => handleUnmount(false)}
+                disabled={unmountBusy}
+                onClick={() => void handleUnmount(false)}
               >
                 <IconEject size={16} />
-                <span>{unmountBusy ? '正在安全弹出...' : '安全弹出并卸载 VM'}</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger-outline btn-sm"
-                disabled={unmountBusy}
-                onClick={() => handleUnmount(true)}
-                title="当有进程占用挂载点导致常规卸载超时时使用"
-              >
-                强制卸载
+                <span>{unmountBusy ? '正在安全弹出...' : '安全弹出硬盘'}</span>
               </button>
             </div>
           </div>
@@ -645,488 +852,462 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
             <div className="alert alert-warn snapshot-banner">
               <IconCamera size={15} />
               <span>
-                当前已只读挂载 APFS 本地快照：<code className="mono">{status.active_snapshot}</code>
-                （任何写入均返回 EROFS）。
+                当前正在只读查看本地时间快照：<strong>{status.active_snapshot}</strong>
               </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs alert-close"
+                disabled={snapMountBusy || unmountBusy}
+                onClick={() => void handleMountSnapshot(null)}
+              >
+                切回实时可读写卷
+              </button>
             </div>
           )}
 
-          {effectiveVolumes.length > 0 && (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>卷名称</th>
-                    <th>Guest 设备</th>
-                    <th>文件系统 / 角色</th>
-                    <th>宿主机子路径</th>
-                    <th>容量与可用空间</th>
-                    <th>状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {effectiveVolumes.map((vol, idx) => {
-                    const cap = vol.capacity_bytes ?? 0;
-                    const free = vol.free_bytes ?? 0;
-                    const used = cap > 0 && free <= cap ? cap - free : 0;
-                    const usedPct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
-                    const sub = vol.mount_subpath || '/';
-                    return (
-                      <tr key={`${vol.dev}-${vol.uuid || idx}`}>
-                        <td>
-                          <strong>{vol.name || '未命名卷'}</strong>
-                          {vol.uuid && <div className="muted-mono">{vol.uuid}</div>}
-                        </td>
-                        <td className="mono">{vol.dev}</td>
-                        <td>
-                          <span className="pill">{normalizeFsLabel(vol.fs_type)}</span>
-                          {vol.role && <span className="pill pill-muted">{vol.role}</span>}
-                        </td>
-                        <td className="mono">{sub}</td>
-                        <td>
-                          {cap > 0 ? (
-                            <div className="cap-cell">
-                              <div className="cap-text mono">
-                                可用 {formatBytes(free)} / 共 {formatBytes(cap)} ({usedPct}%)
-                              </div>
-                              <div className="progress-track">
-                                <div className="progress-fill" style={{ width: `${usedPct}%` }} />
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="muted-text">-</span>
-                          )}
-                        </td>
-                        <td>
-                          <div className="badge-group">
-                            {effectiveReadOnly ? (
-                              <span className="pill pill-warn">只读</span>
-                            ) : (
-                              <span className="pill pill-success">可读写</span>
-                            )}
-                            {vol.encrypted && (
-                              <span className={`pill ${vol.locked ? 'pill-warn' : 'pill-info'}`}>
-                                {vol.locked ? 'FileVault 已锁定' : 'FileVault 已解锁'}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+          {/* Friendly Volume Cards */}
+          <div className="volume-card-grid">
+            {effectiveVolumes.map((vol, idx) => {
+              const cap = vol.capacity_bytes ?? 0;
+              const free = vol.free_bytes ?? 0;
+              const used = cap > 0 && free <= cap ? cap - free : 0;
+              const usedPct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+              const subpath = vol.mount_subpath || '/';
+              return (
+                <div key={`${vol.dev}-${vol.uuid || idx}`} className="volume-card">
+                  <div className="volume-card-top">
+                    <div>
+                      <div className="volume-card-title">{vol.name || 'Mac 数据卷'}</div>
+                      <div className="badge-group" style={{ marginTop: 4 }}>
+                        <span className="pill">{normalizeFsLabel(vol.fs_type)}</span>
+                        {effectiveReadOnly ? (
+                          <span className="pill pill-warn">只读保护</span>
+                        ) : (
+                          <span className="pill pill-success">可读写</span>
+                        )}
+                        {vol.encrypted && <span className="pill pill-info">FileVault 已解锁</span>}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => onOpenFinder(subpath)}
+                    >
+                      打开此卷
+                    </button>
+                  </div>
+
+                  {cap > 0 && (
+                    <div style={{ marginTop: 10 }}>
+                      <div className="cap-text mono">
+                        可用 {formatBytes(free)} / 共 {formatBytes(cap)}（已用 {usedPct}%）
+                      </div>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${usedPct}%` }} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Concise Local Path Strip */}
+          <div className="mount-path-strip">
+            <span className="muted-text">
+              {isNative ? '本机访问目录：' : '容器挂载目录（Docker）：'}
+            </span>
+            <code className="mono">{effectiveMountPoint}</code>
+            <CopyButton text={effectiveMountPoint} />
+          </div>
         </section>
       )}
 
-      {/* APFS Local Snapshots Panel */}
-      {isMounted && (apfsVolumes.length > 0 || Boolean(status?.active_snapshot)) && (
+      {/* Consumer Disk Picker Card (shown prominently when idle/error) */}
+      {canMount && (
         <section className="card">
           <div className="card-header">
             <div className="title-with-icon">
-              <IconCamera size={18} />
+              <IconDisk size={18} />
               <div>
-                <h2 className="card-title">APFS 本地快照</h2>
+                <h2 className="card-title">选择要连接的 Mac 硬盘</h2>
                 <p className="card-subtitle">
-                  列出、创建 APFS 本地快照，支持一键切换为只读快照视图或切回实时可读写卷。
+                  {status?.snapshot_cached
+                    ? '极速启动引擎已就绪，点击「一键挂载」约 1~2 秒即可读写文件。'
+                    : '插入 Mac 移动硬盘或 U 盘后自动识别；首次使用将自动下载苹果官方驱动（约 1 分钟）。'}
                 </p>
               </div>
             </div>
 
             <div className="btn-row">
-              {apfsVolumes.length > 1 && (
-                <select
-                  aria-label="选择 APFS 卷"
-                  className="input input-compact mono"
-                  value={selectedSnapDev}
-                  onChange={(e) => setSelectedSnapDev(e.target.value)}
-                >
-                  {apfsVolumes.map((v) => (
-                    <option key={v.dev} value={v.dev}>
-                      {v.name || v.dev} ({v.dev})
-                    </option>
-                  ))}
-                </select>
-              )}
-              {status?.active_snapshot && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={snapMountBusy || unmountBusy}
-                  onClick={() => handleMountSnapshot(null)}
-                >
-                  {snapMountBusy ? '切换中...' : '切回实时卷'}
-                </button>
-              )}
+              <label className="ro-pill-toggle" title="仅读取与拷出资料，在三层完全禁止任何写入">
+                <input
+                  type="checkbox"
+                  checked={readOnly}
+                  onChange={(e) => setReadOnly(e.target.checked)}
+                />
+                <IconShield size={14} />
+                <span>只读保护模式</span>
+              </label>
+
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={snapshotsLoading || !selectedSnapDev}
-                onClick={() => fetchSnapshots(selectedSnapDev)}
-              >
-                <IconRefresh size={14} className={snapshotsLoading ? 'spin' : ''} />
-                <span>{snapshotsLoading ? '刷新中...' : '刷新快照'}</span>
-              </button>
-            </div>
-          </div>
-
-          <form onSubmit={handleCreateSnapshot} className="snapshot-create-form">
-            <div className="field field-grow">
-              <label htmlFor="new-snapshot-name">新建本地快照名称</label>
-              <input
-                id="new-snapshot-name"
-                className="input mono"
-                value={newSnapName}
-                onChange={(e) => setNewSnapName(e.target.value)}
-                placeholder="例如 r3_snap_1 或 com.anymacfs.backup"
-                disabled={Boolean(status?.active_snapshot) || effectiveReadOnly || snapCreateBusy}
-              />
-            </div>
-            <div className="field field-btn">
-              <button
-                type="submit"
-                className="btn btn-primary btn-sm"
-                disabled={
-                  Boolean(status?.active_snapshot) ||
-                  effectiveReadOnly ||
-                  snapCreateBusy ||
-                  !newSnapName.trim()
-                }
-                title={
-                  status?.active_snapshot || effectiveReadOnly
-                    ? '只读模式或快照视图下无法创建新快照，请先切回实时卷'
-                    : '在当前 APFS 卷创建本地快照'
-                }
-              >
-                {snapCreateBusy ? '创建中...' : '创建快照'}
-              </button>
-            </div>
-          </form>
-
-          {snapshotsError && (
-            <div className="alert alert-danger snapshot-alert">
-              <IconAlert size={15} />
-              <span>{snapshotsError}</span>
-            </div>
-          )}
-
-          {snapshots.length === 0 ? (
-            <div className="empty-box">
-              {snapshotsLoading ? '正在加载 APFS 快照列表...' : '当前 APFS 卷暂无本地快照。'}
-            </div>
-          ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>快照名称</th>
-                    <th>UUID</th>
-                    <th>XID</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {snapshots.map((snap) => {
-                    const isActiveSnap = status?.active_snapshot === snap.name;
-                    return (
-                      <tr key={snap.name}>
-                        <td>
-                          <strong className="mono">{snap.name}</strong>
-                          {isActiveSnap && (
-                            <span className="pill pill-warn snapshot-active-pill">当前挂载</span>
-                          )}
-                        </td>
-                        <td className="mono muted-text">{snap.uuid || '-'}</td>
-                        <td className="mono muted-text">
-                          {typeof snap.xid === 'number' ? snap.xid : '-'}
-                        </td>
-                        <td>
-                          {isActiveSnap ? (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-xs"
-                              disabled={snapMountBusy || unmountBusy}
-                              onClick={() => handleMountSnapshot(null)}
-                            >
-                              切回实时卷
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-xs"
-                              disabled={snapMountBusy || unmountBusy}
-                              onClick={() => handleMountSnapshot(snap.name)}
-                            >
-                              只读挂载快照
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Locked State Interactive Unlock Card */}
-      {isLocked && (
-        <section className="card card-warn">
-          <div className="card-header">
-            <div className="title-with-icon">
-              <IconLock size={18} />
-              <div>
-                <h2 className="card-title">FileVault 卷解锁</h2>
-                <p className="card-subtitle">
-                  VM 已就绪但目标卷处于加密锁定状态。输入密码解锁后将继续挂载（密码提交后立即清空）。
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <form onSubmit={handleUnlockSubmit} className="unlock-inline-form">
-            <div className="field">
-              <label htmlFor="unlock-device">Guest 设备 ID</label>
-              <input
-                id="unlock-device"
-                className="input mono"
-                value={unlockDevice}
-                onChange={(e) => setUnlockDevice(e.target.value)}
-                placeholder="例如 disk2s1"
-                required
-              />
-            </div>
-            <div className="field field-grow">
-              <label htmlFor="unlock-passphrase">FileVault 密码</label>
-              <input
-                id="unlock-passphrase"
-                type="password"
-                className="input"
-                value={unlockPassphrase}
-                onChange={(e) => setUnlockPassphrase(e.target.value)}
-                placeholder="输入加密卷密码（绝不保存或回显）"
-                autoComplete="off"
-                required
-              />
-            </div>
-            <div className="field field-btn">
-              <button type="submit" className="btn btn-primary" disabled={unlockBusy}>
-                <IconUnlock size={15} />
-                <span>{unlockBusy ? '解锁中...' : '解锁加密卷'}</span>
-              </button>
-            </div>
-          </form>
-        </section>
-      )}
-
-      {/* Main Two-Column Grid: Left = Disk Scanner + Mount Form, Right = Host Usage */}
-      <div className="grid-two-col">
-        <div className="col-stack">
-          {/* Disk Scanner */}
-          <section className="card">
-            <div className="card-header">
-              <div className="title-with-icon">
-                <IconDisk size={18} />
-                <div>
-                  <h2 className="card-title">物理块设备与镜像扫描</h2>
-                  <p className="card-subtitle">
-                    免启动 VM 扫描宿主机块设备与 GPT 分区，点击设备一键填入挂载目标。
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={scanDisks}
+                onClick={() => void scanDisks()}
                 disabled={disksLoading}
               >
                 <IconRefresh size={14} className={disksLoading ? 'spin' : ''} />
-                <span>{disksLoading ? '扫描中...' : '扫描磁盘'}</span>
+                <span>{disksLoading ? '扫描中...' : '刷新硬盘'}</span>
               </button>
             </div>
+          </div>
 
-            {disksError && (
-              <div className="alert alert-danger">
-                <IconAlert size={15} />
-                <span>{disksError}</span>
-              </div>
-            )}
+          {disksError && (
+            <div className="alert alert-danger" style={{ marginBottom: 12 }}>
+              <IconAlert size={15} />
+              <span>{disksError}</span>
+            </div>
+          )}
 
-            {!disksLoading && (!disksData || disksData.disks.length === 0) ? (
-              <div className="empty-box">
-                <p>未检测到物理磁盘设备，可在下方挂载表单手动输入镜像路径（如 <code>/disks/test.img</code>）。</p>
-              </div>
-            ) : (
-              <div className="disk-list">
-                {disksData?.disks.map((disk) => (
+          {!disksLoading && visibleDisks.length === 0 ? (
+            <div className="empty-box consumer-empty-disks">
+              <IconDisk size={28} />
+              <p style={{ margin: '8px 0 4px', fontWeight: 600, color: 'var(--text-main)' }}>
+                暂未检测到外接 Mac 硬盘
+              </p>
+              <p className="muted-text" style={{ margin: 0 }}>
+                请将您的 Mac 移动硬盘（APFS / HFS+ / FileVault）插入电脑 USB 接口，系统会自动发现。
+              </p>
+            </div>
+          ) : (
+            <div className="disk-list">
+              {visibleDisks.map((disk) => {
+                const isEncrypted = disk.partitions?.some((p) => p.encrypted);
+                const hostConflictBlocked = Boolean(disk.mounted_on_host) && !readOnly;
+                const systemBlocked = Boolean(disk.is_system_disk);
+                const mountDisabled = mountBusy || hostConflictBlocked || systemBlocked;
+                const showInlinePw = inlineUnlockTarget === disk.path;
+
+                const appleParts = (disk.partitions ?? []).filter(
+                  (p) =>
+                    (p.fs_type || '').toLowerCase().includes('apfs') ||
+                    (p.fs_type || '').toLowerCase().includes('hfs')
+                );
+
+                return (
                   <div
                     key={disk.path}
-                    className={`disk-item ${target === disk.path ? 'selected' : ''} ${
-                      disk.has_apple_fs ? 'has-apple' : ''
-                    }`}
+                    className={`disk-item consumer-disk-card ${disk.has_apple_fs ? 'has-apple' : ''}`}
                   >
                     <div className="disk-item-top">
-                      <div className="disk-item-main">
-                        <code className="disk-path mono">{disk.path}</code>
-                        <span className="mono disk-size">{formatBytes(disk.size_bytes)}</span>
-                        {disk.model && <span className="muted-text">{disk.model}</span>}
+                      <div className="consumer-disk-info">
+                        <div className="consumer-disk-title-row">
+                          <strong className="consumer-disk-name">
+                            {disk.model?.trim() || '外接存储设备'}
+                          </strong>
+                          <span className="disk-size mono">{formatBytes(disk.size_bytes)}</span>
+                          {disk.has_apple_fs && (
+                            <span className="pill pill-success">Mac 硬盘</span>
+                          )}
+                          {isEncrypted && (
+                            <span className="pill pill-warn">
+                              <IconLock size={11} /> FileVault 加密
+                            </span>
+                          )}
+                          {disk.usb_external && <span className="pill pill-info">USB 外置</span>}
+                          {disk.is_system_disk && (
+                            <span className="pill pill-danger">本机系统盘（已锁定保护）</span>
+                          )}
+                          {disk.mounted_on_host && !disk.is_system_disk && (
+                            <span className="pill pill-warn">系统已挂载</span>
+                          )}
+                        </div>
+
+                        <div className="consumer-disk-meta">
+                          {appleParts.length > 0 && (
+                            <span>
+                              包含卷：
+                              {appleParts
+                                .map(
+                                  (p) =>
+                                    `${p.name || normalizeFsLabel(p.fs_type)} (${formatBytes(p.size_bytes)})`
+                                )
+                                .join(' · ')}
+                            </span>
+                          )}
+                          <span className="muted-mono">{disk.path}</span>
+                        </div>
+
+                        {hostConflictBlocked && !systemBlocked && (
+                          <div className="disk-safety-hint">
+                            该硬盘有分区正在被本机系统占用：请先在系统文件管理器中卸载该分区，或开启右上角「只读保护模式」。
+                          </div>
+                        )}
                       </div>
-                      <div className="badge-group">
-                        {disk.has_apple_fs && <span className="pill pill-success">含 Apple 分区</span>}
-                        {disk.usb_external && <span className="pill pill-info">USB</span>}
-                        {disk.is_4kn && (
-                          <span
-                            className="pill pill-warn"
-                            title={`逻辑扇区 ${disk.logical_sector_size ?? 4096} B / 物理扇区 ${disk.physical_sector_size ?? 4096} B`}
-                          >
-                            4Kn
-                          </span>
-                        )}
-                        {disk.removable && !disk.usb_external && <span className="pill">可移动</span>}
-                        {disk.read_only && <span className="pill pill-warn">硬件只读</span>}
-                        {disk.mounted_on_host && (
-                          <span className="pill pill-danger">宿主机已挂载</span>
-                        )}
+
+                      <div className="btn-row">
                         <button
                           type="button"
-                          className="btn btn-primary btn-xs"
-                          onClick={() => handleSelectDisk(disk)}
+                          className={`btn ${disk.has_apple_fs ? 'btn-primary' : 'btn-secondary'} btn-sm`}
+                          disabled={mountDisabled}
+                          onClick={() => handleQuickDiskClick(disk)}
                         >
-                          选择此盘
+                          {isEncrypted ? (
+                            <>
+                              <IconLock size={14} />
+                              <span>{readOnly ? '只读解锁挂载' : '解锁并挂载'}</span>
+                            </>
+                          ) : (
+                            <span>{readOnly ? '只读安全挂载' : '一键挂载'}</span>
+                          )}
                         </button>
                       </div>
                     </div>
 
-                    {disk.partitions && disk.partitions.length > 0 && (
-                      <div className="part-list">
-                        {disk.partitions.map((part) => (
-                          <div key={`${disk.path}-${part.index}`} className="part-row">
-                            <span className="mono muted-text">#{part.index}</span>
-                            <span className="part-name">{part.name || '未命名分区'}</span>
-                            <span className="pill">{normalizeFsLabel(part.fs_type)}</span>
-                            {part.encrypted && (
-                              <span className="pill pill-warn">
-                                <IconLock size={11} /> FileVault
-                              </span>
-                            )}
-                            <span className="mono muted-text">{formatBytes(part.size_bytes)}</span>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-xs"
-                              onClick={() => handleSelectDisk(disk, part.name)}
-                            >
-                              填入
-                            </button>
-                          </div>
-                        ))}
-                      </div>
+                    {showInlinePw && (
+                      <form
+                        className="inline-card-unlock"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const secret = inlinePassphrase;
+                          setInlinePassphrase('');
+                          void startMount(disk.path, {
+                            readOnlyOverride: readOnly || Boolean(disk.read_only),
+                            passphraseOverride: secret || null,
+                          });
+                        }}
+                      >
+                        <input
+                          type="password"
+                          className="input"
+                          value={inlinePassphrase}
+                          onChange={(e) => setInlinePassphrase(e.target.value)}
+                          placeholder="输入 FileVault 解锁密码（也可留空稍后输入）"
+                          autoComplete="off"
+                          autoFocus
+                        />
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={mountBusy}>
+                          确认挂载
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setInlineUnlockTarget(null)}
+                        >
+                          取消
+                        </button>
+                      </form>
                     )}
                   </div>
-                ))}
-              </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Subtle footer tools: open local image file & reveal system disks */}
+          <div className="disk-list-footer">
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setShowImagePicker((v) => !v)}
+            >
+              <IconFolder size={13} />
+              <span>{showImagePicker ? '收起镜像挂载' : '挂载本地镜像文件 (.img / .dmg / .qcow2)'}</span>
+            </button>
+
+            {hiddenSystemCount > 0 && (
+              <label className="finder-hidden-toggle">
+                <input
+                  type="checkbox"
+                  checked={showSystemDisks}
+                  onChange={(e) => setShowSystemDisks(e.target.checked)}
+                />
+                <span>显示本机系统盘（已安全隐藏 {hiddenSystemCount} 块）</span>
+              </label>
             )}
+          </div>
 
-            {disksData?.guest_disks &&
-              ((disksData.guest_disks.containers?.length ?? 0) > 0 ||
-                (disksData.guest_disks.disks?.length ?? 0) > 0) && (
-                <div className="guest-disks-box">
-                  <div className="section-label">macOS Guest 实时识别到的磁盘与 APFS 容器</div>
+          {showImagePicker && (
+            <form
+              className="inline-card-unlock"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void startMount(imagePathInput, { readOnlyOverride: readOnly });
+              }}
+            >
+              <input
+                className="input mono"
+                value={imagePathInput}
+                onChange={(e) => setImagePathInput(e.target.value)}
+                placeholder="输入本机磁盘镜像路径，例如 /disks/mac_backup.img"
+                required
+              />
+              <button type="submit" className="btn btn-primary btn-sm" disabled={mountBusy}>
+                {readOnly ? '只读挂载镜像' : '挂载镜像'}
+              </button>
+            </form>
+          )}
+        </section>
+      )}
 
-                  {disksData.guest_disks.containers &&
-                    disksData.guest_disks.containers.length > 0 &&
-                    disksData.guest_disks.containers.map((container, cIdx) => (
-                      <div
-                        key={container.uuid || container.container_dev || cIdx}
-                        className="guest-disk-row"
-                      >
-                        <span className="mono">{container.container_dev}</span>
-                        {container.physical_store && (
-                          <span className="muted-mono">store: {container.physical_store}</span>
-                        )}
-                        <span className="mono">
-                          可用 {formatBytes(container.free_bytes)} / 共{' '}
-                          {formatBytes(container.capacity_bytes)}
-                        </span>
-                        <div className="badge-group">
-                          {container.volumes?.map((vol, vIdx) => (
-                            <span
-                              key={vol.dev_id || vol.uuid || vIdx}
-                              className={`pill ${
-                                vol.locked
-                                  ? 'pill-warn'
-                                  : vol.encrypted
-                                    ? 'pill-info'
-                                    : 'pill-muted'
-                              }`}
-                              title={
-                                vol.capacity_bytes
-                                  ? `${vol.dev_id} · 可用 ${formatBytes(vol.free_bytes)} / 共 ${formatBytes(vol.capacity_bytes)}`
-                                  : vol.dev_id
-                              }
-                            >
-                              {vol.name || vol.dev_id} ({vol.dev_id} ·{' '}
-                              {normalizeFsLabel(vol.fs_type)}
-                              {vol.role && vol.role !== 'None' ? ` · ${vol.role}` : ''}
-                              {vol.encrypted ? (vol.locked ? ' · 已锁定' : ' · 已解锁') : ''}
-                              {vol.capacity_bytes ? ` · ${formatBytes(vol.capacity_bytes)}` : ''})
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
+      {/* Compact Power / Idle Protection Card */}
+      <section className="card">
+        <div className="card-header idle-card-header">
+          <div className="title-with-icon">
+            <IconClock size={18} />
+            <div>
+              <h2 className="card-title">空闲自动休眠护盘</h2>
+              <p className="card-subtitle">
+                长时间没有文件读写时自动安全落盘并释放内存，下次使用时一键 1~2 秒热唤醒。
+              </p>
+            </div>
+          </div>
+          <div className="idle-select-wrap">
+            <select
+              id="idle-timeout-select"
+              aria-label="空闲休眠时间"
+              className="input input-compact"
+              value={String(idleTimeoutSecs)}
+              disabled={idleSaving}
+              onChange={(e) => void handleIdleTimeoutChange(Number(e.target.value))}
+            >
+              <option value="0">不自动休眠</option>
+              <option value="300">闲置 5 分钟</option>
+              <option value="900">闲置 15 分钟</option>
+              <option value="1800">闲置 30 分钟</option>
+            </select>
+          </div>
+        </div>
+      </section>
 
-                  {disksData.guest_disks.disks &&
-                    disksData.guest_disks.disks.length > 0 &&
-                    disksData.guest_disks.disks.map((gd) => (
-                      <div key={gd.dev_id} className="guest-disk-row">
-                        <span className="mono">{gd.dev_id}</span>
-                        <span>{gd.media_name || gd.protocol || ''}</span>
-                        <span className="mono">{formatBytes(gd.size_bytes)}</span>
-                        {gd.partitions && gd.partitions.length > 0 && (
-                          <div className="badge-group">
-                            {gd.partitions.map((gp, i) => (
-                              <span
-                                key={gp.dev_id || gp.uuid || i}
-                                className={`pill ${gp.locked ? 'pill-warn' : 'pill-muted'}`}
-                                title={
-                                  gp.capacity_bytes
-                                    ? `${gp.dev_id} · 可用 ${formatBytes(gp.free_bytes)} / 共 ${formatBytes(gp.capacity_bytes)}`
-                                    : gp.dev_id
-                                }
-                              >
-                                {gp.name || gp.dev_id} ({gp.dev_id} ·{' '}
-                                {normalizeFsLabel(gp.fs_type)}
-                                {gp.encrypted ? (gp.locked ? ' · 已锁定' : ' · 已加密') : ''}
-                                {gp.capacity_bytes ? ` · ${formatBytes(gp.capacity_bytes)}` : ''})
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+      {/* Advanced / Developer Mode Sections (Hidden by default for consumer simplicity) */}
+      {advancedMode && (
+        <>
+          {isMounted && (apfsVolumes.length > 0 || Boolean(status?.active_snapshot)) && (
+            <section className="card">
+              <div className="card-header">
+                <div className="title-with-icon">
+                  <IconCamera size={18} />
+                  <div>
+                    <h2 className="card-title">APFS 本地快照（高级）</h2>
+                    <p className="card-subtitle">查看、创建或只读切换 APFS 时间快照。</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={snapshotsLoading || !selectedSnapDev}
+                  onClick={() => void fetchSnapshots(selectedSnapDev)}
+                >
+                  <IconRefresh size={13} className={snapshotsLoading ? 'spin' : ''} />
+                  <span>刷新快照</span>
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateSnapshot} className="snapshot-create-form">
+                <div className="field field-grow">
+                  <label htmlFor="new-snapshot-name">新建快照名称</label>
+                  <input
+                    id="new-snapshot-name"
+                    className="input mono"
+                    value={newSnapName}
+                    onChange={(e) => setNewSnapName(e.target.value)}
+                    placeholder="例如 backup_2026"
+                    disabled={Boolean(status?.active_snapshot) || effectiveReadOnly || snapCreateBusy}
+                  />
+                </div>
+                <div className="field field-btn">
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={
+                      Boolean(status?.active_snapshot) ||
+                      effectiveReadOnly ||
+                      snapCreateBusy ||
+                      !newSnapName.trim()
+                    }
+                  >
+                    {snapCreateBusy ? '创建中...' : '创建快照'}
+                  </button>
+                </div>
+              </form>
+
+              {snapshotsError && (
+                <div className="alert alert-danger snapshot-alert">
+                  <IconAlert size={15} />
+                  <span>{snapshotsError}</span>
                 </div>
               )}
-          </section>
 
-          {/* Mount Configuration Form */}
+              {snapshots.length === 0 ? (
+                <div className="empty-box">当前 APFS 卷暂无本地快照。</div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>快照名称</th>
+                        <th>UUID</th>
+                        <th>XID</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {snapshots.map((snap) => {
+                        const isActiveSnap = status?.active_snapshot === snap.name;
+                        return (
+                          <tr key={snap.name}>
+                            <td className="mono">{snap.name}</td>
+                            <td className="mono muted-text">{snap.uuid || '-'}</td>
+                            <td className="mono muted-text">
+                              {typeof snap.xid === 'number' ? snap.xid : '-'}
+                            </td>
+                            <td>
+                              {isActiveSnap ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-xs"
+                                  disabled={snapMountBusy || unmountBusy}
+                                  onClick={() => void handleMountSnapshot(null)}
+                                >
+                                  切回实时卷
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-xs"
+                                  disabled={snapMountBusy || unmountBusy}
+                                  onClick={() => void handleMountSnapshot(snap.name)}
+                                >
+                                  只读挂载
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Custom Mount Form for Power Users */}
           <section className="card">
             <div className="card-header">
               <div className="title-with-icon">
-                <IconShield size={18} />
+                <IconSliders size={18} />
                 <div>
-                  <h2 className="card-title">挂载与 FileVault 解锁配置</h2>
+                  <h2 className="card-title">自定义底层挂载参数（高级）</h2>
                   <p className="card-subtitle">
-                    支持物理块设备与 `.img`/`.qcow2` 镜像。FileVault 密码提交后立即从内存状态清空。
+                    自定义挂载点、指定单卷、总线类型、macOS 版本与密钥文件路径。
                   </p>
                 </div>
               </div>
             </div>
 
-            <form onSubmit={handleMountSubmit} className="form-grid">
+            <form onSubmit={handleAdvancedMountSubmit} className="form-grid">
               <div className="field col-span-2">
                 <label htmlFor="mount-target">目标设备或镜像路径 (TARGET)</label>
                 <input
@@ -1140,9 +1321,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               </div>
 
               <div className="field">
-                <label htmlFor="mount-point">
-                  {isNative ? '挂载点 (MOUNT_POINT)' : '容器挂载点 (MOUNT_POINT)'}
-                </label>
+                <label htmlFor="mount-point">挂载点 (MOUNT_POINT)</label>
                 <input
                   id="mount-point"
                   className="input mono"
@@ -1151,7 +1330,6 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     formTouched.current = true;
                     setMountPoint(e.target.value);
                   }}
-                  placeholder={status?.mount_point || '/mnt/apfs'}
                 />
               </div>
 
@@ -1162,7 +1340,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   className="input"
                   value={volume}
                   onChange={(e) => setVolume(e.target.value)}
-                  placeholder="留空则自动挂载所有数据卷"
+                  placeholder="留空自动挂载所有数据卷"
                 />
               </div>
 
@@ -1194,11 +1372,11 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     setDiskBus(e.target.value);
                   }}
                 >
-                  <option value="auto">auto（自动选择最优总线）</option>
-                  <option value="nvme">nvme（高速直通）</option>
+                  <option value="auto">auto（自动最优）</option>
+                  <option value="nvme">nvme</option>
                   <option value="virtio-blk">virtio-blk</option>
                   <option value="sata">sata</option>
-                  <option value="usb">usb（热插拔模式）</option>
+                  <option value="usb">usb</option>
                 </select>
               </div>
 
@@ -1210,8 +1388,8 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     onChange={(e) => setReadOnly(e.target.checked)}
                   />
                   <span>
-                    <strong>只读隔离模式 (READ_ONLY)</strong>
-                    <small>QEMU + macOS + FUSE3 三层只读写保护</small>
+                    <strong>只读保护 (READ_ONLY)</strong>
+                    <small>三层硬件/系统/FUSE 禁写</small>
                   </span>
                 </label>
 
@@ -1222,8 +1400,8 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     onChange={(e) => setIgnorePermissions(e.target.checked)}
                   />
                   <span>
-                    <strong>忽略 macOS 权限 (IGNORE_PERMISSIONS)</strong>
-                    <small>映射文件属主为下方 PUID / PGID</small>
+                    <strong>映射本机用户权限</strong>
+                    <small>映射为下方 PUID / PGID</small>
                   </span>
                 </label>
 
@@ -1237,8 +1415,8 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     }}
                   />
                   <span>
-                    <strong>快速启动 (FAST_BOOT)</strong>
-                    <small>使用快照恢复与热插拔（需已缓存快照）</small>
+                    <strong>极速快照启动 (FAST_BOOT)</strong>
+                    <small>默认开启，1~2 秒热恢复</small>
                   </span>
                 </label>
               </div>
@@ -1246,7 +1424,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               {ignorePermissions && (
                 <>
                   <div className="field">
-                    <label htmlFor="mount-puid">映射用户 ID (PUID)</label>
+                    <label htmlFor="mount-puid">PUID</label>
                     <input
                       id="mount-puid"
                       type="number"
@@ -1260,7 +1438,7 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="mount-pgid">映射组 ID (PGID)</label>
+                    <label htmlFor="mount-pgid">PGID</label>
                     <input
                       id="mount-pgid"
                       type="number"
@@ -1277,14 +1455,13 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
               )}
 
               <div className="field">
-                <label htmlFor="mount-passphrase">FileVault 解锁密码（可选）</label>
+                <label htmlFor="mount-passphrase">FileVault 密码（可选）</label>
                 <input
                   id="mount-passphrase"
                   type="password"
                   className="input"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="仅在内存瞬时传递，提交后立即清空"
                   autoComplete="new-password"
                 />
               </div>
@@ -1296,172 +1473,35 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                   className="input mono"
                   value={keyFile}
                   onChange={(e) => setKeyFile(e.target.value)}
-                  placeholder="例如 /secrets/apfs.key"
                 />
               </div>
 
               <div className="form-actions col-span-2">
-                {!canMount && (
-                  <span className="muted-text">
-                    当前会话处于 <code>{status?.state}</code> 状态，请先「安全弹出并卸载 VM」后再挂载新磁盘。
-                  </span>
-                )}
                 <div className="spacer" />
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={mountBusy || isBooting || !canMount}
+                  disabled={mountBusy || isBusyTransition || !canMount}
                 >
-                  {mountBusy ? '正在提交挂载...' : '启动 VM 并挂载'}
+                  {mountBusy ? '提交中...' : '按高级参数挂载'}
                 </button>
               </div>
             </form>
           </section>
-        </div>
 
-        {/* Right Column: Host Read/Write Usage Panel + Logs */}
-        <div className="col-stack">
-          <section className="card">
-            <div className="card-header">
-              <div className="title-with-icon">
-                <IconFolder size={18} />
-                <div>
-                  <h2 className="card-title">{usage?.title_zh || '宿主机目录读写使用方式'}</h2>
-                  <p className="card-subtitle">
-                    {usage?.summary_zh ||
-                      status?.host_usage_hint ||
-                      (isNative
-                        ? '通过 Linux 原生 FUSE3 挂载，宿主机可直接原生读写以下目录路径。'
-                        : '通过 FUSE3 + :rshared 挂载传播，宿主机可直接原生读写以下目录路径。')}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="usage-summary-grid">
-              <div className="stat-box">
-                <span className="stat-label">读写权限模式</span>
-                <span className={`stat-value ${effectiveReadOnly ? 'text-warn' : 'text-success'}`}>
-                  {effectiveReadOnly ? '只读隔离 (RO)' : '可读写 (RW)'}
-                </span>
-              </div>
-              <div className="stat-box">
-                <span className="stat-label">权限映射 (PUID : PGID)</span>
-                <span className="stat-value mono">
-                  {effectiveIgnorePerms
-                    ? `${effectivePuid} : ${effectivePgid}`
-                    : '保留 macOS 原生属主'}
-                </span>
-              </div>
-              <div className="stat-box">
-                <span className="stat-label">挂载传播方式</span>
-                <span className="stat-value mono">
-                  {usage?.host_propagation || (isNative ? 'direct' : 'rshared')}
-                </span>
-              </div>
-            </div>
-
-            <div className="section-block">
-              <div className="section-label">宿主机可直接访问的目录路径</div>
-              <div className="path-list">
-                {volumeHostPaths.map((vp) => (
-                  <div key={`${vp.name}-${vp.path}`} className="path-card">
-                    <div className="path-card-meta">
-                      <span className="path-vol-name">{vp.name}</span>
-                      <span className={`pill ${vp.readOnly ? 'pill-warn' : 'pill-success'}`}>
-                        {vp.readOnly ? '只读' : '可读写'}
-                      </span>
-                    </div>
-                    <div className="path-card-cmd">
-                      <code className="mono">{vp.path}</code>
-                      <CopyButton text={vp.path} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {usage?.notes_zh && usage.notes_zh.length > 0 && (
-              <div className="section-block">
-                <div className="section-label">挂载注意事项</div>
-                <ul className="note-list">
-                  {usage.notes_zh.map((note, idx) => (
-                    <li key={idx}>{note}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="section-block">
-              <div className="section-label">常用宿主机操作命令</div>
-              <div className="cmd-list">
-                {hostCommands.map((cmd, idx) => (
-                  <div key={idx} className="cmd-box">
-                    <div className="cmd-box-head">
-                      <span>{cmd.label_zh || cmd.label_en || '命令示例'}</span>
-                      <CopyButton text={cmd.command} />
-                    </div>
-                    <pre className="cmd-pre mono">{cmd.command}</pre>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-
-          {/* Idle Auto-Sleep Settings Card */}
-          <section className="card">
-            <div className="card-header idle-card-header">
-              <div className="title-with-icon">
-                <IconClock size={18} />
-                <div>
-                  <h2 className="card-title">空闲自动休眠与内存释放</h2>
-                  <p className="card-subtitle">
-                    无 FUSE I/O 且无活跃网页终端达到设定时长后，自动安全卸载并停止 QEMU 释放内存，支持一键热唤醒。
-                  </p>
-                </div>
-              </div>
-              <div className="idle-select-wrap">
-                <label htmlFor="idle-timeout-select" className="muted-text">
-                  超时时间
-                </label>
-                <select
-                  id="idle-timeout-select"
-                  className="input input-compact"
-                  value={String(idleTimeoutSecs)}
-                  disabled={idleSaving}
-                  onChange={(e) => handleIdleTimeoutChange(Number(e.target.value))}
-                >
-                  <option value="0">关闭</option>
-                  <option value="300">5 分钟</option>
-                  <option value="900">15 分钟</option>
-                  <option value="1800">30 分钟</option>
-                  {![0, 300, 900, 1800].includes(idleTimeoutSecs) && (
-                    <option value={String(idleTimeoutSecs)}>
-                      自定义 ({idleTimeoutSecs} 秒)
-                    </option>
-                  )}
-                </select>
-              </div>
-            </div>
-          </section>
-
-          {/* Runtime Sanitized Logs */}
+          {/* Runtime Logs */}
           <section className="card">
             <div className="card-header">
               <div>
                 <h2 className="card-title">运行日志（已脱敏）</h2>
-                <p className="card-subtitle">
-                  {isNative
-                    ? '查看宿主机运行时、QEMU 与 macOS Guest 挂载状态输出。'
-                    : '查看容器、QEMU 与 macOS Guest 挂载状态输出。'}
-                </p>
+                <p className="card-subtitle">查看 QEMU 与 macOS 引擎调试输出。</p>
               </div>
               <div className="btn-row">
                 {showLogs && (
                   <button
                     type="button"
                     className="btn btn-secondary btn-xs"
-                    onClick={fetchLogs}
+                    onClick={() => void fetchLogs()}
                     disabled={logsLoading}
                   >
                     刷新日志
@@ -1476,15 +1516,14 @@ export const StoragePanel: React.FC<StoragePanelProps> = ({ status, onRefreshSta
                 </button>
               </div>
             </div>
-
             {showLogs && (
               <pre className="log-viewer mono">
                 {logs.length > 0 ? logs.join('\n') : '暂无日志输出。'}
               </pre>
             )}
           </section>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 };

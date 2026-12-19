@@ -1,9 +1,18 @@
 import React from 'react';
 import type { StatusResponse } from '../types';
-import { formatBytes, formatCount, formatRate, getStateMeta } from '../utils';
-import { IconBook, IconDisk, IconKey, IconMoon, IconSun, IconTerminal } from './Icons';
+import { formatCount, formatRate, getStateMeta } from '../utils';
+import {
+  IconBook,
+  IconDisk,
+  IconFolder,
+  IconKey,
+  IconMoon,
+  IconSliders,
+  IconSun,
+  IconTerminal,
+} from './Icons';
 
-export type ActiveTab = 'storage' | 'terminal' | 'docs';
+export type ActiveTab = 'storage' | 'finder' | 'terminal' | 'docs';
 export type ThemeMode = 'dark' | 'light';
 
 interface TopBarProps {
@@ -12,10 +21,13 @@ interface TopBarProps {
   status: StatusResponse | null;
   ioRate: { readBps: number; writeBps: number };
   hasToken: boolean;
+  authRequired: boolean;
   authPromptActive: boolean;
   onOpenAuth: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  advancedMode: boolean;
+  onToggleAdvanced: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -24,13 +36,29 @@ export const TopBar: React.FC<TopBarProps> = ({
   status,
   ioRate,
   hasToken,
+  authRequired,
   authPromptActive,
   onOpenAuth,
   theme,
   onToggleTheme,
+  advancedMode,
+  onToggleAdvanced,
 }) => {
+  const stateLower = (status?.state || 'idle').toLowerCase();
+  const isMounted = stateLower === 'mounted';
   const stateMeta = getStateMeta(status?.state);
   const stats = status?.stats;
+
+  const friendlyStateLabel = (() => {
+    if (isMounted) {
+      return status?.read_only ? '已挂载 · 只读保护' : '已挂载 · 可读写';
+    }
+    if (stateLower === 'booting') return '正在连接硬盘...';
+    if (stateLower === 'locked') return '等待密码解锁';
+    if (stateLower === 'unmounting') return '正在安全弹出...';
+    if (stateLower === 'error') return '需要处理';
+    return '待机就绪';
+  })();
 
   return (
     <header className="topbar">
@@ -42,7 +70,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
             <div className="brand-text">
               <span className="brand-name">anymacfs</span>
-              <span className="brand-sub">APFS / HFS+ 存储网关</span>
+              <span className="brand-sub">Mac 硬盘读写助手</span>
             </div>
           </div>
 
@@ -53,50 +81,63 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={() => onSelectTab('storage')}
             >
               <IconDisk size={15} />
-              <span>存储与挂载</span>
+              <span>我的硬盘</span>
             </button>
             <button
               type="button"
-              className={`nav-tab ${activeTab === 'terminal' ? 'active' : ''}`}
-              onClick={() => onSelectTab('terminal')}
+              className={`nav-tab ${activeTab === 'finder' ? 'active' : ''}`}
+              onClick={() => onSelectTab('finder')}
             >
-              <IconTerminal size={15} />
-              <span>网页终端</span>
+              <IconFolder size={15} />
+              <span>文件管理 (Finder)</span>
+              {isMounted && <span className="tab-live-dot" aria-hidden="true" />}
             </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'docs' ? 'active' : ''}`}
-              onClick={() => onSelectTab('docs')}
-            >
-              <IconBook size={15} />
-              <span>LLM API 文档</span>
-            </button>
+            {advancedMode && (
+              <>
+                <button
+                  type="button"
+                  className={`nav-tab ${activeTab === 'terminal' ? 'active' : ''}`}
+                  onClick={() => onSelectTab('terminal')}
+                >
+                  <IconTerminal size={15} />
+                  <span>网页终端</span>
+                </button>
+                <button
+                  type="button"
+                  className={`nav-tab ${activeTab === 'docs' ? 'active' : ''}`}
+                  onClick={() => onSelectTab('docs')}
+                >
+                  <IconBook size={15} />
+                  <span>自动化 API</span>
+                </button>
+              </>
+            )}
           </nav>
         </div>
 
         <div className="topbar-right">
-          <div className="telemetry-strip" title="实时 FUSE3 吞吐与操作计数">
-            <div className="telemetry-item">
-              <span className="telemetry-label">读</span>
-              <span className="telemetry-value mono">
-                {formatRate(ioRate.readBps)}
-              </span>
-              <span className="telemetry-sub mono">({formatBytes(stats?.read_bytes ?? 0)})</span>
+          {isMounted && (
+            <div className="telemetry-strip" title="当前实时硬盘读写速度">
+              <div className="telemetry-item">
+                <span className="telemetry-label">读</span>
+                <span className="telemetry-value mono">{formatRate(ioRate.readBps)}</span>
+              </div>
+              <div className="telemetry-sep" />
+              <div className="telemetry-item">
+                <span className="telemetry-label">写</span>
+                <span className="telemetry-value mono">{formatRate(ioRate.writeBps)}</span>
+              </div>
+              {advancedMode && (
+                <>
+                  <div className="telemetry-sep" />
+                  <div className="telemetry-item">
+                    <span className="telemetry-label">Ops</span>
+                    <span className="telemetry-value mono">{formatCount(stats?.ops_total ?? 0)}</span>
+                  </div>
+                </>
+              )}
             </div>
-            <div className="telemetry-sep" />
-            <div className="telemetry-item">
-              <span className="telemetry-label">写</span>
-              <span className="telemetry-value mono">
-                {formatRate(ioRate.writeBps)}
-              </span>
-              <span className="telemetry-sub mono">({formatBytes(stats?.write_bytes ?? 0)})</span>
-            </div>
-            <div className="telemetry-sep" />
-            <div className="telemetry-item">
-              <span className="telemetry-label">Ops</span>
-              <span className="telemetry-value mono">{formatCount(stats?.ops_total ?? 0)}</span>
-            </div>
-          </div>
+          )}
 
           {status?.active_snapshot && (
             <span
@@ -107,26 +148,37 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           )}
 
-          {status?.auto_slept && (status?.state || '').toLowerCase() === 'idle' && (
-            <span className="pill pill-info" title="空闲自动休眠已释放 QEMU 内存">
-              已休眠
+          {status?.auto_slept && stateLower === 'idle' && (
+            <span className="pill pill-info" title="空闲自动休眠已释放内存">
+              已休眠省电
             </span>
           )}
 
-          <span className={`state-badge tone-${stateMeta.tone}`} title={stateMeta.zhLabel}>
+          <span className={`state-badge tone-${stateMeta.tone}`} title={friendlyStateLabel}>
             <span className="state-dot" />
-            <span>{stateMeta.badgeText}</span>
-            <span className="state-zh">· {stateMeta.zhLabel}</span>
+            <span>{friendlyStateLabel}</span>
           </span>
+
+          {(authRequired || authPromptActive || hasToken) && (
+            <button
+              type="button"
+              className={`btn btn-ghost btn-sm ${authPromptActive ? 'btn-warn-outline' : ''}`}
+              onClick={onOpenAuth}
+              title="配置访问口令"
+            >
+              <IconKey size={14} />
+              <span>{hasToken ? '已授权' : '输入口令'}</span>
+            </button>
+          )}
 
           <button
             type="button"
-            className={`btn btn-ghost btn-sm ${authPromptActive ? 'btn-warn-outline' : ''}`}
-            onClick={onOpenAuth}
-            title="配置 Bearer Token（仅保存在当前会话 sessionStorage）"
+            className={`btn btn-sm ${advancedMode ? 'btn-secondary' : 'btn-ghost'}`}
+            onClick={onToggleAdvanced}
+            title="切换高级模式（显示网页终端、自动化 API 与底层参数）"
           >
-            <IconKey size={14} />
-            <span>{hasToken ? 'Token 已配置' : '配置 Token'}</span>
+            <IconSliders size={14} />
+            <span>{advancedMode ? '高级模式' : '高级'}</span>
           </button>
 
           <button

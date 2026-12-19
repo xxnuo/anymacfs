@@ -48,6 +48,11 @@ export interface StatusResponse {
   auto_slept?: boolean;
   last_target?: string | null;
   recent_hotplug?: string | null;
+  stage?: string | null;
+  stage_detail?: string | null;
+  stage_pct?: number | null;
+  desktop_gui?: boolean;
+  snapshot_cached?: boolean;
   volumes: MountedVolumeInfo[];
   stats: StatusStats;
   error?: string | null;
@@ -75,6 +80,7 @@ export interface DiskEntry {
   removable?: boolean;
   read_only?: boolean;
   mounted_on_host?: boolean;
+  is_system_disk?: boolean;
   has_apple_fs?: boolean;
   is_4kn?: boolean;
   usb_external?: boolean;
@@ -169,12 +175,52 @@ export interface UnmountRequest {
   stop_vm?: boolean;
 }
 
+export interface BusyProcessInfo {
+  pid: number;
+  comm: string;
+  kind: string;
+}
+
 export interface UnmountResponse {
   ok: boolean;
   state?: string;
   message?: string;
   warnings?: string[];
+  busy_processes?: BusyProcessInfo[];
   error?: string;
+}
+
+export interface FinderEntry {
+  name: string;
+  path: string;
+  kind: 'dir' | 'file' | 'symlink' | 'other';
+  size_bytes: number;
+  modified_ms: number;
+  symlink_target?: string | null;
+  ext: string;
+}
+
+export interface FinderListResponse {
+  ok: boolean;
+  path: string;
+  parent_path?: string | null;
+  read_only: boolean;
+  total_bytes: number;
+  free_bytes: number;
+  entries: FinderEntry[];
+  truncated: boolean;
+}
+
+export interface FinderPreviewResponse {
+  ok: boolean;
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_ms: number;
+  mime: string;
+  preview_kind: 'text' | 'image' | 'pdf' | 'audio' | 'video' | 'binary';
+  text_content?: string | null;
+  truncated: boolean;
 }
 
 export interface UsageCommand {

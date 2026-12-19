@@ -1,7 +1,10 @@
 import type {
+  BusyProcessInfo,
   CreateSnapshotRequest,
   CreateSnapshotResponse,
   DisksResponse,
+  FinderListResponse,
+  FinderPreviewResponse,
   IdleSettingsResponse,
   ListSnapshotsResponse,
   LlmGuideResponse,
@@ -52,12 +55,14 @@ export function clearStoredToken(): void {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  busyProcesses?: BusyProcessInfo[];
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code?: string, busyProcesses?: BusyProcessInfo[]) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.busyProcesses = busyProcesses;
   }
 }
 
@@ -97,9 +102,10 @@ async function requestJson<T>(url: string, init: RequestInit = {}, auth = true):
     const errObj = (parsed && typeof parsed === 'object' ? parsed : {}) as {
       message?: string;
       error?: string;
+      busy_processes?: BusyProcessInfo[];
     };
     const msg = errObj.message || errObj.error || `HTTP ${res.status} ${res.statusText}`;
-    throw new ApiError(res.status, msg, errObj.error);
+    throw new ApiError(res.status, msg, errObj.error, errObj.busy_processes);
   }
 
   return (parsed ?? {}) as T;
@@ -185,6 +191,121 @@ export const api = {
 
   getLogs(tail = 120): Promise<LogsResponse> {
     return requestJson<LogsResponse>(`/api/v1/logs?tail=${tail}`);
+  },
+
+  fsList(path = '/', showHidden = false): Promise<FinderListResponse> {
+    const params = new URLSearchParams({
+      path: path || '/',
+      show_hidden: showHidden ? 'true' : 'false',
+    });
+    return requestJson<FinderListResponse>(`/api/v1/fs/list?${params.toString()}`);
+  },
+
+  fsPreview(path: string): Promise<FinderPreviewResponse> {
+    const params = new URLSearchParams({ path });
+    return requestJson<FinderPreviewResponse>(`/api/v1/fs/preview?${params.toString()}`);
+  },
+
+  fsDownloadUrl(path: string, inline = false): string {
+    const params = new URLSearchParams({
+      path,
+      inline: inline ? 'true' : 'false',
+    });
+    const token = getStoredToken();
+    if (token) {
+      params.set('token', token);
+    }
+    return `/api/v1/fs/download?${params.toString()}`;
+  },
+
+  fsMkdir(path: string): Promise<{ ok: boolean; path: string }> {
+    return requestJson<{ ok: boolean; path: string }>('/api/v1/fs/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+  },
+
+  fsRename(
+    from: string,
+    to: string,
+    overwrite = false
+  ): Promise<{ ok: boolean; path: string }> {
+    return requestJson<{ ok: boolean; path: string }>('/api/v1/fs/rename', {
+      method: 'POST',
+      body: JSON.stringify({ from, to, overwrite }),
+    });
+  },
+
+  fsCopy(
+    from: string,
+    to?: string
+  ): Promise<{ ok: boolean; path: string; elapsed_ms?: number }> {
+    return requestJson<{ ok: boolean; path: string; elapsed_ms?: number }>('/api/v1/fs/copy', {
+      method: 'POST',
+      body: JSON.stringify(to ? { from, to } : { from }),
+    });
+  },
+
+  fsDelete(paths: string[]): Promise<{ ok: boolean; deleted: number }> {
+    return requestJson<{ ok: boolean; deleted: number }>('/api/v1/fs/delete', {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    });
+  },
+
+  fsUpload(
+    dir: string,
+    file: File,
+    overwrite = false,
+    onProgress?: (pct: number) => void
+  ): Promise<{ ok: boolean; path: string; size_bytes: number }> {
+    return new Promise((resolve, reject) => {
+      const params = new URLSearchParams({
+        dir: dir || '/',
+        name: file.name,
+        overwrite: overwrite ? 'true' : 'false',
+      });
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/v1/fs/upload?${params.toString()}`);
+      const token = getStoredToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (onProgress && ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed as { ok: boolean; path: string; size_bytes: number });
+        } else {
+          if (xhr.status === 401 && onUnauthorizedHandler) {
+            onUnauthorizedHandler();
+          }
+          const msg =
+            (typeof parsed.message === 'string' && parsed.message) ||
+            (typeof parsed.error === 'string' && parsed.error) ||
+            `上传失败 (HTTP ${xhr.status})`;
+          reject(new ApiError(xhr.status, msg, typeof parsed.error === 'string' ? parsed.error : undefined));
+        }
+      };
+      xhr.onerror = () => reject(new ApiError(0, '上传过程中网络连接中断'));
+      xhr.send(file);
+    });
+  },
+
+  openSystemFolder(path?: string): Promise<{ ok: boolean; opened_path: string }> {
+    return requestJson<{ ok: boolean; opened_path: string }>('/api/v1/system/open-folder', {
+      method: 'POST',
+      body: JSON.stringify(path ? { path } : {}),
+    });
   },
 
   getLlmsTxt(): Promise<string> {
