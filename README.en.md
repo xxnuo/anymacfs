@@ -35,11 +35,12 @@ flowchart LR
 ## Quick Start
 
 ```bash
-# Option 1: Start the Web Console with the single binary and open http://127.0.0.1:8080
-sudo FAST_BOOT=true ./dist/anymacfs web --port 8080
+# Option 1: Zero-arg Linux Desktop (X11 / Wayland) launch — auto-opens the Web Console & built-in Finder
+# (FAST_BOOT 1-2s restore & ~/MacDrives enabled by default; prepend sudo for raw /dev/sdX access if needed)
+./dist/anymacfs
 
-# Option 2: One-command Docker mount
-TARGET=/dev/sdb HOST_MOUNT_POINT=/mnt/apfs FAST_BOOT=true docker compose -f docker/docker-compose.yml up
+# Option 2: Zero-config Docker launch — open http://127.0.0.1:8080 to mount and manage files in Finder
+docker compose -f docker/docker-compose.yml up
 ```
 
 ## Performance Benchmarks

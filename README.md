@@ -35,11 +35,12 @@ flowchart LR
 ## 快速开始
 
 ```bash
-# 方式一：本地单文件启动网页控制台，浏览器打开 http://127.0.0.1:8080 即可挂载、解锁与弹出
-sudo FAST_BOOT=true ./dist/anymacfs web --port 8080
+# 方式一：Linux 桌面（X11 / Wayland）零参数启动，自动打开图形控制台与内置 Finder 文件管理器
+# （默认开启 1~2 秒极速启动与 ~/MacDrives 挂载目录；直通裸块设备 /dev/sdX 时可加 sudo）
+./dist/anymacfs
 
-# 方式二：Docker 一键挂载
-TARGET=/dev/sdb HOST_MOUNT_POINT=/mnt/apfs FAST_BOOT=true docker compose -f docker/docker-compose.yml up
+# 方式二：Docker 零配置启动，浏览器打开 http://127.0.0.1:8080 即可一键挂载与网页传输文件
+docker compose -f docker/docker-compose.yml up
 ```
 
 ## 实测性能参考

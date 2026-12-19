@@ -142,7 +142,7 @@ async fn require_mounted_sandbox(
             "当前处于只读保护模式，禁止修改硬盘内容",
         ));
     }
-    let mount_root = fs::canonicalize(&mp).map_err(|e| {
+    let mount_root = tokio::fs::canonicalize(&mp).await.map_err(|e| {
         err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "mount_root_unavailable",
@@ -398,94 +398,96 @@ pub async fn get_fs_list(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (logical, dir_path) = match resolve_existing_readable(&sandbox.mount_root, &query.path) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
 
     let show_hidden = query.show_hidden;
-    let logical_clone = logical.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<FinderEntry>, bool, u64, u64), String> {
-        let meta = fs::metadata(&dir_path).map_err(|e| format!("无法读取目录属性: {e}"))?;
-        if !meta.is_dir() {
-            return Err("目标路径不是目录".to_string());
-        }
-        let (total_bytes, free_bytes) = statvfs_space(&dir_path);
-        let read_dir = fs::read_dir(&dir_path).map_err(|e| format!("读取目录内容失败: {e}"))?;
-
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        for item in read_dir.flatten() {
-            let name_os = item.file_name();
-            let name = name_os.to_string_lossy().into_owned();
-            if !show_hidden && is_hidden_macos_entry(&name) {
-                continue;
+    let raw_path = query.path;
+    let mount_root = sandbox.mount_root;
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<(String, Vec<FinderEntry>, bool, u64, u64), Response> {
+            let (logical, dir_path) = resolve_existing_readable(&mount_root, &raw_path)?;
+            let meta = fs::metadata(&dir_path)
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "list_failed", format!("无法读取目录属性: {e}")))?;
+            if !meta.is_dir() {
+                return Err(err_resp(StatusCode::BAD_REQUEST, "list_failed", "目标路径不是目录"));
             }
-            if entries.len() >= MAX_LIST_ENTRIES {
-                truncated = true;
-                break;
-            }
+            let (total_bytes, free_bytes) = statvfs_space(&dir_path);
+            let read_dir = fs::read_dir(&dir_path)
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "list_failed", format!("读取目录内容失败: {e}")))?;
 
-            let full = item.path();
-            let sym_meta = match fs::symlink_metadata(&full) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let ft = sym_meta.file_type();
-            let (kind, symlink_target) = if ft.is_dir() {
-                ("dir", None)
-            } else if ft.is_file() {
-                ("file", None)
-            } else if ft.is_symlink() {
-                let tgt = fs::read_link(&full)
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            for item in read_dir.flatten() {
+                let name_os = item.file_name();
+                let name = name_os.to_string_lossy().into_owned();
+                if !show_hidden && is_hidden_macos_entry(&name) {
+                    continue;
+                }
+                if entries.len() >= MAX_LIST_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+
+                let full = item.path();
+                let sym_meta = match fs::symlink_metadata(&full) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let ft = sym_meta.file_type();
+                let (kind, symlink_target) = if ft.is_dir() {
+                    ("dir", None)
+                } else if ft.is_file() {
+                    ("file", None)
+                } else if ft.is_symlink() {
+                    let tgt = fs::read_link(&full)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    ("symlink", tgt)
+                } else {
+                    ("other", None)
+                };
+
+                let modified_ms = sym_meta
+                    .modified()
                     .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
-                ("symlink", tgt)
-            } else {
-                ("other", None)
-            };
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
 
-            let modified_ms = sym_meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+                let ext = if kind == "file" {
+                    file_ext_lower(&name)
+                } else {
+                    String::new()
+                };
 
-            let ext = if kind == "file" {
-                file_ext_lower(&name)
-            } else {
-                String::new()
-            };
-
-            entries.push(FinderEntry {
-                path: join_logical(&logical_clone, &name),
-                name,
-                kind,
-                size_bytes: if kind == "dir" { 0 } else { sym_meta.len() },
-                modified_ms,
-                symlink_target,
-                ext,
-            });
-        }
-
-        entries.sort_by(|a, b| {
-            let dir_ord = (b.kind == "dir").cmp(&(a.kind == "dir"));
-            if dir_ord != Ordering::Equal {
-                return dir_ord;
+                entries.push(FinderEntry {
+                    path: join_logical(&logical, &name),
+                    name,
+                    kind,
+                    size_bytes: if kind == "dir" { 0 } else { sym_meta.len() },
+                    modified_ms,
+                    symlink_target,
+                    ext,
+                });
             }
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-        });
 
-        Ok((entries, truncated, total_bytes, free_bytes))
-    })
+            entries.sort_by(|a, b| {
+                let dir_ord = (b.kind == "dir").cmp(&(a.kind == "dir"));
+                if dir_ord != Ordering::Equal {
+                    return dir_ord;
+                }
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+
+            Ok((logical, entries, truncated, total_bytes, free_bytes))
+        },
+    )
     .await;
 
     match res {
-        Ok(Ok((entries, truncated, total_bytes, free_bytes))) => Json(serde_json::json!({
+        Ok(Ok((logical, entries, truncated, total_bytes, free_bytes))) => Json(serde_json::json!({
             "ok": true,
             "path": logical,
             "parent_path": logical_parent(&logical),
@@ -496,7 +498,7 @@ pub async fn get_fs_list(
             "truncated": truncated,
         }))
         .into_response(),
-        Ok(Err(msg)) => err_resp(StatusCode::BAD_REQUEST, "list_failed", msg),
+        Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -520,12 +522,11 @@ pub async fn get_fs_preview(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (logical, file_path) = match resolve_existing_readable(&sandbox.mount_root, &query.path) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
 
+    let mount_root = sandbox.mount_root;
+    let raw_path = query.path;
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Response> {
+        let (logical, file_path) = resolve_existing_readable(&mount_root, &raw_path)?;
         let meta = fs::metadata(&file_path).map_err(|e| {
             err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -611,25 +612,36 @@ pub async fn get_fs_download(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (_logical, file_path) = match resolve_existing_readable(&sandbox.mount_root, &query.path) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    let meta = match tokio::fs::metadata(&file_path).await {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "not_a_file",
-                "仅支持下载普通文件",
-            );
-        }
-        Err(e) => {
-            return err_resp(
+    let mount_root = sandbox.mount_root;
+    let raw_path = query.path;
+    let resolved = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), Response> {
+        let (_logical, file_path) = resolve_existing_readable(&mount_root, &raw_path)?;
+        let meta = fs::metadata(&file_path).map_err(|e| {
+            err_resp(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 format!("打开文件失败: {e}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "not_a_file",
+                "仅支持下载普通文件",
+            ));
+        }
+        Ok((file_path, meta.len()))
+    })
+    .await;
+
+    let (file_path, len) = match resolved {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("下载解析任务异常: {e}"),
             );
         }
     };
@@ -650,7 +662,6 @@ pub async fn get_fs_download(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download.bin".to_string());
     let mime = mime_for_finder_file(&name);
-    let len = meta.len();
 
     let byte_stream = stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -716,26 +727,40 @@ pub async fn post_fs_mkdir(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (logical, target_path) = match resolve_new_destination(&sandbox.mount_root, &body.path) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let mount_root = sandbox.mount_root;
+    let raw_path = body.path;
+    let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        let (logical, target_path) = resolve_new_destination(&mount_root, &raw_path)?;
+        fs::create_dir(&target_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                err_resp(
+                    StatusCode::CONFLICT,
+                    "already_exists",
+                    format!("同名文件或文件夹已存在: {logical}"),
+                )
+            } else {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "mkdir_failed",
+                    format!("创建文件夹失败: {e}"),
+                )
+            }
+        })?;
+        Ok(logical)
+    })
+    .await;
 
-    match tokio::fs::create_dir(&target_path).await {
-        Ok(()) => Json(serde_json::json!({
+    match res {
+        Ok(Ok(logical)) => Json(serde_json::json!({
             "ok": true,
             "path": logical,
         }))
         .into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => err_resp(
-            StatusCode::CONFLICT,
-            "already_exists",
-            format!("同名文件或文件夹已存在: {logical}"),
-        ),
+        Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "mkdir_failed",
-            format!("创建文件夹失败: {e}"),
+            "internal_error",
+            format!("创建文件夹任务异常: {e}"),
         ),
     }
 }
@@ -756,32 +781,39 @@ pub async fn post_fs_rename(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (_from_logical, from_path) = match resolve_existing_nofollow(&sandbox.mount_root, &body.from) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let (to_logical, to_path) = match resolve_new_destination(&sandbox.mount_root, &body.to) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if !body.overwrite && fs::symlink_metadata(&to_path).is_ok() {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "already_exists",
-            format!("目标名称已存在: {to_logical}"),
-        );
-    }
+    let mount_root = sandbox.mount_root;
+    let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        let (_from_logical, from_path) = resolve_existing_nofollow(&mount_root, &body.from)?;
+        let (to_logical, to_path) = resolve_new_destination(&mount_root, &body.to)?;
+        if !body.overwrite && fs::symlink_metadata(&to_path).is_ok() {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                "already_exists",
+                format!("目标名称已存在: {to_logical}"),
+            ));
+        }
+        fs::rename(&from_path, &to_path).map_err(|e| {
+            err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rename_failed",
+                format!("重命名或移动失败: {e}"),
+            )
+        })?;
+        Ok(to_logical)
+    })
+    .await;
 
-    match tokio::fs::rename(&from_path, &to_path).await {
-        Ok(()) => Json(serde_json::json!({
+    match res {
+        Ok(Ok(to_logical)) => Json(serde_json::json!({
             "ok": true,
             "path": to_logical,
         }))
         .into_response(),
+        Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "rename_failed",
-            format!("重命名或移动失败: {e}"),
+            "internal_error",
+            format!("重命名任务异常: {e}"),
         ),
     }
 }
@@ -864,61 +896,61 @@ pub async fn post_fs_copy(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let (from_logical, from_path) = match resolve_existing_nofollow(&sandbox.mount_root, &body.from) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    let (to_logical, to_path) = match body.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_to) if normalize_logical_path(raw_to).ok().as_deref() != Some(from_logical.as_str()) => {
-            match resolve_new_destination(&sandbox.mount_root, raw_to) {
-                Ok(v) => v,
-                Err(r) => return r,
-            }
-        }
-        _ => {
-            let dup = generate_duplicate_path(&from_path);
-            let rel = dup
-                .strip_prefix(&sandbox.mount_root)
-                .map(|p| format!("/{}", p.to_string_lossy()))
-                .unwrap_or_else(|_| from_logical.clone());
-            (rel, dup)
-        }
-    };
-
-    if fs::symlink_metadata(&to_path).is_ok() {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "already_exists",
-            format!("目标路径已存在: {to_logical}"),
-        );
-    }
-
-    // Prevent copying a directory into its own descendant.
-    if to_path.starts_with(&from_path) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_copy",
-            "不能将文件夹复制到其自身子目录中",
-        );
-    }
-
+    let mount_root = sandbox.mount_root;
     let start = Instant::now();
-    let res = tokio::task::spawn_blocking(move || copy_entry_recursive(&from_path, &to_path)).await;
+    let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        let (from_logical, from_path) = resolve_existing_nofollow(&mount_root, &body.from)?;
+        let (to_logical, to_path) = match body.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_to)
+                if normalize_logical_path(raw_to).ok().as_deref() != Some(from_logical.as_str()) =>
+            {
+                resolve_new_destination(&mount_root, raw_to)?
+            }
+            _ => {
+                let dup = generate_duplicate_path(&from_path);
+                let rel = dup
+                    .strip_prefix(&mount_root)
+                    .map(|p| format!("/{}", p.to_string_lossy()))
+                    .unwrap_or_else(|_| from_logical.clone());
+                (rel, dup)
+            }
+        };
+
+        if fs::symlink_metadata(&to_path).is_ok() {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                "already_exists",
+                format!("目标路径已存在: {to_logical}"),
+            ));
+        }
+        if to_path.starts_with(&from_path) {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_copy",
+                "不能将文件夹复制到其自身子目录中",
+            ));
+        }
+
+        copy_entry_recursive(&from_path, &to_path).map_err(|e| {
+            err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "copy_failed",
+                format!("复制失败: {e}"),
+            )
+        })?;
+        Ok(to_logical)
+    })
+    .await;
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     match res {
-        Ok(Ok(())) => Json(serde_json::json!({
+        Ok(Ok(to_logical)) => Json(serde_json::json!({
             "ok": true,
             "path": to_logical,
             "elapsed_ms": elapsed_ms,
         }))
         .into_response(),
-        Ok(Err(e)) => err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "copy_failed",
-            format!("复制失败: {e}"),
-        ),
+        Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -944,24 +976,40 @@ pub async fn post_fs_delete(
         return err_resp(StatusCode::BAD_REQUEST, "bad_request", "请至少选择一项要删除的文件");
     }
 
-    let mut targets = Vec::with_capacity(body.paths.len());
-    for raw in &body.paths {
-        match resolve_existing_nofollow(&sandbox.mount_root, raw) {
-            Ok((logical, full)) => targets.push((logical, full)),
-            Err(r) => return r,
+    let mount_root = sandbox.mount_root;
+    let raw_paths = body.paths;
+    let res = tokio::task::spawn_blocking(move || -> Result<usize, Response> {
+        let mut targets = Vec::with_capacity(raw_paths.len());
+        for raw in &raw_paths {
+            let (logical, full) = resolve_existing_nofollow(&mount_root, raw)?;
+            targets.push((logical, full));
         }
-    }
 
-    let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
         let mut deleted = 0usize;
         for (logical, path) in targets {
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| format!("无法访问 {logical}: {e}"))?;
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "delete_failed",
+                    format!("无法访问 {logical}: {e}"),
+                )
+            })?;
             if meta.file_type().is_dir() {
-                fs::remove_dir_all(&path)
-                    .map_err(|e| format!("删除文件夹 {logical} 失败: {e}"))?;
+                fs::remove_dir_all(&path).map_err(|e| {
+                    err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "delete_failed",
+                        format!("删除文件夹 {logical} 失败: {e}"),
+                    )
+                })?;
             } else {
-                fs::remove_file(&path).map_err(|e| format!("删除文件 {logical} 失败: {e}"))?;
+                fs::remove_file(&path).map_err(|e| {
+                    err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "delete_failed",
+                        format!("删除文件 {logical} 失败: {e}"),
+                    )
+                })?;
             }
             deleted += 1;
         }
@@ -975,7 +1023,7 @@ pub async fn post_fs_delete(
             "deleted": deleted,
         }))
         .into_response(),
-        Ok(Err(msg)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "delete_failed", msg),
+        Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -1006,23 +1054,45 @@ pub async fn post_fs_upload(
         Ok(n) => n,
         Err(r) => return r,
     };
-    let (dir_logical, dir_path) = match resolve_existing_readable(&sandbox.mount_root, &query.dir) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if !dir_path.is_dir() {
-        return err_resp(StatusCode::BAD_REQUEST, "not_a_dir", "上传目标路径不是目录");
-    }
+    let mount_root = sandbox.mount_root;
+    let raw_dir = query.dir;
+    let overwrite = query.overwrite;
+    let name_for_block = clean_name.clone();
+    let prep = tokio::task::spawn_blocking(
+        move || -> Result<(PathBuf, String, PathBuf), Response> {
+            let (dir_logical, dir_path) = resolve_existing_readable(&mount_root, &raw_dir)?;
+            if !dir_path.is_dir() {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "not_a_dir",
+                    "上传目标路径不是目录",
+                ));
+            }
+            let dest_logical = join_logical(&dir_logical, &name_for_block);
+            let dest_path = dir_path.join(&name_for_block);
+            if !overwrite && fs::symlink_metadata(&dest_path).is_ok() {
+                return Err(err_resp(
+                    StatusCode::CONFLICT,
+                    "already_exists",
+                    format!("目标文件已存在: {dest_logical}"),
+                ));
+            }
+            Ok((dir_path, dest_logical, dest_path))
+        },
+    )
+    .await;
 
-    let dest_logical = join_logical(&dir_logical, &clean_name);
-    let dest_path = dir_path.join(&clean_name);
-    if !query.overwrite && fs::symlink_metadata(&dest_path).is_ok() {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "already_exists",
-            format!("目标文件已存在: {dest_logical}"),
-        );
-    }
+    let (dir_path, dest_logical, dest_path) = match prep {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("上传路径准备异常: {e}"),
+            );
+        }
+    };
 
     let part_name = format!(".anymacfs-upload-{}.part", uuid::Uuid::new_v4());
     let part_path = dir_path.join(part_name);
@@ -1122,20 +1192,32 @@ pub async fn post_system_open_folder(
         Err(r) => return r,
     };
 
-    let raw_sub = req.path.as_deref().unwrap_or("/");
-    let (_logical, target_dir) = match resolve_existing_readable(&sandbox.mount_root, raw_sub) {
-        Ok(v) => v,
-        Err(r) => return r,
+    let raw_sub = req.path.unwrap_or_else(|| "/".to_string());
+    let mount_root = sandbox.mount_root;
+    let resolved = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        let (_logical, target_dir) = resolve_existing_readable(&mount_root, &raw_sub)?;
+        let open_dir = if target_dir.is_dir() {
+            target_dir
+        } else {
+            target_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(mount_root)
+        };
+        Ok(open_dir.to_string_lossy().into_owned())
+    })
+    .await;
+    let open_str = match resolved {
+        Ok(Ok(s)) => s,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("解析文件夹路径失败: {e}"),
+            );
+        }
     };
-    let open_dir = if target_dir.is_dir() {
-        target_dir
-    } else {
-        target_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or(sandbox.mount_root)
-    };
-    let open_str = open_dir.to_string_lossy().into_owned();
 
     match crate::desktop::open_in_desktop_session(&open_str) {
         Ok(()) => Json(serde_json::json!({
