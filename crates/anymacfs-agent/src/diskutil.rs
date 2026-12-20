@@ -2980,55 +2980,99 @@ pub async fn mount_volumes(
         let mount_path = PathBuf::from(format!("{MOUNT_BASE_DIR}/vol_{vol_id}"));
 
         // Check live kernel mount table via `getfsstat(2)` (<0.1ms) in case `diskarbitrationd`
-        // auto-mounted the volume right after reprobe/hotplug, avoiding `diskutil info` (~340ms).
+        // auto-mounted the volume right after reprobe/hotplug/unlock, avoiding `diskutil info` (~340ms).
         let live_mounts = tokio::task::spawn_blocking(query_live_mounts)
             .await
             .unwrap_or_default();
-        let pre_mp = live_mounts
-            .get(&cand.vol.dev_id)
-            .map(|m| m.mount_point.clone())
-            .or_else(|| cand.vol.mount_point.clone());
-        if let Some(existing_mp) = pre_mp {
-            ensure_unmounted(&cand.vol.dev_id, &existing_mp, cand.vol.encrypted).await?;
-            if cand.vol.encrypted {
-                if let Some(post_unmount) = query_disk_info(&cand.vol.dev_id).await {
-                    if post_unmount.locked == Some(true) {
-                        return Err(DiskError::new(
-                            darwin_errno::EACCES,
-                            format!(
-                                "encrypted volume {} ({}) became locked after unmounting pre-existing mount at {}; re-unlock with OP_UNLOCK_VOLUME",
-                                cand.vol.dev_id, cand.vol.name, existing_mp
-                            ),
-                        ));
+        let actual_path = if cand.vol.encrypted {
+            if let Some(lm) = live_mounts.get(&cand.vol.dev_id) {
+                let live_mp = PathBuf::from(&lm.mount_point);
+                let opts_ok = if should_adopt_encrypted_live_mount(true, req.read_only, lm.read_only) {
+                    if req.ignore_permissions || (req.read_only && !lm.read_only) {
+                        let _ = try_remount_update_options(
+                            &cand.vol.dev_id,
+                            &live_mp,
+                            req.read_only,
+                            req.ignore_permissions,
+                        )
+                        .await;
                     }
+                    true
+                } else {
+                    try_remount_update_options(
+                        &cand.vol.dev_id,
+                        &live_mp,
+                        req.read_only,
+                        req.ignore_permissions,
+                    )
+                    .await
+                };
+                if opts_ok {
+                    info!(
+                        "adopted pre-mounted encrypted APFS volume {} at {} (avoiding re-lock on unmount)",
+                        cand.vol.dev_id,
+                        live_mp.display()
+                    );
+                    Some(live_mp)
+                } else {
+                    ensure_unmounted(&cand.vol.dev_id, &lm.mount_point, true).await?;
+                    if let Some(post_unmount) = query_disk_info(&cand.vol.dev_id).await {
+                        if post_unmount.locked == Some(true) {
+                            return Err(DiskError::new(
+                                darwin_errno::EACCES,
+                                format!(
+                                    "encrypted volume {} ({}) became locked after unmounting pre-existing mount at {}; re-unlock with OP_UNLOCK_VOLUME",
+                                    cand.vol.dev_id, cand.vol.name, lm.mount_point
+                                ),
+                            ));
+                        }
+                    }
+                    None
                 }
+            } else {
+                None
             }
-        }
+        } else {
+            let pre_mp = live_mounts
+                .get(&cand.vol.dev_id)
+                .map(|m| m.mount_point.clone())
+                .or_else(|| cand.vol.mount_point.clone());
+            if let Some(existing_mp) = pre_mp {
+                ensure_unmounted(&cand.vol.dev_id, &existing_mp, false).await?;
+            }
+            None
+        };
 
-        let mp_create = mount_path.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&mp_create))
-            .await
-            .map_err(|e| {
-                DiskError::new(
-                    darwin_errno::EIO,
-                    format!("create_dir_all task panicked: {e}"),
-                )
-            })?
-            .map_err(|e| {
-                DiskError::new(
-                    darwin_errno::EIO,
-                    format!("failed to create mount directory {}: {e}", mount_path.display()),
-                )
-            })?;
+        let actual_path = match actual_path {
+            Some(adopted) => adopted,
+            None => {
+                let mp_create = mount_path.clone();
+                tokio::task::spawn_blocking(move || std::fs::create_dir_all(&mp_create))
+                    .await
+                    .map_err(|e| {
+                        DiskError::new(
+                            darwin_errno::EIO,
+                            format!("create_dir_all task panicked: {e}"),
+                        )
+                    })?
+                    .map_err(|e| {
+                        DiskError::new(
+                            darwin_errno::EIO,
+                            format!("failed to create mount directory {}: {e}", mount_path.display()),
+                        )
+                    })?;
 
-        let actual_path = mount_single_volume(
-            &cand.vol.dev_id,
-            &cand.vol.fs_type,
-            &mount_path,
-            req.read_only,
-            req.ignore_permissions,
-        )
-        .await?;
+                mount_single_volume(
+                    &cand.vol.dev_id,
+                    &cand.vol.fs_type,
+                    &mount_path,
+                    req.read_only,
+                    req.ignore_permissions,
+                    cand.vol.encrypted,
+                )
+                .await?
+            }
+        };
 
         // Read block_size, capacity_bytes, and free_bytes in-process via `statfs(2)` (<0.05ms)
         // instead of spawning `diskutil info -plist` (~340ms).
@@ -3265,6 +3309,69 @@ pub fn should_retry_mount_failure(
         && !is_permanent_mount_error_output(stdout, stderr)
 }
 
+/// Returns `true` if an already-mounted encrypted volume can be adopted in-place without
+/// unmounting (preventing macOS from re-locking the FileVault APFS volume).
+#[inline]
+pub fn should_adopt_encrypted_live_mount(
+    is_encrypted: bool,
+    req_read_only: bool,
+    live_read_only: bool,
+) -> bool {
+    is_encrypted && (!req_read_only || live_read_only)
+}
+
+async fn try_remount_update_options(
+    dev_id: &str,
+    mount_path: &Path,
+    read_only: bool,
+    ignore_permissions: bool,
+) -> bool {
+    let mut opts = Vec::new();
+    if read_only {
+        opts.push("rdonly");
+    }
+    if ignore_permissions {
+        opts.push("noowners");
+    }
+    if opts.is_empty() {
+        return true;
+    }
+    let opt_str = opts.join(",");
+    let mp_str = mount_path.to_string_lossy().into_owned();
+    let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
+
+    if let Ok(out) = run_cmd(MOUNT_BIN, &["-u", "-o", &opt_str, &mp_str]).await {
+        if out.status.success() {
+            info!(
+                "updated mount options ({}) on {} in-place",
+                opt_str, mp_str
+            );
+            return true;
+        }
+    }
+    if let Ok(out) = run_cmd(
+        MOUNT_BIN,
+        &["-u", "-t", "apfs", "-o", &opt_str, &dev_node, &mp_str],
+    )
+    .await
+    {
+        if out.status.success() {
+            info!(
+                "updated mount options ({}) on {} ({}) in-place",
+                opt_str, dev_node, mp_str
+            );
+            return true;
+        }
+        warn!(
+            "in-place mount -u -o {} {} failed: {}",
+            opt_str,
+            mp_str,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    false
+}
+
 enum MountCmdOutcome {
     Output(std::process::Output),
     AlreadyMounted(PathBuf),
@@ -3275,6 +3382,9 @@ async fn run_mount_cmd_retry_busy(
     mount_path: &Path,
     program: &str,
     args: &[&str],
+    is_encrypted: bool,
+    read_only: bool,
+    ignore_permissions: bool,
 ) -> Result<MountCmdOutcome, DiskError> {
     let norm_dev = normalize_dev_id(dev_id);
     for attempt in 1..=4 {
@@ -3282,6 +3392,51 @@ async fn run_mount_cmd_retry_busy(
         if out.status.success() {
             return Ok(MountCmdOutcome::Output(out));
         }
+
+        // For encrypted APFS volumes, `diskarbitrationd` may race in and auto-mount the volume
+        // right after `unlockVolume -nomount`. Adopt that live mount in-place instead of calling
+        // `/sbin/umount` (which immediately re-locks FileVault on macOS Sequoia).
+        if is_encrypted {
+            let live = tokio::task::spawn_blocking(query_live_mounts)
+                .await
+                .unwrap_or_default();
+            if let Some(lm) = live.get(&norm_dev) {
+                let live_path = PathBuf::from(&lm.mount_point);
+                if live_path == mount_path {
+                    return Ok(MountCmdOutcome::AlreadyMounted(live_path));
+                }
+                let adopt_ok =
+                    if should_adopt_encrypted_live_mount(true, read_only, lm.read_only) {
+                        if ignore_permissions || (read_only && !lm.read_only) {
+                            let _ = try_remount_update_options(
+                                &norm_dev,
+                                &live_path,
+                                read_only,
+                                ignore_permissions,
+                            )
+                            .await;
+                        }
+                        true
+                    } else {
+                        try_remount_update_options(
+                            &norm_dev,
+                            &live_path,
+                            read_only,
+                            ignore_permissions,
+                        )
+                        .await
+                    };
+                if adopt_ok {
+                    info!(
+                        "adopted race-automounted encrypted volume {} at {} (avoiding re-lock on unmount)",
+                        norm_dev,
+                        live_path.display()
+                    );
+                    return Ok(MountCmdOutcome::AlreadyMounted(live_path));
+                }
+            }
+        }
+
         if !should_retry_mount_failure(program, attempt, &out.stdout, &out.stderr) {
             return Ok(MountCmdOutcome::Output(out));
         }
@@ -3302,6 +3457,16 @@ async fn run_mount_cmd_retry_busy(
                     live_path.display()
                 );
                 return Ok(MountCmdOutcome::AlreadyMounted(live_path));
+            }
+            if is_encrypted {
+                warn!(
+                    "{} {} failed while encrypted {} is mounted at {} with mismatched flags; skipping umount to avoid re-lock",
+                    program,
+                    args.join(" "),
+                    norm_dev,
+                    lm.mount_point
+                );
+                return Ok(MountCmdOutcome::Output(out));
             }
             warn!(
                 "{} {} failed (busy={}) because {} was auto-mounted at {}; unmounting and retrying (attempt {}/{})",
@@ -3345,6 +3510,7 @@ async fn mount_single_volume(
     mount_path: &Path,
     read_only: bool,
     ignore_permissions: bool,
+    is_encrypted: bool,
 ) -> Result<PathBuf, DiskError> {
     let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
     let mnt_str = mount_path.to_string_lossy().into_owned();
@@ -3379,7 +3545,17 @@ async fn mount_single_volume(
         direct_args.push(&dev_node);
         direct_args.push(&mnt_str);
 
-        match run_mount_cmd_retry_busy(dev_id, mount_path, direct_bin, &direct_args).await? {
+        match run_mount_cmd_retry_busy(
+            dev_id,
+            mount_path,
+            direct_bin,
+            &direct_args,
+            is_encrypted,
+            read_only,
+            ignore_permissions,
+        )
+        .await?
+        {
             MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
             MountCmdOutcome::Output(out) if out.status.success() => {
                 if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
@@ -3419,7 +3595,17 @@ async fn mount_single_volume(
     mount_args.push(&mnt_str);
 
     if Path::new(MOUNT_BIN).exists() {
-        match run_mount_cmd_retry_busy(dev_id, mount_path, MOUNT_BIN, &mount_args).await? {
+        match run_mount_cmd_retry_busy(
+            dev_id,
+            mount_path,
+            MOUNT_BIN,
+            &mount_args,
+            is_encrypted,
+            read_only,
+            ignore_permissions,
+        )
+        .await?
+        {
             MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
             MountCmdOutcome::Output(out) if out.status.success() => {
                 if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
@@ -3463,7 +3649,17 @@ async fn mount_single_volume(
     du_args.push(&mnt_str);
     du_args.push(dev_id);
 
-    match run_mount_cmd_retry_busy(dev_id, mount_path, DISKUTIL_BIN, &du_args).await? {
+    match run_mount_cmd_retry_busy(
+        dev_id,
+        mount_path,
+        DISKUTIL_BIN,
+        &du_args,
+        is_encrypted,
+        read_only,
+        ignore_permissions,
+    )
+    .await?
+    {
         MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
         MountCmdOutcome::Output(out) if out.status.success() => {
             if let Some(actual) = verify_mounted_path(dev_id, mount_path).await {
@@ -3505,7 +3701,17 @@ async fn mount_single_volume(
     }
     min_args.push(dev_id);
 
-    let min_out = match run_mount_cmd_retry_busy(dev_id, mount_path, DISKUTIL_BIN, &min_args).await? {
+    let min_out = match run_mount_cmd_retry_busy(
+        dev_id,
+        mount_path,
+        DISKUTIL_BIN,
+        &min_args,
+        is_encrypted,
+        read_only,
+        ignore_permissions,
+    )
+    .await?
+    {
         MountCmdOutcome::AlreadyMounted(actual) => return Ok(actual),
         MountCmdOutcome::Output(out) => out,
     };
@@ -5138,6 +5344,11 @@ mod tests {
             b"",
             b"Volume failed to mount: Input/output error"
         ));
+        assert!(should_adopt_encrypted_live_mount(true, false, false));
+        assert!(should_adopt_encrypted_live_mount(true, false, true));
+        assert!(should_adopt_encrypted_live_mount(true, true, true));
+        assert!(!should_adopt_encrypted_live_mount(true, true, false));
+        assert!(!should_adopt_encrypted_live_mount(false, false, false));
     }
 
     #[test]
