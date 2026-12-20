@@ -428,6 +428,46 @@ pub struct PrepareSnapshotResponse {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeDiskSlotRequest {
+    pub serial_tag: String,
+    #[serde(default)]
+    pub clear_after_detach: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ProbeDiskSlotResponse {
+    #[serde(default)]
+    pub disk_id: Option<String>,
+    #[serde(default)]
+    pub reprobed: bool,
+    #[serde(default)]
+    pub disk: Option<DiskInfo>,
+    #[serde(default)]
+    pub containers: Vec<ApfsContainerInfo>,
+    #[serde(default)]
+    pub hfs_volumes: Vec<VolumeInfo>,
+    #[serde(default)]
+    pub has_corestorage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnmountDiskRequest {
+    pub disk_id: String,
+    #[serde(default)]
+    pub vol_ids: Vec<u32>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default = "default_true")]
+    pub eject: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SyncVolumesRequest {
+    #[serde(default)]
+    pub vol_ids: Vec<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +673,100 @@ mod tests {
         let prep_default: PrepareSnapshotResponse =
             decode_json(br#"{"synced":false}"#).unwrap();
         assert_eq!(prep_default, PrepareSnapshotResponse::default());
+    }
+
+    #[test]
+    fn multi_disk_slot_control_json_roundtrips() {
+        let probe_req = ProbeDiskSlotRequest {
+            serial_tag: "ANYMACFS-S03".into(),
+            clear_after_detach: true,
+        };
+        assert_eq!(
+            decode_json::<ProbeDiskSlotRequest>(&encode_json(&probe_req).unwrap()).unwrap(),
+            probe_req
+        );
+        let probe_req_min: ProbeDiskSlotRequest =
+            decode_json(br#"{"serial_tag":"ANYMACFS-U16"}"#).unwrap();
+        assert_eq!(probe_req_min.serial_tag, "ANYMACFS-U16");
+        assert!(!probe_req_min.clear_after_detach);
+
+        let probe_resp = ProbeDiskSlotResponse {
+            disk_id: Some("disk4".into()),
+            reprobed: true,
+            disk: Some(DiskInfo {
+                dev_id: "disk4".into(),
+                media_name: "Apple Inc. ANYMACFS-S03 Media".into(),
+                size_bytes: 1_073_741_824,
+                sector_size: 512,
+                protocol: "VirtIO".into(),
+                removable: false,
+                internal: false,
+                ejectable: false,
+                partitions: vec![],
+            }),
+            containers: vec![ApfsContainerInfo {
+                container_dev: "disk5".into(),
+                uuid: "AAAA-BBBB".into(),
+                physical_store: "disk4s2".into(),
+                capacity_bytes: 1_000_000_000,
+                free_bytes: 500_000_000,
+                volumes: vec![],
+            }],
+            hfs_volumes: vec![VolumeInfo {
+                dev_id: "disk4s3".into(),
+                name: "OldHFS".into(),
+                uuid: "CCCC-DDDD".into(),
+                fs_type: "hfs".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: None,
+                capacity_bytes: 100_000,
+                free_bytes: 50_000,
+            }],
+            has_corestorage: true,
+        };
+        assert_eq!(
+            decode_json::<ProbeDiskSlotResponse>(&encode_json(&probe_resp).unwrap()).unwrap(),
+            probe_resp
+        );
+        assert_eq!(
+            decode_json::<ProbeDiskSlotResponse>(br#"{}"#).unwrap(),
+            ProbeDiskSlotResponse::default()
+        );
+
+        let unmount_req = UnmountDiskRequest {
+            disk_id: "disk4".into(),
+            vol_ids: vec![2, 5],
+            force: true,
+            eject: false,
+        };
+        assert_eq!(
+            decode_json::<UnmountDiskRequest>(&encode_json(&unmount_req).unwrap()).unwrap(),
+            unmount_req
+        );
+        let unmount_min: UnmountDiskRequest = decode_json(br#"{"disk_id":"disk4"}"#).unwrap();
+        assert_eq!(
+            unmount_min,
+            UnmountDiskRequest {
+                disk_id: "disk4".into(),
+                vol_ids: vec![],
+                force: false,
+                eject: true,
+            }
+        );
+
+        let sync_req = SyncVolumesRequest {
+            vol_ids: vec![1, 3, 7],
+        };
+        assert_eq!(
+            decode_json::<SyncVolumesRequest>(&encode_json(&sync_req).unwrap()).unwrap(),
+            sync_req
+        );
+        assert_eq!(
+            decode_json::<SyncVolumesRequest>(br#"{}"#).unwrap(),
+            SyncVolumesRequest::default()
+        );
     }
 
     #[test]

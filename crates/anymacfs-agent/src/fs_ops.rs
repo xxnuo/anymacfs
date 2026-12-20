@@ -109,6 +109,27 @@ impl FsState {
         guard.clear();
     }
 
+    /// Flushes dirty active file handles and cached LRU path FDs belonging to `vol_ids`
+    /// plus `libc::sync()`, without closing or blocking other mounted volumes.
+    pub fn sync_volume_ids(&self, vol_ids: &[u32]) -> Result<(), i32> {
+        self.pool.sync_volume_ids(vol_ids)
+    }
+
+    /// Removes `vol_ids` from `volumes` and closes/evicts only matching active FDs,
+    /// directory snapshots, LRU path FDs, and cached dir FDs.
+    pub fn close_volume_ids(&self, vol_ids: &[u32]) -> Result<(), i32> {
+        if vol_ids.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut guard = self.volumes.write().expect("volumes lock poisoned");
+            for &id in vol_ids {
+                guard.remove(&id);
+            }
+        }
+        self.pool.close_volume_ids(vol_ids)
+    }
+
     fn resolve_volume(&self, registry: &MountRegistry, vol_id: u32) -> Result<VolumeRoot, i32> {
         {
             let guard = self.volumes.read().expect("volumes lock poisoned");
@@ -4389,5 +4410,120 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&ro_root);
+    }
+
+    #[test]
+    fn fs_state_sync_and_close_volume_ids_isolate_other_disks() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!(
+                "fs_ops_vol_isolate_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        let r1 = base.join("v1");
+        let r2 = base.join("v2");
+        std::fs::create_dir_all(r1.join("sub")).unwrap();
+        std::fs::create_dir_all(r2.join("sub")).unwrap();
+        std::fs::write(r1.join("sub/a.txt"), b"one").unwrap();
+        std::fs::write(r2.join("sub/b.txt"), b"two").unwrap();
+
+        let registry = MountRegistry::new();
+        let v1 = registry.allocate_vol_id();
+        let v2 = registry.allocate_vol_id();
+        for (vol_id, disk_id, path) in [(v1, "disk1", &r1), (v2, "disk2", &r2)] {
+            registry.register(ActiveMount {
+                vol_id,
+                disk_id: disk_id.into(),
+                container_dev: None,
+                dev_id: format!("{disk_id}s1"),
+                name: disk_id.into(),
+                uuid: format!("u-{vol_id}"),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                mount_path: path.clone(),
+                read_only: false,
+                disk_ejectable: false,
+            });
+        }
+
+        let fs = FsState::new();
+        fs.sync_volumes(&registry);
+
+        let o1 = fs
+            .open(
+                &registry,
+                &OpenReq {
+                    vol_id: v1,
+                    rel_path: "sub/a.txt".into(),
+                    flags: crate::fs_ops::PROTO_O_WRONLY,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+        let o2 = fs
+            .open(
+                &registry,
+                &OpenReq {
+                    vol_id: v2,
+                    rel_path: "sub/b.txt".into(),
+                    flags: crate::fs_ops::PROTO_O_WRONLY,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+
+        fs.write(
+            &WriteHeader {
+                vol_id: v1,
+                fh: o1.fh,
+                offset: 0,
+                write_flags: 0,
+            },
+            b"ONE!",
+        )
+        .unwrap();
+        fs.write(
+            &WriteHeader {
+                vol_id: v2,
+                fh: o2.fh,
+                offset: 0,
+                write_flags: 0,
+            },
+            b"TWO!",
+        )
+        .unwrap();
+
+        fs.sync_volume_ids(&[v1]).unwrap();
+        assert!(!fs.pool.active_fds.get(v1, o1.fh).unwrap().is_dirty());
+        assert!(fs.pool.active_fds.get(v2, o2.fh).unwrap().is_dirty());
+
+        registry.remove_disk_mounts("disk1", &[v1]);
+        fs.close_volume_ids(&[v1]).unwrap();
+
+        assert!(fs.pool.active_fds.get(v1, o1.fh).is_err());
+        assert!(fs.lookup(
+            &registry,
+            &LookupReq {
+                vol_id: v1,
+                rel_path: "sub/a.txt".into(),
+            }
+        )
+        .is_err());
+
+        // disk2 / v2 remains open, dirty, cached, and writable.
+        assert!(fs.pool.active_fds.get(v2, o2.fh).unwrap().is_dirty());
+        assert!(fs
+            .lookup(
+                &registry,
+                &LookupReq {
+                    vol_id: v2,
+                    rel_path: "sub/b.txt".into(),
+                }
+            )
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

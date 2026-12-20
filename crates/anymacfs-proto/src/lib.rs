@@ -10,7 +10,8 @@ pub use frame::{
     write_all_vectored, write_frame, write_frame_vectored, FrameHeader, Opcode, ProtoError,
     FLAG_DIRECT_IO, FLAG_ERROR, FLAG_READONLY, FLAG_RESPONSE, HEADER_LEN, MAGIC, MAX_PAYLOAD_LEN,
     OP_BATCH_CREATE_WRITE_CLOSE, OP_BATCH_OPENDIR, OP_BATCH_RELEASE, OP_BATCH_UNLINK,
-    OP_BATCH_WRITE_CLOSE, OP_WRITE_CLOSE, VERSION,
+    OP_BATCH_WRITE_CLOSE, OP_PROBE_DISK_SLOT, OP_SYNC_VOLUMES, OP_UNMOUNT_DISK, OP_WRITE_CLOSE,
+    VERSION,
 };
 pub use fs::{
     BatchCreateWriteCloseItem, BatchCreateWriteCloseReq, BatchCreateWriteCloseResp,

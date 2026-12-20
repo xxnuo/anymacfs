@@ -650,6 +650,43 @@ impl ActiveFdTable {
         out
     }
 
+    pub fn snapshot_volumes(&self, vol_ids: &[u32]) -> Vec<Arc<OpenFile>> {
+        if vol_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.read().expect("active_fds lock poisoned");
+            for file in guard.values() {
+                if vol_ids.contains(&file.vol_id) {
+                    out.push(Arc::clone(file));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn drain_volumes(&self, vol_ids: &[u32]) -> Vec<Arc<OpenFile>> {
+        if vol_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let mut guard = shard.write().expect("active_fds lock poisoned");
+            let remove_keys: Vec<u64> = guard
+                .iter()
+                .filter(|(_, f)| vol_ids.contains(&f.vol_id))
+                .map(|(&fh, _)| fh)
+                .collect();
+            for fh in remove_keys {
+                if let Some(f) = guard.remove(&fh) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+
     pub fn drain_all(&self) -> Vec<Arc<OpenFile>> {
         let mut out = Vec::new();
         for shard in &self.shards {
@@ -816,10 +853,36 @@ impl ShardedLruPool {
         }
     }
 
+    pub fn snapshot_volumes(&self, vol_ids: &[u32]) -> Vec<Arc<CachedPathFd>> {
+        if vol_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for shard_lock in &self.shards {
+            let shard = shard_lock.lock().expect("lru_pool lock poisoned");
+            for slot in &shard.slots {
+                if vol_ids.contains(&slot.vol_id) {
+                    out.push(Arc::clone(&slot.handle));
+                }
+            }
+        }
+        out
+    }
+
     pub fn invalidate_vol(&self, vol_id: u32) {
         for shard_lock in &self.shards {
             let mut shard = shard_lock.lock().expect("lru_pool lock poisoned");
             shard.slots.retain(|s| s.vol_id != vol_id);
+        }
+    }
+
+    pub fn invalidate_volumes(&self, vol_ids: &[u32]) {
+        if vol_ids.is_empty() {
+            return;
+        }
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("lru_pool lock poisoned");
+            shard.slots.retain(|s| !vol_ids.contains(&s.vol_id));
         }
     }
 
@@ -959,6 +1022,16 @@ impl DirFdCache {
         }
     }
 
+    pub fn invalidate_volumes(&self, vol_ids: &[u32]) {
+        if vol_ids.is_empty() {
+            return;
+        }
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("dir_fd_cache lock poisoned");
+            shard.slots.retain(|s| !vol_ids.contains(&s.vol_id));
+        }
+    }
+
     pub fn clear(&self) {
         for shard_lock in &self.shards {
             let mut shard = shard_lock.lock().expect("dir_fd_cache lock poisoned");
@@ -1043,6 +1116,16 @@ impl OpenDirTable {
         guard
             .remove(&dh)
             .ok_or_else(|| os_errno_to_linux(libc::EBADF))
+    }
+
+    pub fn invalidate_volumes(&self, vol_ids: &[u32]) {
+        if vol_ids.is_empty() {
+            return;
+        }
+        for shard in &self.shards {
+            let mut guard = shard.write().expect("open_dirs lock poisoned");
+            guard.retain(|_, snap| !vol_ids.contains(&snap.vol_id));
+        }
     }
 
     pub fn clear(&self) {
@@ -1320,6 +1403,64 @@ impl FdPool {
         unsafe {
             libc::sync();
         }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Flushes dirty active file handles and cached LRU path FDs belonging to `vol_ids`
+    /// plus `libc::sync()`, without closing or touching any other `vol_id`.
+    pub fn sync_volume_ids(&self, vol_ids: &[u32]) -> Result<(), i32> {
+        let mut first_err: Option<i32> = None;
+        for file in self.active_fds.snapshot_volumes(vol_ids) {
+            if file.dirty.swap(false, Ordering::AcqRel) {
+                if let Err(e) = file.sync_fd(true) {
+                    file.dirty.store(true, Ordering::Release);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        for cached in self.lru_pool.snapshot_volumes(vol_ids) {
+            if let Err(e) = sync_raw_fd_mode(cached.fd, SyncMode::Full) {
+                let is_benign = e == os_errno_to_linux(libc::EINVAL)
+                    || e == os_errno_to_linux(libc::EROFS)
+                    || e == os_errno_to_linux(libc::ENOTSUP);
+                if !is_benign && first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        unsafe {
+            libc::sync();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Flushes dirty active FDs, closes active FDs, and evicts directory snapshots, LRU path FDs,
+    /// and cached dir FDs ONLY for `vol_ids`, leaving all other mounted volumes untouched.
+    pub fn close_volume_ids(&self, vol_ids: &[u32]) -> Result<(), i32> {
+        if vol_ids.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<i32> = None;
+        for file in self.active_fds.drain_volumes(vol_ids) {
+            if file.dirty.swap(false, Ordering::AcqRel) {
+                if let Err(e) = file.sync_fd(true) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.open_dirs.invalidate_volumes(vol_ids);
+        self.lru_pool.invalidate_volumes(vol_ids);
+        self.dir_fd_cache.invalidate_volumes(vol_ids);
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1783,6 +1924,71 @@ mod tests {
 
         // Explicit SyncMode::Standard succeeds cleanly on an open file descriptor.
         file.sync_fd_mode(SyncMode::Standard).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_scoped_sync_and_close_preserve_other_volumes() {
+        let dir = crate_test_dir("fd_pool_vol_scoped");
+        let f1 = dir.join("v1.bin");
+        let f2 = dir.join("v2.bin");
+        let d1 = dir.join("d1");
+        let d2 = dir.join("d2");
+        std::fs::write(&f1, b"vol1").unwrap();
+        std::fs::write(&f2, b"vol2").unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+
+        let open_rw = |p: &std::path::Path| -> RawFd {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(p)
+                .unwrap()
+                .into_raw_fd()
+        };
+        let open_dir_fd = |p: &std::path::Path| -> RawFd {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            let fd = unsafe {
+                libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            };
+            assert!(fd >= 0);
+            fd
+        };
+
+        let pool = FdPool::with_buffer_pool(1, 2);
+        let fh1 = pool.active_fds.insert(1, open_rw(&f1), true, false);
+        let fh2 = pool.active_fds.insert(2, open_rw(&f2), true, false);
+        pool.active_fds.get(1, fh1).unwrap().mark_dirty();
+        pool.active_fds.get(2, fh2).unwrap().mark_dirty();
+
+        pool.lru_pool
+            .insert(1, "v1.bin".into(), File::open(&f1).unwrap().into_raw_fd());
+        pool.lru_pool
+            .insert(2, "v2.bin".into(), File::open(&f2).unwrap().into_raw_fd());
+        pool.dir_fd_cache.insert(1, "d1".into(), open_dir_fd(&d1));
+        pool.dir_fd_cache.insert(2, "d2".into(), open_dir_fd(&d2));
+        let dh1 = pool.open_dirs.insert(1, Vec::new());
+        let dh2 = pool.open_dirs.insert(2, Vec::new());
+
+        // sync_volume_ids(&[1]) clears dirty on vol 1 only and closes nothing.
+        pool.sync_volume_ids(&[1]).unwrap();
+        assert!(!pool.active_fds.get(1, fh1).unwrap().is_dirty());
+        assert!(pool.active_fds.get(2, fh2).unwrap().is_dirty());
+        assert!(pool.lru_pool.get(1, "v1.bin").is_some());
+        assert!(pool.lru_pool.get(2, "v2.bin").is_some());
+
+        // close_volume_ids(&[1]) tears down vol 1 only; vol 2 remains completely intact.
+        pool.close_volume_ids(&[1]).unwrap();
+        assert!(pool.active_fds.get(1, fh1).is_err());
+        assert!(pool.active_fds.get(2, fh2).unwrap().is_dirty());
+        assert!(pool.lru_pool.get(1, "v1.bin").is_none());
+        assert!(pool.lru_pool.get(2, "v2.bin").is_some());
+        assert!(pool.dir_fd_cache.get(1, "d1").is_none());
+        assert!(pool.dir_fd_cache.get(2, "d2").is_some());
+        assert!(pool.open_dirs.get(1, dh1).is_err());
+        assert!(pool.open_dirs.get(2, dh2).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

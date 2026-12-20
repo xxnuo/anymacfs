@@ -14,7 +14,8 @@ use std::time::Duration;
 use anymacfs_proto::control::{
     decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, CreateSnapshotRequest,
     FsckCheckRequest, ListSnapshotsRequest, MountSnapshotRequest, MountVolumesRequest,
-    PingResponse, ShellExit, ShellPtyOpen, ShellResize, UnmountAllRequest, UnlockVolumeRequest,
+    PingResponse, ProbeDiskSlotRequest, ShellExit, ShellPtyOpen, ShellResize, SyncVolumesRequest,
+    UnmountAllRequest, UnmountDiskRequest, UnlockVolumeRequest,
 };
 use anymacfs_proto::fs::{
     darwin_to_linux_errno, CopyFileRangeReq, FallocateReq, FlushReq, FsyncReq, GetattrReq,
@@ -954,6 +955,69 @@ async fn handle_control_frame(
                 }
                 Err(linux_err) => {
                     send_linux_error(stream, Opcode::SyncAll, hdr.request_id, linux_err).await?;
+                }
+            }
+        }
+        Opcode::ProbeDiskSlot => {
+            let req: ProbeDiskSlotRequest = match decode_json(payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("invalid OP_PROBE_DISK_SLOT JSON: {}", e);
+                    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL).await?;
+                    return Ok(false);
+                }
+            };
+            match diskutil::probe_disk_slot(&req).await {
+                Ok(resp) => {
+                    send_json_ok(stream, Opcode::ProbeDiskSlot, hdr.request_id, &resp).await?
+                }
+                Err(e) => send_error_disk(stream, hdr, e).await?,
+            }
+        }
+        Opcode::UnmountDisk => {
+            let req: UnmountDiskRequest = match decode_json(payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("invalid OP_UNMOUNT_DISK JSON: {}", e);
+                    send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL).await?;
+                    return Ok(false);
+                }
+            };
+            match diskutil::unmount_disk(&state.mounts, &state.fs, &req).await {
+                Ok(resp) => {
+                    send_json_ok(stream, Opcode::UnmountDisk, hdr.request_id, &resp).await?
+                }
+                Err(e) => send_error_disk(stream, hdr, e).await?,
+            }
+        }
+        Opcode::SyncVolumes => {
+            let req: SyncVolumesRequest = if payload.is_empty() {
+                SyncVolumesRequest::default()
+            } else {
+                match decode_json(payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("invalid OP_SYNC_VOLUMES JSON: {}", e);
+                        send_error(stream, hdr.opcode, hdr.request_id, darwin_errno::EINVAL)
+                            .await?;
+                        return Ok(false);
+                    }
+                }
+            };
+            let fs = Arc::clone(&state.fs);
+            let vol_ids = req.vol_ids;
+            let res = tokio::task::spawn_blocking(move || fs.sync_volume_ids(&vol_ids))
+                .await
+                .map_err(|e| anyhow::anyhow!("sync_volume_ids task panicked: {e}"))?;
+            match res {
+                Ok(()) => {
+                    let resp_hdr =
+                        FrameHeader::response(Opcode::SyncVolumes, hdr.request_id, 0, 0);
+                    stream.send_frame(&resp_hdr, &[]).await?;
+                }
+                Err(linux_err) => {
+                    send_linux_error(stream, Opcode::SyncVolumes, hdr.request_id, linux_err)
+                        .await?;
                 }
             }
         }
