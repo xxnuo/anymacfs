@@ -1,0 +1,13 @@
+{
+  "name": "AnyMacFS",
+  "id": "io.anymacfs.ui",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "themes/wpui.json",
+  "window": {
+    "title": "AnyMacFS",
+    "defaultSize": { "width": 1220, "height": 820 }
+  },
+  "rust": ".",
+  "root": "AnymacfsApp"
+}
