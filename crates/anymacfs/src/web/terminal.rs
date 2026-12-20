@@ -1,25 +1,29 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{decode_json, encode_json, ShellExit, ShellPtyOpen, ShellResize};
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
 use serde::Deserialize;
 use tokio::io::unix::AsyncFd;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
 use tracing::{debug, warn};
 
 use crate::net::{AgentPool, PooledConn};
-use crate::web::WebAppState;
+use crate::web::{WebAppState, WebPtyGuard};
 
 #[derive(Debug, Deserialize)]
 pub struct TerminalQuery {
@@ -611,6 +615,730 @@ async fn handle_ws_guest_pty(
     let _ = tcp_wr.shutdown().await;
     agent_reader_task.abort();
     Ok(())
+}
+
+// ============================================================================
+// HTTP REST PTY Session API (`/api/v1/terminal/*`)
+// ============================================================================
+
+const HTTP_PTY_MAX_BUFFER_BYTES: usize = 1024 * 1024;
+const HTTP_PTY_MAX_POLL_BYTES: usize = 64 * 1024;
+const HTTP_PTY_MAX_TIMEOUT_MS: u64 = 25_000;
+const HTTP_PTY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_PTY_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+fn default_container_target() -> String {
+    "container".to_string()
+}
+
+const fn default_poll_timeout_ms() -> u64 {
+    12_000
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalOpenRequest {
+    #[serde(default = "default_container_target")]
+    pub target: String,
+    #[serde(default = "default_cols")]
+    pub cols: u16,
+    #[serde(default = "default_rows")]
+    pub rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalPollQuery {
+    pub session_id: String,
+    #[serde(default = "default_poll_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalInputRequest {
+    pub session_id: String,
+    pub data_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalResizeRequest {
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalCloseRequest {
+    pub session_id: String,
+}
+
+enum HttpPtyCmd {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+struct HttpPtyBuffer {
+    chunks: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+    exited: Option<i32>,
+}
+
+impl HttpPtyBuffer {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+            exited: None,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let slice = if data.len() > HTTP_PTY_MAX_BUFFER_BYTES {
+            &data[data.len() - HTTP_PTY_MAX_BUFFER_BYTES..]
+        } else {
+            data
+        };
+        while self.total_bytes + slice.len() > HTTP_PTY_MAX_BUFFER_BYTES {
+            let overflow = (self.total_bytes + slice.len()) - HTTP_PTY_MAX_BUFFER_BYTES;
+            let Some(front) = self.chunks.front_mut() else {
+                self.total_bytes = 0;
+                break;
+            };
+            if front.len() <= overflow {
+                self.total_bytes -= front.len();
+                self.chunks.pop_front();
+            } else {
+                front.drain(..overflow);
+                self.total_bytes -= overflow;
+            }
+        }
+        self.chunks.push_back(slice.to_vec());
+        self.total_bytes += slice.len();
+    }
+
+    fn take_up_to(&mut self, max_bytes: usize) -> (Vec<u8>, Option<i32>) {
+        let mut out = Vec::with_capacity(self.total_bytes.min(max_bytes));
+        while out.len() < max_bytes {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let need = max_bytes - out.len();
+            if front.len() <= need {
+                out.extend_from_slice(front);
+                self.total_bytes -= front.len();
+                self.chunks.pop_front();
+            } else {
+                out.extend_from_slice(&front[..need]);
+                front.drain(..need);
+                self.total_bytes -= need;
+            }
+        }
+        let exited = if self.chunks.is_empty() {
+            self.exited
+        } else {
+            None
+        };
+        (out, exited)
+    }
+}
+
+pub struct HttpPtySession {
+    pub id: String,
+    pub target: String,
+    buffer: std::sync::Mutex<HttpPtyBuffer>,
+    notify: Notify,
+    last_activity: std::sync::Mutex<Instant>,
+    cmd_tx: mpsc::Sender<HttpPtyCmd>,
+    closed: AtomicBool,
+    close_notify: Notify,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl HttpPtySession {
+    fn new(id: String, target: String, cmd_tx: mpsc::Sender<HttpPtyCmd>) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            target,
+            buffer: std::sync::Mutex::new(HttpPtyBuffer::new()),
+            notify: Notify::new(),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            cmd_tx,
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
+            task: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    fn push_output(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(data);
+        self.notify.notify_waiters();
+    }
+
+    fn set_exited(&self, code: i32) {
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if buf.exited.is_none() {
+            buf.exited = Some(code);
+        }
+        drop(buf);
+        self.notify.notify_waiters();
+    }
+
+    fn take_output(&self, max_bytes: usize) -> (Vec<u8>, Option<i32>) {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_up_to(max_bytes)
+    }
+
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
+        let handle = self.task.lock().await.take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        self.set_exited(0);
+    }
+}
+
+fn terminal_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": code,
+            "message": message.into(),
+        })),
+    )
+        .into_response()
+}
+
+fn generate_session_id() -> String {
+    let mut raw = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+async fn run_http_container_pty(
+    session: Arc<HttpPtySession>,
+    pty: AsyncFd<OwnedFd>,
+    mut child: std::process::Child,
+    mut cmd_rx: mpsc::Receiver<HttpPtyCmd>,
+    permit: OwnedSemaphorePermit,
+    pty_guard: WebPtyGuard,
+) {
+    let mut read_buf = vec![0u8; 32 * 1024];
+    let mut exit_code: Option<i32> = None;
+    let mut closed_by_request = session.closed.load(Ordering::SeqCst);
+    let mut poll_child = tokio::time::interval(Duration::from_millis(100));
+    poll_child.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let close_fut = session.close_notify.notified();
+    tokio::pin!(close_fut);
+
+    if !closed_by_request {
+        loop {
+            tokio::select! {
+                biased;
+
+                _ = &mut close_fut => {
+                    closed_by_request = true;
+                    break;
+                }
+
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(HttpPtyCmd::Input(bytes)) => {
+                            if !bytes.is_empty() && write_all_pty(&pty, &bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(HttpPtyCmd::Resize { cols, rows }) => {
+                            let _ = apply_pty_winsize(pty.as_raw_fd(), cols, rows);
+                        }
+                        None => break,
+                    }
+                }
+
+                ready_res = pty.readable() => {
+                    let mut guard = match ready_res {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    let mut pty_eof = false;
+                    loop {
+                        match guard.try_io(|inner| try_read_pty_nonblocking(inner.as_raw_fd(), &mut read_buf)) {
+                            Ok(Ok(0)) => {
+                                pty_eof = true;
+                                break;
+                            }
+                            Ok(Ok(n)) => {
+                                session.push_output(&read_buf[..n]);
+                            }
+                            Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => {
+                                pty_eof = true;
+                                break;
+                            }
+                            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                break;
+                            }
+                            Ok(Err(_)) => {
+                                pty_eof = true;
+                                break;
+                            }
+                            Err(_would_block) => break,
+                        }
+                    }
+                    if pty_eof {
+                        break;
+                    }
+                }
+
+                _ = poll_child.tick() => {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_code = Some(exit_status_code(status));
+                            loop {
+                                match try_read_pty_nonblocking(pty.as_raw_fd(), &mut read_buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => session.push_output(&read_buf[..n]),
+                                }
+                            }
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    let final_code = if closed_by_request || session.closed.load(Ordering::SeqCst) {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..10 {
+                if let Ok(Some(st)) = child.try_wait() {
+                    return exit_status_code(st);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            child.wait().map(exit_status_code).unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0)
+    } else {
+        match exit_code {
+            Some(c) => c,
+            None => tokio::task::spawn_blocking(move || match child.wait() {
+                Ok(st) => exit_status_code(st),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    1
+                }
+            })
+            .await
+            .unwrap_or(1),
+        }
+    };
+
+    drop(pty);
+    drop(pty_guard);
+    drop(permit);
+    session.set_exited(final_code);
+}
+
+async fn run_http_guest_pty(
+    session: Arc<HttpPtySession>,
+    conn: PooledConn,
+    mut cmd_rx: mpsc::Receiver<HttpPtyCmd>,
+    permit: OwnedSemaphorePermit,
+    pty_guard: WebPtyGuard,
+) {
+    let PooledConn { reader, writer, .. } = conn;
+    let mut tcp_rd = reader.into_inner();
+    let mut tcp_wr = writer.into_inner();
+
+    let (tx_agent, mut rx_agent) =
+        mpsc::channel::<Result<(FrameHeader, Bytes), anymacfs_proto::ProtoError>>(64);
+    let agent_reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame(&mut tcp_rd).await;
+            let stop = res.is_err();
+            if tx_agent.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    let mut seq: u64 = 10;
+    let mut closed_by_request = session.closed.load(Ordering::SeqCst);
+    let mut final_code: i32 = 0;
+
+    let close_fut = session.close_notify.notified();
+    tokio::pin!(close_fut);
+
+    if !closed_by_request {
+        loop {
+            tokio::select! {
+                biased;
+
+                _ = &mut close_fut => {
+                    closed_by_request = true;
+                    break;
+                }
+
+                agent_frame = rx_agent.recv() => {
+                    match agent_frame {
+                        Some(Ok((hdr, body))) => match hdr.opcode {
+                            Opcode::ShellPty => {
+                                session.push_output(&body);
+                            }
+                            Opcode::ShellExit => {
+                                final_code = decode_json::<ShellExit>(&body)
+                                    .map(|e| e.code)
+                                    .unwrap_or(hdr.status_or_aux);
+                                break;
+                            }
+                            other => {
+                                debug!(opcode = ?other, "收到非预期 HTTP Guest Shell 帧");
+                            }
+                        },
+                        Some(Err(e)) => {
+                            debug!(error = %e, "HTTP Guest Shell 连接断开");
+                            final_code = 1;
+                            break;
+                        }
+                        None => {
+                            break;
+                        }
+                    }
+                }
+
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(HttpPtyCmd::Input(bytes)) => {
+                            if !bytes.is_empty() {
+                                seq += 1;
+                                let hdr = FrameHeader::request(Opcode::ShellPty, seq, bytes.len() as u32, 0);
+                                if write_frame(&mut tcp_wr, &hdr, &bytes).await.is_err() {
+                                    final_code = 1;
+                                    break;
+                                }
+                                let _ = tcp_wr.flush().await;
+                            }
+                        }
+                        Some(HttpPtyCmd::Resize { cols, rows }) => {
+                            seq += 1;
+                            let payload = ShellResize {
+                                cols: cols.max(1),
+                                rows: rows.max(1),
+                            }
+                            .encode();
+                            let hdr = FrameHeader::request(Opcode::ShellResize, seq, payload.len() as u32, 0);
+                            if write_frame(&mut tcp_wr, &hdr, &payload).await.is_err() {
+                                final_code = 1;
+                                break;
+                            }
+                            let _ = tcp_wr.flush().await;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    if closed_by_request || session.closed.load(Ordering::SeqCst) {
+        seq += 1;
+        let hdr = FrameHeader::request(Opcode::ShellExit, seq, 0, 0);
+        let _ = write_frame(&mut tcp_wr, &hdr, &[]).await;
+        let _ = tcp_wr.flush().await;
+    }
+
+    let _ = tcp_wr.shutdown().await;
+    agent_reader_task.abort();
+    drop(pty_guard);
+    drop(permit);
+    session.set_exited(final_code);
+}
+
+pub(crate) async fn reap_idle_http_ptys(state: &WebAppState, max_idle: Duration) {
+    let expired: Vec<Arc<HttpPtySession>> = {
+        let mut map = state.http_ptys.lock().await;
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, sess)| sess.idle_elapsed() >= max_idle)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+    };
+    for sess in expired {
+        debug!(session_id = %sess.id, target = %sess.target, "HTTP PTY 会话闲置超时，自动回收");
+        sess.close().await;
+    }
+}
+
+pub(crate) fn spawn_http_pty_reaper(state: WebAppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(HTTP_PTY_REAP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            reap_idle_http_ptys(&state, HTTP_PTY_IDLE_TIMEOUT).await;
+        }
+    })
+}
+
+pub async fn post_terminal_open(
+    State(state): State<WebAppState>,
+    Json(req): Json<TerminalOpenRequest>,
+) -> Response {
+    let target = req.target.trim().to_ascii_lowercase();
+    if target != "container" && target != "guest" {
+        return terminal_error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("不支持的终端目标 '{target}'（仅支持 container 或 guest）"),
+        );
+    }
+    let cols = req.cols.max(1);
+    let rows = req.rows.max(1);
+
+    let Ok(permit) = state.pty_slots.clone().try_acquire_owned() else {
+        return terminal_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_sessions",
+            "终端并发会话数已达上限",
+        );
+    };
+
+    let session_id = generate_session_id();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<HttpPtyCmd>(64);
+    let session = HttpPtySession::new(session_id.clone(), target.clone(), cmd_tx);
+
+    let task = if target == "container" {
+        let (master_fd, child) = match spawn_local_pty(cols, rows, None) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return terminal_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pty_spawn_failed",
+                    format!("创建容器 PTY 失败: {e}"),
+                );
+            }
+        };
+        #[allow(deprecated)]
+        let pty = match AsyncFd::new(master_fd) {
+            Ok(p) => p,
+            Err(e) => {
+                return terminal_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pty_init_failed",
+                    format!("初始化容器 PTY 失败: {e}"),
+                );
+            }
+        };
+        let pty_guard = state.track_web_pty();
+        let sess_bg = Arc::clone(&session);
+        tokio::spawn(run_http_container_pty(
+            sess_bg, pty, child, cmd_rx, permit, pty_guard,
+        ))
+    } else {
+        let conn = match state.controller.open_guest_shell().await {
+            Ok(c) => c,
+            Err(e) => {
+                return terminal_error_response(e.status_code(), e.error_code(), e.to_string());
+            }
+        };
+        if let Err(e) = open_and_start_guest_shell(&conn, cols, rows, None).await {
+            return terminal_error_response(
+                StatusCode::BAD_GATEWAY,
+                "guest_pty_failed",
+                format!("启动 Guest PTY 失败: {e}"),
+            );
+        }
+        let pty_guard = state.track_web_pty();
+        let sess_bg = Arc::clone(&session);
+        tokio::spawn(run_http_guest_pty(
+            sess_bg, conn, cmd_rx, permit, pty_guard,
+        ))
+    };
+
+    *session.task.lock().await = Some(task);
+    state
+        .http_ptys
+        .lock()
+        .await
+        .insert(session_id.clone(), session);
+
+    Json(serde_json::json!({
+        "ok": true,
+        "session_id": session_id,
+        "target": target,
+    }))
+    .into_response()
+}
+
+pub async fn get_terminal_poll(
+    State(state): State<WebAppState>,
+    Query(query): Query<TerminalPollQuery>,
+) -> Response {
+    let session = {
+        let map = state.http_ptys.lock().await;
+        map.get(&query.session_id).cloned()
+    };
+    let Some(session) = session else {
+        return terminal_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "终端会话不存在或已关闭",
+        );
+    };
+
+    session.touch();
+    let wait = Duration::from_millis(query.timeout_ms.clamp(0, HTTP_PTY_MAX_TIMEOUT_MS));
+    let (mut data, mut exited) = session.take_output(HTTP_PTY_MAX_POLL_BYTES);
+
+    if data.is_empty() && exited.is_none() && !wait.is_zero() {
+        let notified = session.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let (d2, e2) = session.take_output(HTTP_PTY_MAX_POLL_BYTES);
+        if !d2.is_empty() || e2.is_some() {
+            data = d2;
+            exited = e2;
+        } else {
+            let _ = tokio::time::timeout(wait, notified).await;
+            let (d3, e3) = session.take_output(HTTP_PTY_MAX_POLL_BYTES);
+            data = d3;
+            exited = e3;
+        }
+    }
+
+    session.touch();
+    Json(serde_json::json!({
+        "ok": true,
+        "data_hex": hex::encode(&data),
+        "exited": exited,
+    }))
+    .into_response()
+}
+
+pub async fn post_terminal_input(
+    State(state): State<WebAppState>,
+    Json(req): Json<TerminalInputRequest>,
+) -> Response {
+    let bytes = match hex::decode(req.data_hex.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return terminal_error_response(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("无效的十六进制输入 data_hex: {e}"),
+            );
+        }
+    };
+
+    let session = {
+        let map = state.http_ptys.lock().await;
+        map.get(&req.session_id).cloned()
+    };
+    let Some(session) = session else {
+        return terminal_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "终端会话不存在或已关闭",
+        );
+    };
+
+    session.touch();
+    if !bytes.is_empty() && session.cmd_tx.send(HttpPtyCmd::Input(bytes)).await.is_err() {
+        return terminal_error_response(
+            StatusCode::CONFLICT,
+            "session_exited",
+            "终端会话已退出",
+        );
+    }
+
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn post_terminal_resize(
+    State(state): State<WebAppState>,
+    Json(req): Json<TerminalResizeRequest>,
+) -> Response {
+    let session = {
+        let map = state.http_ptys.lock().await;
+        map.get(&req.session_id).cloned()
+    };
+    let Some(session) = session else {
+        return terminal_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "终端会话不存在或已关闭",
+        );
+    };
+
+    let cols = req.cols.max(1);
+    let rows = req.rows.max(1);
+    if session
+        .cmd_tx
+        .send(HttpPtyCmd::Resize { cols, rows })
+        .await
+        .is_err()
+    {
+        return terminal_error_response(
+            StatusCode::CONFLICT,
+            "session_exited",
+            "终端会话已退出",
+        );
+    }
+
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn post_terminal_close(
+    State(state): State<WebAppState>,
+    Json(req): Json<TerminalCloseRequest>,
+) -> Response {
+    let session = state.http_ptys.lock().await.remove(&req.session_id);
+    let Some(session) = session else {
+        return terminal_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "终端会话不存在或已关闭",
+        );
+    };
+
+    session.close().await;
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ============================================================================
