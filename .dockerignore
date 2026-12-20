@@ -2,7 +2,9 @@
 target
 .tmp
 thirdparty
-webui/node_modules
+ui/target
+ui/.nsh
+ui/dist-web
 *.img
 **/*.img
 *.dmg

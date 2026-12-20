@@ -55,3 +55,17 @@ fi
 if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$OUT_BIN"
 fi
+
+export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$HOME/.cargo/bin:$PATH"
+if [[ "${SKIP_DESKTOP_BUILD:-0}" != "1" ]]; then
+    if command -v nsh >/dev/null 2>&1 \
+        && command -v pkg-config >/dev/null 2>&1 \
+        && pkg-config --exists gtk4; then
+        echo "[build-standalone] Building desktop client via scripts/build-ui.sh --desktop-only..."
+        "$REPO_ROOT/scripts/build-ui.sh" --desktop-only
+    else
+        echo "[build-standalone] Skipping desktop build (requires nsh and gtk4 via pkg-config)"
+    fi
+else
+    echo "[build-standalone] Skipping desktop build (SKIP_DESKTOP_BUILD=1)"
+fi

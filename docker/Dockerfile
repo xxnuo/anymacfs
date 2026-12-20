@@ -45,19 +45,53 @@ RUN cargo build --release -p anymacfs --target x86_64-unknown-linux-musl \
 
 # -----------------------------------------------------------------------------
 # Stage 1b: webui-builder
-# Builds the React + TypeScript + xterm.js WebUI bundle with pnpm (never bun).
+# Builds the pure Rust NSH + WPUI web bundle (zero bindgen).
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS webui-builder
+FROM rust:slim AS webui-builder
 
-RUN corepack enable && corepack prepare pnpm@10 --activate
+ARG NSH_WPUI_REV=16640646ed233123def877011d4de37fe3b2dcff
 
-WORKDIR /webui
-COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+ENV NSH_INSTALL_DIR=/root/.nsh \
+    PATH="/root/.local/bin:/root/.nsh/bin:${PATH}"
 
-COPY webui/ ./
-RUN pnpm run build \
-    && test -s /webui/dist/index.html
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    git \
+    clang \
+    llvm \
+    pkg-config \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add wasm32-unknown-unknown
+
+RUN curl -fsSL https://nsh.dev/install.sh -o /tmp/nsh-install.sh \
+    && NSH_VERSION=v0.10.1 sh /tmp/nsh-install.sh \
+    && rm -f /tmp/nsh-install.sh \
+    && nsh --version
+
+RUN mkdir -p /home/xxnuo/projects \
+    && git clone https://github.com/xxnuo/nsh-wpui.git /home/xxnuo/projects/nsh-wpui \
+    && git -C /home/xxnuo/projects/nsh-wpui checkout "${NSH_WPUI_REV}"
+
+WORKDIR /build/ui
+COPY ui/Cargo.toml ui/Cargo.lock* ui/nsh.json ./
+COPY ui/themes/ ./themes/
+COPY ui/src/ ./src/
+
+RUN rm -rf /tmp/nsh-web-out /webui/dist \
+    && nsh package --target web --out /tmp/nsh-web-out \
+    && INDEX_HTML="$(find /tmp/nsh-web-out -type f -name 'index.html' | sort | head -n 1)" \
+    && test -n "${INDEX_HTML}" \
+    && WEB_OUT_DIR="$(dirname "${INDEX_HTML}")" \
+    && mkdir -p /webui/dist \
+    && cp -a "${WEB_OUT_DIR}/." /webui/dist/ \
+    && find /webui/dist -type f \( -name '*.br' -o -name '*.gz' \) -delete \
+    && rm -rf /tmp/nsh-web-out \
+    && test -s /webui/dist/index.html \
+    && test -n "$(find /webui/dist -type f -name 'nsh.*.js' -print -quit)" \
+    && test -n "$(find /webui/dist -type f -name 'nsh.*.wasm' -print -quit)" \
+    && test -z "$(find /webui/dist -type f -name 'nsh-bindgen.*.js' -print -quit)"
 
 # -----------------------------------------------------------------------------
 # Stage 2: qemu-builder

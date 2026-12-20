@@ -1,7 +1,8 @@
 thirdparty/
 .tmp/
 target/
-webui/node_modules/
-webui/dist/
+ui/target/
+ui/.nsh/
+ui/dist-web/
 dist/
 
