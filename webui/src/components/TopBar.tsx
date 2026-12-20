@@ -45,19 +45,77 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleAdvanced,
 }) => {
   const stateLower = (status?.state || 'idle').toLowerCase();
-  const isMounted = stateLower === 'mounted';
-  const stateMeta = getStateMeta(status?.state);
+  const mounts = status?.mounts ?? [];
+  const activeMounts = mounts.filter((m) => (m.phase || '').toLowerCase() !== 'idle');
+  const mountedMounts = activeMounts.filter((m) => (m.phase || '').toLowerCase() === 'mounted');
+  const bootingCount = activeMounts.filter((m) => (m.phase || '').toLowerCase() === 'booting').length;
+  const lockedCount = activeMounts.filter((m) => (m.phase || '').toLowerCase() === 'locked').length;
+  const unmountingCount = activeMounts.filter(
+    (m) => (m.phase || '').toLowerCase() === 'unmounting'
+  ).length;
+  const errorCount = activeMounts.filter((m) => (m.phase || '').toLowerCase() === 'error').length;
+
+  const hasMountEntries = mounts.length > 0;
+  const mountedCount = hasMountEntries ? mountedMounts.length : stateLower === 'mounted' ? 1 : 0;
+  const activeCount = hasMountEntries ? activeMounts.length : stateLower !== 'idle' ? 1 : 0;
+  const isMounted = mountedCount >= 1;
+  const allMountedReadOnly =
+    mountedMounts.length > 0
+      ? mountedMounts.every((m) => m.read_only)
+      : Boolean(status?.read_only);
+  const snapshotMounts = mountedMounts.filter((m) => Boolean(m.active_snapshot));
   const stats = status?.stats;
+  const totalOps =
+    stats?.ops_total ??
+    mounts.reduce((acc, m) => acc + (m.stats?.ops_total ?? 0), 0);
+
+  const badgeTone: ReturnType<typeof getStateMeta>['tone'] = (() => {
+    if (hasMountEntries) {
+      if (lockedCount > 0) return 'warn';
+      if (mountedCount > 0) return 'success';
+      if (bootingCount > 0 || unmountingCount > 0) return 'info';
+      if (errorCount > 0) return 'danger';
+      return 'neutral';
+    }
+    return getStateMeta(status?.state).tone;
+  })();
 
   const friendlyStateLabel = (() => {
-    if (isMounted) {
-      return status?.read_only ? '已挂载 · 只读保护' : '已挂载 · 可读写';
+    if (mountedCount >= 2) {
+      const roSuffix = allMountedReadOnly ? ' · 只读保护' : '';
+      return `已挂载 ${mountedCount} 块硬盘${roSuffix}`;
     }
-    if (stateLower === 'booting') return '正在连接硬盘...';
-    if (stateLower === 'locked') return '等待密码解锁';
-    if (stateLower === 'unmounting') return '正在安全弹出...';
-    if (stateLower === 'error') return '需要处理';
+    if (mountedCount === 1) {
+      if (lockedCount > 0) return '已挂载 1 块 · 有硬盘待解锁';
+      if (bootingCount > 0) return '已挂载 1 块 · 连接新盘中';
+      return allMountedReadOnly ? '已挂载 · 只读保护' : '已挂载 · 可读写';
+    }
+    if (unmountingCount > 0) {
+      return unmountingCount >= 2
+        ? `正在安全弹出 ${unmountingCount} 块硬盘...`
+        : '正在安全弹出...';
+    }
+    if (bootingCount > 0 || stateLower === 'booting') {
+      return bootingCount >= 2 ? `正在连接 ${bootingCount} 块硬盘...` : '正在连接硬盘...';
+    }
+    if (lockedCount > 0 || stateLower === 'locked') {
+      return lockedCount >= 2 ? `${lockedCount} 块硬盘等待解锁` : '等待密码解锁';
+    }
+    if (errorCount > 0 || stateLower === 'error') return '需要处理';
     return '待机就绪';
+  })();
+
+  const stateTitle = (() => {
+    if (activeCount >= 2) {
+      const parts = [`当前共 ${activeCount} 块硬盘活跃`];
+      if (mountedCount > 0) parts.push(`已就绪 ${mountedCount}`);
+      if (bootingCount > 0) parts.push(`连接中 ${bootingCount}`);
+      if (lockedCount > 0) parts.push(`待解锁 ${lockedCount}`);
+      if (unmountingCount > 0) parts.push(`弹出中 ${unmountingCount}`);
+      if (errorCount > 0) parts.push(`异常 ${errorCount}`);
+      return parts.join('，');
+    }
+    return friendlyStateLabel;
   })();
 
   return (
@@ -86,11 +144,19 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               className={`nav-tab ${activeTab === 'finder' ? 'active' : ''}`}
+              disabled={!isMounted}
               onClick={() => onSelectTab('finder')}
+              title={isMounted ? '浏览与管理已挂载的 Mac 硬盘文件' : '请先挂载至少一块 Mac 硬盘'}
             >
               <IconFolder size={15} />
               <span>文件管理 (Finder)</span>
-              {isMounted && <span className="tab-live-dot" aria-hidden="true" />}
+              {mountedCount >= 2 ? (
+                <span className="tab-count-badge" title={`已挂载 ${mountedCount} 块硬盘`}>
+                  {mountedCount}
+                </span>
+              ) : (
+                isMounted && <span className="tab-live-dot" aria-hidden="true" />
+              )}
             </button>
             {advancedMode && (
               <>
@@ -132,29 +198,52 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <div className="telemetry-sep" />
                   <div className="telemetry-item">
                     <span className="telemetry-label">Ops</span>
-                    <span className="telemetry-value mono">{formatCount(stats?.ops_total ?? 0)}</span>
+                    <span className="telemetry-value mono">{formatCount(totalOps)}</span>
                   </div>
                 </>
               )}
             </div>
           )}
 
-          {status?.active_snapshot && (
+          {snapshotMounts.length >= 2 ? (
             <span
               className="pill pill-warn"
-              title={`当前处于只读 APFS 本地快照视图: ${status.active_snapshot}`}
+              title={`当前有 ${snapshotMounts.length} 块硬盘处于只读快照视图`}
             >
-              快照只读: {status.active_snapshot}
+              {snapshotMounts.length} 块快照只读
             </span>
+          ) : snapshotMounts.length === 1 && snapshotMounts[0].active_snapshot ? (
+            <span
+              className="pill pill-warn"
+              title={`当前处于只读 APFS 本地快照视图: ${snapshotMounts[0].active_snapshot}`}
+            >
+              快照只读: {snapshotMounts[0].active_snapshot}
+            </span>
+          ) : (
+            !hasMountEntries &&
+            status?.active_snapshot && (
+              <span
+                className="pill pill-warn"
+                title={`当前处于只读 APFS 本地快照视图: ${status.active_snapshot}`}
+              >
+                快照只读: {status.active_snapshot}
+              </span>
+            )
           )}
 
-          {status?.auto_slept && stateLower === 'idle' && (
+          {status?.auto_slept && activeCount === 0 && (
             <span className="pill pill-info" title="空闲自动休眠已释放内存">
               已休眠省电
             </span>
           )}
 
-          <span className={`state-badge tone-${stateMeta.tone}`} title={friendlyStateLabel}>
+          {activeCount >= 2 && mountedCount < activeCount && (
+            <span className="pill pill-info" title={stateTitle}>
+              活跃 {activeCount} 块
+            </span>
+          )}
+
+          <span className={`state-badge tone-${badgeTone}`} title={stateTitle}>
             <span className="state-dot" />
             <span>{friendlyStateLabel}</span>
           </span>

@@ -1708,6 +1708,186 @@ code {
   overflow: auto;
 }
 
+.nav-tab:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.nav-tab:disabled:hover {
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.tab-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.card-danger {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.active-mounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.multi-mount-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.multi-mount-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.active-disk-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.active-disk-card-busy {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  background: var(--warn-soft);
+}
+
+.active-disk-card-busy-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--warn);
+  margin-bottom: 6px;
+}
+
+.active-disk-card-error {
+  margin-top: 10px;
+}
+
+.snapshot-target-field {
+  min-width: 220px;
+}
+
+.finder-disk-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+}
+
+.finder-disk-group + .finder-disk-group {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.finder-disk-root-item {
+  font-weight: 600;
+}
+
+.finder-vol-item-nested {
+  padding-left: 24px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.finder-vol-item-nested.active {
+  color: var(--accent);
+}
+
+.finder-vol-item-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.copy-dest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.copy-dest-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.copy-dest-item:hover {
+  border-color: var(--border-strong);
+}
+
+.copy-dest-item.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.copy-dest-item input[type='radio'] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.copy-dest-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.copy-dest-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.finder-row-actions-multi {
+  flex-wrap: nowrap;
+}
+
+.finder-cross-copy-btn {
+  white-space: nowrap;
+}
+
 @media (max-width: 900px) {
   .finder-shell {
     grid-template-columns: 1fr;

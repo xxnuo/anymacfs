@@ -9,6 +9,7 @@ import type {
   ListSnapshotsResponse,
   LlmGuideResponse,
   LogsResponse,
+  MountBusyResponse,
   MountRequest,
   MountResponse,
   MountSnapshotRequest,
@@ -142,6 +143,11 @@ export const api = {
     });
   },
 
+  getMountBusy(mountId?: string): Promise<MountBusyResponse> {
+    const query = mountId ? `?mount_id=${encodeURIComponent(mountId)}` : '';
+    return requestJson<MountBusyResponse>(`/api/v1/mount/busy${query}`);
+  },
+
   unmount(payload: UnmountRequest = {}): Promise<UnmountResponse> {
     return requestJson<UnmountResponse>('/api/v1/unmount', {
       method: 'POST',
@@ -237,12 +243,18 @@ export const api = {
   },
 
   fsCopy(
-    from: string,
-    to?: string
+    src: string,
+    dst?: string,
+    dstDir?: string,
+    overwrite?: boolean
   ): Promise<{ ok: boolean; path: string; elapsed_ms?: number }> {
+    const body: { src: string; dst?: string; dst_dir?: string; overwrite?: boolean } = { src };
+    if (dst) body.dst = dst;
+    if (dstDir) body.dst_dir = dstDir;
+    if (typeof overwrite === 'boolean') body.overwrite = overwrite;
     return requestJson<{ ok: boolean; path: string; elapsed_ms?: number }>('/api/v1/fs/copy', {
       method: 'POST',
-      body: JSON.stringify(to ? { from, to } : { from }),
+      body: JSON.stringify(body),
     });
   },
 
@@ -301,10 +313,16 @@ export const api = {
     });
   },
 
-  openSystemFolder(path?: string): Promise<{ ok: boolean; opened_path: string }> {
+  openSystemFolder(
+    path?: string,
+    mountId?: string
+  ): Promise<{ ok: boolean; opened_path: string }> {
+    const body: { path?: string; mount_id?: string } = {};
+    if (path) body.path = path;
+    if (mountId) body.mount_id = mountId;
     return requestJson<{ ok: boolean; opened_path: string }>('/api/v1/system/open-folder', {
       method: 'POST',
-      body: JSON.stringify(path ? { path } : {}),
+      body: JSON.stringify(body),
     });
   },
 

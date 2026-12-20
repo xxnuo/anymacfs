@@ -56,7 +56,7 @@ function getInitialAdvancedMode(): boolean {
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('storage');
-  const [finderInitialPath, setFinderInitialPath] = useState<string>('/');
+  const [finderNav, setFinderNav] = useState<{ path: string; seq: number }>({ path: '/', seq: 0 });
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [advancedMode, setAdvancedMode] = useState<boolean>(getInitialAdvancedMode);
@@ -129,8 +129,12 @@ export const App: React.FC = () => {
       }
 
       const now = Date.now();
-      const readBytes = data.stats?.read_bytes ?? 0;
-      const writeBytes = data.stats?.write_bytes ?? 0;
+      const readBytes =
+        data.stats?.read_bytes ??
+        (data.mounts ?? []).reduce((acc, m) => acc + (m.stats?.read_bytes ?? 0), 0);
+      const writeBytes =
+        data.stats?.write_bytes ??
+        (data.mounts ?? []).reduce((acc, m) => acc + (m.stats?.write_bytes ?? 0), 0);
       const prev = prevStatsRef.current;
 
       if (prev && now > prev.ts) {
@@ -153,15 +157,22 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const hasTransitionalMount =
+    (status?.mounts ?? []).some((m) => {
+      const p = (m.phase || '').toLowerCase();
+      return p === 'booting' || p === 'unmounting';
+    }) ||
+    (status?.state || 'idle').toLowerCase() === 'booting' ||
+    (status?.state || 'idle').toLowerCase() === 'unmounting';
+
   useEffect(() => {
     void refreshStatus();
-    const stateLow = (status?.state || 'idle').toLowerCase();
-    const intervalMs = stateLow === 'booting' || stateLow === 'unmounting' ? 800 : 2000;
+    const intervalMs = hasTransitionalMount ? 800 : 2000;
     const timer = window.setInterval(() => {
       void refreshStatus();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [refreshStatus, status?.state]);
+  }, [refreshStatus, hasTransitionalMount]);
 
   const handleSaveToken = (nextToken: string) => {
     setStoredToken(nextToken);
@@ -179,17 +190,22 @@ export const App: React.FC = () => {
   };
 
   const handleOpenFinder = useCallback((subpath?: string) => {
-    if (subpath) {
-      setFinderInitialPath(subpath);
-    } else {
-      setFinderInitialPath('/');
-    }
+    setFinderNav((prev) => ({ path: subpath || '/', seq: prev.seq + 1 }));
     setActiveTab('finder');
   }, []);
 
+  const mounts = status?.mounts ?? [];
   const stateLower = (status?.state || 'idle').toLowerCase();
+  const hasMountedDisk =
+    mounts.some((m) => (m.phase || '').toLowerCase() === 'mounted') || stateLower === 'mounted';
   const guestAvailable =
-    stateLower === 'mounted' || stateLower === 'locked' || stateLower === 'booting';
+    mounts.some((m) => {
+      const p = (m.phase || '').toLowerCase();
+      return p === 'mounted' || p === 'locked' || p === 'booting';
+    }) ||
+    stateLower === 'mounted' ||
+    stateLower === 'locked' ||
+    stateLower === 'booting';
   const platformLabel =
     status?.runtime_mode === 'container'
       ? 'Docker 容器环境'
@@ -201,7 +217,10 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <TopBar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={(tab) => {
+          if (tab === 'finder' && !hasMountedDisk) return;
+          setActiveTab(tab);
+        }}
         status={status}
         ioRate={ioRate}
         hasToken={Boolean(token)}
@@ -248,7 +267,8 @@ export const App: React.FC = () => {
         <div className={activeTab === 'finder' ? '' : 'tab-hidden'}>
           <FinderPanel
             status={status}
-            initialPath={finderInitialPath}
+            initialPath={finderNav.path}
+            navSeq={finderNav.seq}
             active={activeTab === 'finder'}
             onGoToStorage={() => setActiveTab('storage')}
           />

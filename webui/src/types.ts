@@ -9,6 +9,11 @@ export type SessionState =
 
 export interface MountedVolumeInfo {
   vol_id?: number;
+  mount_id?: string;
+  target?: string;
+  mount_point?: string;
+  finder_path?: string;
+  read_only?: boolean;
   name: string;
   uuid?: string;
   dev: string;
@@ -25,6 +30,28 @@ export interface StatusStats {
   read_bytes: number;
   write_bytes: number;
   ops_total: number;
+}
+
+export interface MountedDiskSessionInfo {
+  mount_id: string;
+  slot_serial?: string;
+  disk_bus?: string;
+  phase: SessionState; // 'booting' | 'locked' | 'mounted' | 'unmounting' | 'error'
+  target: string;
+  display_name: string;
+  mount_point: string;
+  finder_root: string; // e.g. '/TestPlain'
+  host_usage_hint?: string;
+  read_only: boolean;
+  ignore_permissions: boolean;
+  active_snapshot?: string | null;
+  locked_devices?: string[];
+  stage?: string | null;
+  stage_detail?: string | null;
+  stage_pct?: number | null;
+  volumes: MountedVolumeInfo[];
+  stats: StatusStats;
+  error?: string | null;
 }
 
 export interface StatusResponse {
@@ -54,6 +81,7 @@ export interface StatusResponse {
   desktop_gui?: boolean;
   snapshot_cached?: boolean;
   volumes: MountedVolumeInfo[];
+  mounts?: MountedDiskSessionInfo[];
   stats: StatusStats;
   error?: string | null;
   auth_required?: boolean;
@@ -152,12 +180,14 @@ export interface MountRequest {
 
 export interface MountResponse {
   ok: boolean;
+  mount_id?: string;
   state?: string;
   message?: string;
   error?: string;
 }
 
 export interface UnlockRequest {
+  mount_id?: string;
   device: string;
   passphrase: string;
 }
@@ -171,6 +201,9 @@ export interface UnlockResponse {
 }
 
 export interface UnmountRequest {
+  mount_id?: string;
+  target?: string;
+  all?: boolean;
   force?: boolean;
   stop_vm?: boolean;
 }
@@ -179,6 +212,12 @@ export interface BusyProcessInfo {
   pid: number;
   comm: string;
   kind: string;
+}
+
+export interface MountBusyResponse {
+  busy?: boolean;
+  mount_id?: string;
+  busy_processes?: BusyProcessInfo[];
 }
 
 export interface UnmountResponse {
