@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::path::Path;
+
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -6,10 +9,77 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
-use crate::lifecycle::SessionPhase;
+use crate::lifecycle::{IoStatsSnapshot, MountedDiskEntry, SessionPhase};
 use crate::web::{
-    MountParams, UnlockParams, UnmountParams, WebAppState, WebControllerError,
+    format_host_usage_hint, MountParams, UnlockParams, UnmountParams, WebAppState,
+    WebControllerError,
 };
+
+async fn canonical_target_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_string();
+    tokio::fs::canonicalize(&trimmed)
+        .await
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(trimmed)
+}
+
+fn derive_display_name(target: &str) -> String {
+    let p = Path::new(target.trim());
+    p.file_stem()
+        .or_else(|| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target.trim().to_string())
+}
+
+fn mark_mount_error(
+    snap: &mut crate::web::WebSessionSnapshot,
+    base_cfg: &crate::config::RuntimeConfig,
+    mount_id: &str,
+    msg: String,
+) {
+    if let Some(entry) = snap.mounts.iter_mut().find(|m| m.mount_id == mount_id) {
+        entry.phase = SessionPhase::Error;
+        entry.stage = None;
+        entry.stage_detail = None;
+        entry.stage_pct = None;
+        entry.locked_devices.clear();
+        entry.error = Some(msg);
+        snap.recompute_aggregate_from_mounts(base_cfg);
+    } else if snap.mounts.is_empty() {
+        snap.set_phase(SessionPhase::Error);
+        snap.error = Some(msg);
+    }
+}
+
+fn select_target_mount_indices(
+    mounts: &[MountedDiskEntry],
+    params: &UnmountParams,
+    canon_target: Option<&str>,
+) -> Vec<usize> {
+    if params.all {
+        return (0..mounts.len()).collect();
+    }
+    if let Some(ref id) = params.mount_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.mount_id == *id)
+            .map(|(i, _)| i)
+            .collect();
+    }
+    if let Some(t) = params.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.target == t || canon_target.is_some_and(|ct| m.canon_target == ct)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+    (0..mounts.len()).collect()
+}
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {
@@ -75,39 +145,85 @@ pub async fn post_mount(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let canon_target = canonical_target_key(&target).await;
+    let display_name = derive_display_name(&target);
+    let mount_id = state.next_mount_id();
+
     {
         let mut snap = state.snapshot.write().await;
-        if !matches!(snap.phase, SessionPhase::Idle | SessionPhase::Error) {
+        let duplicate = snap.mounts.iter().any(|m| {
+            m.phase != SessionPhase::Error
+                && (m.canon_target == canon_target || m.target == target)
+        });
+        if duplicate {
             return err_response(
                 StatusCode::CONFLICT,
                 "conflict",
-                format!(
-                    "当前会话处于 {:?} 状态，请先安全卸载后再挂载新磁盘",
-                    snap.phase
-                ),
+                "该硬盘或镜像已在挂载列表中",
             );
         }
 
-        snap.set_phase(SessionPhase::Booting);
-        snap.stage = Some("checking_safety".to_string());
-        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
-        snap.stage_pct = Some(5);
-        snap.target = Some(target.clone());
-        snap.last_target = Some(target.clone());
-        snap.auto_slept = false;
-        snap.active_snapshot = active_snapshot.clone();
-        if let Some(ref mp) = params.mount_point {
-            snap.mount_point = mp.clone();
-            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
+        if let Some(ref explicit_mp) = params.mount_point {
+            if explicit_mp != &state.config.mount_point {
+                let mp_conflict = snap.mounts.iter().any(|m| {
+                    m.phase != SessionPhase::Error && &m.mount_point == explicit_mp
+                });
+                if mp_conflict {
+                    return err_response(
+                        StatusCode::CONFLICT,
+                        "conflict",
+                        format!("挂载目录 {} 已被其他硬盘使用", explicit_mp.display()),
+                    );
+                }
+            }
         }
-        if let Some(ro) = params.read_only {
-            snap.read_only = ro || active_snapshot.is_some();
-        } else if active_snapshot.is_some() {
-            snap.read_only = true;
-        }
-        if let Some(ip) = params.ignore_permissions {
-            snap.ignore_permissions = ip;
-        }
+
+        // Replace any stale Error card for the same target on retry.
+        snap.mounts.retain(|m| {
+            !(m.phase == SessionPhase::Error
+                && (m.canon_target == canon_target || m.target == target))
+        });
+
+        let entry_mp = params
+            .mount_point
+            .clone()
+            .unwrap_or_else(|| state.config.mount_point.clone());
+        let entry_ro = params
+            .read_only
+            .map(|ro| ro || active_snapshot.is_some())
+            .unwrap_or_else(|| state.config.read_only || active_snapshot.is_some());
+        let entry_ignore_perms = params
+            .ignore_permissions
+            .unwrap_or(state.config.ignore_permissions);
+        let entry_bus = params
+            .disk_bus
+            .clone()
+            .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
+        let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+
+        snap.mounts.push(MountedDiskEntry {
+            mount_id: mount_id.clone(),
+            canon_target,
+            slot_serial: None,
+            disk_bus: Some(entry_bus),
+            phase: SessionPhase::Booting,
+            target: target.clone(),
+            display_name: display_name.clone(),
+            mount_point: entry_mp,
+            finder_root: format!("/{display_name}"),
+            host_usage_hint: Some(hint),
+            read_only: entry_ro,
+            ignore_permissions: entry_ignore_perms,
+            active_snapshot: active_snapshot.clone(),
+            locked_devices: Vec::new(),
+            stage: Some("checking_safety".to_string()),
+            stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
+            stage_pct: Some(5),
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        });
+
         if let Some(puid) = params.puid {
             snap.puid = puid;
         }
@@ -120,16 +236,13 @@ pub async fn post_mount(
         if let Some(ref mv) = params.macos_version {
             snap.macos_version = mv.clone();
         }
-        if let Some(ref bus) = params.disk_bus {
-            snap.disk_bus = bus.clone();
-        }
-        snap.volumes.clear();
-        snap.error = None;
+        snap.recompute_aggregate_from_mounts(&state.config);
     }
 
     state.save_last_mount_params(&params).await;
 
     info!(
+        mount_id = %mount_id,
         target = %target,
         read_only = ?params.read_only,
         has_passphrase = params.passphrase.as_ref().is_some_and(|p| !p.is_empty()),
@@ -137,17 +250,17 @@ pub async fn post_mount(
         "收到 Web API 挂载请求"
     );
     state
-        .push_log(format!("开始挂载请求: target={target}"))
+        .push_log(format!("开始挂载请求 [{mount_id}]: target={target}"))
         .await;
 
     let st = state.clone();
+    let mount_id_bg = mount_id.clone();
     tokio::spawn(async move {
-        if let Err(err) = st.controller.mount(params).await {
-            error!(error = %err, "Web API 异步挂载失败");
-            st.push_log(format!("挂载失败: {err}")).await;
+        if let Err(err) = st.controller.mount_with_id(mount_id_bg.clone(), params).await {
+            error!(mount_id = %mount_id_bg, error = %err, "Web API 异步挂载失败");
+            st.push_log(format!("挂载失败 [{mount_id_bg}]: {err}")).await;
             let mut snap = st.snapshot.write().await;
-            snap.set_phase(SessionPhase::Error);
-            snap.error = Some(err.to_string());
+            mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
         }
     });
 
@@ -155,6 +268,7 @@ pub async fn post_mount(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
             "ok": true,
+            "mount_id": mount_id,
             "state": "booting",
             "message": "已开始挂载流程，请通过 GET /api/v1/status 轮询状态",
         })),
@@ -208,24 +322,77 @@ pub async fn post_unlock(
     }
 }
 
-pub async fn get_mount_busy(State(state): State<WebAppState>) -> impl IntoResponse {
-    let (phase, mp) = {
-        let snap = state.snapshot.read().await;
-        (snap.phase, snap.mount_point.clone())
+#[derive(Debug, Default, Deserialize)]
+pub struct MountBusyQuery {
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+pub async fn get_mount_busy(
+    State(state): State<WebAppState>,
+    Query(query): Query<MountBusyQuery>,
+) -> impl IntoResponse {
+    let canon_target = match query.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(canonical_target_key(t).await),
+        None => None,
     };
-    if phase != SessionPhase::Mounted {
+
+    let mps: Vec<std::path::PathBuf> = {
+        let snap = state.snapshot.read().await;
+        if !snap.mounts.is_empty() {
+            snap.mounts
+                .iter()
+                .filter(|m| m.phase == SessionPhase::Mounted)
+                .filter(|m| {
+                    if let Some(ref id) = query.mount_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        m.mount_id == *id
+                    } else if let Some(ref t) = query.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        m.target == *t || canon_target.as_deref().is_some_and(|ct| m.canon_target == ct)
+                    } else {
+                        true
+                    }
+                })
+                .map(|m| m.mount_point.clone())
+                .collect()
+        } else if snap.phase == SessionPhase::Mounted {
+            vec![snap.mount_point.clone()]
+        } else {
+            Vec::new()
+        }
+    };
+
+    if mps.is_empty() {
         return Json(serde_json::json!({
             "ok": true,
             "busy": false,
+            "mount_id": query.mount_id,
+            "busy_processes": [],
             "processes": [],
         }));
     }
-    let procs = tokio::task::spawn_blocking(move || crate::disk::detect_mount_busy_processes(&mp))
-        .await
-        .unwrap_or_default();
+
+    let procs = tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        for mp in mps {
+            for p in crate::disk::detect_mount_busy_processes(&mp) {
+                if seen.insert((p.pid, p.kind.clone())) {
+                    all.push(p);
+                }
+            }
+        }
+        all
+    })
+    .await
+    .unwrap_or_default();
+
     Json(serde_json::json!({
         "ok": true,
         "busy": !procs.is_empty(),
+        "mount_id": query.mount_id,
+        "busy_processes": procs,
         "processes": procs,
     }))
 }
@@ -246,52 +413,89 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
         }
     };
 
-    // Safe-eject busy-process guard: when force=false and currently mounted, check whether
-    // external processes hold open files or CWD inside the mount point before detaching.
-    if !params.force {
-        let check_mp = {
-            let snap = state.snapshot.read().await;
-            if snap.phase == SessionPhase::Mounted {
-                Some(snap.mount_point.clone())
-            } else {
-                None
+    let canon_target = match params.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(canonical_target_key(t).await),
+        None => None,
+    };
+
+    let (target_ids, check_mps) = {
+        let snap = state.snapshot.read().await;
+        if !snap.mounts.is_empty() {
+            let idxs = select_target_mount_indices(&snap.mounts, &params, canon_target.as_deref());
+            let ids: Vec<String> = idxs.iter().map(|&i| snap.mounts[i].mount_id.clone()).collect();
+            let mps: Vec<std::path::PathBuf> = idxs
+                .iter()
+                .filter(|&&i| snap.mounts[i].phase == SessionPhase::Mounted)
+                .map(|&i| snap.mounts[i].mount_point.clone())
+                .collect();
+            (ids, mps)
+        } else if snap.phase == SessionPhase::Mounted {
+            (Vec::new(), vec![snap.mount_point.clone()])
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+
+    // Safe-eject busy-process guard: inspect ONLY targeted mounted disk(s).
+    if !params.force && !check_mps.is_empty() {
+        let busy_procs = tokio::task::spawn_blocking(move || {
+            let mut all = Vec::new();
+            let mut seen = HashSet::new();
+            for mp in check_mps {
+                for p in crate::disk::detect_mount_busy_processes(&mp) {
+                    if seen.insert((p.pid, p.kind.clone())) {
+                        all.push(p);
+                    }
+                }
             }
-        };
-        if let Some(mp) = check_mp {
-            let busy_procs = tokio::task::spawn_blocking(move || {
-                crate::disk::detect_mount_busy_processes(&mp)
-            })
-            .await
-            .unwrap_or_default();
-            if !busy_procs.is_empty() {
-                let summary: Vec<String> = busy_procs
-                    .iter()
-                    .map(|p| format!("{} (PID {})", p.comm, p.pid))
-                    .collect();
-                state
-                    .push_log(format!(
-                        "安全弹出暂停：挂载目录正被程序占用 ({})",
-                        summary.join(", ")
-                    ))
-                    .await;
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "error": "mount_busy",
-                        "message": "有程序正在使用该硬盘中的文件，为防止数据损坏已暂停弹出。请先关闭相关程序后再重试。",
-                        "busy_processes": busy_procs,
-                    })),
-                )
-                    .into_response();
-            }
+            all
+        })
+        .await
+        .unwrap_or_default();
+        if !busy_procs.is_empty() {
+            let summary: Vec<String> = busy_procs
+                .iter()
+                .map(|p| format!("{} (PID {})", p.comm, p.pid))
+                .collect();
+            state
+                .push_log(format!(
+                    "安全弹出暂停：挂载目录正被程序占用 ({})",
+                    summary.join(", ")
+                ))
+                .await;
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "mount_busy",
+                    "mount_id": params.mount_id,
+                    "message": "有程序正在使用该硬盘中的文件，为防止数据损坏已暂停弹出。请先关闭相关程序后再重试。",
+                    "busy_processes": busy_procs,
+                })),
+            )
+                .into_response();
         }
     }
 
     {
         let mut snap = state.snapshot.write().await;
         snap.auto_slept = false;
-        if matches!(
+        if !snap.mounts.is_empty() {
+            for m in &mut snap.mounts {
+                if target_ids.contains(&m.mount_id)
+                    && matches!(
+                        m.phase,
+                        SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+                    )
+                {
+                    m.phase = SessionPhase::Unmounting;
+                    m.stage = Some("syncing_cache".to_string());
+                    m.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
+                    m.stage_pct = Some(25);
+                }
+            }
+            snap.recompute_aggregate_from_mounts(&state.config);
+        } else if matches!(
             snap.phase,
             SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
         ) {
@@ -303,6 +507,9 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
     }
 
     info!(
+        mount_id = ?params.mount_id,
+        target = ?params.target,
+        all = params.all,
         force = params.force,
         stop_vm = params.stop_vm,
         "收到 Web API 安全卸载/弹出请求"
@@ -313,8 +520,24 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
             let current_state = {
                 let mut snap = state.snapshot.write().await;
                 if snap.web_mode || res.ok {
-                    snap.reset_to_idle(&state.config);
-                    snap.auto_slept = false;
+                    if !target_ids.is_empty() {
+                        snap.mounts.retain(|m| !target_ids.contains(&m.mount_id));
+                        if snap.mounts.is_empty() {
+                            let last_target = snap.last_target.clone();
+                            let recent_hotplug = snap.recent_hotplug.clone();
+                            let idle_timeout_secs = snap.idle_timeout_secs;
+                            snap.reset_to_idle(&state.config);
+                            snap.auto_slept = false;
+                            snap.last_target = last_target;
+                            snap.recent_hotplug = recent_hotplug;
+                            snap.idle_timeout_secs = idle_timeout_secs;
+                        } else {
+                            snap.recompute_aggregate_from_mounts(&state.config);
+                        }
+                    } else if snap.mounts.is_empty() {
+                        snap.reset_to_idle(&state.config);
+                        snap.auto_slept = false;
+                    }
                 }
                 snap.state
             };
@@ -634,32 +857,90 @@ pub async fn post_snapshots_mount(
         );
     };
 
-    let (need_unmount, matched_vol_filter) = {
+    let (target_mount_id, target_override, has_other_active, matched_vol_filter) = {
         let snap = state.snapshot.read().await;
-        let active = matches!(
-            snap.phase,
-            SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
-        );
-        let vol_filter = if snap.volumes.len() > 1 {
-            params.device.as_deref().and_then(|dev| {
-                let d = dev.trim();
-                snap.volumes
+        let matched_entry = params
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|dev| {
+                snap.mounts
                     .iter()
-                    .find(|v| v.dev.eq_ignore_ascii_case(d))
-                    .map(|v| {
-                        if !v.uuid.is_empty() {
-                            v.uuid.clone()
-                        } else {
-                            v.name.clone()
-                        }
-                    })
+                    .find(|m| m.volumes.iter().any(|v| v.dev.eq_ignore_ascii_case(dev)))
             })
+            .or_else(|| {
+                snap.mounts
+                    .iter()
+                    .find(|m| m.phase == SessionPhase::Mounted)
+                    .or_else(|| snap.mounts.first())
+            });
+
+        if let Some(entry) = matched_entry {
+            let active = matches!(
+                entry.phase,
+                SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+            );
+            let other_active = snap.mounts.iter().any(|m| {
+                m.mount_id != entry.mount_id
+                    && matches!(
+                        m.phase,
+                        SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+                    )
+            });
+            let vol_filter = if entry.volumes.len() > 1 {
+                params.device.as_deref().and_then(|dev| {
+                    let d = dev.trim();
+                    entry
+                        .volumes
+                        .iter()
+                        .find(|v| v.dev.eq_ignore_ascii_case(d))
+                        .map(|v| {
+                            if !v.uuid.is_empty() {
+                                v.uuid.clone()
+                            } else {
+                                v.name.clone()
+                            }
+                        })
+                })
+            } else {
+                None
+            };
+            (
+                Some(entry.mount_id.clone()),
+                Some(entry.target.clone()),
+                other_active,
+                if active { vol_filter } else { None },
+            )
         } else {
-            None
-        };
-        (active, vol_filter)
+            let active = matches!(
+                snap.phase,
+                SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+            );
+            let vol_filter = if snap.volumes.len() > 1 {
+                params.device.as_deref().and_then(|dev| {
+                    let d = dev.trim();
+                    snap.volumes
+                        .iter()
+                        .find(|v| v.dev.eq_ignore_ascii_case(d))
+                        .map(|v| {
+                            if !v.uuid.is_empty() {
+                                v.uuid.clone()
+                            } else {
+                                v.name.clone()
+                            }
+                        })
+                })
+            } else {
+                None
+            };
+            (None, None, false, if active { vol_filter } else { None })
+        }
     };
 
+    if let Some(t) = target_override {
+        remount_params.target = t;
+    }
     if remount_params.volume.is_none() {
         remount_params.volume = matched_vol_filter;
     }
@@ -670,22 +951,29 @@ pub async fn post_snapshots_mount(
         remount_params.read_only = Some(false);
     }
 
-    if need_unmount {
+    if let Some(ref mid) = target_mount_id {
         {
             let mut snap = state.snapshot.write().await;
-            snap.set_phase(SessionPhase::Unmounting);
+            if let Some(m) = snap.mounts.iter_mut().find(|m| m.mount_id == *mid) {
+                m.phase = SessionPhase::Unmounting;
+            }
             snap.auto_slept = false;
+            snap.recompute_aggregate_from_mounts(&state.config);
         }
         info!(
+            mount_id = %mid,
             target = %remount_params.target,
             snapshot = ?snap_opt,
-            "切换 APFS 快照/实时卷挂载前，先安全卸载当前会话"
+            "切换 APFS 快照/实时卷挂载前，先安全卸载目标磁盘"
         );
         if let Err(e) = state
             .controller
             .unmount(UnmountParams {
+                mount_id: Some(mid.clone()),
+                target: None,
+                all: false,
                 force: false,
-                stop_vm: true,
+                stop_vm: !has_other_active,
             })
             .await
         {
@@ -694,29 +982,86 @@ pub async fn post_snapshots_mount(
                 .await;
             return controller_err_response(e);
         }
+        let mut snap = state.snapshot.write().await;
+        snap.mounts.retain(|m| m.mount_id != *mid);
+        snap.recompute_aggregate_from_mounts(&state.config);
+    } else {
+        let need_unmount = {
+            let snap = state.snapshot.read().await;
+            matches!(
+                snap.phase,
+                SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
+            )
+        };
+        if need_unmount {
+            {
+                let mut snap = state.snapshot.write().await;
+                snap.set_phase(SessionPhase::Unmounting);
+                snap.auto_slept = false;
+            }
+            if let Err(e) = state
+                .controller
+                .unmount(UnmountParams {
+                    mount_id: None,
+                    target: None,
+                    all: true,
+                    force: false,
+                    stop_vm: true,
+                })
+                .await
+            {
+                state
+                    .push_log(format!("切换快照前卸载当前会话失败: {e}"))
+                    .await;
+                return controller_err_response(e);
+            }
+        }
     }
 
     let target = remount_params.target.clone();
+    let canon_target = canonical_target_key(&target).await;
+    let display_name = derive_display_name(&target);
+    let new_mount_id = state.next_mount_id();
     {
         let mut snap = state.snapshot.write().await;
-        snap.set_phase(SessionPhase::Booting);
-        snap.stage = Some("checking_safety".to_string());
-        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
-        snap.stage_pct = Some(5);
-        snap.target = Some(target.clone());
-        snap.last_target = Some(target.clone());
-        snap.auto_slept = false;
-        snap.active_snapshot = snap_opt.clone();
-        snap.read_only = snap_opt.is_some()
+        let entry_mp = remount_params
+            .mount_point
+            .clone()
+            .unwrap_or_else(|| state.config.mount_point.clone());
+        let entry_ro = snap_opt.is_some()
             || remount_params
                 .read_only
                 .unwrap_or(state.config.read_only);
-        if let Some(ref mp) = remount_params.mount_point {
-            snap.mount_point = mp.clone();
-            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
-        }
-        snap.volumes.clear();
-        snap.error = None;
+        let entry_bus = remount_params
+            .disk_bus
+            .clone()
+            .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
+        let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+        snap.mounts.push(MountedDiskEntry {
+            mount_id: new_mount_id.clone(),
+            canon_target,
+            slot_serial: None,
+            disk_bus: Some(entry_bus),
+            phase: SessionPhase::Booting,
+            target: target.clone(),
+            display_name: display_name.clone(),
+            mount_point: entry_mp,
+            finder_root: format!("/{display_name}"),
+            host_usage_hint: Some(hint),
+            read_only: entry_ro,
+            ignore_permissions: remount_params
+                .ignore_permissions
+                .unwrap_or(state.config.ignore_permissions),
+            active_snapshot: snap_opt.clone(),
+            locked_devices: Vec::new(),
+            stage: Some("checking_safety".to_string()),
+            stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
+            stage_pct: Some(5),
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        });
+        snap.recompute_aggregate_from_mounts(&state.config);
     }
 
     let msg = match &snap_opt {
@@ -726,13 +1071,18 @@ pub async fn post_snapshots_mount(
     state.push_log(msg.clone()).await;
 
     let st = state.clone();
+    let mount_id_bg = new_mount_id.clone();
     tokio::spawn(async move {
-        if let Err(err) = st.controller.mount(remount_params).await {
-            error!(error = %err, "快照/实时卷重新挂载失败");
-            st.push_log(format!("快照/实时卷重新挂载失败: {err}")).await;
+        if let Err(err) = st
+            .controller
+            .mount_with_id(mount_id_bg.clone(), remount_params)
+            .await
+        {
+            error!(mount_id = %mount_id_bg, error = %err, "快照/实时卷重新挂载失败");
+            st.push_log(format!("快照/实时卷重新挂载失败 [{mount_id_bg}]: {err}"))
+                .await;
             let mut snap = st.snapshot.write().await;
-            snap.set_phase(SessionPhase::Error);
-            snap.error = Some(err.to_string());
+            mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
         }
     });
 
@@ -740,6 +1090,7 @@ pub async fn post_snapshots_mount(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
             "ok": true,
+            "mount_id": new_mount_id,
             "state": "booting",
             "target": target,
             "active_snapshot": snap_opt,
@@ -827,6 +1178,9 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
     }
 
     let target = params.target.clone();
+    let canon_target = canonical_target_key(&target).await;
+    let display_name = derive_display_name(&target);
+    let mount_id = state.next_mount_id();
     let active_snapshot = params
         .snapshot
         .as_deref()
@@ -836,43 +1190,67 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
 
     {
         let mut snap = state.snapshot.write().await;
-        snap.set_phase(SessionPhase::Booting);
-        snap.stage = Some("checking_safety".to_string());
-        snap.stage_detail = Some("正在检查磁盘锁与安全状态...".to_string());
-        snap.stage_pct = Some(5);
-        snap.target = Some(target.clone());
-        snap.last_target = Some(target.clone());
-        snap.auto_slept = false;
-        snap.active_snapshot = active_snapshot.clone();
-        if let Some(ref mp) = params.mount_point {
-            snap.mount_point = mp.clone();
-            snap.host_usage_hint = crate::web::format_host_usage_hint(&snap.runtime_mode, mp);
-        }
-        if let Some(ro) = params.read_only {
-            snap.read_only = ro || active_snapshot.is_some();
-        } else if active_snapshot.is_some() {
-            snap.read_only = true;
-        }
+        snap.mounts.retain(|m| {
+            !(m.phase == SessionPhase::Error
+                && (m.canon_target == canon_target || m.target == target))
+        });
+        let entry_mp = params
+            .mount_point
+            .clone()
+            .unwrap_or_else(|| state.config.mount_point.clone());
+        let entry_ro = params
+            .read_only
+            .map(|ro| ro || active_snapshot.is_some())
+            .unwrap_or_else(|| state.config.read_only || active_snapshot.is_some());
+        let entry_bus = params
+            .disk_bus
+            .clone()
+            .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
+        let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+        snap.mounts.push(MountedDiskEntry {
+            mount_id: mount_id.clone(),
+            canon_target,
+            slot_serial: None,
+            disk_bus: Some(entry_bus),
+            phase: SessionPhase::Booting,
+            target: target.clone(),
+            display_name: display_name.clone(),
+            mount_point: entry_mp,
+            finder_root: format!("/{display_name}"),
+            host_usage_hint: Some(hint),
+            read_only: entry_ro,
+            ignore_permissions: params
+                .ignore_permissions
+                .unwrap_or(state.config.ignore_permissions),
+            active_snapshot: active_snapshot.clone(),
+            locked_devices: Vec::new(),
+            stage: Some("checking_safety".to_string()),
+            stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
+            stage_pct: Some(5),
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        });
         if let Some(fb) = params.fast_boot {
             snap.fast_boot = fb;
         }
-        snap.volumes.clear();
-        snap.error = None;
+        snap.recompute_aggregate_from_mounts(&state.config);
     }
 
-    info!(target = %target, fast_boot = ?params.fast_boot, "收到 Web API 热唤醒挂载请求");
+    info!(mount_id = %mount_id, target = %target, fast_boot = ?params.fast_boot, "收到 Web API 热唤醒挂载请求");
     state
-        .push_log(format!("开始热唤醒挂载: target={target}"))
+        .push_log(format!("开始热唤醒挂载 [{mount_id}]: target={target}"))
         .await;
 
     let st = state.clone();
+    let mount_id_bg = mount_id.clone();
     tokio::spawn(async move {
-        if let Err(err) = st.controller.mount(params).await {
-            error!(error = %err, "热唤醒挂载失败");
-            st.push_log(format!("热唤醒挂载失败: {err}")).await;
+        if let Err(err) = st.controller.mount_with_id(mount_id_bg.clone(), params).await {
+            error!(mount_id = %mount_id_bg, error = %err, "热唤醒挂载失败");
+            st.push_log(format!("热唤醒挂载失败 [{mount_id_bg}]: {err}"))
+                .await;
             let mut snap = st.snapshot.write().await;
-            snap.set_phase(SessionPhase::Error);
-            snap.error = Some(err.to_string());
+            mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
         }
     });
 
@@ -880,6 +1258,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
             "ok": true,
+            "mount_id": mount_id,
             "state": "booting",
             "target": target,
             "message": "正在热唤醒并恢复挂载，请通过 GET /api/v1/status 轮询状态",

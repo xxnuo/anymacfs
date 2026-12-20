@@ -115,43 +115,170 @@ fn validate_single_name(name: &str) -> Result<String, Response> {
     Ok(trimmed.to_string())
 }
 
-struct MountedSandbox {
-    mount_root: PathBuf,
+#[derive(Clone)]
+struct FinderMountEntry {
+    mount_id: String,
+    finder_root: String,
+    key: String,
+    mount_point: PathBuf,
     read_only: bool,
 }
 
-async fn require_mounted_sandbox(
-    state: &WebAppState,
-    require_writable: bool,
-) -> Result<MountedSandbox, Response> {
-    let (phase, mp, ro) = {
-        let snap = state.snapshot.read().await;
-        (snap.phase, snap.mount_point.clone(), snap.read_only)
-    };
-    if phase != SessionPhase::Mounted {
+#[derive(Clone)]
+struct FinderMountTable {
+    entries: Vec<FinderMountEntry>,
+    virtual_root: bool,
+}
+
+enum ResolvedVirtualTarget {
+    VirtualRoot,
+    Disk {
+        entry: FinderMountEntry,
+        full_logical: String,
+        sub_logical: String,
+    },
+}
+
+fn entry_key_from_finder_root(finder_root: &str) -> String {
+    let trimmed = finder_root.trim().trim_matches('/');
+    trimmed.to_string()
+}
+
+async fn require_mount_table(state: &WebAppState) -> Result<FinderMountTable, Response> {
+    let snap = state.snapshot.read().await;
+    if !snap.mounts.is_empty() {
+        let entries: Vec<FinderMountEntry> = snap
+            .mounts
+            .iter()
+            .filter(|m| m.phase == SessionPhase::Mounted)
+            .map(|m| {
+                let norm_root = normalize_logical_path(&m.finder_root)
+                    .unwrap_or_else(|_| "/".to_string());
+                let key = entry_key_from_finder_root(&norm_root);
+                let finder_root = if key.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{key}")
+                };
+                FinderMountEntry {
+                    mount_id: m.mount_id.clone(),
+                    finder_root,
+                    key,
+                    mount_point: m.mount_point.clone(),
+                    read_only: m.read_only,
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                "not_mounted",
+                "当前尚未挂载任何 Mac 硬盘，请先在「我的硬盘」中挂载",
+            ));
+        }
+        let virtual_root = entries.iter().any(|e| e.finder_root != "/");
+        return Ok(FinderMountTable {
+            entries,
+            virtual_root,
+        });
+    }
+
+    if snap.phase != SessionPhase::Mounted {
         return Err(err_resp(
             StatusCode::CONFLICT,
             "not_mounted",
             "当前尚未挂载任何 Mac 硬盘，请先在「我的硬盘」中挂载",
         ));
     }
-    if require_writable && ro {
+
+    Ok(FinderMountTable {
+        entries: vec![FinderMountEntry {
+            mount_id: String::new(),
+            finder_root: "/".to_string(),
+            key: String::new(),
+            mount_point: snap.mount_point.clone(),
+            read_only: snap.read_only,
+        }],
+        virtual_root: false,
+    })
+}
+
+fn resolve_virtual_path(
+    table: &FinderMountTable,
+    raw_path: &str,
+) -> Result<ResolvedVirtualTarget, Response> {
+    let logical = normalize_logical_path(raw_path)?;
+    if !table.virtual_root {
+        return Ok(ResolvedVirtualTarget::Disk {
+            entry: table.entries[0].clone(),
+            full_logical: logical.clone(),
+            sub_logical: logical,
+        });
+    }
+
+    if logical == "/" {
+        return Ok(ResolvedVirtualTarget::VirtualRoot);
+    }
+
+    let (key, sub_logical) = {
+        let trimmed = logical.trim_start_matches('/');
+        match trimmed.find('/') {
+            Some(idx) => (trimmed[..idx].to_string(), trimmed[idx..].to_string()),
+            None => (trimmed.to_string(), "/".to_string()),
+        }
+    };
+
+    let Some(entry) = table.entries.iter().find(|e| e.key == key).cloned() else {
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("未找到对应的已挂载硬盘目录: /{key}"),
+        ));
+    };
+
+    Ok(ResolvedVirtualTarget::Disk {
+        entry,
+        full_logical: logical,
+        sub_logical,
+    })
+}
+
+fn ensure_entry_writable(entry: &FinderMountEntry) -> Result<(), Response> {
+    if entry.read_only {
         return Err(err_resp(
             StatusCode::FORBIDDEN,
             "read_only",
             "当前处于只读保护模式，禁止修改硬盘内容",
         ));
     }
-    let mount_root = tokio::fs::canonicalize(&mp).await.map_err(|e| {
+    Ok(())
+}
+
+fn virtual_root_readonly_err() -> Response {
+    err_resp(
+        StatusCode::FORBIDDEN,
+        "read_only",
+        "请先进入具体的硬盘目录后再执行操作",
+    )
+}
+
+fn full_logical_for_entry(entry: &FinderMountEntry, sub_logical: &str) -> String {
+    if entry.finder_root == "/" {
+        sub_logical.to_string()
+    } else if sub_logical == "/" {
+        entry.finder_root.clone()
+    } else {
+        format!("{}{}", entry.finder_root, sub_logical)
+    }
+}
+
+fn canonicalize_mount_root_blocking(mp: &Path) -> Result<PathBuf, Response> {
+    fs::canonicalize(mp).map_err(|e| {
         err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "mount_root_unavailable",
             format!("无法访问已挂载目录 {}: {e}", mp.display()),
         )
-    })?;
-    Ok(MountedSandbox {
-        mount_root,
-        read_only: ro,
     })
 }
 
@@ -394,110 +521,176 @@ pub async fn get_fs_list(
     State(state): State<WebAppState>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, false).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
 
     let show_hidden = query.show_hidden;
     let raw_path = query.path;
-    let mount_root = sandbox.mount_root;
     let res = tokio::task::spawn_blocking(
-        move || -> Result<(String, Vec<FinderEntry>, bool, u64, u64), Response> {
-            let (logical, dir_path) = resolve_existing_readable(&mount_root, &raw_path)?;
-            let meta = fs::metadata(&dir_path)
-                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "list_failed", format!("无法读取目录属性: {e}")))?;
-            if !meta.is_dir() {
-                return Err(err_resp(StatusCode::BAD_REQUEST, "list_failed", "目标路径不是目录"));
+        move || -> Result<(String, Option<String>, bool, Vec<FinderEntry>, bool, u64, u64), Response> {
+            match resolve_virtual_path(&table, &raw_path)? {
+                ResolvedVirtualTarget::VirtualRoot => {
+                    let mut entries = Vec::with_capacity(table.entries.len());
+                    let mut total_bytes: u64 = 0;
+                    let mut free_bytes: u64 = 0;
+                    for e in &table.entries {
+                        let (t, f) = statvfs_space(&e.mount_point);
+                        total_bytes = total_bytes.saturating_add(t);
+                        free_bytes = free_bytes.saturating_add(f);
+                        entries.push(FinderEntry {
+                            name: e.key.clone(),
+                            path: e.finder_root.clone(),
+                            kind: "dir",
+                            size_bytes: 0,
+                            modified_ms: 0,
+                            symlink_target: None,
+                            ext: String::new(),
+                        });
+                    }
+                    entries.sort_by(|a, b| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    Ok((
+                        "/".to_string(),
+                        None,
+                        true,
+                        entries,
+                        false,
+                        total_bytes,
+                        free_bytes,
+                    ))
+                }
+                ResolvedVirtualTarget::Disk {
+                    entry,
+                    full_logical,
+                    sub_logical,
+                } => {
+                    let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+                    let (_sub, dir_path) = resolve_existing_readable(&mount_root, &sub_logical)?;
+                    let meta = fs::metadata(&dir_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "list_failed",
+                            format!("无法读取目录属性: {e}"),
+                        )
+                    })?;
+                    if !meta.is_dir() {
+                        return Err(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "list_failed",
+                            "目标路径不是目录",
+                        ));
+                    }
+                    let (total_bytes, free_bytes) = statvfs_space(&dir_path);
+                    let read_dir = fs::read_dir(&dir_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "list_failed",
+                            format!("读取目录内容失败: {e}"),
+                        )
+                    })?;
+
+                    let mut entries = Vec::new();
+                    let mut truncated = false;
+                    for item in read_dir.flatten() {
+                        let name_os = item.file_name();
+                        let name = name_os.to_string_lossy().into_owned();
+                        if !show_hidden && is_hidden_macos_entry(&name) {
+                            continue;
+                        }
+                        if entries.len() >= MAX_LIST_ENTRIES {
+                            truncated = true;
+                            break;
+                        }
+
+                        let full = item.path();
+                        let sym_meta = match fs::symlink_metadata(&full) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        let ft = sym_meta.file_type();
+                        let (kind, symlink_target) = if ft.is_dir() {
+                            ("dir", None)
+                        } else if ft.is_file() {
+                            ("file", None)
+                        } else if ft.is_symlink() {
+                            let tgt = fs::read_link(&full)
+                                .ok()
+                                .map(|p| p.to_string_lossy().into_owned());
+                            ("symlink", tgt)
+                        } else {
+                            ("other", None)
+                        };
+
+                        let modified_ms = sym_meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+
+                        let ext = if kind == "file" {
+                            file_ext_lower(&name)
+                        } else {
+                            String::new()
+                        };
+
+                        entries.push(FinderEntry {
+                            path: join_logical(&full_logical, &name),
+                            name,
+                            kind,
+                            size_bytes: if kind == "dir" { 0 } else { sym_meta.len() },
+                            modified_ms,
+                            symlink_target,
+                            ext,
+                        });
+                    }
+
+                    entries.sort_by(|a, b| {
+                        let dir_ord = (b.kind == "dir").cmp(&(a.kind == "dir"));
+                        if dir_ord != Ordering::Equal {
+                            return dir_ord;
+                        }
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+
+                    Ok((
+                        full_logical.clone(),
+                        logical_parent(&full_logical),
+                        entry.read_only,
+                        entries,
+                        truncated,
+                        total_bytes,
+                        free_bytes,
+                    ))
+                }
             }
-            let (total_bytes, free_bytes) = statvfs_space(&dir_path);
-            let read_dir = fs::read_dir(&dir_path)
-                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "list_failed", format!("读取目录内容失败: {e}")))?;
-
-            let mut entries = Vec::new();
-            let mut truncated = false;
-            for item in read_dir.flatten() {
-                let name_os = item.file_name();
-                let name = name_os.to_string_lossy().into_owned();
-                if !show_hidden && is_hidden_macos_entry(&name) {
-                    continue;
-                }
-                if entries.len() >= MAX_LIST_ENTRIES {
-                    truncated = true;
-                    break;
-                }
-
-                let full = item.path();
-                let sym_meta = match fs::symlink_metadata(&full) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let ft = sym_meta.file_type();
-                let (kind, symlink_target) = if ft.is_dir() {
-                    ("dir", None)
-                } else if ft.is_file() {
-                    ("file", None)
-                } else if ft.is_symlink() {
-                    let tgt = fs::read_link(&full)
-                        .ok()
-                        .map(|p| p.to_string_lossy().into_owned());
-                    ("symlink", tgt)
-                } else {
-                    ("other", None)
-                };
-
-                let modified_ms = sym_meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-
-                let ext = if kind == "file" {
-                    file_ext_lower(&name)
-                } else {
-                    String::new()
-                };
-
-                entries.push(FinderEntry {
-                    path: join_logical(&logical, &name),
-                    name,
-                    kind,
-                    size_bytes: if kind == "dir" { 0 } else { sym_meta.len() },
-                    modified_ms,
-                    symlink_target,
-                    ext,
-                });
-            }
-
-            entries.sort_by(|a, b| {
-                let dir_ord = (b.kind == "dir").cmp(&(a.kind == "dir"));
-                if dir_ord != Ordering::Equal {
-                    return dir_ord;
-                }
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-
-            Ok((logical, entries, truncated, total_bytes, free_bytes))
         },
     )
     .await;
 
     match res {
-        Ok(Ok((logical, entries, truncated, total_bytes, free_bytes))) => Json(serde_json::json!({
-            "ok": true,
-            "path": logical,
-            "parent_path": logical_parent(&logical),
-            "read_only": sandbox.read_only,
-            "total_bytes": total_bytes,
-            "free_bytes": free_bytes,
-            "entries": entries,
-            "truncated": truncated,
-        }))
-        .into_response(),
+        Ok(Ok((logical, parent_path, read_only, entries, truncated, total_bytes, free_bytes))) => {
+            Json(serde_json::json!({
+                "ok": true,
+                "path": logical,
+                "parent_path": parent_path,
+                "read_only": read_only,
+                "total_bytes": total_bytes,
+                "free_bytes": free_bytes,
+                "entries": entries,
+                "truncated": truncated,
+            }))
+            .into_response()
+        }
         Ok(Err(resp)) => resp,
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -518,15 +711,29 @@ pub async fn get_fs_preview(
     State(state): State<WebAppState>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, false).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
 
-    let mount_root = sandbox.mount_root;
     let raw_path = query.path;
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Response> {
-        let (logical, file_path) = resolve_existing_readable(&mount_root, &raw_path)?;
+        let (entry, full_logical, sub_logical) = match resolve_virtual_path(&table, &raw_path)? {
+            ResolvedVirtualTarget::VirtualRoot => {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "not_a_file",
+                    "仅支持预览普通文件",
+                ));
+            }
+            ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            } => (entry, full_logical, sub_logical),
+        };
+        let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+        let (_sub, file_path) = resolve_existing_readable(&mount_root, &sub_logical)?;
         let meta = fs::metadata(&file_path).map_err(|e| {
             err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -559,7 +766,9 @@ pub async fn get_fs_preview(
         let mut text_content: Option<String> = None;
         let mut truncated = false;
 
-        if preview_kind == "text" || (preview_kind == "binary" && size_bytes <= MAX_PREVIEW_BYTES as u64) {
+        if preview_kind == "text"
+            || (preview_kind == "binary" && size_bytes <= MAX_PREVIEW_BYTES as u64)
+        {
             if let Ok(mut f) = fs::File::open(&file_path) {
                 use std::io::Read as _;
                 let read_cap = (size_bytes as usize).min(MAX_PREVIEW_BYTES);
@@ -582,7 +791,7 @@ pub async fn get_fs_preview(
         Ok(serde_json::json!({
             "ok": true,
             "name": name,
-            "path": logical,
+            "path": full_logical,
             "size_bytes": size_bytes,
             "modified_ms": modified_ms,
             "mime": mime,
@@ -608,14 +817,28 @@ pub async fn get_fs_download(
     State(state): State<WebAppState>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, false).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
-    let mount_root = sandbox.mount_root;
     let raw_path = query.path;
     let resolved = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), Response> {
-        let (_logical, file_path) = resolve_existing_readable(&mount_root, &raw_path)?;
+        let (entry, sub_logical) = match resolve_virtual_path(&table, &raw_path)? {
+            ResolvedVirtualTarget::VirtualRoot => {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "not_a_file",
+                    "仅支持下载普通文件",
+                ));
+            }
+            ResolvedVirtualTarget::Disk {
+                entry,
+                sub_logical,
+                ..
+            } => (entry, sub_logical),
+        };
+        let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+        let (_sub, file_path) = resolve_existing_readable(&mount_root, &sub_logical)?;
         let meta = fs::metadata(&file_path).map_err(|e| {
             err_resp(
                 StatusCode::NOT_FOUND,
@@ -723,20 +946,33 @@ pub async fn post_fs_mkdir(
     State(state): State<WebAppState>,
     Json(body): Json<MkdirBody>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, true).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
-    let mount_root = sandbox.mount_root;
     let raw_path = body.path;
     let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
-        let (logical, target_path) = resolve_new_destination(&mount_root, &raw_path)?;
+        let norm_req = normalize_logical_path(&raw_path)?;
+        if table.virtual_root && logical_parent(&norm_req).as_deref() == Some("/") {
+            return Err(virtual_root_readonly_err());
+        }
+        let (entry, full_logical, sub_logical) = match resolve_virtual_path(&table, &norm_req)? {
+            ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+            ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            } => (entry, full_logical, sub_logical),
+        };
+        ensure_entry_writable(&entry)?;
+        let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+        let (_sub, target_path) = resolve_new_destination(&mount_root, &sub_logical)?;
         fs::create_dir(&target_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 err_resp(
                     StatusCode::CONFLICT,
                     "already_exists",
-                    format!("同名文件或文件夹已存在: {logical}"),
+                    format!("同名文件或文件夹已存在: {full_logical}"),
                 )
             } else {
                 err_resp(
@@ -746,7 +982,7 @@ pub async fn post_fs_mkdir(
                 )
             }
         })?;
-        Ok(logical)
+        Ok(full_logical)
     })
     .await;
 
@@ -777,19 +1013,38 @@ pub async fn post_fs_rename(
     State(state): State<WebAppState>,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, true).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
-    let mount_root = sandbox.mount_root;
     let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
-        let (_from_logical, from_path) = resolve_existing_nofollow(&mount_root, &body.from)?;
-        let (to_logical, to_path) = resolve_new_destination(&mount_root, &body.to)?;
+        let (from_entry, _from_full, from_sub) = match resolve_virtual_path(&table, &body.from)? {
+            ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+            ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            } => (entry, full_logical, sub_logical),
+        };
+        let (to_entry, to_full, to_sub) = match resolve_virtual_path(&table, &body.to)? {
+            ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+            ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            } => (entry, full_logical, sub_logical),
+        };
+        ensure_entry_writable(&from_entry)?;
+        ensure_entry_writable(&to_entry)?;
+        let from_root = canonicalize_mount_root_blocking(&from_entry.mount_point)?;
+        let to_root = canonicalize_mount_root_blocking(&to_entry.mount_point)?;
+        let (_fs, from_path) = resolve_existing_nofollow(&from_root, &from_sub)?;
+        let (_ts, to_path) = resolve_new_destination(&to_root, &to_sub)?;
         if !body.overwrite && fs::symlink_metadata(&to_path).is_ok() {
             return Err(err_resp(
                 StatusCode::CONFLICT,
                 "already_exists",
-                format!("目标名称已存在: {to_logical}"),
+                format!("目标名称已存在: {to_full}"),
             ));
         }
         fs::rename(&from_path, &to_path).map_err(|e| {
@@ -799,7 +1054,7 @@ pub async fn post_fs_rename(
                 format!("重命名或移动失败: {e}"),
             )
         })?;
-        Ok(to_logical)
+        Ok(to_full)
     })
     .await;
 
@@ -820,9 +1075,14 @@ pub async fn post_fs_rename(
 
 #[derive(Debug, Deserialize)]
 pub struct CopyBody {
+    #[serde(alias = "src")]
     pub from: String,
-    #[serde(default)]
+    #[serde(default, alias = "dst")]
     pub to: Option<String>,
+    #[serde(default)]
+    pub dst_dir: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn generate_duplicate_path(src: &Path) -> PathBuf {
@@ -892,43 +1152,175 @@ pub async fn post_fs_copy(
     State(state): State<WebAppState>,
     Json(body): Json<CopyBody>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, true).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
-    let mount_root = sandbox.mount_root;
     let start = Instant::now();
     let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
-        let (from_logical, from_path) = resolve_existing_nofollow(&mount_root, &body.from)?;
-        let (to_logical, to_path) = match body.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw_to)
-                if normalize_logical_path(raw_to).ok().as_deref() != Some(from_logical.as_str()) =>
+        // Resolve source with require_writable = false (supports RO -> RW cross-disk copy).
+        let (from_entry, from_full, from_sub) = match resolve_virtual_path(&table, &body.from)? {
+            ResolvedVirtualTarget::VirtualRoot => {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_copy",
+                    "不支持复制虚拟根目录",
+                ));
+            }
+            ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            } => (entry, full_logical, sub_logical),
+        };
+        if from_sub == "/" {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_copy",
+                "不支持直接复制整个硬盘根目录",
+            ));
+        }
+        let from_root = canonicalize_mount_root_blocking(&from_entry.mount_point)?;
+        let (_fs, from_path) = resolve_existing_nofollow(&from_root, &from_sub)?;
+        let src_name = from_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "invalid_path", "无效的源文件名"))?;
+
+        let raw_to = body.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let raw_dst_dir = body
+            .dst_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (to_logical, to_path, auto_renamed) = match (raw_to, raw_dst_dir) {
+            (Some(rt), _)
+                if normalize_logical_path(rt).ok().as_deref() != Some(from_full.as_str()) =>
             {
-                resolve_new_destination(&mount_root, raw_to)?
+                let (to_entry, to_full, to_sub) = match resolve_virtual_path(&table, rt)? {
+                    ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+                    ResolvedVirtualTarget::Disk {
+                        entry,
+                        full_logical,
+                        sub_logical,
+                    } => (entry, full_logical, sub_logical),
+                };
+                ensure_entry_writable(&to_entry)?;
+                let to_root = canonicalize_mount_root_blocking(&to_entry.mount_point)?;
+                let (_ts, dst_path) = resolve_new_destination(&to_root, &to_sub)?;
+                (to_full, dst_path, false)
+            }
+            (_, Some(dd)) => {
+                let (to_entry, _dd_full, dd_sub) = match resolve_virtual_path(&table, dd)? {
+                    ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+                    ResolvedVirtualTarget::Disk {
+                        entry,
+                        full_logical,
+                        sub_logical,
+                    } => (entry, full_logical, sub_logical),
+                };
+                ensure_entry_writable(&to_entry)?;
+                let to_root = canonicalize_mount_root_blocking(&to_entry.mount_point)?;
+                let (dd_canon_sub, dst_dir_path) = resolve_existing_readable(&to_root, &dd_sub)?;
+                if !dst_dir_path.is_dir() {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "not_a_dir",
+                        "目标路径不是文件夹",
+                    ));
+                }
+                let direct_dst = dst_dir_path.join(&src_name);
+                let final_dst = if direct_dst == from_path {
+                    generate_duplicate_path(&from_path)
+                } else if fs::symlink_metadata(&direct_dst).is_ok() && !body.overwrite {
+                    generate_duplicate_path(&direct_dst)
+                } else {
+                    direct_dst
+                };
+                let dst_sub_rel = final_dst
+                    .strip_prefix(&to_root)
+                    .map(|p| {
+                        let s = p.to_string_lossy();
+                        if s.is_empty() {
+                            "/".to_string()
+                        } else {
+                            format!("/{s}")
+                        }
+                    })
+                    .unwrap_or_else(|_| join_logical(&dd_canon_sub, &src_name));
+                (full_logical_for_entry(&to_entry, &dst_sub_rel), final_dst, true)
             }
             _ => {
+                ensure_entry_writable(&from_entry)?;
                 let dup = generate_duplicate_path(&from_path);
                 let rel = dup
-                    .strip_prefix(&mount_root)
+                    .strip_prefix(&from_root)
                     .map(|p| format!("/{}", p.to_string_lossy()))
-                    .unwrap_or_else(|_| from_logical.clone());
-                (rel, dup)
+                    .unwrap_or_else(|_| from_sub.clone());
+                (full_logical_for_entry(&from_entry, &rel), dup, true)
             }
         };
 
-        if fs::symlink_metadata(&to_path).is_ok() {
-            return Err(err_resp(
-                StatusCode::CONFLICT,
-                "already_exists",
-                format!("目标路径已存在: {to_logical}"),
-            ));
-        }
-        if to_path.starts_with(&from_path) {
+        if to_path.starts_with(&from_path) && to_path != from_path {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
                 "invalid_copy",
                 "不能将文件夹复制到其自身子目录中",
             ));
+        }
+
+        if let Ok(existing_meta) = fs::symlink_metadata(&to_path) {
+            if body.overwrite && !auto_renamed {
+                if to_path == from_path {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_copy",
+                        "源路径与目标路径相同",
+                    ));
+                }
+                if existing_meta.file_type().is_dir() {
+                    fs::remove_dir_all(&to_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "copy_failed",
+                            format!("覆盖目标目录失败: {e}"),
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&to_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "copy_failed",
+                            format!("覆盖目标文件失败: {e}"),
+                        )
+                    })?;
+                }
+            } else if body.overwrite && auto_renamed && to_path != from_path {
+                if existing_meta.file_type().is_dir() {
+                    fs::remove_dir_all(&to_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "copy_failed",
+                            format!("覆盖目标目录失败: {e}"),
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&to_path).map_err(|e| {
+                        err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "copy_failed",
+                            format!("覆盖目标文件失败: {e}"),
+                        )
+                    })?;
+                }
+            } else {
+                return Err(err_resp(
+                    StatusCode::CONFLICT,
+                    "already_exists",
+                    format!("目标路径已存在: {to_logical}"),
+                ));
+            }
         }
 
         copy_entry_recursive(&from_path, &to_path).map_err(|e| {
@@ -968,21 +1360,30 @@ pub async fn post_fs_delete(
     State(state): State<WebAppState>,
     Json(body): Json<DeleteBody>,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, true).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
     if body.paths.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "bad_request", "请至少选择一项要删除的文件");
     }
 
-    let mount_root = sandbox.mount_root;
     let raw_paths = body.paths;
     let res = tokio::task::spawn_blocking(move || -> Result<usize, Response> {
         let mut targets = Vec::with_capacity(raw_paths.len());
         for raw in &raw_paths {
-            let (logical, full) = resolve_existing_nofollow(&mount_root, raw)?;
-            targets.push((logical, full));
+            let (entry, full_logical, sub_logical) = match resolve_virtual_path(&table, raw)? {
+                ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+                ResolvedVirtualTarget::Disk {
+                    entry,
+                    full_logical,
+                    sub_logical,
+                } => (entry, full_logical, sub_logical),
+            };
+            ensure_entry_writable(&entry)?;
+            let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+            let (_sub, full) = resolve_existing_nofollow(&mount_root, &sub_logical)?;
+            targets.push((full_logical, full));
         }
 
         let mut deleted = 0usize;
@@ -1046,21 +1447,30 @@ pub async fn post_fs_upload(
     Query(query): Query<UploadQuery>,
     req: Request,
 ) -> Response {
-    let sandbox = match require_mounted_sandbox(&state, true).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
     let clean_name = match validate_single_name(&query.name) {
         Ok(n) => n,
         Err(r) => return r,
     };
-    let mount_root = sandbox.mount_root;
     let raw_dir = query.dir;
     let overwrite = query.overwrite;
     let name_for_block = clean_name.clone();
     let prep = tokio::task::spawn_blocking(
         move || -> Result<(PathBuf, String, PathBuf), Response> {
-            let (dir_logical, dir_path) = resolve_existing_readable(&mount_root, &raw_dir)?;
+            let (entry, dir_full, dir_sub) = match resolve_virtual_path(&table, &raw_dir)? {
+                ResolvedVirtualTarget::VirtualRoot => return Err(virtual_root_readonly_err()),
+                ResolvedVirtualTarget::Disk {
+                    entry,
+                    full_logical,
+                    sub_logical,
+                } => (entry, full_logical, sub_logical),
+            };
+            ensure_entry_writable(&entry)?;
+            let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+            let (_sub, dir_path) = resolve_existing_readable(&mount_root, &dir_sub)?;
             if !dir_path.is_dir() {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
@@ -1068,7 +1478,7 @@ pub async fn post_fs_upload(
                     "上传目标路径不是目录",
                 ));
             }
-            let dest_logical = join_logical(&dir_logical, &name_for_block);
+            let dest_logical = join_logical(&dir_full, &name_for_block);
             let dest_path = dir_path.join(&name_for_block);
             if !overwrite && fs::symlink_metadata(&dest_path).is_ok() {
                 return Err(err_resp(
@@ -1167,6 +1577,8 @@ pub async fn post_fs_upload(
 pub struct OpenFolderBody {
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub mount_id: Option<String>,
 }
 
 pub async fn post_system_open_folder(
@@ -1187,22 +1599,84 @@ pub async fn post_system_open_folder(
         serde_json::from_slice(&body).unwrap_or_default()
     };
 
-    let sandbox = match require_mounted_sandbox(&state, false).await {
-        Ok(s) => s,
+    let table = match require_mount_table(&state).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
 
+    let base_mp = state.config.mount_point.clone();
     let raw_sub = req.path.unwrap_or_else(|| "/".to_string());
-    let mount_root = sandbox.mount_root;
+    let mount_id_opt = req
+        .mount_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let resolved = tokio::task::spawn_blocking(move || -> Result<String, Response> {
-        let (_logical, target_dir) = resolve_existing_readable(&mount_root, &raw_sub)?;
-        let open_dir = if target_dir.is_dir() {
-            target_dir
+        let open_dir = if let Some(mid) = mount_id_opt {
+            let entry = table
+                .entries
+                .iter()
+                .find(|e| e.mount_id == mid)
+                .ok_or_else(|| {
+                    err_resp(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("未找到对应的已挂载硬盘会话: {mid}"),
+                    )
+                })?;
+            let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+            let norm = normalize_logical_path(&raw_sub)?;
+            let sub = if entry.finder_root != "/" {
+                if norm == entry.finder_root {
+                    "/".to_string()
+                } else if let Some(rest) = norm.strip_prefix(&format!("{}/", entry.finder_root)) {
+                    format!("/{rest}")
+                } else {
+                    norm
+                }
+            } else {
+                norm
+            };
+            let (_logical, target_dir) = resolve_existing_readable(&mount_root, &sub)?;
+            if target_dir.is_dir() {
+                target_dir
+            } else {
+                target_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or(mount_root)
+            }
         } else {
-            target_dir
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(mount_root)
+            match resolve_virtual_path(&table, &raw_sub)? {
+                ResolvedVirtualTarget::VirtualRoot => {
+                    fs::canonicalize(&base_mp).unwrap_or_else(|_| {
+                        table
+                            .entries
+                            .first()
+                            .map(|e| e.mount_point.clone())
+                            .unwrap_or(base_mp)
+                    })
+                }
+                ResolvedVirtualTarget::Disk {
+                    entry,
+                    sub_logical,
+                    ..
+                } => {
+                    let mount_root = canonicalize_mount_root_blocking(&entry.mount_point)?;
+                    let (_logical, target_dir) =
+                        resolve_existing_readable(&mount_root, &sub_logical)?;
+                    if target_dir.is_dir() {
+                        target_dir
+                    } else {
+                        target_dir
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or(mount_root)
+                    }
+                }
+            }
         };
         Ok(open_dir.to_string_lossy().into_owned())
     })
@@ -1470,5 +1944,203 @@ mod tests {
         assert!(root.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn finder_multi_root_cross_disk_copy_ro_guard_and_symlink_isolation() {
+        let base_dir = PathBuf::from(".tmp").join(format!("finder-multi-{}", uuid::Uuid::new_v4()));
+        let ro_dir = base_dir.join("DiskRO");
+        let rw_dir = base_dir.join("DiskRW");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::write(ro_dir.join("source.txt"), b"from-ro-disk").unwrap();
+        fs::create_dir_all(ro_dir.join("Folder")).unwrap();
+        fs::write(ro_dir.join("Folder/nested.txt"), b"nested-ro").unwrap();
+        fs::write(rw_dir.join("secret.txt"), b"in-rw-disk").unwrap();
+        // Symlink inside DiskRO pointing directly into DiskRW must still be blocked!
+        std::os::unix::fs::symlink(
+            fs::canonicalize(rw_dir.join("secret.txt")).unwrap(),
+            ro_dir.join("cross_escape"),
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig {
+            target: None,
+            mount_point: base_dir.clone(),
+            macos_version: MacOsVersion::Sequoia,
+            puid: 1000,
+            pgid: 1000,
+            ignore_permissions: true,
+            read_only: false,
+            passphrase: None,
+            key_file: None,
+            volume: None,
+            snapshot: None,
+            idle_timeout_secs: 0,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            disk_bus: DiskBus::Auto,
+            recovery_bus: RecoveryBus::VirtioBlk,
+            fast_boot: true,
+            cache_dir: PathBuf::from(".tmp/cache"),
+            assets_dir: PathBuf::from("assets"),
+            run_dir: PathBuf::from(".tmp/run"),
+            debug: false,
+            web_enable: true,
+            web_port: 0,
+            web_bind: IpAddr::from([127, 0, 0, 1]),
+            web_token: None,
+            web_no_auth: true,
+            web_no_open: true,
+            agent_mtu: 9000,
+            agent_port: 19999,
+            allow_shared_ro: false,
+            daemon: false,
+            probe_only: false,
+        };
+        let state = WebAppState::new(
+            cfg.clone(),
+            SessionPhase::Mounted,
+            true,
+            Arc::new(NoopMountController),
+        );
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.mounts = vec![
+                crate::lifecycle::MountedDiskEntry {
+                    mount_id: "m-1".into(),
+                    canon_target: ".tmp/ro.img".into(),
+                    slot_serial: Some("ANYMACFS-S00".into()),
+                    disk_bus: Some("virtio-blk".into()),
+                    phase: SessionPhase::Mounted,
+                    target: ".tmp/ro.img".into(),
+                    display_name: "DiskRO".into(),
+                    mount_point: ro_dir.clone(),
+                    finder_root: "/DiskRO".into(),
+                    host_usage_hint: None,
+                    read_only: true,
+                    ignore_permissions: true,
+                    active_snapshot: None,
+                    locked_devices: vec![],
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![],
+                    stats: crate::lifecycle::IoStatsSnapshot::default(),
+                    error: None,
+                },
+                crate::lifecycle::MountedDiskEntry {
+                    mount_id: "m-2".into(),
+                    canon_target: ".tmp/rw.img".into(),
+                    slot_serial: Some("ANYMACFS-S01".into()),
+                    disk_bus: Some("virtio-blk".into()),
+                    phase: SessionPhase::Mounted,
+                    target: ".tmp/rw.img".into(),
+                    display_name: "DiskRW".into(),
+                    mount_point: rw_dir.clone(),
+                    finder_root: "/DiskRW".into(),
+                    host_usage_hint: None,
+                    read_only: false,
+                    ignore_permissions: true,
+                    active_snapshot: None,
+                    locked_devices: vec![],
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![],
+                    stats: crate::lifecycle::IoStatsSnapshot::default(),
+                    error: None,
+                },
+            ];
+            snap.recompute_aggregate_from_mounts(&cfg);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_web_with_listener(listener, state).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Virtual root lists both disks as read-only virtual directory
+        let root_list = get_json(&client, &format!("{base}/api/v1/fs/list?path=/")).await;
+        assert_eq!(root_list["read_only"], true);
+        let root_names: Vec<&str> = root_list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(root_names, vec!["DiskRO", "DiskRW"]);
+
+        // 2. Mutating virtual root or DiskRO is rejected (403)
+        let mk_root = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/mkdir"),
+            &serde_json::json!({ "path": "/NewRootDir" }),
+        )
+        .await;
+        assert_eq!(mk_root.status(), StatusCode::FORBIDDEN);
+
+        let mk_ro = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/mkdir"),
+            &serde_json::json!({ "path": "/DiskRO/blocked" }),
+        )
+        .await;
+        assert_eq!(mk_ro.status(), StatusCode::FORBIDDEN);
+
+        // 3. Cross-disk symlink escape from DiskRO -> DiskRW is rejected (403)
+        let esc = client
+            .get(format!("{base}/api/v1/fs/download?path=/DiskRO/cross_escape"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(esc.status(), StatusCode::FORBIDDEN);
+
+        // 4. Cross-disk RO -> RW copy via { src, dst_dir } succeeds (and auto-renames on collision)
+        let cp1 = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/copy"),
+            &serde_json::json!({ "src": "/DiskRO/source.txt", "dst_dir": "/DiskRW" }),
+        )
+        .await;
+        assert_eq!(cp1.status(), StatusCode::OK);
+        let cp1_json: serde_json::Value = serde_json::from_slice(&cp1.bytes().await.unwrap()).unwrap();
+        assert_eq!(cp1_json["path"], "/DiskRW/source.txt");
+        assert_eq!(fs::read(rw_dir.join("source.txt")).unwrap(), b"from-ro-disk");
+
+        let cp2 = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/copy"),
+            &serde_json::json!({ "src": "/DiskRO/source.txt", "dst_dir": "/DiskRW" }),
+        )
+        .await;
+        assert_eq!(cp2.status(), StatusCode::OK);
+        let cp2_json: serde_json::Value = serde_json::from_slice(&cp2.bytes().await.unwrap()).unwrap();
+        assert!(cp2_json["path"].as_str().unwrap().contains("副本"));
+
+        // 5. Recursive directory copy RO -> RW succeeds
+        let cp_dir = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/copy"),
+            &serde_json::json!({ "src": "/DiskRO/Folder", "dst_dir": "/DiskRW" }),
+        )
+        .await;
+        assert_eq!(cp_dir.status(), StatusCode::OK);
+        assert_eq!(fs::read(rw_dir.join("Folder/nested.txt")).unwrap(), b"nested-ro");
+
+        // 6. Copying RW -> RO is rejected (403)
+        let cp_to_ro = post_json(
+            &client,
+            &format!("{base}/api/v1/fs/copy"),
+            &serde_json::json!({ "src": "/DiskRW/secret.txt", "dst_dir": "/DiskRO" }),
+        )
+        .await;
+        assert_eq!(cp_to_ro.status(), StatusCode::FORBIDDEN);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

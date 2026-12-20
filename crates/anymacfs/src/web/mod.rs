@@ -32,7 +32,9 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::RuntimeConfig;
-use crate::lifecycle::{CtrlStatusResponse, IoStatsSnapshot, MountedVolumeStatus, SessionPhase};
+use crate::lifecycle::{
+    CtrlStatusResponse, IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
+};
 use crate::net::PooledConn;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -194,6 +196,8 @@ impl Drop for MountParams {
 
 #[derive(Clone, Deserialize)]
 pub struct UnlockParams {
+    #[serde(default)]
+    pub mount_id: Option<String>,
     #[serde(alias = "dev_id")]
     pub device: String,
     pub passphrase: String,
@@ -212,6 +216,7 @@ impl UnlockParams {
 impl fmt::Debug for UnlockParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnlockParams")
+            .field("mount_id", &self.mount_id)
             .field("device", &self.device)
             .field("passphrase", &"<redacted>")
             .finish()
@@ -227,6 +232,12 @@ impl Drop for UnlockParams {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UnmountParams {
     #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
     pub force: bool,
     #[serde(default = "default_true")]
     pub stop_vm: bool,
@@ -235,6 +246,9 @@ pub struct UnmountParams {
 impl Default for UnmountParams {
     fn default() -> Self {
         Self {
+            mount_id: None,
+            target: None,
+            all: false,
             force: false,
             stop_vm: true,
         }
@@ -260,6 +274,14 @@ pub trait MountController: Send + Sync {
     fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>>;
 
     fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>>;
+
+    fn mount_with_id(
+        &self,
+        _mount_id: String,
+        params: MountParams,
+    ) -> BoxFuture<'_, Result<(), WebControllerError>> {
+        self.mount(params)
+    }
 
     fn unlock(
         &self,
@@ -416,6 +438,8 @@ pub struct WebSessionSnapshot {
     #[serde(default)]
     pub snapshot_cached: bool,
     pub volumes: Vec<MountedVolumeStatus>,
+    #[serde(default)]
+    pub mounts: Vec<MountedDiskEntry>,
     pub stats: IoStatsSnapshot,
     pub error: Option<String>,
     pub auth_required: bool,
@@ -469,6 +493,7 @@ impl WebSessionSnapshot {
             desktop_gui,
             snapshot_cached,
             volumes: Vec::new(),
+            mounts: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
             auth_required,
@@ -511,9 +536,132 @@ impl WebSessionSnapshot {
             self.snapshot_cached = true;
         }
         self.volumes = st.volumes;
+        self.mounts = st.mounts;
         self.stats = st.stats;
         self.error = st.error;
         self.kvm_available = crate::config::probe_kvm_rw();
+    }
+
+    /// Recomputes backwards-compatible top-level aggregate fields from `self.mounts`.
+    pub fn recompute_aggregate_from_mounts(&mut self, base_cfg: &RuntimeConfig) {
+        if self.mounts.is_empty() {
+            let auto_slept = self.auto_slept;
+            let last_target = self.last_target.clone();
+            let recent_hotplug = self.recent_hotplug.clone();
+            let idle_timeout_secs = self.idle_timeout_secs;
+            self.reset_to_idle(base_cfg);
+            self.auto_slept = auto_slept;
+            self.last_target = last_target;
+            self.recent_hotplug = recent_hotplug;
+            self.idle_timeout_secs = idle_timeout_secs;
+            return;
+        }
+
+        let has_mounted = self.mounts.iter().any(|m| m.phase == SessionPhase::Mounted);
+        let has_locked = self.mounts.iter().any(|m| m.phase == SessionPhase::Locked);
+        let has_booting = self.mounts.iter().any(|m| m.phase == SessionPhase::Booting);
+        let has_unmounting = self
+            .mounts
+            .iter()
+            .any(|m| m.phase == SessionPhase::Unmounting);
+
+        let agg_phase = if has_mounted {
+            SessionPhase::Mounted
+        } else if has_locked {
+            SessionPhase::Locked
+        } else if has_booting {
+            SessionPhase::Booting
+        } else if has_unmounting {
+            SessionPhase::Unmounting
+        } else {
+            SessionPhase::Error
+        };
+        self.set_phase(agg_phase);
+
+        if matches!(agg_phase, SessionPhase::Mounted | SessionPhase::Booting) {
+            self.auto_slept = false;
+        }
+        if agg_phase == SessionPhase::Mounted {
+            self.snapshot_cached = true;
+        }
+
+        let mut agg_vols = Vec::new();
+        let mut agg_stats = IoStatsSnapshot::default();
+        for m in &self.mounts {
+            agg_stats.read_bytes = agg_stats.read_bytes.saturating_add(m.stats.read_bytes);
+            agg_stats.write_bytes = agg_stats.write_bytes.saturating_add(m.stats.write_bytes);
+            agg_stats.ops_total = agg_stats.ops_total.saturating_add(m.stats.ops_total);
+            if m.phase == SessionPhase::Mounted {
+                agg_vols.extend(m.volumes.iter().cloned());
+            }
+        }
+        self.volumes = agg_vols;
+        self.stats = agg_stats;
+
+        if self.mounts.len() == 1 {
+            let m = &self.mounts[0];
+            self.target = Some(m.target.clone());
+            if !m.target.trim().is_empty() {
+                self.last_target = Some(m.target.clone());
+            }
+            self.mount_point = m.mount_point.clone();
+            self.host_usage_hint = m
+                .host_usage_hint
+                .clone()
+                .unwrap_or_else(|| format_host_usage_hint(&self.runtime_mode, &m.mount_point));
+            self.read_only = m.read_only;
+            self.ignore_permissions = m.ignore_permissions;
+            self.active_snapshot = m.active_snapshot.clone();
+            if let Some(ref bus) = m.disk_bus {
+                self.disk_bus = bus.clone();
+            }
+            self.stage = m.stage.clone();
+            self.stage_detail = m.stage_detail.clone();
+            self.stage_pct = m.stage_pct;
+            self.error = m.error.clone();
+        } else {
+            let primary = self
+                .mounts
+                .iter()
+                .find(|m| m.phase == SessionPhase::Mounted)
+                .or_else(|| self.mounts.first())
+                .unwrap();
+            self.target = Some(primary.target.clone());
+            if !primary.target.trim().is_empty() {
+                self.last_target = Some(primary.target.clone());
+            }
+            self.mount_point = base_cfg.mount_point.clone();
+            self.host_usage_hint =
+                format_host_usage_hint(&self.runtime_mode, &base_cfg.mount_point);
+            self.read_only = if has_mounted {
+                self.mounts
+                    .iter()
+                    .filter(|m| m.phase == SessionPhase::Mounted)
+                    .all(|m| m.read_only)
+            } else {
+                self.mounts.iter().all(|m| m.read_only)
+            };
+            self.active_snapshot = primary.active_snapshot.clone();
+            if matches!(agg_phase, SessionPhase::Booting | SessionPhase::Unmounting) {
+                let stage_entry = self
+                    .mounts
+                    .iter()
+                    .find(|m| m.phase == agg_phase)
+                    .unwrap_or(primary);
+                self.stage = stage_entry.stage.clone();
+                self.stage_detail = stage_entry.stage_detail.clone();
+                self.stage_pct = stage_entry.stage_pct;
+            } else {
+                self.stage = None;
+                self.stage_detail = None;
+                self.stage_pct = None;
+            }
+            self.error = if agg_phase == SessionPhase::Error {
+                self.mounts.iter().find_map(|m| m.error.clone())
+            } else {
+                None
+            };
+        }
     }
 
     pub fn reset_to_idle(&mut self, cfg: &RuntimeConfig) {
@@ -539,6 +687,7 @@ impl WebSessionSnapshot {
             .ok()
             .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
         self.volumes.clear();
+        self.mounts.clear();
         self.stats = IoStatsSnapshot::default();
         self.error = None;
         self.kvm_available = crate::config::probe_kvm_rw();
@@ -652,6 +801,7 @@ pub struct WebAppState {
     pub idle_timeout_secs: Arc<AtomicU64>,
     pub idle_setting_epoch: Arc<AtomicU64>,
     pub idle_reset_at: Arc<RwLock<Instant>>,
+    pub next_mount_seq: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for WebAppState {
@@ -692,6 +842,7 @@ impl WebAppState {
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
+            next_mount_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -721,7 +872,13 @@ impl WebAppState {
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
+            next_mount_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn next_mount_id(&self) -> String {
+        let seq = self.next_mount_seq.fetch_add(1, Ordering::Relaxed);
+        format!("m-{seq}")
     }
 
     pub fn track_web_pty(&self) -> WebPtyGuard {
@@ -1223,12 +1380,18 @@ fn spawn_web_background_monitors(
             let timeout_secs = idle_state.get_idle_timeout_secs();
             let cur_epoch = idle_state.idle_setting_epoch.load(Ordering::SeqCst);
 
-            let (phase, ops_total) = {
+            let (phase, ops_total, has_pending) = {
                 let snap = idle_state.snapshot.read().await;
-                (snap.phase, snap.stats.ops_total)
+                let pending = snap.mounts.iter().any(|m| {
+                    matches!(
+                        m.phase,
+                        SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Unmounting
+                    )
+                });
+                (snap.phase, snap.stats.ops_total, pending)
             };
 
-            if timeout_secs == 0 || phase != SessionPhase::Mounted {
+            if timeout_secs == 0 || phase != SessionPhase::Mounted || has_pending {
                 last_ops = None;
                 idle_since = None;
                 seen_epoch = cur_epoch;
@@ -1283,6 +1446,9 @@ fn spawn_web_background_monitors(
                         match idle_state
                             .controller
                             .unmount(UnmountParams {
+                                mount_id: None,
+                                target: None,
+                                all: true,
                                 force: false,
                                 stop_vm: true,
                             })
@@ -1433,6 +1599,7 @@ mod tests {
     }
 
     struct MockWebController {
+        base_cfg: RuntimeConfig,
         snapshot: Arc<RwLock<WebSessionSnapshot>>,
         mount_called: AtomicBool,
         unmount_called: AtomicBool,
@@ -1442,8 +1609,9 @@ mod tests {
     }
 
     impl MockWebController {
-        fn new(snapshot: Arc<RwLock<WebSessionSnapshot>>) -> Self {
+        fn new(base_cfg: RuntimeConfig, snapshot: Arc<RwLock<WebSessionSnapshot>>) -> Self {
             Self {
+                base_cfg,
                 snapshot,
                 mount_called: AtomicBool::new(false),
                 unmount_called: AtomicBool::new(false),
@@ -1488,25 +1656,37 @@ mod tests {
             })
         }
 
-        fn mount(&self, mut params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
+        fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
+            self.mount_with_id("m-mock".to_string(), params)
+        }
+
+        fn mount_with_id(
+            &self,
+            mount_id: String,
+            mut params: MountParams,
+        ) -> BoxFuture<'_, Result<(), WebControllerError>> {
             self.mount_called.store(true, Ordering::SeqCst);
             let _pw = params.take_passphrase_zeroizing();
             let snap_opt = params.snapshot.clone();
             let ro = params.read_only.unwrap_or(false) || snap_opt.is_some();
             let target = params.target.clone();
+            let mp = params
+                .mount_point
+                .clone()
+                .unwrap_or_else(|| self.base_cfg.mount_point.clone());
+            let base_cfg = self.base_cfg.clone();
             let snap = Arc::clone(&self.snapshot);
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let mut g = snap.write().await;
-                g.set_phase(SessionPhase::Mounted);
-                g.target = Some(target.clone());
-                g.last_target = Some(target);
-                g.read_only = ro;
-                g.active_snapshot = snap_opt;
-                g.auto_slept = false;
                 g.network_mode = "tap+vhost-net".into();
-                g.volumes = vec![MountedVolumeStatus {
+                let vol = MountedVolumeStatus {
                     vol_id: 1,
+                    mount_id: Some(mount_id.clone()),
+                    target: Some(target.clone()),
+                    mount_point: Some(mp.clone()),
+                    finder_path: Some("/TestPlain".into()),
+                    read_only: ro,
                     name: "TestPlain".into(),
                     uuid: "UUID-MOCK".into(),
                     dev: "disk2s1".into(),
@@ -1517,7 +1697,44 @@ mod tests {
                     mount_subpath: "/".into(),
                     capacity_bytes: 1_000_000_000,
                     free_bytes: 800_000_000,
-                }];
+                };
+                let hint = format_host_usage_hint(&g.runtime_mode, &mp);
+                if let Some(entry) = g.mounts.iter_mut().find(|m| m.mount_id == mount_id) {
+                    entry.phase = SessionPhase::Mounted;
+                    entry.mount_point = mp;
+                    entry.host_usage_hint = Some(hint);
+                    entry.read_only = ro;
+                    entry.active_snapshot = snap_opt;
+                    entry.stage = None;
+                    entry.stage_detail = None;
+                    entry.stage_pct = None;
+                    entry.error = None;
+                    entry.volumes = vec![vol];
+                } else {
+                    g.mounts.push(MountedDiskEntry {
+                        mount_id,
+                        canon_target: target.clone(),
+                        slot_serial: None,
+                        disk_bus: Some("virtio-blk".into()),
+                        phase: SessionPhase::Mounted,
+                        target,
+                        display_name: "TestPlain".into(),
+                        mount_point: mp,
+                        finder_root: "/TestPlain".into(),
+                        host_usage_hint: Some(hint),
+                        read_only: ro,
+                        ignore_permissions: true,
+                        active_snapshot: snap_opt,
+                        locked_devices: Vec::new(),
+                        stage: None,
+                        stage_detail: None,
+                        stage_pct: None,
+                        volumes: vec![vol],
+                        stats: IoStatsSnapshot::default(),
+                        error: None,
+                    });
+                }
+                g.recompute_aggregate_from_mounts(&base_cfg);
                 Ok(())
             })
         }
@@ -1614,7 +1831,7 @@ mod tests {
             auth.auth_required,
             true,
         )));
-        let ctrl = Arc::new(MockWebController::new(Arc::clone(&snapshot)));
+        let ctrl = Arc::new(MockWebController::new(cfg.clone(), Arc::clone(&snapshot)));
         let idle_secs = cfg.idle_timeout_secs;
         let state = WebAppState {
             config: cfg,
@@ -1628,6 +1845,7 @@ mod tests {
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
+            next_mount_seq: Arc::new(AtomicU64::new(1)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1803,12 +2021,12 @@ mod tests {
             .unwrap();
         assert_eq!(mount_resp.status(), StatusCode::ACCEPTED);
 
-        // Second mount while Booting/Mounted -> 409 Conflict
+        // Duplicate mount of the SAME target while Booting/Mounted -> 409 Conflict
         let conflict_resp = client
             .post(format!("{base}/api/v1/mount"))
             .bearer_auth("my-web-token")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&serde_json::json!({ "target": "/dev/sdc" })).unwrap())
+            .body(serde_json::to_vec(&serde_json::json!({ "target": "/dev/sdb" })).unwrap())
             .send()
             .await
             .unwrap();
@@ -2220,9 +2438,9 @@ mod tests {
             );
         }
 
-        // 3. Concurrent POST /api/v1/mount race: strictly 1 x 202 Accepted, 9 x 409 Conflict
+        // 3. Concurrent POST /api/v1/mount race on the SAME target: strictly 1 x 202 Accepted, 9 x 409 Conflict
         let mut futs = Vec::new();
-        for i in 0..10 {
+        for _ in 0..10 {
             let c = client.clone();
             let url = format!("{base}/api/v1/mount");
             let tok = token.clone();
@@ -2232,7 +2450,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(
                         serde_json::to_vec(&serde_json::json!({
-                            "target": format!("/dev/sd{}", (b'b' + i) as char),
+                            "target": "/dev/sdb",
                             "passphrase": "TOP_SECRET_FV_PASSWORD_123"
                         }))
                         .unwrap(),
@@ -2252,8 +2470,19 @@ mod tests {
                 other => panic!("unexpected concurrent mount status: {other}"),
             }
         }
-        assert_eq!(accepted, 1, "exactly one concurrent mount must succeed");
-        assert_eq!(conflicts, 9, "remaining concurrent mounts must get 409 Conflict");
+        assert_eq!(accepted, 1, "exactly one concurrent mount for same target must succeed");
+        assert_eq!(conflicts, 9, "duplicate concurrent mounts must get 409 Conflict");
+
+        // Multi-disk: mounting a DISTINCT target concurrently MUST return 202 Accepted
+        let second_disk = client
+            .post(format!("{base}/api/v1/mount"))
+            .bearer_auth(token.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "target": "/dev/sdc" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_disk.status(), StatusCode::ACCEPTED);
 
         // 4. SecretString, MountParams, UnlockParams, WebAuthPolicy & logs zero plaintext leakage
         let secret = SecretString::new("SUPER_SECRET_PASS_999");
@@ -2266,6 +2495,7 @@ mod tests {
         assert!(!format!("{mp:?}").contains("SUPER_SECRET"));
 
         let up = UnlockParams {
+            mount_id: None,
             device: "disk2s1".into(),
             passphrase: "SUPER_SECRET_PASS_999".into(),
         };

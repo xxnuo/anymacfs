@@ -9,6 +9,7 @@ mod net;
 mod qemu;
 mod web;
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::net::SocketAddr;
@@ -16,19 +17,21 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::{ensure_recovery_dmg, MacOsVersion};
 use anymacfs_proto::control::{
     ChannelRole, CreateSnapshotRequest, CreateSnapshotResponse, ListSnapshotsRequest,
-    ListSnapshotsResponse, UnlockVolumeRequest, UnlockVolumeResponse,
+    ListSnapshotsResponse, ProbeDiskSlotRequest, UnlockVolumeRequest, UnlockVolumeResponse,
+    UnmountDiskRequest,
 };
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
@@ -40,17 +43,21 @@ use config::{
 use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
-    query_guest_agent_info_via_sock, query_status_via_sock, resolve_existing_ctrl_sock,
-    run_mount_flow_with_options, trigger_unmount_via_sock, CtrlStatusResponse, FuseHandleLike,
-    IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions, SessionPhase,
-    ShutdownCoordinator,
+    collect_locked_target_volumes, ctrl_sock_path, mount_target_snapshot, mount_target_volumes,
+    probe_expected_raw_target_size, query_guest_agent_info_via_sock, query_status_via_sock,
+    resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
+    unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse, CtrlUnmountResponse,
+    FuseHandleLike, IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions,
+    MountedDiskEntry, MountedVolumeStatus, SessionPhase, ShutdownCoordinator,
+    TargetDiskSelection, AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT, GUEST_SYNC_TIMEOUT,
+    GUEST_UNMOUNT_TIMEOUT,
 };
 use net::{AgentPool, PooledConn, RpcError};
-use qemu::QemuVm;
+use qemu::{AttachedDiskSlot, QemuVm};
 use web::{
-    serve_web_with_listener, BoxFuture, DiskListResult, HostDiskInfo, HostPartitionInfo,
-    MountController, MountParams, UnlockParams, UnmountParams, UnmountResult, WebAppState,
-    WebControllerError,
+    format_host_usage_hint, serve_web_with_listener, BoxFuture, DiskListResult, HostDiskInfo,
+    HostPartitionInfo, MountController, MountParams, UnlockParams, UnmountParams, UnmountResult,
+    WebAppState, WebControllerError,
 };
 
 fn main() -> Result<()> {
@@ -215,36 +222,167 @@ async fn handle_shell(cfg: &RuntimeConfig, args: &config::ShellArgs) -> Result<(
 }
 
 // ============================================================================
-// Live Web Controller & Lifecycle Observer Bridge
+// Live Web Controller (Multi-Disk Shared VM Engine) & Lifecycle Observer Bridge
 // ============================================================================
+
+struct SharedVmRuntime {
+    vm: Arc<AsyncMutex<Option<QemuVm>>>,
+    pool: Arc<AgentPool>,
+    ctrl_sock: Option<CtrlSockServer>,
+    ctrl_watcher: Option<JoinHandle<()>>,
+    net_label: String,
+    net_mtu: u32,
+}
+
+struct ManagedDiskSession {
+    mount_id: String,
+    canon_target: String,
+    explicit_mount_point: bool,
+    slot: AsyncMutex<Option<AttachedDiskSlot>>,
+    disk_id: RwLock<Option<String>>,
+    vol_ids: RwLock<Vec<u32>>,
+    fuse_handle: AsyncMutex<Option<Box<dyn FuseHandleLike>>>,
+    target_lock: AsyncMutex<Option<crate::disk::TargetLockGuard>>,
+    auto_created_subdir: AsyncMutex<Option<PathBuf>>,
+    unlock_notify: Arc<Notify>,
+    cancel_flag: Arc<AtomicBool>,
+    cleanup_done: Arc<Notify>,
+    cleaned_up: AtomicBool,
+    unmount_lock: AsyncMutex<()>,
+    stats_task: AsyncMutex<Option<JoinHandle<()>>>,
+    entry: RwLock<MountedDiskEntry>,
+}
 
 struct LiveWebController {
     base_cfg: RuntimeConfig,
     web_mode: bool,
     web_state: OnceLock<WebAppState>,
+    self_weak: OnceLock<Weak<Self>>,
+    shared_vm: Arc<AsyncMutex<Option<SharedVmRuntime>>>,
+    shared_pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+    shared_coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
+    sessions: Arc<RwLock<BTreeMap<String, Arc<ManagedDiskSession>>>>,
+    // Legacy single-disk companion WebUI handles (used only by CLI `anymacfs mount`).
     coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
     pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
     unlock_notify: Arc<Notify>,
-    op_lock: Arc<AsyncMutex<()>>,
     session_gen: Arc<AtomicU64>,
+    next_mount_seq: Arc<AtomicU64>,
+}
+
+fn sanitize_mount_slug(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        ) || ch.is_control()
+        {
+            cleaned.push('-');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let mut collapsed = cleaned.replace("..", "-");
+    while collapsed.contains("  ") {
+        collapsed = collapsed.replace("  ", " ");
+    }
+    let trimmed = collapsed
+        .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    let capped: String = trimmed.chars().take(48).collect();
+    let final_str = capped.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    if final_str.is_empty() {
+        "MacDisk".to_string()
+    } else {
+        final_str.to_string()
+    }
+}
+
+fn derive_mount_slug(
+    target_str: &str,
+    selection: &TargetDiskSelection,
+    mounted_volumes: &[anymacfs_proto::control::MountedVolume],
+) -> String {
+    if mounted_volumes.len() == 1 && !mounted_volumes[0].name.trim().is_empty() {
+        return sanitize_mount_slug(&mounted_volumes[0].name);
+    }
+    let target_path = Path::new(target_str);
+    if target_path.extension().is_some() {
+        if let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) {
+            if !stem.trim().is_empty() {
+                return sanitize_mount_slug(stem);
+            }
+        }
+    }
+    if !selection.disk.media_name.trim().is_empty() {
+        return sanitize_mount_slug(&selection.disk.media_name);
+    }
+    sanitize_mount_slug(&selection.disk.dev_id)
+}
+
+fn derive_target_display_name(target: &str) -> String {
+    let p = Path::new(target.trim());
+    p.file_stem()
+        .or_else(|| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target.trim().to_string())
+}
+
+async fn canonical_target_string(raw: &str) -> String {
+    let trimmed = raw.trim().to_string();
+    tokio::fs::canonicalize(&trimmed)
+        .await
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(trimmed)
 }
 
 impl LiveWebController {
     fn new(base_cfg: RuntimeConfig, web_mode: bool) -> Arc<Self> {
-        Arc::new(Self {
+        let ctrl = Arc::new(Self {
             base_cfg,
             web_mode,
             web_state: OnceLock::new(),
+            self_weak: OnceLock::new(),
+            shared_vm: Arc::new(AsyncMutex::new(None)),
+            shared_pool: Arc::new(RwLock::new(None)),
+            shared_coordinator: Arc::new(RwLock::new(None)),
+            sessions: Arc::new(RwLock::new(BTreeMap::new())),
             coordinator: Arc::new(RwLock::new(None)),
             pool: Arc::new(RwLock::new(None)),
             unlock_notify: Arc::new(Notify::new()),
-            op_lock: Arc::new(AsyncMutex::new(())),
             session_gen: Arc::new(AtomicU64::new(0)),
-        })
+            next_mount_seq: Arc::new(AtomicU64::new(1)),
+        });
+        let _ = ctrl.self_weak.set(Arc::downgrade(&ctrl));
+        ctrl
     }
 
     fn bind_web_state(&self, state: WebAppState) {
         let _ = self.web_state.set(state);
+    }
+
+    fn runtime_mode_label(&self) -> &'static str {
+        if is_container_env() {
+            "container"
+        } else {
+            "native"
+        }
+    }
+
+    fn current_pool(&self) -> Option<Arc<AgentPool>> {
+        if let Some(p) = self
+            .pool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(p);
+        }
+        self.shared_pool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn build_observer(&self) -> Arc<dyn LifecycleObserver> {
@@ -316,19 +454,791 @@ impl LiveWebController {
         if let Some(ref mv) = params.macos_version {
             let trimmed = mv.trim();
             if !trimmed.is_empty() {
-                cfg.macos_version = MacOsVersion::from_str(trimmed)
-                    .map_err(|e| WebControllerError::BadRequest(format!("无效的 macOS 版本 '{trimmed}': {e}")))?;
+                cfg.macos_version = MacOsVersion::from_str(trimmed).map_err(|e| {
+                    WebControllerError::BadRequest(format!("无效的 macOS 版本 '{trimmed}': {e}"))
+                })?;
             }
         }
         if let Some(ref bus) = params.disk_bus {
             let trimmed = bus.trim();
             if !trimmed.is_empty() {
-                cfg.disk_bus = <DiskBus as FromStr>::from_str(trimmed)
-                    .map_err(|e| WebControllerError::BadRequest(format!("无效的磁盘总线 '{trimmed}': {e}")))?;
+                cfg.disk_bus = <DiskBus as FromStr>::from_str(trimmed).map_err(|e| {
+                    WebControllerError::BadRequest(format!("无效的磁盘总线 '{trimmed}': {e}"))
+                })?;
             }
         }
 
         Ok(cfg)
+    }
+
+    fn collect_session_entries(&self) -> Vec<MountedDiskEntry> {
+        let sessions: Vec<Arc<ManagedDiskSession>> = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .map(|s| s.entry.read().unwrap_or_else(|e| e.into_inner()).clone())
+            .collect()
+    }
+
+    async fn sync_snapshot_from_sessions(&self) {
+        let entries = self.collect_session_entries();
+        if let Some(state) = self.web_state.get() {
+            let mut snap = state.snapshot.write().await;
+            snap.mounts = entries.clone();
+            snap.recompute_aggregate_from_mounts(&self.base_cfg);
+            if let Some(coord) = self
+                .shared_coordinator
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                coord.apply_aggregate_status(
+                    snap.phase,
+                    snap.target.clone(),
+                    snap.mount_point.clone(),
+                    snap.read_only,
+                    snap.volumes.clone(),
+                    entries,
+                    snap.stats,
+                    snap.error.clone(),
+                );
+            }
+        } else if let Some(coord) = self
+            .shared_coordinator
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            coord.set_mounts(entries);
+        }
+    }
+
+    async fn set_session_stage(
+        &self,
+        session: &ManagedDiskSession,
+        stage: &str,
+        detail: &str,
+        pct: u8,
+    ) {
+        {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            e.stage = Some(stage.to_string());
+            e.stage_detail = Some(detail.to_string());
+            e.stage_pct = Some(pct.min(100));
+        }
+        self.sync_snapshot_from_sessions().await;
+    }
+
+    async fn shutdown_shared_vm_runtime(mut rt: SharedVmRuntime) {
+        if let Some(watcher) = rt.ctrl_watcher.take() {
+            watcher.abort();
+        }
+        if let Some(mut cs) = rt.ctrl_sock.take() {
+            cs.shutdown();
+        }
+        if let Some(mut vm) = rt.vm.lock().await.take() {
+            vm.shutdown(Some(&rt.pool)).await;
+        }
+    }
+
+    async fn maybe_shutdown_shared_vm_if_empty(&self, force_stop_vm: bool) {
+        if !force_stop_vm {
+            return;
+        }
+        let has_active = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| {
+                let phase = s.entry.read().unwrap_or_else(|e| e.into_inner()).phase;
+                matches!(
+                    phase,
+                    SessionPhase::Booting
+                        | SessionPhase::Locked
+                        | SessionPhase::Mounted
+                        | SessionPhase::Unmounting
+                )
+            });
+        if has_active {
+            return;
+        }
+        let rt_opt = {
+            let mut guard = self.shared_vm.lock().await;
+            // Re-check under shared_vm lock to avoid racing a concurrent launch.
+            let still_active = self
+                .sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|s| {
+                    let phase = s.entry.read().unwrap_or_else(|e| e.into_inner()).phase;
+                    matches!(
+                        phase,
+                        SessionPhase::Booting
+                            | SessionPhase::Locked
+                            | SessionPhase::Mounted
+                            | SessionPhase::Unmounting
+                    )
+                });
+            if still_active {
+                None
+            } else {
+                *self.shared_pool.write().unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .shared_coordinator
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                guard.take()
+            }
+        };
+        if let Some(rt) = rt_opt {
+            info!("所有挂载盘已弹出，正在关闭共享 QEMU 虚拟机释放内存");
+            Self::shutdown_shared_vm_runtime(rt).await;
+            if let Some(state) = self.web_state.get() {
+                let mut snap = state.snapshot.write().await;
+                if snap.mounts.is_empty() {
+                    snap.network_mode = "idle".to_string();
+                }
+            }
+        }
+    }
+
+    async fn ensure_shared_vm(
+        &self,
+        mount_cfg: &RuntimeConfig,
+        session: &ManagedDiskSession,
+    ) -> Result<(Arc<AsyncMutex<Option<QemuVm>>>, Arc<AgentPool>, String, u32), WebControllerError>
+    {
+        let mut guard = self.shared_vm.lock().await;
+
+        if let Some(existing) = guard.take() {
+            let proc_alive = {
+                let mut vmg = existing.vm.lock().await;
+                vmg.as_mut().is_some_and(|v| v.check_alive().is_ok())
+            };
+            let ping_ok = if proc_alive {
+                tokio::time::timeout(Duration::from_secs(5), existing.pool.ping())
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+            } else {
+                false
+            };
+            if proc_alive && ping_ok {
+                let vm_arc = Arc::clone(&existing.vm);
+                let pool_arc = Arc::clone(&existing.pool);
+                let net_label = existing.net_label.clone();
+                let net_mtu = existing.net_mtu;
+                *guard = Some(existing);
+                return Ok((vm_arc, pool_arc, net_label, net_mtu));
+            }
+            warn!("共享 QEMU 虚拟机已无响应，正在清理并重新启动");
+            *self.shared_pool.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .shared_coordinator
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            Self::shutdown_shared_vm_runtime(existing).await;
+        }
+
+        let ver_dir = mount_cfg.cache_dir.join(mount_cfg.macos_version.as_str());
+        let has_recovery_cache = ver_dir.join(anymacfs_dmg::RAW_OK_FILENAME).is_file()
+            || ver_dir.join("BaseSystem.dmg").is_file();
+        if has_recovery_cache {
+            self.set_session_stage(session, "preparing_recovery", "已命中本地 Apple 原版驱动缓存...", 22)
+                .await;
+        } else {
+            self.set_session_stage(
+                session,
+                "downloading_recovery",
+                "正在从 Apple 官方获取原版驱动镜像（仅首次需要，约 850 MB）...",
+                18,
+            )
+            .await;
+        }
+        let recovery = ensure_recovery_dmg(&mount_cfg.cache_dir, mount_cfg.macos_version)
+            .await
+            .map_err(|e| WebControllerError::Internal(format!("准备 Recovery 镜像失败: {e}")))?;
+
+        self.set_session_stage(session, "preparing_boot_image", "正在准备启动引导镜像...", 32)
+            .await;
+        let boot_img = ensure_boot_img(&BootImgOptions {
+            cache_dir: mount_cfg.cache_dir.clone(),
+            opencore_dir: mount_cfg.opencore_dir(),
+            config_tmpl_path: None,
+            model: Some(mount_cfg.macos_version.default_model().to_string()),
+            debug: mount_cfg.debug,
+        })
+        .map_err(|e| WebControllerError::Internal(format!("准备启动引导镜像失败: {e}")))?;
+
+        let has_snapshot = qemu::snapshot::list_snapshots(&mount_cfg.cache_dir)
+            .ok()
+            .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
+        if mount_cfg.fast_boot && has_snapshot {
+            self.set_session_stage(
+                session,
+                "restoring_snapshot",
+                "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
+                45,
+            )
+            .await;
+        } else if mount_cfg.fast_boot {
+            self.set_session_stage(
+                session,
+                "building_snapshot",
+                "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
+                42,
+            )
+            .await;
+        } else {
+            self.set_session_stage(session, "booting_vm", "正在冷启动 macOS 原版存储引擎...", 42)
+                .await;
+        }
+
+        let mut vm_cfg = mount_cfg.clone();
+        vm_cfg.target = None;
+
+        let (mut vm, first_timeout) = if vm_cfg.fast_boot {
+            let (vm, used_snapshot) = QemuVm::launch_fast_boot_idle(&vm_cfg, &recovery, &boot_img)
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("启动共享虚拟机失败: {e}")))?;
+            if used_snapshot {
+                info!("共享 FAST_BOOT 虚拟机快照热恢复完成（空槽位待挂载）");
+            } else {
+                info!("共享 FAST_BOOT 虚拟机首次冷启动并保存快照完成");
+            }
+            let freed = anymacfs_dmg::recovery::prune_redundant_recovery_dmg(
+                &vm_cfg.cache_dir,
+                vm_cfg.macos_version,
+            );
+            if freed > 0 {
+                info!(
+                    freed_mib = freed / (1024 * 1024),
+                    "已清理冗余 BaseSystem.dmg 缓存"
+                );
+            }
+            (vm, Duration::from_secs(30))
+        } else {
+            let vm = QemuVm::launch(&vm_cfg, &recovery, &boot_img)
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("冷启动共享虚拟机失败: {e}")))?;
+            (vm, COLD_BOOT_RETRY_TIMEOUT)
+        };
+
+        let mut wait_res = vm.wait_for_agent(first_timeout).await;
+        if !vm_cfg.fast_boot {
+            if let Err(qemu::QemuError::AgentRpc(RpcError::Timeout(ref reason))) = wait_res {
+                warn!(
+                    reason = %reason,
+                    "共享虚拟机冷启动等待 Agent 超时，清理后自动重试一次"
+                );
+                vm.shutdown(None).await;
+                vm = QemuVm::launch(&vm_cfg, &recovery, &boot_img)
+                    .await
+                    .map_err(|e| WebControllerError::Internal(format!("重试启动共享虚拟机失败: {e}")))?;
+                wait_res = vm.wait_for_agent(AGENT_READY_TIMEOUT).await;
+            }
+        }
+
+        let (pool, ping) = match wait_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                vm.shutdown(None).await;
+                return Err(WebControllerError::Internal(format!(
+                    "等待 macOS Recovery 存储引擎就绪失败: {e}"
+                )));
+            }
+        };
+
+        let net_label = vm.net_mode().label().to_string();
+        let net_mtu = ping.mtu.max(vm.net_mode().mtu());
+        let coord = ShutdownCoordinator::new(&vm_cfg);
+        coord.set_network_info(net_label.clone(), net_mtu);
+        coord.set_agent_endpoint(vm.agent_endpoint(), vm.agent_token());
+
+        let sock_path = ctrl_sock_path(&self.base_cfg);
+        let (ctrl_sock, ctrl_watcher) = match CtrlSockServer::bind(&sock_path, Arc::clone(&coord))
+        {
+            Ok(srv) => {
+                let weak_ctrl = self.self_weak.get().cloned().unwrap_or_default();
+                let coord_bg = Arc::clone(&coord);
+                let watcher = tokio::spawn(async move {
+                    coord_bg.wait_shutdown_requested().await;
+                    if let Some(ctrl) = weak_ctrl.upgrade() {
+                        let res = ctrl
+                            .unmount(UnmountParams {
+                                mount_id: None,
+                                target: None,
+                                all: true,
+                                force: false,
+                                stop_vm: true,
+                            })
+                            .await;
+                        match res {
+                            Ok(r) => {
+                                coord_bg
+                                    .mark_shutdown_completed_async(CtrlUnmountResponse {
+                                        ok: r.ok,
+                                        message: r.message,
+                                        warnings: r.warnings,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                coord_bg
+                                    .mark_shutdown_completed_async(CtrlUnmountResponse {
+                                        ok: false,
+                                        message: e.to_string(),
+                                        warnings: Vec::new(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                });
+                (Some(srv), Some(watcher))
+            }
+            Err(LifecycleError::CtrlSocketOccupied(p)) => {
+                warn!(
+                    sock = %p.display(),
+                    "控制套接字已被另一运行实例占用，本实例仅通过 WebUI/API 管理"
+                );
+                (None, None)
+            }
+            Err(e) => {
+                warn!(error = %e, "绑定控制套接字失败，继续以纯 WebUI/API 模式运行");
+                (None, None)
+            }
+        };
+
+        let vm_arc = Arc::new(AsyncMutex::new(Some(vm)));
+        let pool_arc = Arc::new(pool);
+        *self.shared_pool.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&pool_arc));
+        *self
+            .shared_coordinator
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&coord));
+        *guard = Some(SharedVmRuntime {
+            vm: Arc::clone(&vm_arc),
+            pool: Arc::clone(&pool_arc),
+            ctrl_sock,
+            ctrl_watcher,
+            net_label: net_label.clone(),
+            net_mtu,
+        });
+
+        if let Some(state) = self.web_state.get() {
+            let mut snap = state.snapshot.write().await;
+            snap.network_mode = net_label.clone();
+            snap.mtu = net_mtu;
+            snap.snapshot_cached = true;
+        }
+
+        Ok((vm_arc, pool_arc, net_label, net_mtu))
+    }
+
+    async fn allocate_unique_mount_point_and_root(
+        &self,
+        session: &ManagedDiskSession,
+        target_str: &str,
+        requested_mp: &Path,
+        selection: &TargetDiskSelection,
+        mounted_volumes: &[anymacfs_proto::control::MountedVolume],
+    ) -> Result<(PathBuf, String, String, Option<PathBuf>), WebControllerError> {
+        let base_slug = derive_mount_slug(target_str, selection, mounted_volumes);
+        let used_roots: HashSet<String> = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.mount_id != session.mount_id)
+            .map(|s| {
+                s.entry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finder_root
+                    .clone()
+            })
+            .collect();
+        let used_mps: HashSet<PathBuf> = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.mount_id != session.mount_id)
+            .map(|s| {
+                s.entry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mount_point
+                    .clone()
+            })
+            .collect();
+
+        if session.explicit_mount_point {
+            let req_mp = requested_mp.to_path_buf();
+            if used_mps.contains(&req_mp) {
+                return Err(WebControllerError::Conflict(format!(
+                    "挂载目录 {} 已被其他硬盘使用",
+                    req_mp.display()
+                )));
+            }
+            let mut slug = base_slug.clone();
+            let mut idx = 2usize;
+            while used_roots.contains(&format!("/{slug}")) {
+                slug = format!("{base_slug}-{idx}");
+                idx += 1;
+            }
+            let mp_check = req_mp.clone();
+            tokio::task::spawn_blocking(move || crate::disk::cleanup_stale_fuse_mount(&mp_check))
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("准备挂载目录任务异常: {e}")))?
+                .map_err(|e| WebControllerError::Conflict(e.to_string()))?;
+            let display_name = slug.clone();
+            return Ok((req_mp, format!("/{slug}"), display_name, None));
+        }
+
+        let base_mp = self.base_cfg.mount_point.clone();
+        let (slug, mp, created_subdir) = tokio::task::spawn_blocking(move || {
+            let mut candidate = base_slug.clone();
+            let mut idx = 2usize;
+            loop {
+                let root = format!("/{candidate}");
+                let mp = base_mp.join(&candidate);
+                let mp_in_use = used_mps.contains(&mp);
+                let non_empty_or_mounted = if mp.exists() {
+                    crate::fuse::session::is_mountpoint_in_mountinfo(&mp, false)
+                        || fs::read_dir(&mp)
+                            .map(|mut it| it.next().is_some())
+                            .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !used_roots.contains(&root) && !mp_in_use && !non_empty_or_mounted {
+                    let existed_before = mp.exists();
+                    let created = if existed_before { None } else { Some(mp.clone()) };
+                    return (candidate, mp, created);
+                }
+                candidate = format!("{base_slug}-{idx}");
+                idx += 1;
+            }
+        })
+        .await
+        .map_err(|e| WebControllerError::Internal(format!("分配挂载目录任务异常: {e}")))?;
+
+        let mp_for_clean = mp.clone();
+        tokio::task::spawn_blocking(move || crate::disk::cleanup_stale_fuse_mount(&mp_for_clean))
+            .await
+            .map_err(|e| WebControllerError::Internal(format!("自愈挂载目录任务异常: {e}")))?
+            .map_err(|e| WebControllerError::Conflict(e.to_string()))?;
+
+        let display_name = slug.clone();
+        Ok((mp, format!("/{slug}"), display_name, created_subdir))
+    }
+
+    async fn detach_and_clear_slot(
+        &self,
+        slot: AttachedDiskSlot,
+        vm_arc: Option<&Arc<AsyncMutex<Option<QemuVm>>>>,
+        pool_arc: Option<&Arc<AgentPool>>,
+    ) -> Option<String> {
+        let is_fast_slot = slot.slot_index.is_some();
+        let serial_tag = slot.serial_tag.clone();
+        let mut warning = None;
+        if let Some(vm_mutex) = vm_arc {
+            let vmg = vm_mutex.lock().await;
+            if let Some(ref vm) = *vmg {
+                if let Err(e) = vm.detach_target_disk(slot).await {
+                    warning = Some(format!("热拔出虚拟槽位失败 ({serial_tag}): {e}"));
+                }
+            }
+        }
+        if is_fast_slot {
+            if let Some(pool) = pool_arc {
+                let req = ProbeDiskSlotRequest {
+                    serial_tag,
+                    clear_after_detach: true,
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(3), pool.probe_disk_slot(&req))
+                    .await;
+            }
+        }
+        warning
+    }
+
+    async fn rollback_session(
+        &self,
+        session: &Arc<ManagedDiskSession>,
+        err_msg: Option<String>,
+        remove_from_map: bool,
+    ) {
+        if let Some(task) = session.stats_task.lock().await.take() {
+            task.abort();
+        }
+        if let Some(mut fh) = session.fuse_handle.lock().await.take() {
+            fh.set_shutting_down(true);
+            let _ = fh.unmount().await;
+        }
+        let disk_id = session
+            .disk_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let vol_ids = session
+            .vol_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (vm_arc, pool_arc) = {
+            let guard = self.shared_vm.lock().await;
+            (
+                guard.as_ref().map(|rt| Arc::clone(&rt.vm)),
+                guard.as_ref().map(|rt| Arc::clone(&rt.pool)),
+            )
+        };
+        if let (Some(did), Some(ref pool)) = (disk_id, pool_arc.as_ref()) {
+            let req = UnmountDiskRequest {
+                disk_id: did,
+                vol_ids,
+                force: true,
+                eject: true,
+            };
+            let _ = tokio::time::timeout(GUEST_UNMOUNT_TIMEOUT, pool.unmount_disk(&req)).await;
+        }
+        if let Some(slot) = session.slot.lock().await.take() {
+            if let Some(w) = self
+                .detach_and_clear_slot(slot, vm_arc.as_ref(), pool_arc.as_ref())
+                .await
+            {
+                warn!(mount_id = %session.mount_id, warning = %w, "回滚槽位警告");
+            }
+        }
+        drop(session.target_lock.lock().await.take());
+        if let Some(subdir) = session.auto_created_subdir.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir(&subdir);
+            })
+            .await;
+        }
+
+        if remove_from_map {
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session.mount_id);
+        } else if let Some(msg) = err_msg {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            e.phase = SessionPhase::Error;
+            e.stage = None;
+            e.stage_detail = None;
+            e.stage_pct = None;
+            e.locked_devices.clear();
+            e.error = Some(msg);
+        }
+
+        session.cleaned_up.store(true, Ordering::SeqCst);
+        session.cleanup_done.notify_waiters();
+        self.sync_snapshot_from_sessions().await;
+        self.maybe_shutdown_shared_vm_if_empty(true).await;
+    }
+
+    async fn unmount_one_session(
+        &self,
+        session: Arc<ManagedDiskSession>,
+        force: bool,
+    ) -> (bool, Vec<String>) {
+        let initial_phase = session.entry.read().unwrap_or_else(|e| e.into_inner()).phase;
+        if initial_phase == SessionPhase::Error {
+            drop(session.target_lock.lock().await.take());
+            if let Some(subdir) = session.auto_created_subdir.lock().await.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_dir(&subdir);
+                })
+                .await;
+            }
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session.mount_id);
+            self.sync_snapshot_from_sessions().await;
+            return (true, Vec::new());
+        }
+
+        if matches!(initial_phase, SessionPhase::Booting | SessionPhase::Locked) {
+            session.cancel_flag.store(true, Ordering::SeqCst);
+            session.unlock_notify.notify_waiters();
+            if !session.cleaned_up.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_secs(45), async {
+                    while !session.cleaned_up.load(Ordering::SeqCst) {
+                        session.cleanup_done.notified().await;
+                    }
+                })
+                .await;
+            }
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session.mount_id);
+            self.sync_snapshot_from_sessions().await;
+            return (true, Vec::new());
+        }
+
+        let _um_guard = session.unmount_lock.lock().await;
+        if !self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&session.mount_id)
+        {
+            return (true, Vec::new());
+        }
+
+        let mut warnings = Vec::new();
+        let mp = {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            e.phase = SessionPhase::Unmounting;
+            e.stage = Some("syncing_cache".to_string());
+            e.stage_detail = Some("正在将缓存数据安全刷入硬盘...".to_string());
+            e.stage_pct = Some(25);
+            e.mount_point.clone()
+        };
+        self.sync_snapshot_from_sessions().await;
+
+        let vol_ids = session
+            .vol_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let disk_id = session
+            .disk_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (vm_arc, pool_arc) = {
+            let guard = self.shared_vm.lock().await;
+            (
+                guard.as_ref().map(|rt| Arc::clone(&rt.vm)),
+                guard.as_ref().map(|rt| Arc::clone(&rt.pool)),
+            )
+        };
+
+        // 1. Freeze new FUSE writes & flush guest page cache strictly for this disk's vol_ids.
+        if let Some(ref fh) = *session.fuse_handle.lock().await {
+            fh.set_shutting_down(true);
+        }
+        if !vol_ids.is_empty() {
+            if let Some(ref pool) = pool_arc {
+                match tokio::time::timeout(GUEST_SYNC_TIMEOUT, pool.sync_volumes(&vol_ids)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warnings.push(format!("刷新卷缓存警告: {e}")),
+                    Err(_) => warnings.push("刷新卷缓存超时 (10s)".to_string()),
+                }
+            }
+        }
+
+        // 2. Unmount this disk's Linux FUSE mountpoint.
+        self.set_session_stage(&session, "unmounting_fuse", "正在卸载本地挂载目录...", 50)
+            .await;
+        if let Some(mut fh) = session.fuse_handle.lock().await.take() {
+            if let Err(e) = fh.unmount().await {
+                warnings.push(format!("FUSE 卸载警告: {e}"));
+                let _ = unmount_fuse_mountpoint(&mp).await;
+            }
+        } else {
+            let _ = unmount_fuse_mountpoint(&mp).await;
+        }
+
+        // 3. Unmount / eject ONLY this disk inside macOS Recovery.
+        self.set_session_stage(&session, "ejecting_apfs", "正在安全弹出 macOS 卷...", 75)
+            .await;
+        if let (Some(did), Some(ref pool)) = (disk_id, pool_arc.as_ref()) {
+            let req = UnmountDiskRequest {
+                disk_id: did.clone(),
+                vol_ids: vol_ids.clone(),
+                force,
+                eject: true,
+            };
+            match tokio::time::timeout(GUEST_UNMOUNT_TIMEOUT, pool.unmount_disk(&req)).await {
+                Ok(Ok(resp)) => {
+                    warnings.extend(resp.warnings);
+                }
+                Ok(Err(e)) if !force => {
+                    warn!(mount_id = %session.mount_id, error = %e, "普通卸载卷失败，重试 force=true");
+                    let force_req = UnmountDiskRequest {
+                        disk_id: did,
+                        vol_ids,
+                        force: true,
+                        eject: true,
+                    };
+                    match tokio::time::timeout(
+                        GUEST_UNMOUNT_TIMEOUT,
+                        pool.unmount_disk(&force_req),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => warnings.extend(resp.warnings),
+                        Ok(Err(fe)) => warnings.push(format!("强制弹出 macOS 卷失败: {fe}")),
+                        Err(_) => warnings.push("强制弹出 macOS 卷超时".to_string()),
+                    }
+                }
+                Ok(Err(e)) => warnings.push(format!("弹出 macOS 卷失败: {e}")),
+                Err(_) if !force => {
+                    let force_req = UnmountDiskRequest {
+                        disk_id: did,
+                        vol_ids,
+                        force: true,
+                        eject: true,
+                    };
+                    let _ = tokio::time::timeout(
+                        GUEST_UNMOUNT_TIMEOUT,
+                        pool.unmount_disk(&force_req),
+                    )
+                    .await;
+                    warnings.push("弹出 macOS 卷超时，已尝试强制卸载".to_string());
+                }
+                Err(_) => warnings.push("弹出 macOS 卷超时".to_string()),
+            }
+        }
+
+        // 4. Detach QEMU slot & clear stale XNU slices for virtio-blk fast slots.
+        self.set_session_stage(&session, "detaching_disk", "正在分离虚拟硬盘通道...", 88)
+            .await;
+        if let Some(slot) = session.slot.lock().await.take() {
+            if let Some(w) = self
+                .detach_and_clear_slot(slot, vm_arc.as_ref(), pool_arc.as_ref())
+                .await
+            {
+                warnings.push(w);
+            }
+        }
+
+        // 5. Release target flock and remove auto-created empty mount subdir.
+        drop(session.target_lock.lock().await.take());
+        if let Some(subdir) = session.auto_created_subdir.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir(&subdir);
+            })
+            .await;
+        }
+
+        // 6. Stop per-disk stats task and remove from active map.
+        if let Some(task) = session.stats_task.lock().await.take() {
+            task.abort();
+        }
+        session.cleaned_up.store(true, Ordering::SeqCst);
+        session.cleanup_done.notify_waiters();
+        self.sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.mount_id);
+        self.sync_snapshot_from_sessions().await;
+
+        (true, warnings)
     }
 
     async fn shutdown_active_on_exit(&self) {
@@ -341,7 +1251,15 @@ impl LiveWebController {
             c.request_shutdown("Web 服务进程收到退出信号");
             let _ = c.wait_shutdown_completed(Duration::from_secs(45)).await;
         }
-        let _ = self.op_lock.lock().await;
+        let _ = self
+            .unmount(UnmountParams {
+                mount_id: None,
+                target: None,
+                all: true,
+                force: false,
+                stop_vm: true,
+            })
+            .await;
     }
 }
 
@@ -560,11 +1478,7 @@ impl MountController for LiveWebController {
                 .map(map_discovered_to_host_disk)
                 .collect();
 
-            let pool_opt = self
-                .pool
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let pool_opt = self.current_pool();
             let guest_disks = if let Some(pool) = pool_opt {
                 pool.list_disks().await.ok()
             } else {
@@ -576,56 +1490,545 @@ impl MountController for LiveWebController {
     }
 
     fn mount(&self, params: MountParams) -> BoxFuture<'_, Result<(), WebControllerError>> {
-        Box::pin(async move {
-            let _op_guard = self.op_lock.try_lock().map_err(|_| {
-                WebControllerError::Conflict(
-                    "当前已有运行中或正在清理的挂载会话，请先安全卸载".to_string(),
-                )
-            })?;
+        let mount_id = format!(
+            "m-{}",
+            self.next_mount_seq.fetch_add(1, Ordering::Relaxed)
+        );
+        self.mount_with_id(mount_id, params)
+    }
 
-            if self
-                .coordinator
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-            {
-                return Err(WebControllerError::Conflict(
-                    "当前已有运行中的挂载会话，请先安全卸载".to_string(),
-                ));
+    fn mount_with_id(
+        &self,
+        mount_id: String,
+        params: MountParams,
+    ) -> BoxFuture<'_, Result<(), WebControllerError>> {
+        Box::pin(async move {
+            let explicit_mp_opt = params.mount_point.clone();
+            let explicit_mount_point = explicit_mp_opt
+                .as_ref()
+                .is_some_and(|mp| mp != &self.base_cfg.mount_point);
+            let mount_cfg = self.build_mount_cfg(params)?;
+            let target_str = mount_cfg
+                .target
+                .clone()
+                .ok_or_else(|| WebControllerError::BadRequest("请求参数 target 不能为空".to_string()))?;
+            let target_path = PathBuf::from(&target_str);
+            let canon_target = canonical_target_string(&target_str).await;
+            let effective_ro = mount_cfg.read_only || mount_cfg.snapshot.is_some();
+
+            if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                return Err(WebControllerError::BadRequest(format!(
+                    "目标磁盘或镜像不存在: {}",
+                    target_path.display()
+                )));
             }
 
-            let mount_cfg = self.build_mount_cfg(params)?;
-            self.session_gen.fetch_add(1, Ordering::SeqCst);
-            let opts = MountFlowOptions {
-                observer: Some(self.build_observer()),
-                unlock_notify: Some(Arc::clone(&self.unlock_notify)),
-                wait_for_web_unlock: true,
-                install_signal_handlers: !self.web_mode,
+            // Defense-in-depth duplicate target check inside controller.
+            let initial_display = derive_target_display_name(&target_str);
+            let runtime_mode = self.runtime_mode_label();
+            let session = Arc::new(ManagedDiskSession {
+                mount_id: mount_id.clone(),
+                canon_target: canon_target.clone(),
+                explicit_mount_point,
+                slot: AsyncMutex::new(None),
+                disk_id: RwLock::new(None),
+                vol_ids: RwLock::new(Vec::new()),
+                fuse_handle: AsyncMutex::new(None),
+                target_lock: AsyncMutex::new(None),
+                auto_created_subdir: AsyncMutex::new(None),
+                unlock_notify: Arc::new(Notify::new()),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cleanup_done: Arc::new(Notify::new()),
+                cleaned_up: AtomicBool::new(false),
+                unmount_lock: AsyncMutex::new(()),
+                stats_task: AsyncMutex::new(None),
+                entry: RwLock::new(MountedDiskEntry {
+                    mount_id: mount_id.clone(),
+                    canon_target: canon_target.clone(),
+                    slot_serial: None,
+                    disk_bus: Some(mount_cfg.disk_bus.resolve_effective().as_str().to_string()),
+                    phase: SessionPhase::Booting,
+                    target: target_str.clone(),
+                    display_name: initial_display.clone(),
+                    mount_point: mount_cfg.mount_point.clone(),
+                    finder_root: format!("/{initial_display}"),
+                    host_usage_hint: Some(format_host_usage_hint(
+                        runtime_mode,
+                        &mount_cfg.mount_point,
+                    )),
+                    read_only: effective_ro,
+                    ignore_permissions: mount_cfg.ignore_permissions,
+                    active_snapshot: mount_cfg.snapshot.clone(),
+                    locked_devices: Vec::new(),
+                    stage: Some("checking_safety".to_string()),
+                    stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
+                    stage_pct: Some(5),
+                    volumes: Vec::new(),
+                    stats: IoStatsSnapshot::default(),
+                    error: None,
+                }),
+            });
+
+            {
+                let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                let duplicate = map.values().any(|s| {
+                    if s.mount_id == mount_id {
+                        return false;
+                    }
+                    let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                    e.phase != SessionPhase::Error
+                        && (s.canon_target == canon_target || e.target == target_str)
+                });
+                if duplicate {
+                    return Err(WebControllerError::Conflict(
+                        "该硬盘或镜像已在挂载列表中".to_string(),
+                    ));
+                }
+                map.retain(|_, s| {
+                    let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                    !(e.phase == SessionPhase::Error
+                        && (s.canon_target == canon_target || e.target == target_str))
+                });
+                map.insert(mount_id.clone(), Arc::clone(&session));
+            }
+            self.sync_snapshot_from_sessions().await;
+
+            // Step 1: Acquire target flock & host mount conflict check (off Tokio workers).
+            let cache_dir_lk = mount_cfg.cache_dir.clone();
+            let target_lk = target_str.clone();
+            let allow_shared_ro = mount_cfg.allow_shared_ro;
+            let lock_res = tokio::task::spawn_blocking(move || {
+                let guard = crate::disk::acquire_target_lock(
+                    &cache_dir_lk,
+                    &target_lk,
+                    effective_ro,
+                    allow_shared_ro,
+                )?;
+                crate::disk::check_host_mount_conflicts(
+                    &target_lk,
+                    effective_ro,
+                    allow_shared_ro,
+                )?;
+                Ok::<_, crate::disk::DiskSafetyError>(guard)
+            })
+            .await
+            .map_err(|e| WebControllerError::Internal(format!("安全锁检查任务异常: {e}")));
+
+            let lock_guard = match lock_res {
+                Ok(Ok(g)) => g,
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::Conflict(msg));
+                }
+                Err(e) => {
+                    self.rollback_session(&session, Some(e.to_string()), false)
+                        .await;
+                    return Err(e);
+                }
+            };
+            *session.target_lock.lock().await = Some(lock_guard);
+
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
+            }
+
+            // Step 2: Ensure shared QEMU VM is running (0ms reuse if already booted).
+            let (vm_arc, pool, _net_label, _net_mtu) =
+                match self.ensure_shared_vm(&mount_cfg, &session).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.rollback_session(&session, Some(e.to_string()), false)
+                            .await;
+                        return Err(e);
+                    }
+                };
+
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
+            }
+
+            // Step 3: Attach target disk to a free virtio-blk fast slot (or USB hub overflow).
+            self.set_session_stage(&session, "attaching_disk", "正在接入硬盘到存储引擎...", 55)
+                .await;
+            let slot = {
+                let vmg = vm_arc.lock().await;
+                let Some(ref vm) = *vmg else {
+                    let msg = "共享虚拟机已关闭，无法接入硬盘".to_string();
+                    drop(vmg);
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::Internal(msg));
+                };
+                match vm.attach_target_disk(&target_path, effective_ro).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("接入硬盘到虚拟机失败: {e}");
+                        drop(vmg);
+                        self.rollback_session(&session, Some(msg.clone()), false)
+                            .await;
+                        return Err(WebControllerError::Internal(msg));
+                    }
+                }
             };
 
-            let res = run_mount_flow_with_options(&mount_cfg, opts, start_fuse_adapter).await;
+            let slot_serial = slot.serial_tag.clone();
+            let slot_bus = slot.bus.as_str().to_string();
+            let fast_disk_bus = slot.fast_disk_bus;
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.slot_serial = Some(slot_serial.clone());
+                e.disk_bus = Some(slot_bus.clone());
+            }
+            *session.slot.lock().await = Some(slot);
+            self.sync_snapshot_from_sessions().await;
 
-            // Advance session generation and clear all controller handles strictly before releasing op_lock.
-            self.session_gen.fetch_add(1, Ordering::SeqCst);
-            *self.pool.write().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.coordinator.write().unwrap_or_else(|e| e.into_inner()) = None;
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
+            }
 
-            if let Some(state) = self.web_state.get() {
-                if self.web_mode && matches!(res, Ok(()) | Err(LifecycleError::Interrupted)) {
-                    state.snapshot.write().await.reset_to_idle(&self.base_cfg);
+            // Step 4: Probe disk by exact serial tag inside macOS Recovery.
+            self.set_session_stage(
+                &session,
+                "probing_disk",
+                "正在识别 APFS / HFS+ 分区与卷...",
+                65,
+            )
+            .await;
+            let probe_req = ProbeDiskSlotRequest {
+                serial_tag: slot_serial.clone(),
+                clear_after_detach: false,
+            };
+            let probe_resp = match pool.probe_disk_slot(&probe_req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("识别硬盘分区失败 ({slot_serial}): {e}");
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::Internal(msg));
+                }
+            };
+
+            if probe_resp.has_corestorage
+                && probe_resp.containers.is_empty()
+                && probe_resp.hfs_volumes.is_empty()
+            {
+                let msg = LifecycleError::CoreStorageUnsupported.to_string();
+                self.rollback_session(&session, Some(msg.clone()), false)
+                    .await;
+                return Err(WebControllerError::Internal(msg));
+            }
+
+            let Some(disk_info) = probe_resp.disk else {
+                let msg = format!(
+                    "在虚拟机内未发现匹配的 APFS/HFS+ 目标磁盘 (slot={slot_serial})"
+                );
+                self.rollback_session(&session, Some(msg.clone()), false)
+                    .await;
+                return Err(WebControllerError::Internal(msg));
+            };
+
+            *session.disk_id.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(disk_info.dev_id.clone());
+            let mut selection = TargetDiskSelection {
+                disk: disk_info,
+                containers: probe_resp.containers,
+                hfs_volumes: probe_resp.hfs_volumes,
+            };
+
+            // Step 5: Handle FileVault locked encrypted volumes per-disk (never blocks other disks).
+            let locked_vols =
+                collect_locked_target_volumes(&selection, mount_cfg.volume.as_deref());
+            if !locked_vols.is_empty() {
+                let has_inline_secret =
+                    mount_cfg.key_file.is_some() || mount_cfg.passphrase.is_some();
+                if has_inline_secret {
+                    if let Err(e) = lifecycle::unlock_locked_volumes(
+                        &pool,
+                        &selection,
+                        &mount_cfg,
+                        &session.cancel_flag,
+                    )
+                    .await
+                    {
+                        let msg = e.to_string();
+                        self.rollback_session(&session, Some(msg.clone()), false)
+                            .await;
+                        return Err(WebControllerError::Internal(msg));
+                    }
+                } else {
+                    {
+                        let locked_devs: Vec<String> =
+                            locked_vols.iter().map(|v| v.dev_id.clone()).collect();
+                        let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
+                            .iter()
+                            .map(|v| MountedVolumeStatus {
+                                vol_id: 0,
+                                mount_id: Some(mount_id.clone()),
+                                target: Some(target_str.clone()),
+                                mount_point: Some(mount_cfg.mount_point.clone()),
+                                finder_path: None,
+                                read_only: effective_ro,
+                                name: v.name.clone(),
+                                uuid: v.uuid.clone(),
+                                dev: v.dev_id.clone(),
+                                fs_type: v.fs_type.clone(),
+                                role: v.role.clone(),
+                                encrypted: v.encrypted,
+                                locked: v.locked,
+                                mount_subpath: "/".to_string(),
+                                capacity_bytes: v.capacity_bytes,
+                                free_bytes: v.free_bytes,
+                            })
+                            .collect();
+                        let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                        e.phase = SessionPhase::Locked;
+                        e.locked_devices = locked_devs;
+                        e.volumes = locked_statuses;
+                        e.stage = Some("waiting_unlock".to_string());
+                        e.stage_detail =
+                            Some("检测到 FileVault 加密保护，请输入密码解锁".to_string());
+                        e.stage_pct = Some(72);
+                    }
+                    self.sync_snapshot_from_sessions().await;
+
+                    loop {
+                        if session.cancel_flag.load(Ordering::SeqCst) {
+                            self.rollback_session(&session, None, true).await;
+                            return Ok(());
+                        }
+                        session.unlock_notify.notified().await;
+                        if session.cancel_flag.load(Ordering::SeqCst) {
+                            self.rollback_session(&session, None, true).await;
+                            return Ok(());
+                        }
+                        match pool.probe_disk_slot(&probe_req).await {
+                            Ok(latest) => {
+                                if let Some(d) = latest.disk {
+                                    selection = TargetDiskSelection {
+                                        disk: d,
+                                        containers: latest.containers,
+                                        hfs_volumes: latest.hfs_volumes,
+                                    };
+                                }
+                            }
+                            Err(_) => {
+                                if let Ok(list) = pool.list_disks().await {
+                                    let expected_size =
+                                        probe_expected_raw_target_size(&target_path);
+                                    if let Ok(sel) =
+                                        lifecycle::select_target_disk(&list, expected_size)
+                                    {
+                                        selection = sel;
+                                    }
+                                }
+                            }
+                        }
+                        let remaining = collect_locked_target_volumes(
+                            &selection,
+                            mount_cfg.volume.as_deref(),
+                        );
+                        if remaining.is_empty() {
+                            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                            e.phase = SessionPhase::Booting;
+                            e.locked_devices.clear();
+                            e.volumes.clear();
+                            break;
+                        }
+                        {
+                            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                            e.locked_devices =
+                                remaining.iter().map(|v| v.dev_id.clone()).collect();
+                        }
+                        self.sync_snapshot_from_sessions().await;
+                    }
                 }
             }
 
-            match res {
-                Ok(()) | Err(LifecycleError::Interrupted) => Ok(()),
-                Err(LifecycleError::DiskSafety(e)) => {
-                    Err(WebControllerError::Conflict(e.to_string()))
-                }
-                Err(LifecycleError::MissingTarget | LifecycleError::TargetNotFound(_)) => {
-                    Err(WebControllerError::BadRequest(res.unwrap_err().to_string()))
-                }
-                Err(e) => Err(WebControllerError::Internal(e.to_string())),
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
             }
+
+            // Step 6: Mount volumes inside macOS Recovery.
+            self.set_session_stage(
+                &session,
+                "mounting_volumes",
+                "正在挂载 macOS 文件系统卷...",
+                80,
+            )
+            .await;
+            let mounted_volumes = if let Some(ref snap_name) = mount_cfg.snapshot {
+                mount_target_snapshot(&pool, &selection, snap_name, &mount_cfg).await
+            } else {
+                mount_target_volumes(&pool, &selection.disk.dev_id, &mount_cfg).await
+            };
+            let mounted_volumes = match mounted_volumes {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::Internal(msg));
+                }
+            };
+            *session.vol_ids.write().unwrap_or_else(|e| e.into_inner()) =
+                mounted_volumes.iter().map(|v| v.vol_id).collect();
+
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
+            }
+
+            // Step 7: Allocate unique host FUSE mount subdirectory & Finder virtual root.
+            let (host_mp, finder_root, display_name, created_subdir) = match self
+                .allocate_unique_mount_point_and_root(
+                    &session,
+                    &target_str,
+                    &mount_cfg.mount_point,
+                    &selection,
+                    &mounted_volumes,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.rollback_session(&session, Some(e.to_string()), false)
+                        .await;
+                    return Err(e);
+                }
+            };
+            *session.auto_created_subdir.lock().await = created_subdir;
+
+            // Step 8: Start Linux FUSE3 server strictly for this disk's volumes.
+            self.set_session_stage(&session, "starting_fuse", "正在接入本地文件目录...", 92)
+                .await;
+            let mut effective_fuse_cfg = mount_cfg.clone();
+            effective_fuse_cfg.mount_point = host_mp.clone();
+            effective_fuse_cfg.read_only = effective_ro;
+            let fuse_cfg = FuseMountConfig::from_runtime_config(&effective_fuse_cfg)
+                .with_fast_disk_bus(fast_disk_bus);
+            let handle = match mount_and_serve(fuse_cfg, Arc::clone(&pool), &mounted_volumes).await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = format!("挂载 Linux FUSE 失败: {e}");
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::Internal(msg));
+                }
+            };
+
+            let adapter = FuseSessionAdapter {
+                handle,
+                ctx_shutting_down: Arc::new(AtomicBool::new(false)),
+            };
+            let stats_reader = adapter.stats_reader();
+            let routed = adapter.routed_subpaths();
+            let vol_statuses: Vec<MountedVolumeStatus> = mounted_volumes
+                .iter()
+                .map(|v| {
+                    let subpath = routed
+                        .iter()
+                        .find(|(id, _)| *id == v.vol_id)
+                        .map(|(_, p)| p.clone())
+                        .unwrap_or_else(|| {
+                            if mounted_volumes.len() == 1 {
+                                "/".to_string()
+                            } else {
+                                format!("/{}", v.name)
+                            }
+                        });
+                    let finder_path = if mounted_volumes.len() == 1 || subpath == "/" {
+                        finder_root.clone()
+                    } else {
+                        format!("{finder_root}/{}", subpath.trim_start_matches('/'))
+                    };
+                    MountedVolumeStatus {
+                        vol_id: v.vol_id,
+                        mount_id: Some(mount_id.clone()),
+                        target: Some(target_str.clone()),
+                        mount_point: Some(host_mp.clone()),
+                        finder_path: Some(finder_path),
+                        read_only: effective_ro,
+                        name: v.name.clone(),
+                        uuid: v.uuid.clone(),
+                        dev: v.dev_id.clone(),
+                        fs_type: v.fs_type.clone(),
+                        role: v.role.clone(),
+                        encrypted: false,
+                        locked: false,
+                        mount_subpath: subpath,
+                        capacity_bytes: v.capacity_bytes,
+                        free_bytes: v.free_bytes,
+                    }
+                })
+                .collect();
+
+            *session.fuse_handle.lock().await = Some(Box::new(adapter));
+
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.phase = SessionPhase::Mounted;
+                e.display_name = display_name;
+                e.mount_point = host_mp.clone();
+                e.finder_root = finder_root.clone();
+                e.host_usage_hint = Some(format_host_usage_hint(runtime_mode, &host_mp));
+                e.read_only = effective_ro;
+                e.locked_devices.clear();
+                e.stage = None;
+                e.stage_detail = None;
+                e.stage_pct = None;
+                e.error = None;
+                e.volumes = vol_statuses;
+            }
+            self.sync_snapshot_from_sessions().await;
+
+            // Step 9: Spawn per-disk 1s I/O stats sync task.
+            if let Some(reader) = stats_reader {
+                let weak_ctrl = self.self_weak.get().cloned().unwrap_or_default();
+                let sess_bg = Arc::clone(&session);
+                let task = tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        ticker.tick().await;
+                        if sess_bg.cleaned_up.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let st = reader();
+                        {
+                            let mut e = sess_bg.entry.write().unwrap_or_else(|e| e.into_inner());
+                            if e.phase != SessionPhase::Mounted {
+                                break;
+                            }
+                            e.stats = st;
+                        }
+                        if let Some(ctrl) = weak_ctrl.upgrade() {
+                            ctrl.sync_snapshot_from_sessions().await;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+                *session.stats_task.lock().await = Some(task);
+            }
+
+            info!(
+                mount_id = %mount_id,
+                target = %target_str,
+                slot = %slot_serial,
+                mount_point = %host_mp.display(),
+                finder_root = %finder_root,
+                volumes = mounted_volumes.len(),
+                read_only = effective_ro,
+                "多盘挂载完成"
+            );
+            Ok(())
         })
     }
 
@@ -634,16 +2037,69 @@ impl MountController for LiveWebController {
         mut params: UnlockParams,
     ) -> BoxFuture<'_, Result<UnlockVolumeResponse, WebControllerError>> {
         Box::pin(async move {
-            let pool = self
+            let legacy_pool = self
                 .pool
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    WebControllerError::ServiceUnavailable(
-                        "当前没有等待解锁的运行中虚拟机".to_string(),
-                    )
-                })?;
+                .clone();
+            let pool = if let Some(p) = legacy_pool.clone() {
+                p
+            } else {
+                self.shared_pool
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        WebControllerError::ServiceUnavailable(
+                            "当前没有等待解锁的运行中虚拟机".to_string(),
+                        )
+                    })?
+            };
+
+            let target_session = if legacy_pool.is_none() {
+                let sessions: Vec<Arc<ManagedDiskSession>> = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .cloned()
+                    .collect();
+                if let Some(mid) = params
+                    .mount_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sessions.into_iter().find(|s| s.mount_id == mid)
+                } else {
+                    sessions
+                        .iter()
+                        .find(|s| {
+                            let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                            e.phase == SessionPhase::Locked
+                                && e.locked_devices
+                                    .iter()
+                                    .any(|d| d.eq_ignore_ascii_case(params.device.trim()))
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            let locked: Vec<_> = sessions
+                                .into_iter()
+                                .filter(|s| {
+                                    s.entry.read().unwrap_or_else(|e| e.into_inner()).phase
+                                        == SessionPhase::Locked
+                                })
+                                .collect();
+                            if locked.len() == 1 {
+                                locked.into_iter().next()
+                            } else {
+                                None
+                            }
+                        })
+                }
+            } else {
+                None
+            };
 
             let mut secret = params.take_passphrase_zeroizing();
             let req = UnlockVolumeRequest::new(params.device.clone(), secret.as_bytes().to_vec());
@@ -655,7 +2111,11 @@ impl MountController for LiveWebController {
             match res {
                 Ok(resp) => {
                     if resp.unlocked {
-                        self.unlock_notify.notify_waiters();
+                        if let Some(sess) = target_session {
+                            sess.unlock_notify.notify_waiters();
+                        } else {
+                            self.unlock_notify.notify_waiters();
+                        }
                     }
                     Ok(resp)
                 }
@@ -679,61 +2139,122 @@ impl MountController for LiveWebController {
 
     fn unmount(
         &self,
-        _params: UnmountParams,
+        params: UnmountParams,
     ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
         Box::pin(async move {
-            let coord = self
+            // Legacy CLI companion WebUI path.
+            let legacy_coord = self
                 .coordinator
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let Some(coord) = coord else {
-                // Ensure any trailing mount cleanup has completed before reporting idle.
-                let _ = self.op_lock.lock().await;
+            if let Some(coord) = legacy_coord {
+                coord.request_shutdown("收到 Web API 安全卸载/弹出请求");
+                let resp = coord
+                    .wait_shutdown_completed(Duration::from_secs(45))
+                    .await
+                    .ok_or_else(|| {
+                        WebControllerError::Internal("等待安全卸载完成超时".to_string())
+                    })?;
                 return Ok(UnmountResult {
-                    ok: true,
-                    message: "当前未挂载任何磁盘".to_string(),
-                    warnings: Vec::new(),
+                    ok: resp.ok,
+                    message: resp.message,
+                    warnings: resp.warnings,
                 });
+            }
+
+            let canon_target = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => Some(canonical_target_string(t).await),
+                None => None,
             };
 
-            coord.request_shutdown("收到 Web API 安全卸载/弹出请求");
-            let resp = coord
-                .wait_shutdown_completed(Duration::from_secs(45))
-                .await
-                .ok_or_else(|| {
-                    WebControllerError::Internal("等待安全卸载完成超时".to_string())
-                })?;
+            let targets: Vec<Arc<ManagedDiskSession>> = {
+                let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+                if params.all {
+                    map.values().cloned().collect()
+                } else if let Some(mid) = params
+                    .mount_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.get(mid).cloned().into_iter().collect()
+                } else if let Some(t) = params
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.values()
+                        .filter(|s| {
+                            let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                            e.target == t
+                                || canon_target
+                                    .as_deref()
+                                    .is_some_and(|ct| s.canon_target == ct)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    map.values().cloned().collect()
+                }
+            };
 
-            // Serialize behind LiveWebController::mount's final cleanup & Idle transition.
-            let _ = self.op_lock.lock().await;
+            if targets.is_empty() {
+                self.maybe_shutdown_shared_vm_if_empty(params.stop_vm).await;
+                return Ok(UnmountResult {
+                    ok: true,
+                    message: "当前未找到匹配的已挂载磁盘".to_string(),
+                    warnings: Vec::new(),
+                });
+            }
 
+            let count = targets.len();
+            let mut all_ok = true;
+            let mut warnings = Vec::new();
+            for sess in targets {
+                let (ok, w) = self.unmount_one_session(sess, params.force).await;
+                if !ok {
+                    all_ok = false;
+                }
+                warnings.extend(w);
+            }
+
+            self.maybe_shutdown_shared_vm_if_empty(params.stop_vm).await;
+
+            let message = if count == 1 {
+                "安全弹出完成，可安全拔出硬盘".to_string()
+            } else {
+                format!("已安全弹出 {count} 块硬盘")
+            };
             Ok(UnmountResult {
-                ok: resp.ok,
-                message: resp.message,
-                warnings: resp.warnings,
+                ok: all_ok,
+                message,
+                warnings,
             })
         })
     }
 
     fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
         Box::pin(async move {
-            let pool = self
-                .pool
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    WebControllerError::ServiceUnavailable(
-                        "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
-                    )
-                })?;
+            let pool = self.current_pool().ok_or_else(|| {
+                WebControllerError::ServiceUnavailable(
+                    "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
+                )
+            })?;
 
             pool.open_shell_conn(Duration::from_secs(10))
                 .await
-                .map_err(|e| WebControllerError::ServiceUnavailable(format!(
-                    "打开 Guest Recovery 终端通道失败: {e}"
-                )))
+                .map_err(|e| {
+                    WebControllerError::ServiceUnavailable(format!(
+                        "打开 Guest Recovery 终端通道失败: {e}"
+                    ))
+                })
         })
     }
 
@@ -742,16 +2263,11 @@ impl MountController for LiveWebController {
         dev_id: String,
     ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>> {
         Box::pin(async move {
-            let pool = self
-                .pool
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    WebControllerError::ServiceUnavailable(
-                        "macOS Recovery 虚拟机未运行，无法查询 APFS 快照".to_string(),
-                    )
-                })?;
+            let pool = self.current_pool().ok_or_else(|| {
+                WebControllerError::ServiceUnavailable(
+                    "macOS Recovery 虚拟机未运行，无法查询 APFS 快照".to_string(),
+                )
+            })?;
 
             let req = ListSnapshotsRequest { dev_id };
             pool.list_snapshots(&req).await.map_err(|e| match e {
@@ -773,16 +2289,11 @@ impl MountController for LiveWebController {
         snapshot_name: String,
     ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
         Box::pin(async move {
-            let pool = self
-                .pool
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    WebControllerError::ServiceUnavailable(
-                        "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
-                    )
-                })?;
+            let pool = self.current_pool().ok_or_else(|| {
+                WebControllerError::ServiceUnavailable(
+                    "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
+                )
+            })?;
 
             // Best-effort flush guest UBC before snapping.
             let _ = pool.sync_all().await;

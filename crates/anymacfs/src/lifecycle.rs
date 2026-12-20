@@ -130,6 +130,16 @@ pub struct IoStatsSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MountedVolumeStatus {
     pub vol_id: u32,
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub mount_point: Option<PathBuf>,
+    #[serde(default)]
+    pub finder_path: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
     pub name: String,
     pub uuid: String,
     pub dev: String,
@@ -140,6 +150,42 @@ pub struct MountedVolumeStatus {
     pub mount_subpath: String,
     pub capacity_bytes: u64,
     pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MountedDiskEntry {
+    pub mount_id: String,
+    #[serde(skip, default)]
+    pub canon_target: String,
+    #[serde(default)]
+    pub slot_serial: Option<String>,
+    #[serde(default)]
+    pub disk_bus: Option<String>,
+    pub phase: SessionPhase,
+    pub target: String,
+    pub display_name: String,
+    pub mount_point: PathBuf,
+    pub finder_root: String,
+    #[serde(default)]
+    pub host_usage_hint: Option<String>,
+    pub read_only: bool,
+    pub ignore_permissions: bool,
+    #[serde(default)]
+    pub active_snapshot: Option<String>,
+    #[serde(default)]
+    pub locked_devices: Vec<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub stage_detail: Option<String>,
+    #[serde(default)]
+    pub stage_pct: Option<u8>,
+    #[serde(default)]
+    pub volumes: Vec<MountedVolumeStatus>,
+    #[serde(default)]
+    pub stats: IoStatsSnapshot,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +212,8 @@ pub struct CtrlStatusResponse {
     #[serde(default)]
     pub stage_pct: Option<u8>,
     pub volumes: Vec<MountedVolumeStatus>,
+    #[serde(default)]
+    pub mounts: Vec<MountedDiskEntry>,
     pub stats: IoStatsSnapshot,
     #[serde(default)]
     pub error: Option<String>,
@@ -599,7 +647,7 @@ pub fn load_key_file_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, Lifecycle
     Ok(secret)
 }
 
-fn collect_locked_target_volumes<'a>(
+pub(crate) fn collect_locked_target_volumes<'a>(
     selection: &'a TargetDiskSelection,
     volume_filter: Option<&str>,
 ) -> Vec<&'a VolumeInfo> {
@@ -1195,6 +1243,7 @@ impl ShutdownCoordinator {
             stage_detail: Some("正在检查磁盘锁与安全状态...".to_string()),
             stage_pct: Some(5),
             volumes: Vec::new(),
+            mounts: Vec::new(),
             stats: IoStatsSnapshot::default(),
             error: None,
         };
@@ -1307,6 +1356,33 @@ impl ShutdownCoordinator {
     pub fn set_mounted_volumes(&self, volumes: Vec<MountedVolumeStatus>) {
         let mut guard = self.status.write().expect("status lock poisoned");
         guard.volumes = volumes;
+    }
+
+    pub fn set_mounts(&self, mounts: Vec<MountedDiskEntry>) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.mounts = mounts;
+    }
+
+    pub fn apply_aggregate_status(
+        &self,
+        phase: SessionPhase,
+        target: Option<String>,
+        mount_point: PathBuf,
+        read_only: bool,
+        volumes: Vec<MountedVolumeStatus>,
+        mounts: Vec<MountedDiskEntry>,
+        stats: IoStatsSnapshot,
+        error: Option<String>,
+    ) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.phase = phase;
+        guard.target = target;
+        guard.mount_point = mount_point;
+        guard.read_only = read_only;
+        guard.volumes = volumes;
+        guard.mounts = mounts;
+        guard.stats = stats;
+        guard.error = error;
     }
 
     pub fn set_stats_provider(
@@ -2070,7 +2146,7 @@ fn apply_unmount_response(report: &mut UnmountReport, resp: UnmountAllResponse) 
 
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
-fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
+pub(crate) fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
@@ -2440,6 +2516,11 @@ where
             .iter()
             .map(|v| MountedVolumeStatus {
                 vol_id: 0,
+                mount_id: None,
+                target: cfg.target.clone(),
+                mount_point: Some(cfg.mount_point.clone()),
+                finder_path: None,
+                read_only: cfg.read_only || cfg.snapshot.is_some(),
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -2673,6 +2754,11 @@ where
                 });
             MountedVolumeStatus {
                 vol_id: v.vol_id,
+                mount_id: None,
+                target: cfg.target.clone(),
+                mount_point: Some(cfg.mount_point.clone()),
+                finder_path: Some(subpath.clone()),
+                read_only: cfg.read_only || cfg.snapshot.is_some(),
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -3163,6 +3249,11 @@ mod tests {
         coord.set_network_info("tap+vhost-net", 9000);
         coord.set_mounted_volumes(vec![MountedVolumeStatus {
             vol_id: 1,
+            mount_id: None,
+            target: None,
+            mount_point: None,
+            finder_path: None,
+            read_only: false,
             name: "TestPlain".into(),
             uuid: "UUID-1".into(),
             dev: "disk4s1".into(),
