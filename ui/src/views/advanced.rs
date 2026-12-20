@@ -42,6 +42,7 @@ pub struct VolTarget {
     pub dev: String,
     pub label: String,
     pub read_only: bool,
+    pub active_snapshot: Option<String>,
 }
 
 /// Volumes of every mount, as snapshot targets (deduplicated by device id).
@@ -58,6 +59,22 @@ pub fn volume_targets(snap: &WebSessionSnapshot) -> Vec<VolTarget> {
                 dev: dev.to_owned(),
                 label: format!("{name} ({dev})"),
                 read_only: m.read_only || v.read_only,
+                active_snapshot: m.active_snapshot.clone(),
+            });
+        }
+    }
+    if out.is_empty() && !snap.volumes.is_empty() {
+        for v in &snap.volumes {
+            let dev = v.dev.trim();
+            if dev.is_empty() || out.iter().any(|t| t.dev == dev) {
+                continue;
+            }
+            let name = if v.name.trim().is_empty() { "未命名卷" } else { v.name.trim() };
+            out.push(VolTarget {
+                dev: dev.to_owned(),
+                label: format!("{name} ({dev})"),
+                read_only: snap.read_only || v.read_only,
+                active_snapshot: snap.active_snapshot.clone(),
             });
         }
     }
@@ -434,6 +451,57 @@ fn snapshot_section(store: AppStore) -> AnyElement {
                     }),
             ),
     )
+    .child(when(
+        move || current().and_then(|c| c.active_snapshot).is_some(),
+        move || {
+            view()
+                .w_full()
+                .p(px(tokens::SPACE_3))
+                .bg(move || tokens::inset())
+                .border_1()
+                .border_color(move || tokens::border())
+                .border_l(px(tokens::ACCENT_BAR))
+                .border_l_color(move || tokens::warning())
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens::SPACE_3))
+                .child(wp::body(move || {
+                    format!(
+                        "当前处于快照只读挂载: {}",
+                        current()
+                            .and_then(|c| c.active_snapshot)
+                            .unwrap_or_default()
+                    )
+                }))
+                .child(
+                    wp::button("切回实时可读写卷")
+                        .primary()
+                        .small()
+                        .disabled(move || busy.get())
+                        .on_press(move || {
+                            let Some(t) = current() else { return };
+                            busy.set(true);
+                            spawn(async move {
+                                match store.api.post_snapshots_mount(Some(&t.dev), None).await {
+                                    Ok(resp) => {
+                                        let msg = if resp.message.trim().is_empty() {
+                                            "正在切回实时可读写卷".to_owned()
+                                        } else {
+                                            resp.message
+                                        };
+                                        store.show_toast(msg, false);
+                                        store.refresh_all();
+                                    }
+                                    Err(err) => store.show_toast(err.to_string(), true),
+                                }
+                                busy.set(false);
+                            });
+                        }),
+                )
+        },
+    ))
     .child(when(
         move || current().is_some_and(|c| c.read_only),
         || wp::caption("当前卷为只读挂载，无法创建新快照。"),

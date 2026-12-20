@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 ARG WEBUI_SOURCE=prebuilt
 
 # -----------------------------------------------------------------------------
@@ -35,8 +34,15 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
 
-RUN cargo build --release -p anymacfs --target x86_64-unknown-linux-musl \
+ARG CARGO_SPARSE_MIRROR=""
+
+RUN if [ -n "${CARGO_SPARSE_MIRROR}" ]; then \
+        mkdir -p "${CARGO_HOME:-/usr/local/cargo}" \
+        && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_SPARSE_MIRROR}" > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && cargo build --release -p anymacfs --target x86_64-unknown-linux-musl \
     && MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin \
+    && rm -f "${CARGO_HOME:-/usr/local/cargo}/config.toml" \
     && mkdir -p /out \
     && cp /build/target/x86_64-unknown-linux-musl/release/anymacfs /out/anymacfs \
     && cp /build/target/x86_64-apple-darwin/release/anymacfs-agent /out/anymacfs-agent \

@@ -91,6 +91,8 @@ pub struct AppStore {
     pub disks: Signal<DiskListResult>,
     pub connected: Signal<bool>,
     pub conn_error: Signal<Option<SharedString>>,
+    pub auth_unauthorized: Signal<bool>,
+    pub token_input: Signal<SharedString>,
     pub active_tab: Signal<MainTab>,
     pub advanced_mode: Signal<bool>,
     pub theme_mode: Signal<ThemeMode>,
@@ -122,6 +124,8 @@ impl AppStore {
             disks: signal(DiskListResult::default()),
             connected: signal(false),
             conn_error: signal(None),
+            auth_unauthorized: signal(false),
+            token_input: signal(SharedString::default()),
             active_tab: signal(MainTab::Storage),
             advanced_mode: signal(false),
             theme_mode: signal(ThemeMode::Dark),
@@ -254,9 +258,68 @@ impl AppStore {
         });
     }
 
+    pub fn submit_auth_token(self) {
+        let tok = self.token_input.get_untracked().trim().to_owned();
+        if tok.is_empty() {
+            self.show_toast("请输入 WEB_TOKEN 访问令牌", true);
+            return;
+        }
+        self.api.token.set(Some(SharedString::from(tok)));
+        self.auth_unauthorized.set(false);
+        self.conn_error.set(None);
+        self.refresh_all();
+    }
+
+    pub fn clear_auth_token(self) {
+        self.token_input.set(SharedString::default());
+        self.api.token.set(None);
+        self.auth_unauthorized.set(false);
+        self.refresh_all();
+    }
+
     pub fn active_mounts(self) -> Vec<MountedDiskEntry> {
         let snap = self.status.get();
         let dismissed = self.dismissed_error_ids.get();
+        if snap.mounts.is_empty() && snap.phase != SessionPhase::Idle {
+            let target = snap.target.clone().unwrap_or_default();
+            let display_name = std::path::Path::new(target.trim())
+                .file_stem()
+                .or_else(|| std::path::Path::new(target.trim()).file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "已挂载磁盘".to_owned());
+            let locked_devices = snap
+                .volumes
+                .iter()
+                .filter(|v| v.locked)
+                .map(|v| v.dev.clone())
+                .collect();
+            let synthetic = MountedDiskEntry {
+                mount_id: String::new(),
+                slot_serial: None,
+                disk_bus: Some(snap.disk_bus.clone()),
+                phase: snap.phase,
+                target,
+                display_name,
+                mount_point: snap.mount_point.clone(),
+                finder_root: "/".to_owned(),
+                host_usage_hint: Some(snap.host_usage_hint.clone()),
+                read_only: snap.read_only,
+                ignore_permissions: snap.ignore_permissions,
+                active_snapshot: snap.active_snapshot.clone(),
+                locked_devices,
+                stage: snap.stage.clone(),
+                stage_detail: snap.stage_detail.clone(),
+                stage_pct: snap.stage_pct,
+                volumes: snap.volumes.clone(),
+                stats: snap.stats,
+                error: snap.error.clone(),
+            };
+            if synthetic.phase == SessionPhase::Error && dismissed.contains(&synthetic.mount_id) {
+                return Vec::new();
+            }
+            return vec![synthetic];
+        }
         snap.mounts
             .into_iter()
             .filter(|m| !(m.phase == SessionPhase::Error && dismissed.contains(&m.mount_id)))
@@ -287,12 +350,17 @@ impl AppStore {
         });
     }
 
-    pub fn open_host_folder(self, path: Option<String>, mount_id: Option<String>) {
+    pub fn open_host_folder(
+        self,
+        logical_path: Option<String>,
+        mount_id: Option<String>,
+        host_fallback: Option<String>,
+    ) {
         let store = self;
         spawn(async move {
             match store
                 .api
-                .post_system_open_folder(path.as_deref(), mount_id.as_deref())
+                .post_system_open_folder(logical_path.as_deref(), mount_id.as_deref())
                 .await
             {
                 Ok(_) => {
@@ -301,14 +369,14 @@ impl AppStore {
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if store.is_desktop_native()
-                        && let Some(ref p) = path
-                        && std::path::Path::new(p).is_absolute()
+                        && let Some(ref hp) = host_fallback
+                        && std::path::Path::new(hp).is_absolute()
+                        && open_path(hp).await.is_ok()
                     {
-                        if open_path(p).await.is_ok() {
-                            store.show_toast("已在系统文件管理器中打开", false);
-                            return;
-                        }
+                        store.show_toast("已在系统文件管理器中打开", false);
+                        return;
                     }
+                    let _ = host_fallback;
                     store.show_toast(err.to_string(), true);
                 }
             }
@@ -353,10 +421,22 @@ impl AppStore {
                     .update(|set| set.retain(|id| active_ids.contains(id)));
                 self.status.set(snap);
                 self.connected.set(true);
+                self.auth_unauthorized.set(false);
                 self.conn_error.set(None);
+            }
+            Err(ApiError::Http {
+                status: 401,
+                message,
+                ..
+            }) => {
+                self.connected.set(false);
+                self.auth_unauthorized.set(true);
+                self.conn_error.set(Some(SharedString::from(message)));
+                return;
             }
             Err(err) => {
                 self.connected.set(false);
+                self.auth_unauthorized.set(false);
                 self.conn_error.set(Some(SharedString::from(err.to_string())));
                 return;
             }
@@ -459,15 +539,16 @@ impl AppStore {
         let store = self;
         store.action_busy.set(true);
         spawn(async move {
+            let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
             let req = UnmountRequest {
-                mount_id: Some(mount_id.clone()),
+                mount_id: mid_opt.clone(),
                 target: None,
                 all: false,
                 force,
                 stop_vm: true,
             };
             store
-                .handle_unmount_result(req, display_name, Some(mount_id), None, false)
+                .handle_unmount_result(req, display_name, mid_opt, None, false)
                 .await;
             store.action_busy.set(false);
         });

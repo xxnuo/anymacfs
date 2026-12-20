@@ -681,14 +681,19 @@ fn mount_card_mounted(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) 
                             store.navigate_finder(root);
                         }),
                 )
-                .child(
-                    wp::button("在系统文件管理器中打开")
-                        .small()
-                        .on_press(move || {
-                            let mp = entry_sig.with_untracked(|e| e.mount_point.clone());
-                            store.open_host_folder(Some(mp), Some(mount_id_open.clone()));
-                        }),
-                )
+                .child(when(
+                    move || store.is_desktop_native() || store.status.with(|s| s.desktop_gui),
+                    move || {
+                        let mid = mount_id_open.clone();
+                        wp::button("在系统文件管理器中打开")
+                            .small()
+                            .on_press(move || {
+                                let mp = entry_sig.with_untracked(|e| e.mount_point.clone());
+                                let mid_opt = (!mid.trim().is_empty()).then(|| mid.clone());
+                                store.open_host_folder(None, mid_opt, Some(mp));
+                            })
+                    },
+                ))
                 .child(
                     wp::button("安全弹出")
                         .danger()

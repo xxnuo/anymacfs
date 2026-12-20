@@ -69,7 +69,7 @@ pub fn build_llms_txt(base_url: &str, auth_required: bool) -> String {
 
 - `WEB_BIND=127.0.0.1` (loopback) or `WEB_NO_AUTH=true`: no Bearer token required.
 - Non-loopback bind (e.g. `0.0.0.0`) with `WEB_TOKEN` unset: server generates a 32-hex CSPRNG token at startup and prints `WebUI 访问令牌 (WEB_TOKEN): <token>` once to stdout.
-- Protected endpoints (`/api/v1/{{status,disks,mount,unlock,unmount,eject,snapshots,snapshots/create,snapshots/mount,settings/idle,wake,usage,logs}}`, `/ws/terminal`) accept `Authorization: Bearer <token>` or `?token=<token>`.
+- Protected endpoints (`/api/v1/{{status,disks,mount,unlock,unmount,eject,snapshots,snapshots/create,snapshots/mount,settings/idle,wake,usage,logs,terminal/open,terminal/poll,terminal/input,terminal/resize,terminal/close}}`, `/ws/terminal`) accept `Authorization: Bearer <token>` or `?token=<token>`.
 - Public endpoints: `GET /`, `GET /api/v1/health`, `GET /llms.txt`, `GET /openapi.json`, `GET /api/v1/docs`, `GET /api/v1/llm-guide`.
 
 ## Recommended Workflow
@@ -81,7 +81,7 @@ pub fn build_llms_txt(base_url: &str, auth_required: bool) -> String {
    - Wait for `state == "mounted"` (or `"locked"` if interactive unlock via `POST /api/v1/unlock` is needed).
 4. **Use mounted files on host**: `GET /api/v1/usage`
    - Inspect `mount_point`, `read_only`, `puid`/`pgid`, and copyable `ls`/`rsync` commands.
-5. **Interactive troubleshooting**: `WS /ws/terminal?target=container|guest&cols=80&rows=24`
+5. **Interactive troubleshooting**: REST PTY (`POST /api/v1/terminal/open`, `GET /api/v1/terminal/poll`, `POST /api/v1/terminal/input`, `POST /api/v1/terminal/resize`, `POST /api/v1/terminal/close`) or `WS /ws/terminal?target=container|guest&cols=80&rows=24`
 6. **Safe unmount & eject**: `POST /api/v1/eject`
 
 ## Quick curl Examples
@@ -502,6 +502,45 @@ pub fn build_openapi_spec() -> serde_json::Value {
                     { "name": "tail", "in": "query", "schema": { "type": "integer", "default": 200 } }
                 ],
                 "responses": { "200": { "description": "Log lines" } }
+            }
+        },
+        "/api/v1/terminal/open": {
+            "post": {
+                "summary": "Open an HTTP REST PTY session (container shell or macOS guest OP_SHELL_PTY)",
+                "security": [{ "BearerAuth": [] }],
+                "responses": { "200": { "description": "Session created with session_id" } }
+            }
+        },
+        "/api/v1/terminal/poll": {
+            "get": {
+                "summary": "Long-poll hex-encoded output bytes from an HTTP REST PTY session",
+                "security": [{ "BearerAuth": [] }],
+                "parameters": [
+                    { "name": "session_id", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "timeout_ms", "in": "query", "schema": { "type": "integer", "default": 12000 } }
+                ],
+                "responses": { "200": { "description": "Hex output and optional exit code" } }
+            }
+        },
+        "/api/v1/terminal/input": {
+            "post": {
+                "summary": "Send hex-encoded input bytes to an HTTP REST PTY session",
+                "security": [{ "BearerAuth": [] }],
+                "responses": { "200": { "description": "Input queued" } }
+            }
+        },
+        "/api/v1/terminal/resize": {
+            "post": {
+                "summary": "Resize an HTTP REST PTY session (cols/rows)",
+                "security": [{ "BearerAuth": [] }],
+                "responses": { "200": { "description": "PTY resized" } }
+            }
+        },
+        "/api/v1/terminal/close": {
+            "post": {
+                "summary": "Close an HTTP REST PTY session and release its slot",
+                "security": [{ "BearerAuth": [] }],
+                "responses": { "200": { "description": "Session closed" } }
             }
         },
         "/ws/terminal": {

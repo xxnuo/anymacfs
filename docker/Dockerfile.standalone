@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 ARG WEBUI_SOURCE=prebuilt
 
 # -----------------------------------------------------------------------------
@@ -270,14 +269,20 @@ COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
 COPY assets/ ./assets/
 COPY scripts/pack-runtime-bundle.py ./scripts/
-COPY --from=webui-builder /webui/dist /webui/dist
 COPY --from=qemu-builder /out/bin/qemu-system-x86_64 /stage/bin/qemu-system-x86_64
 COPY --from=qemu-builder /out/share/qemu/ /stage/share/qemu/
 COPY --from=assets /out/ovmf/ /stage/ovmf/
 COPY --from=assets /out/opencore/ /stage/opencore/
 COPY --from=assets /assets/guest/launch.sh /stage/guest/launch.sh
 
-RUN MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin \
+ARG CARGO_SPARSE_MIRROR=""
+
+RUN if [ -n "${CARGO_SPARSE_MIRROR}" ]; then \
+        mkdir -p "${CARGO_HOME:-/usr/local/cargo}" \
+        && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_SPARSE_MIRROR}" > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p anymacfs-agent --target x86_64-apple-darwin \
+    && rm -f "${CARGO_HOME:-/usr/local/cargo}/config.toml" \
     && cp /build/target/x86_64-apple-darwin/release/anymacfs-agent /stage/guest/anymacfs-agent \
     && chmod 0755 \
         /stage/bin/qemu-system-x86_64 \
@@ -287,9 +292,16 @@ RUN MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p anymacfs-agent --t
     && python3 /build/scripts/pack-runtime-bundle.py /stage /build/runtime-bundle.amfs.zst \
     && test -s /build/runtime-bundle.amfs.zst
 
-RUN ANYMACFS_WEB_DIST=/webui/dist \
+COPY --from=webui-builder /webui/dist /webui/dist
+
+RUN if [ -n "${CARGO_SPARSE_MIRROR}" ]; then \
+        mkdir -p "${CARGO_HOME:-/usr/local/cargo}" \
+        && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_SPARSE_MIRROR}" > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && ANYMACFS_WEB_DIST=/webui/dist \
     ANYMACFS_RUNTIME_BUNDLE=/build/runtime-bundle.amfs.zst \
     cargo build --release -p anymacfs --target x86_64-unknown-linux-musl --features embedded-runtime \
+    && rm -f "${CARGO_HOME:-/usr/local/cargo}/config.toml" \
     && mkdir -p /out \
     && cp /build/target/x86_64-unknown-linux-musl/release/anymacfs /out/anymacfs \
     && strip /out/anymacfs \

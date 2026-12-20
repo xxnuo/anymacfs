@@ -13,10 +13,23 @@ if [[ ! -s "$REPO_ROOT/ui/dist-web/index.html" ]]; then
     "$REPO_ROOT/scripts/build-ui.sh" --web-only
 fi
 
+if [[ -z "${CARGO_SPARSE_MIRROR:-}" && -f "$HOME/.cargo/config.toml" ]]; then
+    if grep -q 'mirrors.tuna.tsinghua.edu.cn/crates.io-index' "$HOME/.cargo/config.toml"; then
+        CARGO_SPARSE_MIRROR="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
+    fi
+fi
+
+BUILD_ARGS=()
+if [[ -n "${CARGO_SPARSE_MIRROR:-}" ]]; then
+    echo "[build-standalone] Using CARGO_SPARSE_MIRROR=${CARGO_SPARSE_MIRROR}"
+    BUILD_ARGS+=(--build-arg "CARGO_SPARSE_MIRROR=${CARGO_SPARSE_MIRROR}")
+fi
+
 if docker buildx version >/dev/null 2>&1; then
     echo "[build-standalone] Building via docker buildx..."
     docker buildx build \
         -f "$DOCKERFILE" \
+        "${BUILD_ARGS[@]}" \
         --target export \
         --output "type=local,dest=$DIST_DIR" \
         "$REPO_ROOT"
@@ -32,7 +45,7 @@ else
     }
     trap cleanup EXIT
 
-    docker build -f "$DOCKERFILE" --target export -t "$TMP_TAG" "$REPO_ROOT"
+    docker build -f "$DOCKERFILE" "${BUILD_ARGS[@]}" --target export -t "$TMP_TAG" "$REPO_ROOT"
     CID="$(docker create "$TMP_TAG" /anymacfs)"
     docker cp "$CID:/anymacfs" "$OUT_BIN"
 fi

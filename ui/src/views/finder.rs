@@ -85,9 +85,33 @@ fn is_valid_name(name: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !n.contains('/')
 }
 
+pub fn has_direct_root_mount(mounts: &[MountedDiskEntry]) -> bool {
+    mounts.iter().any(|m| {
+        m.phase == SessionPhase::Mounted && (m.finder_root.is_empty() || m.finder_root == "/")
+    })
+}
+
+pub fn is_virtual_root_path(mounts: &[MountedDiskEntry], path: &str) -> bool {
+    (path.trim().is_empty() || path == "/") && !has_direct_root_mount(mounts)
+}
+
 /// 写操作门禁: 返回禁用原因, `None` 表示允许。
 pub fn write_gate(path: &str, read_only: bool) -> Option<&'static str> {
     if path.trim().is_empty() || path == "/" {
+        Some("虚拟根目录 / 不可写，请先进入某块硬盘")
+    } else if read_only {
+        Some("当前硬盘为只读 (RO)，无法修改；可使用“复制到其他硬盘...”")
+    } else {
+        None
+    }
+}
+
+pub fn write_gate_with_mounts(
+    mounts: &[MountedDiskEntry],
+    path: &str,
+    read_only: bool,
+) -> Option<&'static str> {
+    if is_virtual_root_path(mounts, path) {
         Some("虚拟根目录 / 不可写，请先进入某块硬盘")
     } else if read_only {
         Some("当前硬盘为只读 (RO)，无法修改；可使用“复制到其他硬盘...”")
@@ -295,7 +319,7 @@ fn load_dir(store: AppStore, st: St) {
     }
     let seq = st.seq.get_untracked().wrapping_add(1);
     st.seq.set(seq);
-    if path == "/" {
+    if is_virtual_root_path(&store.active_mounts(), &path) {
         st.listing.set(None);
         st.loading.set(false);
         st.error.set(None);
@@ -617,8 +641,10 @@ pub fn finder_view(store: AppStore) -> AnyElement {
                     .unwrap_or(false)
             })
     });
-    let write_reason = computed(move || write_gate(&path.get(), read_only.get()));
-    let mounts_count = computed(move || store.status.with(|s| s.mounts.len()));
+    let write_reason = computed(move || {
+        write_gate_with_mounts(&store.active_mounts(), &path.get(), read_only.get())
+    });
+    let mounts_count = computed(move || store.active_mounts().len());
 
     view()
         .w_full()
@@ -930,18 +956,29 @@ fn toolbar(
                         })
                         .on_press(move || pick_and_upload(store, st)),
                 )
-                .child(
-                    wp::button("在系统文件管理器中打开")
-                        .small()
-                        .on_press(move || {
-                            let p = store.finder_path.get_untracked().to_string();
-                            let id = store.status.with_untracked(|s| {
-                                mount_for_path(&s.mounts, &p).map(|m| m.mount_id.clone())
-                            });
-                            let p = if p == "/" { None } else { Some(p) };
-                            store.open_host_folder(p, id);
-                        }),
-                ),
+                .child(when(
+                    move || store.is_desktop_native() || store.status.with(|s| s.desktop_gui),
+                    move || {
+                        wp::button("在系统文件管理器中打开")
+                            .small()
+                            .on_press(move || {
+                                let p = store.finder_path.get_untracked().to_string();
+                                let mounts = store.active_mounts();
+                                let matched = mount_for_path(&mounts, &p);
+                                let id = matched
+                                    .map(|m| m.mount_id.clone())
+                                    .filter(|s| !s.trim().is_empty());
+                                let host_fallback = matched
+                                    .map(|m| m.mount_point.clone())
+                                    .or_else(|| {
+                                        let mp = store.status.with_untracked(|s| s.mount_point.clone());
+                                        (!mp.trim().is_empty()).then_some(mp)
+                                    });
+                                let logical = if p == "/" { None } else { Some(p) };
+                                store.open_host_folder(logical, id, host_fallback);
+                            })
+                    },
+                )),
         )
         .child(when(
             move || write_reason.get().is_some(),
@@ -1009,10 +1046,13 @@ fn content_area(
                     }))
             },
         ))
-        .child(when(move || path.get() == "/", move || virtual_root(store)))
+        .child(when(
+            move || is_virtual_root_path(&store.active_mounts(), &path.get()),
+            move || virtual_root(store),
+        ))
         .child(when(
             move || {
-                path.get() != "/"
+                !is_virtual_root_path(&store.active_mounts(), &path.get())
                     && !st.loading.get()
                     && st.error.with(Option::is_none)
                     && entries.with(Vec::is_empty)
@@ -1020,7 +1060,7 @@ fn content_area(
             || wp::caption("此目录没有可显示的文件 (可拖放文件到此处上传)"),
         ))
         .child(when(
-            move || path.get() != "/" && !st.grid.get(),
+            move || !is_virtual_root_path(&store.active_mounts(), &path.get()) && !st.grid.get(),
             move || {
                 view()
                     .w_full()
@@ -1034,7 +1074,7 @@ fn content_area(
             },
         ))
         .child(when(
-            move || path.get() != "/" && st.grid.get(),
+            move || !is_virtual_root_path(&store.active_mounts(), &path.get()) && st.grid.get(),
             move || {
                 view()
                     .w_full()
@@ -1625,6 +1665,18 @@ mod tests {
         assert!(write_gate("/", false).is_some());
         assert!(write_gate("/A/x", true).is_some());
         assert!(write_gate("/A/x", false).is_none());
+
+        let multi = vec![disk("A", "/A", false), disk("B", "/B", true)];
+        assert!(is_virtual_root_path(&multi, "/"));
+        assert!(write_gate_with_mounts(&multi, "/", false).is_some());
+
+        let single_root_rw = vec![disk("root", "/", false)];
+        assert!(!is_virtual_root_path(&single_root_rw, "/"));
+        assert!(write_gate_with_mounts(&single_root_rw, "/", false).is_none());
+
+        let single_root_ro = vec![disk("root", "/", true)];
+        assert!(!is_virtual_root_path(&single_root_ro, "/"));
+        assert!(write_gate_with_mounts(&single_root_ro, "/", true).is_some());
     }
 
     #[test]

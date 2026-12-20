@@ -238,12 +238,26 @@ fn metro_top_bar(store: AppStore) -> AnyElement {
                     .on_press(move || store.toggle_theme()),
                 )
                 .child(
-                    wp::toggle_switch("高级模式")
-                        .checked(move || Some(store.advanced_mode.get()))
-                        .show_state_label(true)
-                        .on_label("开")
-                        .off_label("关")
-                        .on_change(move |v: &bool| store.set_advanced_mode(*v)),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
+                        .child(wp::caption(move || {
+                            if store.advanced_mode.get() {
+                                "高级模式: 开"
+                            } else {
+                                "高级模式: 关"
+                            }
+                        }))
+                        .child(
+                            view().w(px(86.0)).flex_shrink_0().child(
+                                wp::toggle_switch("")
+                                    .accessibility_label("高级模式")
+                                    .show_state_label(false)
+                                    .checked(move || Some(store.advanced_mode.get()))
+                                    .on_change(move |v: &bool| store.set_advanced_mode(*v)),
+                            ),
+                        ),
                 ),
         )
         .into_element()
@@ -254,7 +268,75 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
         .w_full()
         .flex_col()
         .child(when(
-            move || !store.connected.get() && store.conn_error.with(Option::is_some),
+            move || store.auth_unauthorized.get(),
+            move || {
+                view()
+                    .w_full()
+                    .px(px(tokens::SPACE_6))
+                    .py(px(tokens::SPACE_3))
+                    .bg(move || tokens::surface())
+                    .border_b_1()
+                    .border_color(move || tokens::border())
+                    .border_l(px(tokens::ACCENT_BAR))
+                    .border_l_color(move || tokens::warning())
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::SPACE_3))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                text("需要 WEB_TOKEN 访问令牌认证")
+                                    .text_size(px(tokens::TYPE_BODY))
+                                    .text_color(move || tokens::warning()),
+                            )
+                            .child(wp::caption(move || {
+                                store
+                                    .conn_error
+                                    .get()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "请输入服务端打印的 WEB_TOKEN 后重试。".to_owned())
+                            })),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(tokens::SPACE_2))
+                            .child(
+                                view().w(px(260.0)).child(
+                                    wp::password_box()
+                                        .placeholder("输入 WEB_TOKEN 访问令牌")
+                                        .value(move || Some(store.token_input.get()))
+                                        .on_change(move |v: &SharedString| {
+                                            store.token_input.set(v.clone())
+                                        }),
+                                ),
+                            )
+                            .child(
+                                wp::button("验证并连接")
+                                    .primary()
+                                    .small()
+                                    .on_press(move || store.submit_auth_token()),
+                            )
+                            .child(
+                                wp::button("清除")
+                                    .small()
+                                    .on_press(move || store.clear_auth_token()),
+                            ),
+                    )
+            },
+        ))
+        .child(when(
+            move || {
+                !store.auth_unauthorized.get()
+                    && !store.connected.get()
+                    && store.conn_error.with(Option::is_some)
+            },
             move || {
                 view()
                     .w_full()
@@ -521,5 +603,34 @@ mod tests {
             api::normalize_api_base("http://127.0.0.1:9090/some/path"),
             "http://127.0.0.1:9090"
         );
+    }
+
+    #[component]
+    fn AuthPromptHarness() -> impl IntoElement {
+        wp::init();
+        let store = AppStore::create();
+        store.auth_unauthorized.set(true);
+        store.conn_error.set(Some(SharedString::from("缺少或无效的 WEB_TOKEN")));
+        view()
+            .size_full()
+            .flex_col()
+            .child(metro_top_bar(store))
+            .child(status_alerts_strip(store))
+    }
+
+    #[test]
+    fn auth_prompt_shown_on_401_hides_offline_alert() {
+        let mut config = EngineConfig {
+            viewport: Viewport::new(px(1220.0), px(820.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<AuthPromptHarness>())
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:需要 WEB_TOKEN 访问令牌认证").unwrap();
+        app.wait_for("text:验证并连接").unwrap();
+        app.wait_for_gone("text:复制启动命令", std::time::Duration::from_millis(50))
+            .unwrap();
     }
 }
