@@ -139,7 +139,28 @@ pub struct SnapshotExpectation {
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
 /// guest warmup state changes. Old snapshots then fail validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 10;
+pub const DEVICE_LAYOUT_REV: u32 = 11;
+
+fn is_unified_virtio_blk_swap_layout(device_layout: Option<&str>) -> bool {
+    device_layout.is_some_and(|layout| {
+        layout
+            .split(';')
+            .any(|part| part == "hotplug=virtio-blk-swap")
+    })
+}
+
+/// Normalizes the snapshot target sector size for a hotplug bus.
+/// Multi-slot `virtio-blk-swap` bakes both 512B (slots 0..12) and 4Kn (slots 12..16) into a
+/// single snapshot template, so all sector sizes share `{ver}-{cores}c-{ram}m`.
+pub fn normalize_snapshot_sector_size(hotplug_tag: &str, target_logical_block_size: u32) -> u32 {
+    if hotplug_tag == "virtio-blk-swap" {
+        512
+    } else if target_logical_block_size > 512 {
+        target_logical_block_size
+    } else {
+        512
+    }
+}
 
 /// Builds the `device_layout` fingerprint for a net mode + hotplug bus tag.
 pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
@@ -192,7 +213,15 @@ impl SnapshotExpectation {
     }
 
     pub fn with_target_logical_block_size(mut self, sector_size: u32) -> Self {
-        self.target_logical_block_size = if sector_size > 512 { sector_size } else { 512 };
+        self.target_logical_block_size = if is_unified_virtio_blk_swap_layout(
+            self.device_layout.as_deref(),
+        ) {
+            512
+        } else if sector_size > 512 {
+            sector_size
+        } else {
+            512
+        };
         self
     }
 
@@ -205,7 +234,9 @@ impl SnapshotExpectation {
             SnapshotMode::SharedRam => Some(self.expected_ram_bytes()),
             SnapshotMode::Zstd => None,
         };
-        let target_sector_size = if self.target_logical_block_size > 512 {
+        let target_sector_size = if is_unified_virtio_blk_swap_layout(self.device_layout.as_deref()) {
+            None
+        } else if self.target_logical_block_size > 512 {
             Some(self.target_logical_block_size)
         } else {
             None
@@ -332,6 +363,20 @@ pub fn snapshot_dir_for_sector_size(
             macos_version.as_str()
         ))
     }
+}
+
+/// Resolves the snapshot directory for a hotplug bus and target logical sector size.
+/// Multi-slot `virtio-blk-swap` always normalizes to `512` so 512B and 4Kn share one template.
+pub fn snapshot_dir_for_hotplug_bus(
+    cache_dir: &Path,
+    macos_version: MacOsVersion,
+    cpu_cores: u32,
+    ram_mib: u64,
+    hotplug_tag: &str,
+    target_logical_block_size: u32,
+) -> PathBuf {
+    let normalized = normalize_snapshot_sector_size(hotplug_tag, target_logical_block_size);
+    snapshot_dir_for_sector_size(cache_dir, macos_version, cpu_cores, ram_mib, normalized)
 }
 
 /// Returns `true` unless `ANYMACFS_WEB_PREWARM=0` explicitly disables page-cache pre-warming.
@@ -553,7 +598,10 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
         }
     }
     let actual_sector_size = meta.target_sector_size.unwrap_or(512);
-    let expected_sector_size = if expected.target_logical_block_size > 512 {
+    let expected_sector_size = if is_unified_virtio_blk_swap_layout(expected.device_layout.as_deref())
+    {
+        512
+    } else if expected.target_logical_block_size > 512 {
         expected.target_logical_block_size
     } else {
         512
@@ -1491,6 +1539,99 @@ mod tests {
         // clear_snapshots(Some(Sequoia)) removes both 512B and -4kn templates.
         let removed = clear_snapshots(&tmp, Some(MacOsVersion::Sequoia)).unwrap();
         assert_eq!(removed, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn virtio_blk_swap_unifies_512_and_4kn_into_single_snapshot_template() {
+        assert_eq!(DEVICE_LAYOUT_REV, 11);
+        let cache = Path::new("/cache");
+        assert_eq!(
+            normalize_snapshot_sector_size("virtio-blk-swap", 512),
+            512
+        );
+        assert_eq!(
+            normalize_snapshot_sector_size("virtio-blk-swap", 4096),
+            512
+        );
+        assert_eq!(normalize_snapshot_sector_size("usb-storage", 4096), 4096);
+        assert_eq!(
+            snapshot_dir_for_hotplug_bus(
+                cache,
+                MacOsVersion::Sequoia,
+                4,
+                4096,
+                "virtio-blk-swap",
+                4096,
+            ),
+            PathBuf::from("/cache/snapshots/sequoia-4c-4096m")
+        );
+        assert_eq!(
+            snapshot_dir_for_hotplug_bus(
+                cache,
+                MacOsVersion::Sequoia,
+                4,
+                4096,
+                "usb-storage",
+                4096,
+            ),
+            PathBuf::from("/cache/snapshots/sequoia-4c-4096m-4kn")
+        );
+
+        let tmp = test_tmp_dir("vblk-swap-unified");
+        let token = [0xA5u8; 32];
+        let net = NetMode::Vsock {
+            cid: 100,
+            port: 19999,
+        };
+        let exp_512 = SnapshotExpectation::new(
+            MacOsVersion::Sequoia,
+            4,
+            4096,
+            "00:16:CB:11:22:33",
+            "deadbeef1234",
+            &net,
+            19999,
+            RecoveryBus::VirtioBlk,
+            Some("QEMU emulator version 10.2.4".into()),
+            "virtio-blk-swap",
+        )
+        .with_target_logical_block_size(512);
+        let exp_4kn = SnapshotExpectation::new(
+            MacOsVersion::Sequoia,
+            4,
+            4096,
+            "00:16:CB:11:22:33",
+            "deadbeef1234",
+            &net,
+            19999,
+            RecoveryBus::VirtioBlk,
+            Some("QEMU emulator version 10.2.4".into()),
+            "virtio-blk-swap",
+        )
+        .with_target_logical_block_size(4096);
+
+        assert_eq!(exp_4kn.target_logical_block_size, 512);
+        assert_eq!(exp_4kn.to_meta().target_sector_size, None);
+
+        // Even if constructed directly with 4096, virtio-blk-swap still normalizes to 512.
+        let mut raw_4kn = exp_512.clone();
+        raw_4kn.target_logical_block_size = 4096;
+        assert_eq!(raw_4kn.to_meta().target_sector_size, None);
+
+        let dir = snapshot_dir_for_hotplug_bus(
+            &tmp,
+            exp_512.macos_version,
+            exp_512.cpu_cores,
+            exp_512.ram_mib,
+            "virtio-blk-swap",
+            4096,
+        );
+        write_valid_snapshot(&dir, &exp_512, &token);
+        assert!(validate_snapshot(&dir, &exp_512).is_ok());
+        assert!(validate_snapshot(&dir, &exp_4kn).is_ok());
+        assert!(validate_snapshot(&dir, &raw_4kn).is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }
