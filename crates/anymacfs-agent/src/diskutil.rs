@@ -10,13 +10,16 @@ use anymacfs_proto::control::{
     ApfsContainerInfo, ApfsSnapshotInfo, CreateSnapshotRequest, CreateSnapshotResponse, DiskInfo,
     FsckCheckRequest, FsckCheckResponse, ListDisksResponse, ListSnapshotsRequest,
     ListSnapshotsResponse, MountSnapshotRequest, MountVolumesRequest, MountVolumesResponse,
-    MountedVolume, PrepareSnapshotResponse, RescanDisksResponse, UnmountAllRequest,
-    UnmountAllResponse, UnlockVolumeRequest, UnlockVolumeResponse, VolumeInfo,
+    MountedVolume, PrepareSnapshotResponse, ProbeDiskSlotRequest, ProbeDiskSlotResponse,
+    RescanDisksResponse, UnmountAllRequest, UnmountAllResponse, UnmountDiskRequest,
+    UnlockVolumeRequest, UnlockVolumeResponse, VolumeInfo,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::fs_ops::FsState;
 
 const DISKUTIL_BIN: &str = "/usr/sbin/diskutil";
 const IOREG_BIN: &str = "/usr/sbin/ioreg";
@@ -143,6 +146,31 @@ impl MountRegistry {
         let mut guard = self.inner.write().expect("mount registry lock poisoned");
         guard.mounts.clear();
         guard.by_vol_id.clear();
+    }
+
+    /// Removes and returns only active mounts belonging to `disk_id` or listed in `vol_ids`,
+    /// preserving `next_vol_id` monotonicity and leaving all other mounted disks untouched.
+    pub fn remove_disk_mounts(&self, disk_id: &str, vol_ids: &[u32]) -> Vec<ActiveMount> {
+        let mut guard = self.inner.write().expect("mount registry lock poisoned");
+        let norm_disk = normalize_dev_id(disk_id);
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(guard.mounts.len());
+        let old_mounts = std::mem::take(&mut guard.mounts);
+        for m in old_mounts {
+            let disk_match = !norm_disk.is_empty() && dev_belongs_to_disk(&m.disk_id, &norm_disk);
+            let vol_match = vol_ids.contains(&m.vol_id);
+            if disk_match || vol_match {
+                guard.by_vol_id.remove(&m.vol_id);
+                removed.push(m);
+            } else {
+                kept.push(m);
+            }
+        }
+        for &id in vol_ids {
+            guard.by_vol_id.remove(&id);
+        }
+        guard.mounts = kept;
+        removed
     }
 }
 
@@ -349,15 +377,27 @@ mod iokit_dyn {
     use std::sync::OnceLock;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // kIORegistryIterateRecursively (1) | kIORegistryIterateParents (2)
+    const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 3;
+    const APFS_CONTAINER_GUID: &str = "EF57347C-0000-11AA-AA11-00306543ECAC";
+    const APFS_VOLUME_GUID: &str = "41504653-0000-11AA-AA11-00306543ECAC";
 
     type FnIOServiceMatching = unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void;
     type FnIOServiceGetMatchingServices =
         unsafe extern "C" fn(u32, *mut libc::c_void, *mut u32) -> i32;
     type FnIOIteratorNext = unsafe extern "C" fn(u32) -> u32;
     type FnIOObjectRelease = unsafe extern "C" fn(u32) -> i32;
+    type FnIOObjectGetClass = unsafe extern "C" fn(u32, *mut libc::c_char) -> i32;
     type FnIORegistryEntryGetName = unsafe extern "C" fn(u32, *mut libc::c_char) -> i32;
     type FnIORegistryEntryCreateCFProperty =
         unsafe extern "C" fn(u32, *const libc::c_void, *const libc::c_void, u32) -> *const libc::c_void;
+    type FnIORegistryEntrySearchCFProperty = unsafe extern "C" fn(
+        u32,
+        *const libc::c_char,
+        *const libc::c_void,
+        *const libc::c_void,
+        u32,
+    ) -> *const libc::c_void;
     type FnCFStringCreateWithCString =
         unsafe extern "C" fn(*const libc::c_void, *const libc::c_char, u32) -> *const libc::c_void;
     type FnCFStringGetCString =
@@ -371,8 +411,10 @@ mod iokit_dyn {
         io_service_get_matching_services: FnIOServiceGetMatchingServices,
         io_iterator_next: FnIOIteratorNext,
         io_object_release: FnIOObjectRelease,
+        io_object_get_class: FnIOObjectGetClass,
         io_registry_entry_get_name: FnIORegistryEntryGetName,
         io_registry_entry_create_cf_property: FnIORegistryEntryCreateCFProperty,
+        io_registry_entry_search_cf_property: FnIORegistryEntrySearchCFProperty,
         cf_string_create_with_cstring: FnCFStringCreateWithCString,
         cf_string_get_cstring: FnCFStringGetCString,
         cf_get_type_id: FnCFGetTypeID,
@@ -416,10 +458,15 @@ mod iokit_dyn {
                     )?,
                     io_iterator_next: load_sym(io, c"IOIteratorNext")?,
                     io_object_release: load_sym(io, c"IOObjectRelease")?,
+                    io_object_get_class: load_sym(io, c"IOObjectGetClass")?,
                     io_registry_entry_get_name: load_sym(io, c"IORegistryEntryGetName")?,
                     io_registry_entry_create_cf_property: load_sym(
                         io,
                         c"IORegistryEntryCreateCFProperty",
+                    )?,
+                    io_registry_entry_search_cf_property: load_sym(
+                        io,
+                        c"IORegistryEntrySearchCFProperty",
                     )?,
                     cf_string_create_with_cstring: load_sym(cf, c"CFStringCreateWithCString")?,
                     cf_string_get_cstring: load_sym(cf, c"CFStringGetCString")?,
@@ -431,12 +478,38 @@ mod iokit_dyn {
             .as_ref()
     }
 
-    /// Finds whole-disk BSD names (e.g. `["disk0"]`) whose `IOMedia` registry name contains
-    /// `needle` (case-insensitive) in <1ms.
-    pub fn find_whole_disks_matching_name(needle: &str) -> Option<Vec<String>> {
+    unsafe fn cf_value_to_string(
+        fns: &IoKitFns,
+        val: *const libc::c_void,
+        cf_str_tid: libc::c_ulong,
+    ) -> Option<String> {
+        if val.is_null() {
+            return None;
+        }
+        let result = if (fns.cf_get_type_id)(val) == cf_str_tid {
+            let mut buf = [0 as libc::c_char; 256];
+            if (fns.cf_string_get_cstring)(
+                val,
+                buf.as_mut_ptr(),
+                buf.len() as libc::c_long,
+                K_CF_STRING_ENCODING_UTF8,
+            ) != 0
+            {
+                Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (fns.cf_release)(val);
+        result
+    }
+
+    fn find_whole_disks_matching_inner(serial_tag: &str, search_parents: bool) -> Option<Vec<String>> {
         let fns = get_fns()?;
-        let needle_lower = needle.to_ascii_lowercase();
-        let mut results = Vec::new();
+        let mut name_matches = Vec::new();
+        let mut parent_matches = Vec::new();
         unsafe {
             let matching = (fns.io_service_matching)(c"IOMedia".as_ptr());
             if matching.is_null() {
@@ -446,13 +519,39 @@ mod iokit_dyn {
             // IOServiceGetMatchingServices consumes one reference to `matching`.
             let kr = (fns.io_service_get_matching_services)(0, matching, &mut iter);
             if kr != 0 || iter == 0 {
-                return Some(results);
+                return Some(name_matches);
             }
             let bsd_key = (fns.cf_string_create_with_cstring)(
                 std::ptr::null(),
                 c"BSD Name".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             );
+            let content_key = (fns.cf_string_create_with_cstring)(
+                std::ptr::null(),
+                c"Content".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let serial_keys = if search_parents {
+                [
+                    (fns.cf_string_create_with_cstring)(
+                        std::ptr::null(),
+                        c"USB Serial Number".as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    ),
+                    (fns.cf_string_create_with_cstring)(
+                        std::ptr::null(),
+                        c"kUSBSerialNumberString".as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    ),
+                    (fns.cf_string_create_with_cstring)(
+                        std::ptr::null(),
+                        c"Serial Number".as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    ),
+                ]
+            } else {
+                [std::ptr::null(); 3]
+            };
             let cf_str_tid = (fns.cf_string_get_type_id)();
 
             loop {
@@ -460,46 +559,412 @@ mod iokit_dyn {
                 if svc == 0 {
                     break;
                 }
-                let mut name_buf = [0 as libc::c_char; 128];
-                if (fns.io_registry_entry_get_name)(svc, name_buf.as_mut_ptr()) == 0 {
-                    let name = CStr::from_ptr(name_buf.as_ptr()).to_string_lossy();
-                    if name.to_ascii_lowercase().contains(&needle_lower) && !bsd_key.is_null() {
-                        let val = (fns.io_registry_entry_create_cf_property)(
-                            svc,
-                            bsd_key,
-                            std::ptr::null(),
-                            0,
-                        );
-                        if !val.is_null() {
-                            if (fns.cf_get_type_id)(val) == cf_str_tid {
-                                let mut bsd_buf = [0 as libc::c_char; 64];
-                                if (fns.cf_string_get_cstring)(
-                                    val,
-                                    bsd_buf.as_mut_ptr(),
-                                    bsd_buf.len() as libc::c_long,
-                                    K_CF_STRING_ENCODING_UTF8,
-                                ) != 0
-                                {
-                                    let bsd = super::normalize_dev_id(
-                                        &CStr::from_ptr(bsd_buf.as_ptr()).to_string_lossy(),
+                let mut class_buf = [0 as libc::c_char; 128];
+                let class_ok = (fns.io_object_get_class)(svc, class_buf.as_mut_ptr()) == 0;
+                let skip_class = if class_ok {
+                    let cls = CStr::from_ptr(class_buf.as_ptr()).to_string_lossy();
+                    cls.starts_with("AppleAPFS") || cls.starts_with("CoreStorage")
+                } else {
+                    false
+                };
+
+                let mut skip_content = false;
+                if !skip_class && !content_key.is_null() {
+                    let content_val = (fns.io_registry_entry_create_cf_property)(
+                        svc,
+                        content_key,
+                        std::ptr::null(),
+                        0,
+                    );
+                    if let Some(content) = cf_value_to_string(fns, content_val, cf_str_tid) {
+                        if content.eq_ignore_ascii_case(APFS_CONTAINER_GUID)
+                            || content.eq_ignore_ascii_case(APFS_VOLUME_GUID)
+                        {
+                            skip_content = true;
+                        }
+                    }
+                }
+
+                if !skip_class && !skip_content && !bsd_key.is_null() {
+                    let bsd_val = (fns.io_registry_entry_create_cf_property)(
+                        svc,
+                        bsd_key,
+                        std::ptr::null(),
+                        0,
+                    );
+                    if let Some(raw_bsd) = cf_value_to_string(fns, bsd_val, cf_str_tid) {
+                        let bsd = super::normalize_dev_id(&raw_bsd);
+                        if super::is_whole_disk_dev_id(&bsd) {
+                            let mut name_buf = [0 as libc::c_char; 128];
+                            let matched_name = (fns.io_registry_entry_get_name)(
+                                svc,
+                                name_buf.as_mut_ptr(),
+                            ) == 0
+                                && super::contains_serial_tag(
+                                    &CStr::from_ptr(name_buf.as_ptr()).to_string_lossy(),
+                                    serial_tag,
+                                );
+
+                            if matched_name {
+                                if !name_matches.contains(&bsd) {
+                                    name_matches.push(bsd);
+                                }
+                            } else if search_parents {
+                                let mut matched_parent = false;
+                                for &skey in &serial_keys {
+                                    if skey.is_null() {
+                                        continue;
+                                    }
+                                    let prop = (fns.io_registry_entry_search_cf_property)(
+                                        svc,
+                                        c"IOService".as_ptr(),
+                                        skey,
+                                        std::ptr::null(),
+                                        K_IO_REGISTRY_ITERATE_PARENTS,
                                     );
-                                    if super::is_whole_disk_dev_id(&bsd) && !results.contains(&bsd) {
-                                        results.push(bsd);
+                                    if let Some(serial) = cf_value_to_string(fns, prop, cf_str_tid)
+                                    {
+                                        if super::contains_serial_tag(&serial, serial_tag) {
+                                            matched_parent = true;
+                                            break;
+                                        }
                                     }
                                 }
+                                if matched_parent && !parent_matches.contains(&bsd) {
+                                    parent_matches.push(bsd);
+                                }
                             }
-                            (fns.cf_release)(val);
                         }
                     }
                 }
                 let _ = (fns.io_object_release)(svc);
+            }
+
+            for skey in serial_keys {
+                if !skey.is_null() {
+                    (fns.cf_release)(skey);
+                }
+            }
+            if !content_key.is_null() {
+                (fns.cf_release)(content_key);
             }
             if !bsd_key.is_null() {
                 (fns.cf_release)(bsd_key);
             }
             let _ = (fns.io_object_release)(iter);
         }
-        Some(results)
+        for bsd in parent_matches {
+            if !name_matches.contains(&bsd) {
+                name_matches.push(bsd);
+            }
+        }
+        Some(name_matches)
+    }
+
+    /// Finds whole-disk BSD names (e.g. `["disk0"]`) whose `IOMedia` registry name matches
+    /// `needle` on a word boundary in <1ms.
+    pub fn find_whole_disks_matching_name(needle: &str) -> Option<Vec<String>> {
+        find_whole_disks_matching_inner(needle, false)
+    }
+
+    /// Finds whole-disk BSD names matching `serial_tag` via either `IOMedia` registry name
+    /// (`virtio-blk-pci`) or parent-chain serial properties (`usb-storage`).
+    pub fn find_whole_disks_matching_serial(serial_tag: &str) -> Option<Vec<String>> {
+        find_whole_disks_matching_inner(serial_tag, true)
+    }
+}
+
+/// Returns `true` if `haystack` contains `serial_tag` (ASCII case-insensitive) on a serial
+/// token boundary so `"ANYMACFS-S01"` never matches `"ANYMACFS-S010"` or `"ANYMACFS-S01-2"`.
+pub fn contains_serial_tag(haystack: &str, serial_tag: &str) -> bool {
+    let tag = serial_tag.trim();
+    if tag.is_empty() {
+        return false;
+    }
+    let hay = haystack.as_bytes();
+    let needle = tag.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let is_serial_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let last_start = hay.len() - needle.len();
+    for start in 0..=last_start {
+        if !hay[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            continue;
+        }
+        let left_ok = start == 0 || !is_serial_char(hay[start - 1]);
+        let end = start + needle.len();
+        let right_ok = end == hay.len() || !is_serial_char(hay[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_physical_whole_disk_media_dict(d: &plist::Dictionary) -> Option<String> {
+    let bsd = dict_str(d, "BSD Name").map(|s| normalize_dev_id(&s))?;
+    if !is_whole_disk_dev_id(&bsd) {
+        return None;
+    }
+    if !dict_bool(d, "Whole").unwrap_or(false) {
+        return None;
+    }
+    let io_class = dict_str(d, "IOObjectClass").unwrap_or_default();
+    if io_class.starts_with("AppleAPFS") || io_class.starts_with("CoreStorage") {
+        return None;
+    }
+    let content = dict_str(d, "Content").unwrap_or_default();
+    if content.eq_ignore_ascii_case("EF57347C-0000-11AA-AA11-00306543ECAC")
+        || content.eq_ignore_ascii_case("41504653-0000-11AA-AA11-00306543ECAC")
+    {
+        return None;
+    }
+    Some(bsd)
+}
+
+fn dict_matches_serial_tag(d: &plist::Dictionary, serial_tag: &str) -> bool {
+    if let Some(name) = dict_str(d, "IORegistryEntryName") {
+        if contains_serial_tag(&name, serial_tag) {
+            return true;
+        }
+    }
+    for key in [
+        "USB Serial Number",
+        "kUSBSerialNumberString",
+        "Serial Number",
+    ] {
+        if let Some(val) = dict_str(d, key) {
+            if contains_serial_tag(&val, serial_tag) {
+                return true;
+            }
+        }
+    }
+    if let Some(chars) = d.get("Device Characteristics").and_then(|v| v.as_dictionary()) {
+        if let Some(val) = dict_str(chars, "Serial Number") {
+            if contains_serial_tag(&val, serial_tag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_whole_disk_in_ioreg_node(
+    d: &plist::Dictionary,
+    serial_tag: &str,
+    ancestor_matched: bool,
+) -> Option<String> {
+    let matched_here = ancestor_matched || dict_matches_serial_tag(d, serial_tag);
+    if matched_here {
+        if let Some(bsd) = is_physical_whole_disk_media_dict(d) {
+            return Some(bsd);
+        }
+    }
+    if let Some(children) = dict_array(d, "IORegistryEntryChildren") {
+        for child in children {
+            if let Some(cd) = child.as_dictionary() {
+                if let Some(found) = find_whole_disk_in_ioreg_node(cd, serial_tag, matched_here) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure plist helper finding a physical whole-disk BSD id matching `serial_tag` either directly
+/// on the `IOMedia` node (`virtio-blk-pci`) or on any ancestor node (`usb-storage`).
+pub fn find_whole_disk_in_ioreg_plist(
+    xml_bytes: &[u8],
+    serial_tag: &str,
+) -> Result<Option<String>, DiskError> {
+    let nodes = parse_plist_array(xml_bytes)?;
+    for node in &nodes {
+        if let Some(d) = node.as_dictionary() {
+            if let Some(found) = find_whole_disk_in_ioreg_node(d, serial_tag, false) {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Locates the physical whole-disk BSD id (`"diskN"`) matching `serial_tag` via fast IOKit
+/// lookup (including parent-chain serial properties for `usb-storage`), falling back to `ioreg`.
+pub async fn find_whole_disk_by_serial_tag(serial_tag: &str) -> Option<String> {
+    let tag = serial_tag.trim().to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tag_io = tag.clone();
+        if let Ok(Some(matches)) =
+            tokio::task::spawn_blocking(move || iokit_dyn::find_whole_disks_matching_serial(&tag_io))
+                .await
+        {
+            if let Some(first) = matches.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    if Path::new(IOREG_BIN).exists() {
+        for cls in [
+            "IOMedia",
+            "IOUSBHostDevice",
+            "IOUSBDevice",
+            "IOBlockStorageDevice",
+        ] {
+            if let Ok(out) = run_cmd(IOREG_BIN, &["-lw0", "-r", "-c", cls, "-a"]).await {
+                if out.status.success() {
+                    if let Ok(Some(found)) = find_whole_disk_in_ioreg_plist(&out.stdout, &tag) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `ProbeDiskSlotResponse` containing only the disk, linked APFS containers,
+/// HFS+ partitions, and CoreStorage flag belonging to `disk_id`.
+pub fn extract_probe_disk_response(
+    list: &ListDisksResponse,
+    disk_id: &str,
+    reprobed: bool,
+) -> ProbeDiskSlotResponse {
+    let norm_id = normalize_dev_id(disk_id);
+    let disk = list
+        .disks
+        .iter()
+        .find(|d| normalize_dev_id(&d.dev_id) == norm_id)
+        .cloned();
+    let containers: Vec<ApfsContainerInfo> = list
+        .containers
+        .iter()
+        .filter(|c| {
+            c.physical_store
+                .split(',')
+                .any(|s| !s.trim().is_empty() && dev_belongs_to_disk(s, &norm_id))
+        })
+        .cloned()
+        .collect();
+    let hfs_volumes: Vec<VolumeInfo> = disk
+        .as_ref()
+        .map(|d| {
+            d.partitions
+                .iter()
+                .filter(|p| p.fs_type == "hfs")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_corestorage = disk
+        .as_ref()
+        .is_some_and(|d| d.partitions.iter().any(|p| p.fs_type == "corestorage"));
+
+    ProbeDiskSlotResponse {
+        disk_id: Some(norm_id),
+        reprobed,
+        disk,
+        containers,
+        hfs_volumes,
+        has_corestorage,
+    }
+}
+
+fn probe_disk_response_is_ready(resp: &ProbeDiskSlotResponse) -> bool {
+    resp.containers.iter().any(|c| !c.volumes.is_empty())
+        || !resp.hfs_volumes.is_empty()
+        || resp.has_corestorage
+}
+
+fn dev_node_path(dev_id: &str) -> String {
+    format!("/dev/{}", normalize_dev_id(dev_id))
+}
+
+/// Explicit `OP_PROBE_DISK_SLOT` RPC handler: finds a whole disk matching `req.serial_tag`,
+/// runs `reprobe_raw_disk`, and either returns immediately on `clear_after_detach` or polls
+/// `list_disks()` until APFS/HFS+/CoreStorage metadata for that disk is synthesized.
+pub async fn probe_disk_slot(
+    req: &ProbeDiskSlotRequest,
+) -> Result<ProbeDiskSlotResponse, DiskError> {
+    let serial_tag = req.serial_tag.trim();
+    if serial_tag.is_empty() {
+        return Err(DiskError::new(
+            darwin_errno::EINVAL,
+            "serial_tag must not be empty",
+        ));
+    }
+
+    invalidate_list_cache();
+
+    // Poll up to 6s (50ms -> 150ms) to locate the whole-disk dev_id (needed for usb-storage).
+    let find_deadline = Instant::now() + Duration::from_secs(6);
+    let mut find_delay = Duration::from_millis(50);
+    let disk_id = loop {
+        if let Some(found) = find_whole_disk_by_serial_tag(serial_tag).await {
+            break found;
+        }
+        let now = Instant::now();
+        if now >= find_deadline {
+            return Ok(ProbeDiskSlotResponse::default());
+        }
+        tokio::time::sleep(find_delay.min(find_deadline - now)).await;
+        find_delay = (find_delay + Duration::from_millis(25)).min(Duration::from_millis(150));
+    };
+
+    let dev_for_reprobe = disk_id.clone();
+    let reprobed = tokio::task::spawn_blocking(move || reprobe_raw_disk(&dev_for_reprobe))
+        .await
+        .map_err(|e| DiskError::new(darwin_errno::EIO, format!("reprobe task panicked: {e}")))??;
+
+    invalidate_list_cache();
+
+    if req.clear_after_detach {
+        return Ok(ProbeDiskSlotResponse {
+            disk_id: Some(disk_id),
+            reprobed,
+            ..Default::default()
+        });
+    }
+
+    // Poll list_disks() up to 10s (80ms -> 200ms) until volumes/partitions appear for `disk_id`.
+    let poll_deadline = Instant::now() + Duration::from_secs(10);
+    let mut poll_delay = Duration::from_millis(80);
+    let mut last_resp: Option<ProbeDiskSlotResponse> = None;
+    let mut last_err: Option<DiskError> = None;
+
+    loop {
+        match list_disks().await {
+            Ok(list) => {
+                let resp = extract_probe_disk_response(&list, &disk_id, reprobed);
+                if probe_disk_response_is_ready(&resp) {
+                    return Ok(resp);
+                }
+                last_resp = Some(resp);
+            }
+            Err(e) => {
+                debug!("probe_disk_slot({}) list_disks error: {}", disk_id, e);
+                last_err = Some(e);
+            }
+        }
+        let now = Instant::now();
+        if now >= poll_deadline {
+            if let Some(resp) = last_resp {
+                return Ok(resp);
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                DiskError::new(
+                    darwin_errno::EIO,
+                    format!("timed out waiting for disk {disk_id} metadata"),
+                )
+            }));
+        }
+        tokio::time::sleep(poll_delay.min(poll_deadline - now)).await;
+        poll_delay = (poll_delay + Duration::from_millis(30)).min(Duration::from_millis(200));
     }
 }
 
@@ -613,9 +1078,7 @@ pub async fn rescan_disks() -> Result<RescanDisksResponse, DiskError> {
         // Fallback if IOKit dlopen didn't locate it: inspect ioreg XML once.
         if let Ok(parsed) = query_ioreg_iomedia(&live_mounts).await {
             for d in &parsed.disks {
-                if d.media_name
-                    .to_ascii_uppercase()
-                    .contains(TARGET_SERIAL_MARKER)
+                if contains_serial_tag(&d.media_name, TARGET_SERIAL_MARKER)
                     && !d.has_any_partition
                     && classify_partition_fs(&d.content).is_none()
                     && !live_mounts.contains_key(&d.dev_id)
@@ -1769,9 +2232,7 @@ async fn list_disks_via_ioreg(
     if target_disk_id.is_none() {
         let mut newly_probed = false;
         for d in &parsed.disks {
-            if d.media_name
-                .to_ascii_uppercase()
-                .contains(TARGET_SERIAL_MARKER)
+            if contains_serial_tag(&d.media_name, TARGET_SERIAL_MARKER)
                 && !d.has_any_partition
                 && classify_partition_fs(&d.content).is_none()
                 && !live_mounts.contains_key(&d.dev_id)
@@ -3239,6 +3700,205 @@ pub async fn unmount_all(
         libc::sync();
     }
     registry.clear();
+    invalidate_list_cache();
+
+    Ok(UnmountAllResponse {
+        unmounted_volumes,
+        eject_attempted,
+        eject_succeeded,
+        warnings,
+    })
+}
+
+/// Unmounts, syncs, closes FDs, and optionally ejects ONLY the requested disk and volume IDs,
+/// leaving all other simultaneously mounted disks in the shared VM untouched.
+pub async fn unmount_disk(
+    registry: &MountRegistry,
+    fs: &FsState,
+    req: &UnmountDiskRequest,
+) -> Result<UnmountAllResponse, DiskError> {
+    let norm_disk = normalize_dev_id(&req.disk_id);
+    if norm_disk.is_empty() && req.vol_ids.is_empty() {
+        return Err(DiskError::new(
+            darwin_errno::EINVAL,
+            "disk_id or vol_ids must not be empty",
+        ));
+    }
+
+    invalidate_list_cache();
+
+    let matched: Vec<ActiveMount> = registry
+        .snapshot()
+        .into_iter()
+        .filter(|m| {
+            (!norm_disk.is_empty() && dev_belongs_to_disk(&m.disk_id, &norm_disk))
+                || req.vol_ids.contains(&m.vol_id)
+        })
+        .collect();
+
+    let mut target_vol_ids = req.vol_ids.clone();
+    for m in &matched {
+        if !target_vol_ids.contains(&m.vol_id) {
+            target_vol_ids.push(m.vol_id);
+        }
+    }
+
+    if let Err(e) = fs.sync_volume_ids(&target_vol_ids) {
+        warn!("sync_volume_ids({target_vol_ids:?}) reported errno {e} before unmount_disk");
+    }
+    if let Err(e) = fs.close_volume_ids(&target_vol_ids) {
+        warn!("close_volume_ids({target_vol_ids:?}) reported errno {e} before unmount_disk");
+    }
+
+    let mut unmounted_volumes = Vec::new();
+    let mut warnings = Vec::new();
+    let mut containers: Vec<String> = Vec::new();
+    let mut whole_disks: Vec<String> = Vec::new();
+    let mut ejectable_disks: Vec<String> = Vec::new();
+
+    if !norm_disk.is_empty() {
+        whole_disks.push(norm_disk.clone());
+    }
+
+    for m in &matched {
+        let m_disk = normalize_dev_id(&m.disk_id);
+        if norm_disk.is_empty() && !m_disk.is_empty() && !whole_disks.contains(&m_disk) {
+            whole_disks.push(m_disk.clone());
+        }
+        if m.disk_ejectable
+            && !m_disk.is_empty()
+            && (norm_disk.is_empty() || dev_belongs_to_disk(&m_disk, &norm_disk))
+            && !ejectable_disks.contains(&m_disk)
+        {
+            ejectable_disks.push(m_disk.clone());
+        }
+        if let Some(ref c) = m.container_dev {
+            let norm_c = normalize_dev_id(c);
+            if !norm_c.is_empty() && norm_c != norm_disk && !containers.contains(&norm_c) {
+                containers.push(norm_c);
+            }
+        }
+
+        let target = m.mount_path.to_string_lossy().into_owned();
+        let mut ok = false;
+        let out = run_cmd(DISKUTIL_BIN, &["unmount", &target]).await?;
+        if out.status.success() {
+            ok = true;
+        } else {
+            if let Ok(um_out) = run_cmd(UMOUNT_BIN, &[&target]).await {
+                if um_out.status.success() {
+                    ok = true;
+                }
+            }
+            if !ok && req.force {
+                let force_out = run_cmd(DISKUTIL_BIN, &["unmount", "force", &target]).await?;
+                if force_out.status.success() {
+                    ok = true;
+                } else {
+                    let um_out = run_cmd(UMOUNT_BIN, &["-f", &target]).await?;
+                    if um_out.status.success() {
+                        ok = true;
+                    }
+                }
+            }
+        }
+
+        if ok {
+            unmounted_volumes.push(m.dev_id.clone());
+        } else {
+            let msg = format!(
+                "diskutil unmount {} returned non-zero: {}",
+                m.dev_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            warn!("{}", msg);
+            warnings.push(msg);
+        }
+    }
+
+    for c in &containers {
+        let c_path = dev_node_path(c);
+        let out = run_cmd(DISKUTIL_BIN, &["unmountDisk", &c_path]).await?;
+        if !out.status.success() && req.force {
+            let fout = run_cmd(DISKUTIL_BIN, &["unmountDisk", "force", &c_path]).await?;
+            if !fout.status.success() {
+                return Err(DiskError::new(
+                    darwin_errno::EBUSY,
+                    format!(
+                        "diskutil unmountDisk force {c_path} failed: {}",
+                        String::from_utf8_lossy(&fout.stderr).trim()
+                    ),
+                ));
+            }
+        } else if !out.status.success() {
+            return Err(DiskError::new(
+                darwin_errno::EBUSY,
+                format!(
+                    "diskutil unmountDisk {c_path} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+    }
+
+    for disk in &whole_disks {
+        let disk_path = dev_node_path(disk);
+        let out = run_cmd(DISKUTIL_BIN, &["unmountDisk", &disk_path]).await?;
+        if !out.status.success() {
+            if req.force {
+                let fout = run_cmd(DISKUTIL_BIN, &["unmountDisk", "force", &disk_path]).await?;
+                if !fout.status.success() {
+                    return Err(DiskError::new(
+                        darwin_errno::EBUSY,
+                        format!(
+                            "diskutil unmountDisk force {disk_path} failed: {}",
+                            String::from_utf8_lossy(&fout.stderr).trim()
+                        ),
+                    ));
+                }
+            } else {
+                return Err(DiskError::new(
+                    darwin_errno::EBUSY,
+                    format!(
+                        "diskutil unmountDisk {disk_path} failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut eject_attempted = false;
+    let mut eject_succeeded = false;
+    if req.eject && !ejectable_disks.is_empty() {
+        eject_attempted = true;
+        let mut all_ejected = true;
+        for disk in &ejectable_disks {
+            let disk_path = dev_node_path(disk);
+            let out = run_cmd(DISKUTIL_BIN, &["eject", &disk_path]).await?;
+            if !out.status.success() {
+                all_ejected = false;
+                let msg = format!(
+                    "diskutil eject {disk_path} returned non-zero: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                warn!("{}", msg);
+                warnings.push(msg);
+            }
+        }
+        eject_succeeded = all_ejected;
+    } else if req.eject && !whole_disks.is_empty() {
+        debug!(
+            "skipping diskutil eject for non-ejectable disk(s): {:?}",
+            whole_disks
+        );
+    }
+
+    unsafe {
+        libc::sync();
+    }
+    registry.remove_disk_mounts(&req.disk_id, &req.vol_ids);
+    let _ = fs.close_volume_ids(&target_vol_ids);
     invalidate_list_cache();
 
     Ok(UnmountAllResponse {
@@ -4748,5 +5408,235 @@ mod tests {
         assert_eq!(parsed2.containers.len(), 1);
         assert_eq!(parsed2.containers[0].physical_store, "disk0");
         assert_eq!(parsed2.containers[0].volumes[0].name, "BareApfsEmptyContent");
+    }
+
+    #[test]
+    fn serial_tag_matching_respects_word_boundaries() {
+        assert!(contains_serial_tag("Apple Inc. ANYMACFS-S01 Media", "ANYMACFS-S01"));
+        assert!(contains_serial_tag("anymacfs-s01", "ANYMACFS-S01"));
+        assert!(contains_serial_tag("ANYMACFS-S01 Media", "ANYMACFS-S01"));
+        assert!(contains_serial_tag("ANYMACFS-U16", "ANYMACFS-U16"));
+        assert!(contains_serial_tag("Apple Inc. ANYMACFS-TGT Media", "ANYMACFS-TGT"));
+
+        assert!(!contains_serial_tag("Apple Inc. ANYMACFS-S010 Media", "ANYMACFS-S01"));
+        assert!(!contains_serial_tag("ANYMACFS-S010", "ANYMACFS-S01"));
+        assert!(!contains_serial_tag("ANYMACFS-S01-2", "ANYMACFS-S01"));
+        assert!(!contains_serial_tag("ANYMACFS-S01_extra", "ANYMACFS-S01"));
+        assert!(!contains_serial_tag("XANYMACFS-S01", "ANYMACFS-S01"));
+        assert!(!contains_serial_tag("Apple Inc. ANYMACFS-S00 Media", "ANYMACFS-TGT"));
+        assert!(!contains_serial_tag("Apple Inc. ANYMACFS-S00 Media", ""));
+        assert!(!contains_serial_tag("Apple Inc. ANYMACFS-S00 Media", "   "));
+    }
+
+    #[test]
+    fn find_whole_disk_in_ioreg_plist_handles_virtio_usb_and_skips_apfs_container() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>Apple Inc. ANYMACFS-S010 Media</string>
+        <key>BSD Name</key>
+        <string>disk10</string>
+        <key>Whole</key>
+        <true/>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>Apple Inc. ANYMACFS-S01 Media</string>
+        <key>BSD Name</key>
+        <string>disk4</string>
+        <key>Whole</key>
+        <true/>
+    </dict>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOUSBHostDevice</string>
+        <key>USB Serial Number</key>
+        <string>ANYMACFS-U16</string>
+        <key>IORegistryEntryChildren</key>
+        <array>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>AppleAPFSContainer</string>
+                <key>BSD Name</key>
+                <string>disk9</string>
+                <key>Content</key>
+                <string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+                <key>Whole</key>
+                <true/>
+            </dict>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOMedia</string>
+                <key>IORegistryEntryName</key>
+                <string>QEMU QEMU HARDDISK Media</string>
+                <key>BSD Name</key>
+                <string>disk8s1</string>
+                <key>Whole</key>
+                <false/>
+            </dict>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOMedia</string>
+                <key>IORegistryEntryName</key>
+                <string>QEMU QEMU HARDDISK Media</string>
+                <key>BSD Name</key>
+                <string>disk8</string>
+                <key>Whole</key>
+                <true/>
+            </dict>
+        </array>
+    </dict>
+</array>
+</plist>"#;
+
+        assert_eq!(
+            find_whole_disk_in_ioreg_plist(xml, "ANYMACFS-S01").unwrap(),
+            Some("disk4".to_string())
+        );
+        assert_eq!(
+            find_whole_disk_in_ioreg_plist(xml, "ANYMACFS-S010").unwrap(),
+            Some("disk10".to_string())
+        );
+        assert_eq!(
+            find_whole_disk_in_ioreg_plist(xml, "ANYMACFS-U16").unwrap(),
+            Some("disk8".to_string())
+        );
+        assert_eq!(
+            find_whole_disk_in_ioreg_plist(xml, "ANYMACFS-U1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_probe_disk_response_filters_to_target_disk() {
+        let list = ListDisksResponse {
+            disks: vec![
+                DiskInfo {
+                    dev_id: "disk1".into(),
+                    media_name: "ANYMACFS-S01 Media".into(),
+                    size_bytes: 100,
+                    sector_size: 512,
+                    protocol: "VirtIO".into(),
+                    removable: false,
+                    internal: false,
+                    ejectable: false,
+                    partitions: vec![VolumeInfo {
+                        dev_id: "disk1s3".into(),
+                        name: "HfsOne".into(),
+                        uuid: "H1".into(),
+                        fs_type: "hfs".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 50,
+                        free_bytes: 20,
+                    }],
+                },
+                DiskInfo {
+                    dev_id: "disk10".into(),
+                    media_name: "ANYMACFS-S010 Media".into(),
+                    size_bytes: 200,
+                    sector_size: 512,
+                    protocol: "VirtIO".into(),
+                    removable: false,
+                    internal: false,
+                    ejectable: false,
+                    partitions: vec![],
+                },
+            ],
+            containers: vec![
+                ApfsContainerInfo {
+                    container_dev: "disk2".into(),
+                    uuid: "C1".into(),
+                    physical_store: "disk1s2".into(),
+                    capacity_bytes: 100,
+                    free_bytes: 80,
+                    volumes: vec![VolumeInfo {
+                        dev_id: "disk2s1".into(),
+                        name: "Vol1".into(),
+                        uuid: "V1".into(),
+                        fs_type: "apfs".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 100,
+                        free_bytes: 80,
+                    }],
+                },
+                ApfsContainerInfo {
+                    container_dev: "disk11".into(),
+                    uuid: "C10".into(),
+                    physical_store: "disk10s2".into(),
+                    capacity_bytes: 200,
+                    free_bytes: 150,
+                    volumes: vec![],
+                },
+            ],
+        };
+
+        let resp = extract_probe_disk_response(&list, "disk1", true);
+        assert_eq!(resp.disk_id.as_deref(), Some("disk1"));
+        assert!(resp.reprobed);
+        assert_eq!(resp.disk.as_ref().unwrap().dev_id, "disk1");
+        assert_eq!(resp.containers.len(), 1);
+        assert_eq!(resp.containers[0].container_dev, "disk2");
+        assert_eq!(resp.hfs_volumes.len(), 1);
+        assert_eq!(resp.hfs_volumes[0].dev_id, "disk1s3");
+        assert!(!resp.has_corestorage);
+        assert!(probe_disk_response_is_ready(&resp));
+    }
+
+    #[test]
+    fn mount_registry_remove_disk_mounts_is_scoped_and_monotonic() {
+        let reg = MountRegistry::new();
+        let v1 = reg.allocate_vol_id();
+        let v2 = reg.allocate_vol_id();
+        let v3 = reg.allocate_vol_id();
+        assert_eq!((v1, v2, v3), (1, 2, 3));
+
+        let mk = |vol_id: u32, disk_id: &str, dev_id: &str| ActiveMount {
+            vol_id,
+            disk_id: disk_id.into(),
+            container_dev: Some(format!("{disk_id}c")),
+            dev_id: dev_id.into(),
+            name: dev_id.into(),
+            uuid: format!("u-{vol_id}"),
+            fs_type: "apfs".into(),
+            role: "None".into(),
+            mount_path: PathBuf::from(format!("/Volumes/m{vol_id}")),
+            read_only: false,
+            disk_ejectable: false,
+        };
+        reg.register(mk(v1, "disk1", "disk1s1"));
+        reg.register(mk(v2, "disk10", "disk10s1"));
+        reg.register(mk(v3, "disk2", "disk2s1"));
+
+        // Removing disk1 must NOT remove disk10; passing vol_id v3 also removes v3.
+        let removed = reg.remove_disk_mounts("disk1", &[v3]);
+        let mut removed_ids: Vec<u32> = removed.into_iter().map(|m| m.vol_id).collect();
+        removed_ids.sort();
+        assert_eq!(removed_ids, vec![v1, v3]);
+
+        assert!(reg.get_mount_path(v1).is_none());
+        assert!(reg.get_mount_path(v3).is_none());
+        assert_eq!(
+            reg.get_mount_path(v2),
+            Some(PathBuf::from("/Volumes/m2"))
+        );
+        let remaining = reg.snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].vol_id, v2);
+
+        // next_vol_id remains monotonically increasing.
+        assert_eq!(reg.allocate_vol_id(), 4);
     }
 }

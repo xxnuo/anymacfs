@@ -13,8 +13,9 @@ use anymacfs_proto::control::{
     decode_json, encode_json, AuthRequest, AuthResponse, ChannelRole, CreateSnapshotRequest,
     CreateSnapshotResponse, FsckCheckRequest, FsckCheckResponse, ListDisksResponse,
     ListSnapshotsRequest, ListSnapshotsResponse, MountSnapshotRequest, MountVolumesRequest,
-    MountVolumesResponse, PingResponse, PrepareSnapshotResponse, UnlockVolumeRequest,
-    UnlockVolumeResponse, UnmountAllRequest, UnmountAllResponse,
+    MountVolumesResponse, PingResponse, PrepareSnapshotResponse, ProbeDiskSlotRequest,
+    ProbeDiskSlotResponse, SyncVolumesRequest, UnlockVolumeRequest, UnlockVolumeResponse,
+    UnmountAllRequest, UnmountAllResponse, UnmountDiskRequest,
 };
 use anymacfs_proto::{
     discard_payload, read_frame, read_frame_into, read_payload_into, write_frame,
@@ -2084,6 +2085,38 @@ impl AgentPool {
 
     pub async fn sync_all(&self) -> Result<(), RpcError> {
         let _ = self.ctrl.call(Opcode::SyncAll, 0, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn probe_disk_slot(
+        &self,
+        req: &ProbeDiskSlotRequest,
+    ) -> Result<ProbeDiskSlotResponse, RpcError> {
+        let body = encode_json(req)?;
+        let (_, payload) = self.ctrl.call(Opcode::ProbeDiskSlot, 0, &body).await?;
+        if payload.is_empty() {
+            return Ok(ProbeDiskSlotResponse::default());
+        }
+        Ok(decode_json(&payload)?)
+    }
+
+    pub async fn unmount_disk(
+        &self,
+        req: &UnmountDiskRequest,
+    ) -> Result<UnmountAllResponse, RpcError> {
+        let body = encode_json(req)?;
+        let (_, payload) = self.ctrl.call(Opcode::UnmountDisk, 0, &body).await?;
+        if payload.is_empty() {
+            return Ok(UnmountAllResponse::default());
+        }
+        Ok(decode_json(&payload)?)
+    }
+
+    pub async fn sync_volumes(&self, vol_ids: &[u32]) -> Result<(), RpcError> {
+        let body = encode_json(&SyncVolumesRequest {
+            vol_ids: vol_ids.to_vec(),
+        })?;
+        let _ = self.ctrl.call(Opcode::SyncVolumes, 0, &body).await?;
         Ok(())
     }
 

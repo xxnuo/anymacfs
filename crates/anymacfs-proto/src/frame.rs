@@ -33,6 +33,9 @@ pub const OP_MOUNT_SNAPSHOT: u8 = 0x0E;
 pub const OP_SHUTDOWN: u8 = 0x0F;
 pub const OP_PREPARE_SNAPSHOT: u8 = 0x10;
 pub const OP_CREATE_SNAPSHOT: u8 = 0x11;
+pub const OP_PROBE_DISK_SLOT: u8 = 0x12;
+pub const OP_UNMOUNT_DISK: u8 = 0x13;
+pub const OP_SYNC_VOLUMES: u8 = 0x14;
 
 // Data-plane node/metadata opcodes (0x20..=0x2F)
 pub const OP_LOOKUP: u8 = 0x20;
@@ -121,6 +124,9 @@ pub enum Opcode {
     Shutdown = OP_SHUTDOWN,
     PrepareSnapshot = OP_PREPARE_SNAPSHOT,
     CreateSnapshot = OP_CREATE_SNAPSHOT,
+    ProbeDiskSlot = OP_PROBE_DISK_SLOT,
+    UnmountDisk = OP_UNMOUNT_DISK,
+    SyncVolumes = OP_SYNC_VOLUMES,
 
     Lookup = OP_LOOKUP,
     Getattr = OP_GETATTR,
@@ -197,6 +203,9 @@ impl Opcode {
             Self::Shutdown => "SHUTDOWN",
             Self::PrepareSnapshot => "PREPARE_SNAPSHOT",
             Self::CreateSnapshot => "CREATE_SNAPSHOT",
+            Self::ProbeDiskSlot => "PROBE_DISK_SLOT",
+            Self::UnmountDisk => "UNMOUNT_DISK",
+            Self::SyncVolumes => "SYNC_VOLUMES",
 
             Self::Lookup => "LOOKUP",
             Self::Getattr => "GETATTR",
@@ -268,6 +277,9 @@ impl TryFrom<u8> for Opcode {
             OP_SHUTDOWN => Ok(Self::Shutdown),
             OP_PREPARE_SNAPSHOT => Ok(Self::PrepareSnapshot),
             OP_CREATE_SNAPSHOT => Ok(Self::CreateSnapshot),
+            OP_PROBE_DISK_SLOT => Ok(Self::ProbeDiskSlot),
+            OP_UNMOUNT_DISK => Ok(Self::UnmountDisk),
+            OP_SYNC_VOLUMES => Ok(Self::SyncVolumes),
 
             OP_LOOKUP => Ok(Self::Lookup),
             OP_GETATTR => Ok(Self::Getattr),
@@ -777,6 +789,9 @@ mod tests {
             OP_SHUTDOWN,
             OP_PREPARE_SNAPSHOT,
             OP_CREATE_SNAPSHOT,
+            OP_PROBE_DISK_SLOT,
+            OP_UNMOUNT_DISK,
+            OP_SYNC_VOLUMES,
             OP_LOOKUP,
             OP_GETATTR,
             OP_SETATTR,
@@ -823,11 +838,23 @@ mod tests {
             OP_MOUNT_SNAPSHOT,
             OP_PREPARE_SNAPSHOT,
             OP_CREATE_SNAPSHOT,
+            OP_PROBE_DISK_SLOT,
+            OP_UNMOUNT_DISK,
+            OP_SYNC_VOLUMES,
         ] {
             let op = Opcode::try_from(raw).unwrap();
             assert!(op.is_control());
             assert!(!op.is_data());
         }
+        assert_eq!(Opcode::try_from(OP_PROBE_DISK_SLOT).unwrap(), Opcode::ProbeDiskSlot);
+        assert_eq!(Opcode::ProbeDiskSlot.as_u8(), 0x12);
+        assert_eq!(Opcode::ProbeDiskSlot.name(), "PROBE_DISK_SLOT");
+        assert_eq!(Opcode::try_from(OP_UNMOUNT_DISK).unwrap(), Opcode::UnmountDisk);
+        assert_eq!(Opcode::UnmountDisk.as_u8(), 0x13);
+        assert_eq!(Opcode::UnmountDisk.name(), "UNMOUNT_DISK");
+        assert_eq!(Opcode::try_from(OP_SYNC_VOLUMES).unwrap(), Opcode::SyncVolumes);
+        assert_eq!(Opcode::SyncVolumes.as_u8(), 0x14);
+        assert_eq!(Opcode::SyncVolumes.name(), "SYNC_VOLUMES");
         let cfr = Opcode::try_from(OP_COPY_FILE_RANGE).unwrap();
         assert_eq!(cfr, Opcode::CopyFileRange);
         assert!(cfr.is_data());
