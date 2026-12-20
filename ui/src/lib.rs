@@ -500,7 +500,7 @@ mod tests {
         app.wait_for("text:当前路径: /").unwrap();
 
         app.press("text:恢复终端").unwrap();
-        app.wait_for("text:Wave 2 终端模块将完整替换此视图。").unwrap();
+        app.wait_for("text:连接 / 重连").unwrap();
 
         app.press("role:switch[高级模式]").unwrap();
         app.wait_for("text:当前没有活动挂载").unwrap();

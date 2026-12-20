@@ -4,7 +4,6 @@ target
 thirdparty
 ui/target
 ui/.nsh
-ui/dist-web
 *.img
 **/*.img
 *.dmg

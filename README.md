@@ -38,11 +38,13 @@ flowchart LR
 ```bash
 # 方式一：Linux 桌面（X11 / Wayland）零参数启动，自动打开图形控制台与内置 Finder 文件管理器
 # （默认开启 1~2 秒极速启动与 ~/MacDrives 挂载目录；直通裸块设备 /dev/sdX 时可加 sudo）
-./dist/anymacfs
+./dist/anymacfs          # 有桌面会话时启动原生 dist/anymacfs-desktop；加 --browser 强制改用浏览器打开 Web 控制台
 
 # 方式二：Docker 零配置启动，浏览器打开 http://127.0.0.1:8080 即可一键挂载与网页传输文件
 docker compose -f docker/docker-compose.yml up
 ```
+
+**统一 Rust 前端**：Web 与 Linux 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui`（Metro 风格界面，已取代旧 `webui/` React/pnpm 前端）。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（`nsh package --target web`，嵌入 `dist/anymacfs`）与 `dist/anymacfs-desktop`。恢复终端走 REST PTY 接口：`/api/v1/terminal/{open,input,poll,resize,close}`。
 
 ## 实测性能参考
 

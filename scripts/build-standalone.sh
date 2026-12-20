@@ -8,6 +8,11 @@ DOCKERFILE="$REPO_ROOT/docker/Dockerfile.standalone"
 
 mkdir -p "$DIST_DIR"
 
+if [[ ! -s "$REPO_ROOT/ui/dist-web/index.html" ]]; then
+    echo "[build-standalone] ui/dist-web/index.html missing; running scripts/build-ui.sh --web-only..."
+    "$REPO_ROOT/scripts/build-ui.sh" --web-only
+fi
+
 if docker buildx version >/dev/null 2>&1; then
     echo "[build-standalone] Building via docker buildx..."
     docker buildx build \

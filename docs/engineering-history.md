@@ -12,14 +12,15 @@
 
 ### 1.1 全链路纯 Rust 架构
 
-- **宿主机引擎（`crates/anymacfs`）**：纯 Rust FUSE3 文件系统实现（写回缓存、16 分片句柄表、目录快照与兄弟目录预取、批量创建/写入/删除微批合并器、32 槽条带预读与动态 BDI 调优）、QEMU/QMP 生命周期编排、宿主机挂载冲突检测与 Axum WebUI/API 服务。
+- **宿主机引擎（`crates/anymacfs`）**：纯 Rust FUSE3 文件系统实现（写回缓存、16 分片句柄表、目录快照与兄弟目录预取、批量创建/写入/删除微批合并器、32 槽条带预读与动态 BDI 调优）、QEMU/QMP 生命周期编排、宿主机挂载冲突检测与 Axum Web/API 服务（含 REST PTY 终端接口 `/api/v1/terminal/*`）。
+- **统一前端（`ui/`）**：纯 Rust `NSH + nsh-wpui` Metro 界面，同一份代码经 `nsh package --target web` 编译为 Web（`dist/anymacfs` 内嵌）并原生编译为 Linux 桌面端 `dist/anymacfs-desktop`（`--browser` 可强制走浏览器），取代旧 `webui/` React/pnpm 前端。
 - **纯 Rust 镜像解析（`crates/anymacfs-dmg`）**：从 Apple 官方按需拉取 `BaseSystem.dmg` 并在本地稀疏解包为 `BaseSystem.raw`，不分发任何 Apple 版权文件。
 - **二进制多路复用协议（`crates/anymacfs-proto`）**：运行在 `virtio-vsock` 零网络栈之上的多路复用二进制帧协议，支持批量目录、批量写关闭、批量创建、批量删除及控制面 RPC。
 - **客体代理（`crates/anymacfs-agent`）**：运行在无头 macOS Sequoia 15.6.1 Recovery 中的零 GC 并发 Rust 代理，直接调用原版 `apfs.kext`、`AES-NI` 硬件加密、`getattrlistbulk(2)`、`clonefile(2)` 与 `fs_snapshot_create(2)`。
 
 ### 1.2 双交付形态与 Linux 兼容性矩阵
 
-- **零外部依赖单文件**：`dist/anymacfs` 内置静态 `qemu-system-x86_64`、OpenCore、OVMF、`anymacfs-agent` 及前端静态资源，仅依赖宿主机 `/dev/kvm` 与 `/dev/fuse`。
+- **零外部依赖单文件**：`dist/anymacfs` 内置静态 `qemu-system-x86_64`、OpenCore、OVMF、`anymacfs-agent` 及统一 Rust 前端静态资源（`ui/dist-web`，由 `./scripts/build-ui.sh` 构建），仅依赖宿主机 `/dev/kvm` 与 `/dev/fuse`。
 - **内核适配范围**：适配 `x86_64` Linux `4.19+`（推荐 `5.4+`），不绑定具体发行版或内核源码树。所有高阶特性在启动时自动探测并优雅回退：
   - 传输通道：`vhost-vsock` -> `TAP + vhost-net` -> `SLIRP`
   - 块设备 I/O：物理块设备（`S_IFBLK`）使用 `cache=none,aio=native`（`O_DIRECT`）；可写镜像文件（`S_IFREG`）使用 `cache=writeback` + `aio=io_uring`（回退 `aio=threads`，保持 `no-flush=false` 刷盘语义）

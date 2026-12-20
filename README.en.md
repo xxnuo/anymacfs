@@ -38,11 +38,13 @@ flowchart LR
 ```bash
 # Option 1: Zero-arg Linux Desktop (X11 / Wayland) launch — auto-opens the Web Console & built-in Finder
 # (FAST_BOOT 1-2s restore & ~/MacDrives enabled by default; prepend sudo for raw /dev/sdX access if needed)
-./dist/anymacfs
+./dist/anymacfs          # launches native dist/anymacfs-desktop on a desktop session; add --browser to force the browser Web Console
 
 # Option 2: Zero-config Docker launch — open http://127.0.0.1:8080 to mount and manage files in Finder
 docker compose -f docker/docker-compose.yml up
 ```
+
+**Unified Rust frontend**: the Web console and the Linux desktop app share one pure-Rust `NSH + nsh-wpui` Metro UI in `ui/` (replacing the old React/pnpm `webui/`). `./scripts/build-ui.sh` produces `ui/dist-web/` (`nsh package --target web`, embedded into `dist/anymacfs`) and `dist/anymacfs-desktop`. The recovery terminal uses the REST PTY API: `/api/v1/terminal/{open,input,poll,resize,close}`.
 
 ## Performance Benchmarks
 

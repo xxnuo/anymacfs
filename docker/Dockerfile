@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+ARG WEBUI_SOURCE=prebuilt
 
 # -----------------------------------------------------------------------------
 # Stage 1: rust-builder
@@ -44,10 +45,21 @@ RUN cargo build --release -p anymacfs --target x86_64-unknown-linux-musl \
     && test -s /out/anymacfs-agent
 
 # -----------------------------------------------------------------------------
-# Stage 1b: webui-builder
-# Builds the pure Rust NSH + WPUI web bundle (zero bindgen).
+# Stage 1b: webui-prebuilt / webui-source -> webui-builder
+# Uses prebuilt ui/dist-web/ by default (WEBUI_SOURCE=prebuilt) or builds the
+# pure Rust NSH + WPUI web bundle from source (WEBUI_SOURCE=source).
 # -----------------------------------------------------------------------------
-FROM rust:slim AS webui-builder
+FROM alpine:3.21 AS webui-prebuilt
+
+COPY ui/dist-web/ /webui/dist/
+
+RUN find /webui/dist -type f \( -name '*.br' -o -name '*.gz' \) -delete \
+    && test -s /webui/dist/index.html \
+    && test -n "$(find /webui/dist -type f -name 'nsh.*.js' -print -quit)" \
+    && test -n "$(find /webui/dist -type f -name 'nsh.*.wasm' -print -quit)" \
+    && test -z "$(find /webui/dist -type f -name 'nsh-bindgen.*.js' -print -quit)"
+
+FROM rust:slim AS webui-source
 
 ARG NSH_WPUI_REV=16640646ed233123def877011d4de37fe3b2dcff
 
@@ -92,6 +104,8 @@ RUN rm -rf /tmp/nsh-web-out /webui/dist \
     && test -n "$(find /webui/dist -type f -name 'nsh.*.js' -print -quit)" \
     && test -n "$(find /webui/dist -type f -name 'nsh.*.wasm' -print -quit)" \
     && test -z "$(find /webui/dist -type f -name 'nsh-bindgen.*.js' -print -quit)"
+
+FROM webui-${WEBUI_SOURCE} AS webui-builder
 
 # -----------------------------------------------------------------------------
 # Stage 2: qemu-builder
