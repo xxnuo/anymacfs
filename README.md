@@ -31,6 +31,7 @@ flowchart LR
 - **全链路纯 Rust 零 GC 加速**：宿主机 `anymacfs`（纯 Rust FUSE3 写回缓存与预读池）与客体 `anymacfs-agent`（零 GC 并发代理、`clonefile` 盘内克隆与批量目录读取）两端全 Rust 实现，消除运行时停顿与多余拷贝。
 - **零网络栈直连 + 多路复用**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 配合多路复用二进制 RPC，绕过 TCP/IP 协议栈，普通用户免 `sudo` 同样满速。
 - **秒级快照 + 原版硬件加速**：无头 Recovery 仅保留苹果原版磁盘驱动并透传 `AES-NI` 硬件加密加速，配合 `FAST_BOOT` 共享内存快照约 **1.2 ~ 2 秒**热挂载（加密盘约 **1.9 ~ 2.5 秒**），底层 `O_DIRECT` 直通硬盘不占双倍空间。
+- **单共享 VM 无限多盘挂载与跨盘 Finder**：单一共享虚拟机预置 16 个多队列 `virtio-blk-pci` 热切槽位（12x512B + 4x4Kn，512B/4Kn 共用统一快照），超出或异构扇区自动级联溢出至 `XHCI / USB Hub`（`usb-storage`）。每块盘拥有独立 Host FUSE3 挂载目录、独立 FileVault 异步解锁、独立繁忙检测与安全弹出，内置多根 Finder 支持跨盘与只读到读写复制（实测 4 盘 `RssAnon 1167.7 MiB`、17 盘溢出同驻 `1309.7 MiB`、热重启 `2.1 s`、2 MiB 跨盘复制 `4 ms`、单盘弹出 `736 ms`）。
 
 ## 快速开始
 

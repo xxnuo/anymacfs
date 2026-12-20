@@ -2987,48 +2987,45 @@ pub async fn mount_volumes(
         let actual_path = if cand.vol.encrypted {
             if let Some(lm) = live_mounts.get(&cand.vol.dev_id) {
                 let live_mp = PathBuf::from(&lm.mount_point);
-                let opts_ok = if should_adopt_encrypted_live_mount(true, req.read_only, lm.read_only) {
-                    if req.ignore_permissions || (req.read_only && !lm.read_only) {
-                        let _ = try_remount_update_options(
-                            &cand.vol.dev_id,
-                            &live_mp,
-                            req.read_only,
-                            req.ignore_permissions,
-                        )
-                        .await;
-                    }
-                    true
-                } else {
-                    try_remount_update_options(
+                let updated = if req.ignore_permissions || (req.read_only && !lm.read_only) {
+                    let ok = try_remount_update_options(
                         &cand.vol.dev_id,
                         &live_mp,
                         req.read_only,
                         req.ignore_permissions,
                     )
-                    .await
+                    .await;
+                    if !ok && req.read_only && !lm.read_only && req.ignore_permissions {
+                        // macOS Sequoia rejects `mount -u -o rdonly` on already-mounted encrypted
+                        // APFS volumes (EINVAL/66). Still try applying `noowners` in-place while
+                        // avoiding umount (which re-locks FileVault); RO stays triple-enforced by
+                        // QEMU O_RDONLY overlay, agent EROFS, and host FUSE/Finder.
+                        let _ = try_remount_update_options(
+                            &cand.vol.dev_id,
+                            &live_mp,
+                            false,
+                            true,
+                        )
+                        .await;
+                    }
+                    ok
+                } else {
+                    true
                 };
-                if opts_ok {
+                if !updated && req.read_only && !lm.read_only {
+                    info!(
+                        "adopted pre-mounted encrypted APFS volume {} at {} in-place (guest mount_apfs rejected -u rdonly; RO enforced via QEMU O_RDONLY overlay, agent EROFS, and host FUSE)",
+                        cand.vol.dev_id,
+                        live_mp.display()
+                    );
+                } else {
                     info!(
                         "adopted pre-mounted encrypted APFS volume {} at {} (avoiding re-lock on unmount)",
                         cand.vol.dev_id,
                         live_mp.display()
                     );
-                    Some(live_mp)
-                } else {
-                    ensure_unmounted(&cand.vol.dev_id, &lm.mount_point, true).await?;
-                    if let Some(post_unmount) = query_disk_info(&cand.vol.dev_id).await {
-                        if post_unmount.locked == Some(true) {
-                            return Err(DiskError::new(
-                                darwin_errno::EACCES,
-                                format!(
-                                    "encrypted volume {} ({}) became locked after unmounting pre-existing mount at {}; re-unlock with OP_UNLOCK_VOLUME",
-                                    cand.vol.dev_id, cand.vol.name, lm.mount_point
-                                ),
-                            ));
-                        }
-                    }
-                    None
                 }
+                Some(live_mp)
             } else {
                 None
             }
@@ -3405,35 +3402,36 @@ async fn run_mount_cmd_retry_busy(
                 if live_path == mount_path {
                     return Ok(MountCmdOutcome::AlreadyMounted(live_path));
                 }
-                let adopt_ok =
-                    if should_adopt_encrypted_live_mount(true, read_only, lm.read_only) {
-                        if ignore_permissions || (read_only && !lm.read_only) {
-                            let _ = try_remount_update_options(
-                                &norm_dev,
-                                &live_path,
-                                read_only,
-                                ignore_permissions,
-                            )
+                let updated = if ignore_permissions || (read_only && !lm.read_only) {
+                    let ok = try_remount_update_options(
+                        &norm_dev,
+                        &live_path,
+                        read_only,
+                        ignore_permissions,
+                    )
+                    .await;
+                    if !ok && read_only && !lm.read_only && ignore_permissions {
+                        let _ = try_remount_update_options(&norm_dev, &live_path, false, true)
                             .await;
-                        }
-                        true
-                    } else {
-                        try_remount_update_options(
-                            &norm_dev,
-                            &live_path,
-                            read_only,
-                            ignore_permissions,
-                        )
-                        .await
-                    };
-                if adopt_ok {
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if !updated && read_only && !lm.read_only {
+                    info!(
+                        "adopted race-automounted encrypted volume {} at {} in-place (RO enforced via QEMU O_RDONLY overlay, agent EROFS, and host FUSE)",
+                        norm_dev,
+                        live_path.display()
+                    );
+                } else {
                     info!(
                         "adopted race-automounted encrypted volume {} at {} (avoiding re-lock on unmount)",
                         norm_dev,
                         live_path.display()
                     );
-                    return Ok(MountCmdOutcome::AlreadyMounted(live_path));
                 }
+                return Ok(MountCmdOutcome::AlreadyMounted(live_path));
             }
         }
 

@@ -99,3 +99,15 @@
 | 4K 随机写 | 73.5k IOPS (`287.1 MiB/s`) | **`73.0k ~ 78.8k IOPS`**（`285 ~ 308 MiB/s`） | 达原生 `99% ~ 107%` |
 | 5k 创建 / 冷遍历 / 热遍历 / 删除 | 57.2 / 68.3 / 6.8 / - ms | **`341~400` / `60~85` / `8.1~9.1` / `597~672` ms** | 延迟创建/删除微批默认开启，冷遍历接近或超越原生 `btrfs` |
 | 256 MiB 盘内克隆（`cp --reflink`） | 2.01 ms | **`1.93 ms`** | 原生 APFS `clonefile(2)` 写时复制（`104%`） |
+
+---
+
+## 5. 多盘共享 VM 架构升级与实机验证
+
+- **统一共享 VM 与无限槽位**：将 `DEVICE_LAYOUT_REV` 升至 `11`，512B 与 4Kn 共用单一 `{ver}-{cores}c-{ram}m` 快照模板；预置 16 个多队列 `virtio-blk-pci` `blockdev-reopen` 极速热切槽位（12x512B + 4x4Kn，只读盘自动套用临时稀疏 QCOW2 v3 叠加层且原盘 `O_RDONLY`），超出或异构扇区自动溢出至 `nec-usb-xhci`（`p2=15,p3=15`）点分路径级联 `usb-hub` + `usb-storage`。
+- **协议、代理与编排隔离**：`anymacfs-proto` / `anymacfs-agent` 新增 `OP_PROBE_DISK_SLOT`（`0x12`）、`OP_UNMOUNT_DISK`（`0x13`）与 `OP_SYNC_VOLUMES`（`0x14`），按 `vol_id` 精确刷盘/释放 FD 而不影响其他已挂载盘；宿主机 `LiveWebController` 按 `mount_id` 维护独立 FUSE3 挂载目录、独立 FileVault 异步解锁、独立 `409 mount_busy` 与安全弹出（末盘弹出且 `stop_vm=true` 时关闭共享 VM 释放内存）；内置 Finder 支持虚拟多根 `/`、跨盘 symlink 逃逸隔离及 RO->RW 跨盘复制。
+- **FileVault 解锁后自动挂载竞态修复**：macOS Sequoia 在 `diskutil apfs unlockVolume -nomount` 后仍会由 `diskarbitrationd` 自动挂载加密卷，原流程调用 `/sbin/umount` 会触发重新锁定（`errno=13/5`），且 Sequoia `mount_apfs` 拒绝 `mount -u -o rdonly`（`EINVAL/66`）。现改为原地接管已自动挂载的加密卷（按需 `mount -u -o [rdonly,][noowners]`，若只读原地降级被内核拒绝则仍保留 `noowners` 并由 QEMU `O_RDONLY` 叠加层 + Agent `EROFS` + 宿主机 FUSE/Finder 三重强制只读），同时 `send_error_disk` 透传 UTF-8 错误消息。
+- **实测关键指标**：
+  - **4 盘混挂**（多卷 APFS RW + FileVault 异步解锁 RW + `0444` HFS+ RO + HFS+ RW）：单 QEMU `RssAnon 1167.7 MiB`，热重启 `2.1 s`，RO 原盘 SHA-256 零变化，2 MiB 跨盘复制 `4 ms`，单盘安全弹出 `736 ms`。
+  - **17 盘溢出压测**（12x `virtio-blk` + 5x `usb-storage` 同驻单 QEMU）：`RssAnon 1309.7 MiB`，第 17 盘读写与 SHA-256 一致，全量安全弹出 `14.4 s` 零残留 QEMU/FUSE。
+  - **Docker 多盘烟雾测试**：双盘同时挂载、跨盘 256 KiB 复制 SHA-256 一致与独立弹出均通过（容器端口映射需显式传入 `-e WEB_BIND=0.0.0.0`）。

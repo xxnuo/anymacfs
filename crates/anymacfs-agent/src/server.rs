@@ -1133,7 +1133,28 @@ async fn send_error_disk(
     err: DiskError,
 ) -> anyhow::Result<()> {
     warn!("control opcode {:?} failed: {}", hdr.opcode, err);
-    send_error(stream, hdr.opcode, hdr.request_id, err.darwin_errno).await
+    let linux_err = darwin_to_linux_errno(err.darwin_errno);
+    let mut msg = err.message.as_str();
+    if msg.len() > 4096 {
+        let mut end = 4096;
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg = &msg[..end];
+    }
+    if msg.is_empty() {
+        return send_linux_error(stream, hdr.opcode, hdr.request_id, linux_err).await;
+    }
+    let payload = msg.as_bytes();
+    let resp_hdr = FrameHeader::new(
+        hdr.opcode,
+        anymacfs_proto::frame::FLAG_RESPONSE | anymacfs_proto::frame::FLAG_ERROR,
+        hdr.request_id,
+        payload.len() as u32,
+        linux_err,
+    );
+    stream.send_frame(&resp_hdr, payload).await?;
+    Ok(())
 }
 
 /// Response body of one data-plane operation (kept un-copied until the writer task sends it).
