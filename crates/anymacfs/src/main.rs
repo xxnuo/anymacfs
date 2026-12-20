@@ -44,8 +44,7 @@ use disk::{check_host_mount_conflicts, format_disk_table, list_disks, Discovered
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
     collect_locked_target_volumes, ctrl_sock_path, mount_target_snapshot, mount_target_volumes,
-    probe_expected_raw_target_size, query_guest_agent_info_via_sock, query_status_via_sock,
-    resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
+    query_guest_agent_info_via_sock, query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
     unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse, CtrlUnmountResponse,
     FuseHandleLike, IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions,
     MountedDiskEntry, MountedVolumeStatus, SessionPhase, ShutdownCoordinator,
@@ -327,6 +326,56 @@ fn derive_target_display_name(target: &str) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| target.trim().to_string())
+}
+
+fn selection_for_disk_id(
+    list: &anymacfs_proto::control::ListDisksResponse,
+    target_disk_id: &str,
+) -> Option<TargetDiskSelection> {
+    let target_norm = lifecycle::normalize_dev_id(target_disk_id);
+    let disk = list
+        .disks
+        .iter()
+        .find(|d| lifecycle::normalize_dev_id(&d.dev_id) == target_norm)?
+        .clone();
+    let containers = list
+        .containers
+        .iter()
+        .filter(|c| {
+            c.physical_store
+                .split(',')
+                .any(|s| !s.is_empty() && lifecycle::dev_belongs_to_disk(s, &disk.dev_id))
+                || lifecycle::normalize_dev_id(&c.container_dev) == target_norm
+        })
+        .cloned()
+        .collect();
+    let hfs_volumes = disk
+        .partitions
+        .iter()
+        .filter(|p| p.fs_type == "hfs")
+        .cloned()
+        .collect();
+    Some(TargetDiskSelection {
+        disk,
+        containers,
+        hfs_volumes,
+    })
+}
+
+fn format_lifecycle_error(err: &LifecycleError) -> String {
+    match err {
+        LifecycleError::Rpc(RpcError::RemoteErrno {
+            opcode,
+            errno,
+            message,
+        }) => match message {
+            Some(msg) if !msg.trim().is_empty() => {
+                format!("{err}: {msg} (opcode={opcode:?}, errno={errno})")
+            }
+            _ => err.to_string(),
+        },
+        _ => err.to_string(),
+    }
 }
 
 async fn canonical_target_string(raw: &str) -> String {
@@ -1755,7 +1804,7 @@ impl MountController for LiveWebController {
                     )
                     .await
                     {
-                        let msg = e.to_string();
+                        let msg = format_lifecycle_error(&e);
                         self.rollback_session(&session, Some(msg.clone()), false)
                             .await;
                         return Err(WebControllerError::Internal(msg));
@@ -1806,26 +1855,26 @@ impl MountController for LiveWebController {
                             self.rollback_session(&session, None, true).await;
                             return Ok(());
                         }
-                        match pool.probe_disk_slot(&probe_req).await {
-                            Ok(latest) => {
-                                if let Some(d) = latest.disk {
-                                    selection = TargetDiskSelection {
-                                        disk: d,
-                                        containers: latest.containers,
-                                        hfs_volumes: latest.hfs_volumes,
-                                    };
+                        let known_disk_id = selection.disk.dev_id.clone();
+                        // Use non-destructive list_disks() after unlock so we NEVER trigger
+                        // probe_disk_slot()'s reprobe_raw_disk(), which re-locks the APFS container.
+                        match pool.list_disks().await {
+                            Ok(list) => {
+                                if let Some(sel) = selection_for_disk_id(&list, &known_disk_id) {
+                                    selection = sel;
+                                } else {
+                                    warn!(
+                                        mount_id = %mount_id,
+                                        disk_id = %known_disk_id,
+                                        "解锁后刷新磁盘列表未找到目标 disk_id，保留原选择继续检查"
+                                    );
                                 }
                             }
-                            Err(_) => {
-                                if let Ok(list) = pool.list_disks().await {
-                                    let expected_size =
-                                        probe_expected_raw_target_size(&target_path);
-                                    if let Ok(sel) =
-                                        lifecycle::select_target_disk(&list, expected_size)
-                                    {
-                                        selection = sel;
-                                    }
-                                }
+                            Err(e) => {
+                                let msg = format_lifecycle_error(&LifecycleError::Rpc(e));
+                                self.rollback_session(&session, Some(msg.clone()), false)
+                                    .await;
+                                return Err(WebControllerError::Internal(msg));
                             }
                         }
                         let remaining = collect_locked_target_volumes(
@@ -1870,7 +1919,7 @@ impl MountController for LiveWebController {
             let mounted_volumes = match mounted_volumes {
                 Ok(v) => v,
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = format_lifecycle_error(&e);
                     self.rollback_session(&session, Some(msg.clone()), false)
                         .await;
                     return Err(WebControllerError::Internal(msg));
@@ -2970,6 +3019,65 @@ async fn wait_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_for_disk_id_isolates_exact_disk_and_formats_remote_errno_message() {
+        use anymacfs_proto::control::{ApfsContainerInfo, DiskInfo, ListDisksResponse, VolumeInfo};
+
+        let make_disk = |id: &str| DiskInfo {
+            dev_id: id.into(),
+            size_bytes: 1024 * 1024,
+            sector_size: 512,
+            protocol: "PCI".into(),
+            media_name: format!("Disk-{id}"),
+            removable: false,
+            internal: true,
+            ejectable: false,
+            partitions: vec![],
+        };
+        let make_cont = |cdev: &str, pstore: &str, locked: bool| ApfsContainerInfo {
+            container_dev: cdev.into(),
+            uuid: format!("UUID-{cdev}"),
+            physical_store: pstore.into(),
+            capacity_bytes: 1024 * 1024,
+            free_bytes: 512 * 1024,
+            volumes: vec![VolumeInfo {
+                dev_id: format!("{cdev}s1"),
+                name: format!("Vol-{cdev}"),
+                uuid: format!("VUUID-{cdev}"),
+                fs_type: "apfs".into(),
+                role: "Data".into(),
+                encrypted: true,
+                locked,
+                mount_point: None,
+                capacity_bytes: 1024 * 1024,
+                free_bytes: 512 * 1024,
+            }],
+        };
+
+        let list = ListDisksResponse {
+            disks: vec![make_disk("disk4"), make_disk("disk40")],
+            containers: vec![
+                make_cont("disk37", "disk4s2", false),
+                make_cont("disk38", "disk40s2", true),
+            ],
+        };
+
+        let sel = selection_for_disk_id(&list, "disk4").expect("must find disk4");
+        assert_eq!(sel.disk.dev_id, "disk4");
+        assert_eq!(sel.containers.len(), 1);
+        assert_eq!(sel.containers[0].container_dev, "disk37");
+        assert!(collect_locked_target_volumes(&sel, None).is_empty());
+
+        let err = LifecycleError::Rpc(RpcError::RemoteErrno {
+            opcode: anymacfs_proto::Opcode::MountVolumes,
+            errno: 13,
+            message: Some("APFS volume locked".into()),
+        });
+        let msg = format_lifecycle_error(&err);
+        assert!(msg.contains("APFS volume locked"));
+        assert!(msg.contains("errno=13"));
+    }
 
     #[test]
     fn map_discovered_to_host_disk_preserves_4kn_and_usb_external() {
