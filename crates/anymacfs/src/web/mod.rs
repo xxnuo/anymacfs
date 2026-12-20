@@ -797,6 +797,7 @@ pub struct WebAppState {
     pub logs: Arc<RwLock<VecDeque<String>>>,
     pub pty_slots: Arc<Semaphore>,
     pub active_web_ptys: Arc<AtomicUsize>,
+    pub http_ptys: Arc<tokio::sync::Mutex<HashMap<String, Arc<terminal::HttpPtySession>>>>,
     pub last_mount_params: Arc<RwLock<Option<MountParams>>>,
     pub idle_timeout_secs: Arc<AtomicU64>,
     pub idle_setting_epoch: Arc<AtomicU64>,
@@ -838,6 +839,7 @@ impl WebAppState {
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
@@ -868,6 +870,7 @@ impl WebAppState {
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
@@ -1250,6 +1253,11 @@ pub fn build_router(state: WebAppState) -> Router {
             post(finder::post_fs_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v1/system/open-folder", post(finder::post_system_open_folder))
+        .route("/api/v1/terminal/open", post(terminal::post_terminal_open))
+        .route("/api/v1/terminal/poll", get(terminal::get_terminal_poll))
+        .route("/api/v1/terminal/input", post(terminal::post_terminal_input))
+        .route("/api/v1/terminal/resize", post(terminal::post_terminal_resize))
+        .route("/api/v1/terminal/close", post(terminal::post_terminal_close))
         .route("/ws/terminal", get(terminal::ws_terminal))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1312,8 +1320,10 @@ pub async fn serve_web_with_listener(
         None
     };
 
+    let pty_reaper_task = terminal::spawn_http_pty_reaper(state.clone());
     let app = build_router(state);
     let res = axum::serve(listener, app).await;
+    pty_reaper_task.abort();
     if let Some((idle_task, hotplug_task)) = bg_tasks {
         idle_task.abort();
         hotplug_task.abort();
@@ -1841,6 +1851,7 @@ mod tests {
             logs: Arc::new(RwLock::new(VecDeque::new())),
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
+            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
@@ -2285,6 +2296,224 @@ mod tests {
         }
         assert_eq!(String::from_utf8_lossy(&guest_out), "GUEST_DISKUTIL_OK\n");
         assert_eq!(guest_exit, Some(0));
+    }
+
+    #[tokio::test]
+    async fn http_terminal_container_lifecycle_and_errors() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), Some("http-pty-tok"), false);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Unauthorized access returns 401
+        let unauth = client
+            .post(format!("{base}/api/v1/terminal/open"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "target": "container" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Open container PTY
+        let open_resp = client
+            .post(format!("{base}/api/v1/terminal/open"))
+            .bearer_auth("http-pty-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "container",
+                    "cols": 80,
+                    "rows": 24,
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+        let open_bytes = open_resp.bytes().await.unwrap();
+        let open_json: serde_json::Value = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_json["ok"], true);
+        assert_eq!(open_json["target"], "container");
+        let session_id = open_json["session_id"].as_str().unwrap().to_string();
+        assert_eq!(session_id.len(), 32);
+        assert!(session_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(state.active_web_pty_count(), 1);
+
+        // Resize PTY
+        let resize_resp = client
+            .post(format!("{base}/api/v1/terminal/resize"))
+            .bearer_auth("http-pty-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "session_id": session_id,
+                    "cols": 105,
+                    "rows": 33,
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resize_resp.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Invalid hex returns 400
+        let bad_hex = client
+            .post(format!("{base}/api/v1/terminal/input"))
+            .bearer_auth("http-pty-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "session_id": session_id,
+                    "data_hex": "not-valid-hex!",
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_hex.status(), StatusCode::BAD_REQUEST);
+
+        // Send command input
+        let input_resp = client
+            .post(format!("{base}/api/v1/terminal/input"))
+            .bearer_auth("http-pty-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "session_id": session_id,
+                    "data_hex": hex::encode("stty size && echo hello_nsh\n"),
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(input_resp.status(), StatusCode::OK);
+
+        // Poll until expected output arrives
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let poll_resp = client
+                .get(format!(
+                    "{base}/api/v1/terminal/poll?session_id={session_id}&timeout_ms=1000"
+                ))
+                .bearer_auth("http-pty-tok")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(poll_resp.status(), StatusCode::OK);
+            let poll_bytes = poll_resp.bytes().await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
+            assert_eq!(v["ok"], true);
+            let chunk = hex::decode(v["data_hex"].as_str().unwrap()).unwrap();
+            collected.extend_from_slice(&chunk);
+            let text = String::from_utf8_lossy(&collected);
+            if text.contains("33 105") && text.contains("hello_nsh") {
+                break;
+            }
+        }
+        let output = String::from_utf8_lossy(&collected);
+        assert!(output.contains("33 105"), "expected '33 105', got: {output:?}");
+        assert!(
+            output.contains("hello_nsh"),
+            "expected 'hello_nsh', got: {output:?}"
+        );
+
+        // Unknown session_id returns 404 across endpoints
+        let missing_id = "00000000000000000000000000000000";
+        assert_eq!(
+            client
+                .get(format!(
+                    "{base}/api/v1/terminal/poll?session_id={missing_id}&timeout_ms=100"
+                ))
+                .bearer_auth("http-pty-tok")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/terminal/input"))
+                .bearer_auth("http-pty-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "session_id": missing_id,
+                        "data_hex": "0a",
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/terminal/resize"))
+                .bearer_auth("http-pty-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "session_id": missing_id,
+                        "cols": 80,
+                        "rows": 24,
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/terminal/close"))
+                .bearer_auth("http-pty-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({ "session_id": missing_id }))
+                        .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Close session and confirm cleanup
+        let close_resp = client
+            .post(format!("{base}/api/v1/terminal/close"))
+            .bearer_auth("http-pty-tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "session_id": session_id })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(close_resp.status(), StatusCode::OK);
+        assert_eq!(state.active_web_pty_count(), 0);
+        assert_eq!(state.pty_slots.available_permits(), MAX_WEB_PTYS);
+
+        let after_close = client
+            .get(format!(
+                "{base}/api/v1/terminal/poll?session_id={session_id}&timeout_ms=100"
+            ))
+            .bearer_auth("http-pty-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_close.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

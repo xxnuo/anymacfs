@@ -2468,8 +2468,16 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
     }
 
     if config::has_desktop_gui_session() && !cfg.web_no_open {
-        let url_to_open = launch_url.clone();
-        let _ = desktop::open_in_desktop_session(&url_to_open);
+        let force_browser = args.browser
+            || std::env::var("ANYMACFS_OPEN_BROWSER")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on" | "y"));
+        let _ = desktop::launch_desktop_ui_or_browser(
+            &base_url,
+            state.auth.expected_token.as_ref().map(|s| s.as_str()),
+            force_browser,
+        );
     }
 
     let mut web_task = tokio::spawn(async move { serve_web_with_listener(listener, state).await });

@@ -25,7 +25,7 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <h1>anymacfs Web 管理后端</h1>
-  <p>未检测到已构建的 <code>webui/dist</code> 前端资源目录（可通过 <code>ANYMACFS_WEB_DIR</code> 指定或运行 <code>pnpm --dir webui build</code>）。API 与 LLM 文档端点已就绪：</p>
+  <p>未检测到已构建的 <code>ui/dist-web</code> 前端资源目录（可通过 <code>ANYMACFS_WEB_DIR</code> 指定或运行 <code>./scripts/build-ui.sh</code>）。API 与 LLM 文档端点已就绪：</p>
   <div class="card">
     <h2>API 与文档入口</h2>
     <ul>
@@ -61,7 +61,7 @@ pub fn resolve_env_web_dir() -> Option<PathBuf> {
 pub fn resolve_local_web_dir() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("/usr/local/share/anymacfs/webui"),
-        PathBuf::from("webui/dist"),
+        PathBuf::from("ui/dist-web"),
     ];
     for dir in candidates {
         if let Some(resolved) = resolve_valid_web_dir(dir) {
@@ -115,6 +115,9 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
         Some("txt") => "text/plain; charset=utf-8",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
@@ -123,7 +126,10 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 
 fn build_static_response(body: Body, rel: &Path, is_immutable_asset: bool) -> Response {
     let mime = mime_type_for_path(rel);
-    let cache_ctrl = if is_immutable_asset && rel.starts_with("assets") {
+    let cache_ctrl = if is_immutable_asset
+        && rel != Path::new("index.html")
+        && rel != Path::new("manifest.webmanifest")
+    {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -356,6 +362,10 @@ mod tests {
             "" | "index.html" => Some(b"<html><body>EMBEDDED_SPA</body></html>"),
             "assets/app-123.js" => Some(b"console.log('embedded');"),
             "assets/style-123.css" => Some(b"body{color:black;}"),
+            "assets/font.ttf" => Some(b"ttf"),
+            "assets/font.otf" => Some(b"otf"),
+            "nsh.abcdef1234.wasm" => Some(b"\0asm"),
+            "manifest.webmanifest" => Some(br#"{"name":"AnyMacFS"}"#),
             "favicon.svg" => Some(b"<svg></svg>"),
             _ => None,
         }
@@ -438,14 +448,96 @@ mod tests {
         );
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-        // 3. Fallback exact embedded file outside /assets/ -> no-cache + SVG MIME
+        // 3. Fallback exact embedded file outside /assets/ -> immutable cache + MIME
         let svg = serve_fallback_with("/favicon.svg", None, true, mock_embedded_lookup, Some(&local));
         assert_eq!(svg.status(), StatusCode::OK);
         assert_eq!(
             svg.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/svg+xml"
         );
-        assert_eq!(svg.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(
+            svg.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let wasm = serve_fallback_with(
+            "/nsh.abcdef1234.wasm",
+            None,
+            true,
+            mock_embedded_lookup,
+            Some(&local),
+        );
+        assert_eq!(wasm.status(), StatusCode::OK);
+        assert_eq!(
+            wasm.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/wasm"
+        );
+        assert_eq!(
+            wasm.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let ttf = serve_asset_path_with(
+            "font.ttf",
+            None,
+            true,
+            mock_embedded_lookup,
+            Some(&local),
+        );
+        assert_eq!(ttf.status(), StatusCode::OK);
+        assert_eq!(ttf.headers().get(header::CONTENT_TYPE).unwrap(), "font/ttf");
+        assert_eq!(
+            ttf.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let otf = serve_asset_path_with(
+            "font.otf",
+            None,
+            true,
+            mock_embedded_lookup,
+            Some(&local),
+        );
+        assert_eq!(otf.status(), StatusCode::OK);
+        assert_eq!(otf.headers().get(header::CONTENT_TYPE).unwrap(), "font/otf");
+        assert_eq!(
+            otf.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let manifest = serve_fallback_with(
+            "/manifest.webmanifest",
+            None,
+            true,
+            mock_embedded_lookup,
+            Some(&local),
+        );
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(
+            manifest.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/manifest+json; charset=utf-8"
+        );
+        assert_eq!(
+            manifest.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+
+        let direct_idx = serve_fallback_with(
+            "/index.html",
+            None,
+            true,
+            mock_embedded_lookup,
+            Some(&local),
+        );
+        assert_eq!(direct_idx.status(), StatusCode::OK);
+        assert_eq!(
+            direct_idx.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            direct_idx.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
 
         // 4. Fallback exact /assets/* match -> immutable cache
         let fallback_js = serve_fallback_with(

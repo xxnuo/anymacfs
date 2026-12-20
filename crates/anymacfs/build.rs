@@ -23,7 +23,7 @@ fn emit_webui_embedded(out_dir: &Path, manifest_dir: &Path) {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../webui/dist"));
+        .unwrap_or_else(|| manifest_dir.join("../../ui/dist-web"));
 
     let out_path = out_dir.join("webui_embedded.rs");
     let mut out = File::create(&out_path).expect("create webui_embedded.rs");
@@ -58,6 +58,13 @@ fn collect_files_recursive(root: &Path, dir: &Path, files: &mut Vec<(String, Pat
             println!("cargo:rerun-if-changed={}", path.display());
             collect_files_recursive(root, &path, files);
         } else if path.is_file() {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("br") || ext.eq_ignore_ascii_case("gz"))
+            {
+                continue;
+            }
             if let Ok(rel) = path.strip_prefix(root) {
                 let norm = rel
                     .iter()

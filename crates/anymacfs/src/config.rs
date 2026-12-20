@@ -390,6 +390,10 @@ pub struct WebArgs {
     /// Do not automatically open the desktop browser on startup (env: WEB_NO_OPEN)
     #[arg(long = "no-open")]
     pub no_open: bool,
+
+    /// Force opening the WebUI in a browser instead of launching anymacfs-desktop (env: ANYMACFS_OPEN_BROWSER)
+    #[arg(long)]
+    pub browser: bool,
 }
 
 #[derive(Debug, Args, Clone)]
