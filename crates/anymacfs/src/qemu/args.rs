@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anymacfs_dmg::MacOsVersion;
@@ -575,6 +576,29 @@ pub fn probe_target_size_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+/// Probes guest-visible virtual byte size for a target disk.
+/// For `qcow2` regular files, reads the big-endian `u64` virtual size from header offset 24;
+/// otherwise falls back to [`probe_target_size_bytes`].
+pub fn probe_disk_virtual_size_bytes(path: &Path, format: &str) -> Option<u64> {
+    if format.trim().eq_ignore_ascii_case("qcow2") && !is_block_device(path) {
+        if let Ok(mut file) = File::open(path) {
+            let mut hdr = [0u8; 32];
+            if file.read_exact(&mut hdr).is_ok() {
+                let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                if magic == QCOW2_MAGIC {
+                    let vsize = u64::from_be_bytes([
+                        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+                    ]);
+                    if vsize > 0 {
+                        return Some(vsize);
+                    }
+                }
+            }
+        }
+    }
+    probe_target_size_bytes(path)
+}
+
 pub fn probe_proc_cpuinfo() -> HostCpuInfo {
     let Ok(raw) = fs::read_to_string("/proc/cpuinfo") else {
         return HostCpuInfo {
@@ -891,11 +915,140 @@ impl HotplugBus {
 }
 
 pub const FAST_BOOT_TARGET_IOTHREAD: &str = "io0";
+#[allow(dead_code)]
 pub const FAST_BOOT_TARGET_DEVICE_ID: &str = "vblk_target";
+#[allow(dead_code)]
 pub const FAST_BOOT_TARGET_DRIVE_ID: &str = "target";
+#[allow(dead_code)]
 pub const FAST_BOOT_TARGET_SERIAL: &str = "ANYMACFS-TGT";
 /// 64 TiB (`null-co`, 0 bytes on host disk) so one snapshot covers any target disk up to 64 TiB.
 pub const FAST_BOOT_PLACEHOLDER_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+
+/// Number of pre-attached 512B logical-sector `virtio-blk-pci` fast slots (`0..12`).
+pub const FAST_SLOT_512_COUNT: usize = 12;
+/// Number of pre-attached 4Kn (`4096/4096`) `virtio-blk-pci` fast slots (`12..16`).
+pub const FAST_SLOT_4KN_COUNT: usize = 4;
+/// Total pre-attached `virtio-blk-pci` fast slots in the shared VM snapshot.
+pub const FAST_SLOT_TOTAL_COUNT: usize = FAST_SLOT_512_COUNT + FAST_SLOT_4KN_COUNT;
+
+const QCOW2_MAGIC: u32 = 0x5146_49fb;
+const QCOW2_VERSION: u32 = 3;
+const QCOW2_CLUSTER_BITS: u32 = 16;
+const QCOW2_CLUSTER_SIZE: u64 = 1u64 << QCOW2_CLUSTER_BITS;
+const QCOW2_REFCOUNT_TABLE_OFFSET: u64 = QCOW2_CLUSTER_SIZE; // 0x10000
+const QCOW2_REFCOUNT_BLOCK_OFFSET: u64 = QCOW2_CLUSTER_SIZE * 2; // 0x20000
+const QCOW2_L1_TABLE_OFFSET: u64 = QCOW2_CLUSTER_SIZE * 3; // 0x30000
+const QCOW2_REFCOUNT_ORDER: u32 = 4; // 16-bit refcounts
+const QCOW2_REFCOUNT_BLOCK_ENTRIES: u64 = QCOW2_CLUSTER_SIZE / 2; // 32768 clusters
+const QCOW2_L2_ENTRIES_PER_CLUSTER: u64 = QCOW2_CLUSTER_SIZE / 8; // 8192 entries
+const QCOW2_BYTES_PER_L1_ENTRY: u64 = QCOW2_L2_ENTRIES_PER_CLUSTER * QCOW2_CLUSTER_SIZE; // 512 MiB
+const QCOW2_V3_HEADER_LEN: u32 = 104;
+
+pub fn fast_slot_null_node(idx: usize) -> String {
+    format!("null_s{idx}")
+}
+
+pub fn fast_slot_raw_node(idx: usize) -> String {
+    format!("slot_s{idx}")
+}
+
+pub fn fast_slot_device_id(idx: usize) -> String {
+    format!("vblk_s{idx}")
+}
+
+pub fn fast_slot_serial(idx: usize) -> String {
+    format!("ANYMACFS-S{idx:02}")
+}
+
+/// Writes a sparse empty QCOW2 v3 overlay image (`cluster_bits=16`, `refcount_order=4`,
+/// `header_length=104`) with `backing_file_offset=0` so QMP `blockdev-add` can attach an
+/// already-open `read-only: true` target node as its `backing` node.
+///
+/// Virtual size is rounded up to a 4096-byte multiple; all metadata clusters `0..(3 + l1_clusters)`
+/// are marked with refcount `1` so the image is clean under `qemu-img check`.
+pub fn create_ephemeral_ro_qcow2_overlay(
+    ovl_path: &Path,
+    virtual_size_bytes: u64,
+) -> std::io::Result<()> {
+    if virtual_size_bytes == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "QCOW2 overlay virtual_size_bytes must be non-zero",
+        ));
+    }
+    let virtual_size = virtual_size_bytes
+        .checked_next_multiple_of(4096)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "QCOW2 overlay virtual_size_bytes overflow rounding up to 4096",
+            )
+        })?;
+    let l1_entries_u64 = virtual_size.div_ceil(QCOW2_BYTES_PER_L1_ENTRY).max(1);
+    let l1_entries = u32::try_from(l1_entries_u64).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "QCOW2 overlay l1_size exceeds u32",
+        )
+    })?;
+    let l1_bytes = l1_entries_u64.saturating_mul(8);
+    let l1_clusters = l1_bytes.div_ceil(QCOW2_CLUSTER_SIZE);
+    let total_meta_clusters = 3u64.saturating_add(l1_clusters);
+    if total_meta_clusters > QCOW2_REFCOUNT_BLOCK_ENTRIES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "QCOW2 overlay metadata clusters ({total_meta_clusters}) exceed single refcount block ({QCOW2_REFCOUNT_BLOCK_ENTRIES})"
+            ),
+        ));
+    }
+
+    if let Some(parent) = ovl_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(ovl_path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(ovl_path)?;
+
+    let mut hdr = [0u8; QCOW2_V3_HEADER_LEN as usize];
+    hdr[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
+    hdr[4..8].copy_from_slice(&QCOW2_VERSION.to_be_bytes());
+    // backing_file_offset (8..16) = 0, backing_file_size (16..20) = 0
+    hdr[20..24].copy_from_slice(&QCOW2_CLUSTER_BITS.to_be_bytes());
+    hdr[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+    // crypt_method (32..36) = 0
+    hdr[36..40].copy_from_slice(&l1_entries.to_be_bytes());
+    hdr[40..48].copy_from_slice(&QCOW2_L1_TABLE_OFFSET.to_be_bytes());
+    hdr[48..56].copy_from_slice(&QCOW2_REFCOUNT_TABLE_OFFSET.to_be_bytes());
+    hdr[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters = 1
+    // nb_snapshots (60..64) = 0, snapshots_offset (64..72) = 0
+    // incompatible/compatible/autoclear features (72..96) = 0
+    hdr[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER.to_be_bytes());
+    hdr[100..104].copy_from_slice(&QCOW2_V3_HEADER_LEN.to_be_bytes());
+
+    file.write_all(&hdr)?;
+
+    // Refcount table entry 0 points to the refcount block at cluster 2 (0x20000).
+    file.seek(SeekFrom::Start(QCOW2_REFCOUNT_TABLE_OFFSET))?;
+    file.write_all(&QCOW2_REFCOUNT_BLOCK_OFFSET.to_be_bytes())?;
+
+    // Refcount block marks clusters 0..(3 + l1_clusters) as allocated (refcount = 1).
+    let mut rc_block = Vec::with_capacity((total_meta_clusters as usize) * 2);
+    for _ in 0..total_meta_clusters {
+        rc_block.extend_from_slice(&1u16.to_be_bytes());
+    }
+    file.seek(SeekFrom::Start(QCOW2_REFCOUNT_BLOCK_OFFSET))?;
+    file.write_all(&rc_block)?;
+
+    // Sparse L1 table covers the full virtual size with all-zero (unallocated) entries.
+    let file_len = total_meta_clusters.saturating_mul(QCOW2_CLUSTER_SIZE);
+    file.set_len(file_len)?;
+    file.flush()?;
+    Ok(())
+}
 
 /// Resolves an optional sparse `BaseSystem.raw` path for the Recovery drive.
 ///
@@ -1034,7 +1187,8 @@ fn append_target_discard_drive_opts(drive_arg: &mut String, opts: TargetDiscardO
     }
 }
 
-pub fn build_hotplug_blockdev_add(
+pub fn build_blockdev_add_for_node(
+    node_name: &str,
     path: &Path,
     format: &str,
     read_only: bool,
@@ -1044,7 +1198,7 @@ pub fn build_hotplug_blockdev_add(
 ) -> serde_json::Value {
     let file_driver = if is_blk { "host_device" } else { "file" };
     let mut obj = serde_json::json!({
-        "node-name": HOTPLUG_BLOCKDEV_NODE,
+        "node-name": node_name,
         "driver": format,
         "read-only": read_only,
         "cache": {
@@ -1071,6 +1225,51 @@ pub fn build_hotplug_blockdev_add(
         }
     }
     obj
+}
+
+pub fn build_hotplug_blockdev_add(
+    path: &Path,
+    format: &str,
+    read_only: bool,
+    aio: AioBackend,
+    cache_direct: bool,
+    is_blk: bool,
+) -> serde_json::Value {
+    build_blockdev_add_for_node(
+        HOTPLUG_BLOCKDEV_NODE,
+        path,
+        format,
+        read_only,
+        aio,
+        cache_direct,
+        is_blk,
+    )
+}
+
+pub fn build_ro_overlay_blockdev_add(
+    ovl_node: &str,
+    ovl_path: &Path,
+    backing_node: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node-name": ovl_node,
+        "driver": "qcow2",
+        "read-only": false,
+        "file": {
+            "driver": "file",
+            "filename": ovl_path.to_string_lossy(),
+            "aio": "threads"
+        },
+        "backing": backing_node
+    })
+}
+
+pub fn build_slot_reopen_option(raw_node: &str, file_node: &str) -> serde_json::Value {
+    serde_json::json!({
+        "node-name": raw_node,
+        "driver": "raw",
+        "file": file_node
+    })
 }
 
 pub fn build_hotplug_device_add(sector_sizes: Option<&SectorSizes>) -> serde_json::Value {
@@ -1158,27 +1357,46 @@ pub fn hotplug_boot_args(bus: HotplugBus) -> Vec<String> {
     hotplug_boot_args_with_sector_size(bus, 512)
 }
 
-/// Like [`hotplug_boot_args`], with an explicit logical sector size (`512` or `4096`) for
-/// `HotplugBus::VirtioBlkSwap`. For `<= 512`, extra block-size props are omitted for 100%
-/// backwards compatibility with existing 512B snapshots.
+/// Like [`hotplug_boot_args`], with an explicit logical sector size (`512` or `4096`).
+/// For `HotplugBus::VirtioBlkSwap`, emits the unified multi-slot topology (`io0` + 12 x 512B +
+/// 4 x 4Kn `virtio-blk-pci` slots backed by `null_s*` -> `slot_s*`, plus `nec-usb-xhci` with
+/// `p2=15,p3=15` for unlimited USB hub overflow) identically regardless of target sector size.
 pub fn hotplug_boot_args_with_sector_size(
     bus: HotplugBus,
-    target_logical_block_size: u32,
+    _target_logical_block_size: u32,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     match bus {
         HotplugBus::VirtioBlkSwap => {
-            let block_props = virtio_blk_swap_sector_props(target_logical_block_size);
             args.push("-object".into());
             args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
-            args.push("-blockdev".into());
-            args.push(format!(
-                "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
-            ));
+            for i in 0..FAST_SLOT_TOTAL_COUNT {
+                let null_node = fast_slot_null_node(i);
+                let raw_node = fast_slot_raw_node(i);
+                let dev_id = fast_slot_device_id(i);
+                let serial = fast_slot_serial(i);
+                let block_props = if i >= FAST_SLOT_512_COUNT {
+                    virtio_blk_swap_sector_props(4096)
+                } else {
+                    String::new()
+                };
+                args.push("-blockdev".into());
+                args.push(format!(
+                    "driver=null-co,node-name={null_node},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
+                ));
+                args.push("-blockdev".into());
+                args.push(format!(
+                    "driver=raw,node-name={raw_node},file={null_node}"
+                ));
+                args.push("-device".into());
+                args.push(format!(
+                    "virtio-blk-pci,id={dev_id},drive={raw_node},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={serial}{block_props}"
+                ));
+            }
             args.push("-device".into());
-            args.push(format!(
-                "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}{block_props}"
-            ));
+            args.push("nec-usb-xhci,id=xhci,p2=15,p3=15".into());
+            args.push("-global".into());
+            args.push("nec-usb-xhci.msi=off".into());
         }
         HotplugBus::UsbStorage | HotplugBus::UsbUas => {
             args.push("-device".into());
@@ -1411,50 +1629,13 @@ pub fn build_qemu_args(
         }
     }
 
-    // Target disk (cold boot, FAST_BOOT VirtioBlkSwap restore/save, or QMP-hotplug)
+    // Target disk (cold boot, FAST_BOOT VirtioBlkSwap multi-slot save/restore, or QMP-hotplug)
     let mut xhci_attached = false;
     let is_fast_boot = spec.fast_boot || spec.incoming_exec.is_some();
     if is_fast_boot && spec.hotplug_bus.is_preattached_swap() {
-        args.push("-object".into());
-        args.push(format!("iothread,id={FAST_BOOT_TARGET_IOTHREAD}"));
-        if spec.incoming_exec.is_some() {
-            if let Some(ref target) = spec.target {
-                let (t_aio, t_cache, _t_cache_direct) =
-                    select_target_aio_and_cache_with_probes(&target.path, target.read_only, probes);
-                let mut drive_arg = format!(
-                    "id={FAST_BOOT_TARGET_DRIVE_ID},if=none,file={},format={},cache={t_cache},aio={}",
-                    target.path.display(),
-                    target.format,
-                    t_aio.as_str()
-                );
-                if target.read_only {
-                    drive_arg.push_str(",readonly=on");
-                } else {
-                    let discard_opts = resolve_target_discard_opts_from_env(
-                        &target.format,
-                        target.read_only,
-                        is_block_device(&target.path),
-                    );
-                    append_target_discard_drive_opts(&mut drive_arg, discard_opts);
-                }
-                args.push("-drive".into());
-                args.push(drive_arg);
-            } else {
-                args.push("-blockdev".into());
-                args.push(format!(
-                    "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
-                ));
-            }
-        } else {
-            args.push("-blockdev".into());
-            args.push(format!(
-                "driver=null-co,node-name={FAST_BOOT_TARGET_DRIVE_ID},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
-            ));
-        }
-        let block_props = virtio_blk_swap_sector_props(spec.target_logical_block_size);
-        args.push("-device".into());
-        args.push(format!(
-            "virtio-blk-pci,id={FAST_BOOT_TARGET_DEVICE_ID},drive={FAST_BOOT_TARGET_DRIVE_ID},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={FAST_BOOT_TARGET_SERIAL}{block_props}"
+        args.extend(hotplug_boot_args_with_sector_size(
+            HotplugBus::VirtioBlkSwap,
+            spec.target_logical_block_size,
         ));
     } else {
         if spec.incoming_exec.is_none() {
@@ -2294,16 +2475,41 @@ mod tests {
         assert!(!save_joined.contains("memory-backend-memfd"));
         assert!(!save_joined.contains("/dev/hugepages"));
         assert!(save_joined.contains("iothread,id=io0"));
-        assert!(save_joined.contains(&format!(
-            "driver=null-co,node-name=target,size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on"
-        )));
-        assert!(save_joined.contains(
-            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT"
-        ));
-        assert!(!save_joined.contains("xhci"));
+        assert_eq!(FAST_SLOT_512_COUNT, 12);
+        assert_eq!(FAST_SLOT_4KN_COUNT, 4);
+        assert_eq!(FAST_SLOT_TOTAL_COUNT, 16);
+        assert_eq!(fast_slot_serial(0), "ANYMACFS-S00");
+        assert_eq!(fast_slot_serial(9), "ANYMACFS-S09");
+        assert_eq!(fast_slot_serial(12), "ANYMACFS-S12");
+        assert_eq!(fast_slot_serial(15), "ANYMACFS-S15");
+        for i in 0..FAST_SLOT_TOTAL_COUNT {
+            assert!(save_joined.contains(&format!(
+                "driver=null-co,node-name={},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on",
+                fast_slot_null_node(i)
+            )));
+            assert!(save_joined.contains(&format!(
+                "driver=raw,node-name={},file={}",
+                fast_slot_raw_node(i),
+                fast_slot_null_node(i)
+            )));
+            let extra = if i >= FAST_SLOT_512_COUNT {
+                ",logical_block_size=4096,physical_block_size=4096"
+            } else {
+                ""
+            };
+            assert!(save_joined.contains(&format!(
+                "virtio-blk-pci,id={},drive={},iothread=io0,num-queues=4,queue-size=256,serial={}{extra}",
+                fast_slot_device_id(i),
+                fast_slot_raw_node(i),
+                fast_slot_serial(i)
+            )));
+        }
+        assert!(save_joined.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"));
+        assert!(save_joined.contains("nec-usb-xhci.msi=off"));
         assert!(!save_joined.contains("+invtsc"));
 
-        // Restore swaps ONLY the target backend to the real image and opens ram.bin as MAP_PRIVATE CoW.
+        // Restore keeps the exact same 16 null-co slots + xhci topology (real disks attach via QMP)
+        // and maps ram.bin as MAP_PRIVATE CoW.
         let mut restore_spec = save_spec.clone();
         restore_spec.incoming_exec = Some("defer".into());
         restore_spec.ram_file = Some(RamBackendSpec::FileCow(ram_bin.clone()));
@@ -2322,32 +2528,25 @@ mod tests {
             "memory-backend-file,id=pc.ram,size=4096M,mem-path={},share=off,readonly=on,rom=off",
             ram_bin.display()
         )));
-        assert!(!restore_joined.contains("driver=null-co"));
-        assert!(restore_joined.contains(&format!(
-            "id=target,if=none,file={},format=raw,",
-            target_img.display()
-        )));
-        assert!(!restore_joined.contains("discard=unmap"));
-        assert!(!restore_joined.contains("detect-zeroes=unmap"));
-        assert!(restore_joined.contains(
-            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT"
-        ));
+        assert!(!restore_joined.contains("id=target,"));
+        for i in 0..FAST_SLOT_TOTAL_COUNT {
+            assert!(restore_joined.contains(&format!(
+                "driver=null-co,node-name={},size={FAST_BOOT_PLACEHOLDER_BYTES},read-zeroes=on",
+                fast_slot_null_node(i)
+            )));
+            assert!(restore_joined.contains(&format!(
+                "driver=raw,node-name={},file={}",
+                fast_slot_raw_node(i),
+                fast_slot_null_node(i)
+            )));
+        }
+        assert!(restore_joined.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"));
         assert!(restore_args.windows(2).any(|w| w[0] == "-incoming" && w[1] == "defer"));
 
-        // Writable qcow2 target on restore keeps discard=unmap,detect-zeroes=unmap.
-        let mut qcow2_restore_spec = restore_spec.clone();
-        qcow2_restore_spec.target.as_mut().unwrap().format = "qcow2".into();
-        let qcow2_restore_joined = build_qemu_args(&qcow2_restore_spec, &probes)
-            .unwrap()
-            .join(" ");
-        assert!(qcow2_restore_joined.contains("discard=unmap,detect-zeroes=unmap"));
-
-        // Read-only target on restore passes readonly=on without discard=unmap.
-        restore_spec.target.as_mut().unwrap().read_only = true;
-        let ro_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
-        assert!(ro_joined.contains(",readonly=on"));
-        assert!(!ro_joined.contains("discard=unmap"));
-        assert!(!ro_joined.contains("detect-zeroes=unmap"));
+        // Verify hotplug_boot_args_with_sector_size matches save/restore slots byte-for-byte.
+        let hp_512 = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 512);
+        let hp_4kn = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 4096);
+        assert_eq!(hp_512, hp_4kn);
 
         // Missing ram.bin on restore must fail cleanly.
         restore_spec.ram_file = Some(RamBackendSpec::FileCow(dir.join("missing-ram.bin")));
@@ -2508,15 +2707,16 @@ mod tests {
             fs::write(f, b"dummy").unwrap();
         }
 
-        // hotplug_boot_args_with_sector_size omits block props for <= 512 and emits 4096 for 4Kn.
+        // Multi-slot VirtioBlkSwap emits all 12x512B + 4x4Kn slots identically for 512 and 4096.
         let boot_512 = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 512).join(" ");
-        assert!(boot_512.contains("serial=ANYMACFS-TGT"));
-        assert!(!boot_512.contains("logical_block_size="));
-
         let boot_4kn = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 4096).join(" ");
-        assert!(boot_4kn.contains(
-            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
-        ));
+        assert_eq!(boot_512, boot_4kn);
+        assert!(boot_512.contains("serial=ANYMACFS-S00"));
+        assert!(boot_512.contains("serial=ANYMACFS-S11"));
+        assert!(!boot_512.contains("serial=ANYMACFS-S11,logical_block_size=4096"));
+        assert!(boot_512.contains("serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"));
+        assert!(boot_512.contains("serial=ANYMACFS-S15,logical_block_size=4096,physical_block_size=4096"));
+        assert!(boot_512.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"));
 
         let probes = HostProbes {
             kvm_available: true,
@@ -2558,9 +2758,9 @@ mod tests {
         };
 
         let save_joined = build_qemu_args(&save_spec, &probes).unwrap().join(" ");
-        assert!(save_joined.contains("driver=null-co,node-name=target"));
+        assert!(save_joined.contains("driver=null-co,node-name=null_s12"));
         assert!(save_joined.contains(
-            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
+            "virtio-blk-pci,id=vblk_s12,drive=slot_s12,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"
         ));
 
         let mut restore_spec = save_spec.clone();
@@ -2578,11 +2778,10 @@ mod tests {
         });
 
         let restore_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
-        assert!(!restore_joined.contains("driver=null-co"));
-        assert!(restore_joined.contains("id=target,if=none,"));
-        assert!(restore_joined.contains("cache=writeback,aio=io_uring"));
+        assert!(!restore_joined.contains("id=target,"));
+        assert!(restore_joined.contains("driver=null-co,node-name=null_s12"));
         assert!(restore_joined.contains(
-            "virtio-blk-pci,id=vblk_target,drive=target,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-TGT,logical_block_size=4096,physical_block_size=4096"
+            "virtio-blk-pci,id=vblk_s12,drive=slot_s12,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -3114,18 +3313,30 @@ mod tests {
             .expect("target drive present");
         assert!(target_drive_no_uring.contains("cache=writeback,aio=threads"));
 
-        // VirtioBlkSwap restore writable S_IFREG: also uses writeback + io_uring / threads.
+        // Multi-slot VirtioBlkSwap restore keeps null_s* on CLI; blockdev-add payload honors cache/aio.
         let mut restore_spec = cold_spec.clone();
         restore_spec.fast_boot = true;
         restore_spec.incoming_exec = Some("defer".into());
         restore_spec.ram_file = Some(RamBackendSpec::FileCow(ram_bin));
 
         let restore_no_uring = build_qemu_args(&restore_spec, &probes_no_uring).unwrap();
-        let restore_target_drive = restore_no_uring
+        assert!(restore_no_uring
             .iter()
-            .find(|a| a.starts_with("id=target,if=none,"))
-            .expect("restore target drive present");
-        assert!(restore_target_drive.contains("cache=writeback,aio=threads"));
+            .any(|a| a == "driver=null-co,node-name=null_s0,size=70368744177664,read-zeroes=on"));
+        assert!(!restore_no_uring.iter().any(|a| a.starts_with("id=target,")));
+
+        let add_payload = build_blockdev_add_for_node(
+            "d_fmt_1",
+            &target_img,
+            "raw",
+            false,
+            AioBackend::Threads,
+            false,
+            false,
+        );
+        assert_eq!(add_payload["node-name"], "d_fmt_1");
+        assert_eq!(add_payload["file"]["aio"], "threads");
+        assert_eq!(add_payload["cache"]["direct"], false);
 
         // Read-only S_IFREG target follows select_aio_and_cache_with_probes (O_DIRECT when supported).
         cold_spec.target.as_mut().unwrap().read_only = true;
@@ -3140,6 +3351,301 @@ mod tests {
             "cache={expected_ro_cache},aio={},readonly=on",
             expected_ro_aio.as_str()
         )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_ro_qcow2_overlay_header_and_metadata_cover_small_and_64tib() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-ro-qcow2-ovl")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Zero size rejected.
+        assert!(create_ephemeral_ro_qcow2_overlay(&dir.join("zero.qcow2"), 0).is_err());
+
+        // Unaligned 512B rounds up to 4096 and occupies 4 clusters (256 KiB).
+        let small = dir.join("small.qcow2");
+        create_ephemeral_ro_qcow2_overlay(&small, 512).unwrap();
+        let small_meta = fs::metadata(&small).unwrap();
+        assert_eq!(small_meta.len(), 256 * 1024);
+        assert_eq!(probe_disk_virtual_size_bytes(&small, "qcow2"), Some(4096));
+
+        let small_bytes = fs::read(&small).unwrap();
+        assert_eq!(u32::from_be_bytes(small_bytes[0..4].try_into().unwrap()), 0x5146_49fb);
+        assert_eq!(u32::from_be_bytes(small_bytes[4..8].try_into().unwrap()), 3);
+        assert_eq!(u64::from_be_bytes(small_bytes[8..16].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(small_bytes[20..24].try_into().unwrap()), 16);
+        assert_eq!(u64::from_be_bytes(small_bytes[24..32].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_be_bytes(small_bytes[32..36].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(small_bytes[36..40].try_into().unwrap()), 1);
+        assert_eq!(u64::from_be_bytes(small_bytes[40..48].try_into().unwrap()), 0x30000);
+        assert_eq!(u64::from_be_bytes(small_bytes[48..56].try_into().unwrap()), 0x10000);
+        assert_eq!(u32::from_be_bytes(small_bytes[56..60].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(small_bytes[96..100].try_into().unwrap()), 4);
+        assert_eq!(u32::from_be_bytes(small_bytes[100..104].try_into().unwrap()), 104);
+        assert_eq!(
+            u64::from_be_bytes(small_bytes[0x10000..0x10008].try_into().unwrap()),
+            0x20000
+        );
+        for c in 0..4usize {
+            let off = 0x20000 + c * 2;
+            assert_eq!(u16::from_be_bytes(small_bytes[off..off + 2].try_into().unwrap()), 1);
+        }
+        assert_eq!(
+            u16::from_be_bytes(small_bytes[0x20008..0x2000a].try_into().unwrap()),
+            0
+        );
+
+        // 64 TiB has 131072 L1 entries (1 MiB = 16 clusters) -> 19 total metadata clusters.
+        let huge = dir.join("huge.qcow2");
+        create_ephemeral_ro_qcow2_overlay(&huge, FAST_BOOT_PLACEHOLDER_BYTES).unwrap();
+        assert_eq!(fs::metadata(&huge).unwrap().len(), 19 * 65536);
+        assert_eq!(
+            probe_disk_virtual_size_bytes(&huge, "qcow2"),
+            Some(FAST_BOOT_PLACEHOLDER_BYTES)
+        );
+        let huge_bytes = fs::read(&huge).unwrap();
+        assert_eq!(u32::from_be_bytes(huge_bytes[36..40].try_into().unwrap()), 131_072);
+        for c in 0..19usize {
+            let off = 0x20000 + c * 2;
+            assert_eq!(u16::from_be_bytes(huge_bytes[off..off + 2].try_into().unwrap()), 1);
+        }
+        assert_eq!(
+            u16::from_be_bytes(huge_bytes[0x20026..0x20028].try_into().unwrap()),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn find_embedded_qemu_runtime() -> Option<(PathBuf, PathBuf)> {
+        let home = std::env::var_os("HOME")?;
+        let runtime_root = PathBuf::from(home).join(".cache/anymacfs/runtime");
+        let entries = fs::read_dir(runtime_root).ok()?;
+        for entry in entries.flatten() {
+            let root = entry.path();
+            let bin = root.join("bin/qemu-system-x86_64");
+            let share = root.join("share/qemu");
+            if bin.is_file() && share.is_dir() {
+                return Some((bin, share));
+            }
+        }
+        None
+    }
+
+    fn find_hfs_plain_img() -> Option<PathBuf> {
+        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-disks/hfs_plain.img");
+        if local.is_file() {
+            return Some(local);
+        }
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "--git-common-dir"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let common_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let main_root = if common_dir.is_absolute() {
+            common_dir.parent()?.to_path_buf()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(common_dir)
+                .parent()?
+                .to_path_buf()
+        };
+        let candidate = main_root.join(".tmp/test-disks/hfs_plain.img");
+        candidate.is_file().then_some(candidate)
+    }
+
+    #[tokio::test]
+    async fn real_qemu_multi_slot_rw_ro_overlay_reopen_detach_and_usb_hub_overflow() {
+        let Some((qemu_bin, qemu_share)) = find_embedded_qemu_runtime() else {
+            eprintln!("skipping real QEMU test: embedded runtime qemu-system-x86_64 not found");
+            return;
+        };
+        let Some(hfs_src) = find_hfs_plain_img() else {
+            eprintln!("skipping real QEMU test: .tmp/test-disks/hfs_plain.img not found");
+            return;
+        };
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-live-slots")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let hfs_copy = dir.join("hfs_copy.img");
+        let cp_ok = std::process::Command::new("cp")
+            .arg("--reflink=auto")
+            .arg(&hfs_src)
+            .arg(&hfs_copy)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !cp_ok {
+            fs::copy(&hfs_src, &hfs_copy).unwrap();
+        }
+        let copy_size = probe_target_size_bytes(&hfs_copy).unwrap();
+
+        let mut args = vec![
+            "-L".to_string(),
+            qemu_share.to_string_lossy().into_owned(),
+            "-machine".to_string(),
+            "q35".to_string(),
+            "-display".to_string(),
+            "none".to_string(),
+            "-vga".to_string(),
+            "none".to_string(),
+            "-nic".to_string(),
+            "none".to_string(),
+            "-S".to_string(),
+        ];
+        args.extend(hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 512));
+        args.push("-qmp".into());
+        args.push("unix:qmp.sock,server=on,wait=off".into());
+
+        let mut child = tokio::process::Command::new(&qemu_bin)
+            .current_dir(&dir)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let dir_fd = File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!("/proc/self/fd/{}/qmp.sock", dir_fd.as_raw_fd()));
+        let mut qmp = crate::qemu::qmp::QmpClient::connect(&sock, std::time::Duration::from_secs(5))
+            .await
+            .expect("QMP connect to embedded QEMU 10.2.4");
+
+        // 1. RW fast-slot attach -> reopen -> detach on slot_s0.
+        qmp.blockdev_add(build_blockdev_add_for_node(
+            "d_fmt_1",
+            &hfs_copy,
+            "raw",
+            false,
+            AioBackend::Threads,
+            false,
+            false,
+        ))
+        .await
+        .expect("blockdev-add RW");
+        qmp.blockdev_reopen(vec![build_slot_reopen_option(&fast_slot_raw_node(0), "d_fmt_1")])
+            .await
+            .expect("blockdev-reopen RW slot_s0");
+        qmp.blockdev_reopen(vec![build_slot_reopen_option(
+            &fast_slot_raw_node(0),
+            &fast_slot_null_node(0),
+        )])
+        .await
+        .expect("blockdev-reopen slot_s0 back to null_s0");
+        qmp.blockdev_del("d_fmt_1").await.expect("blockdev-del RW");
+
+        // 2. RO fast-slot attach via strictly read-only backing node + ephemeral 256 KiB QCOW2 v3 overlay.
+        let ro_ovl = dir.join("ro-ovl-2.qcow2");
+        create_ephemeral_ro_qcow2_overlay(&ro_ovl, copy_size).unwrap();
+        assert_eq!(fs::metadata(&ro_ovl).unwrap().len(), 256 * 1024);
+
+        let before_mtime = fs::metadata(&hfs_copy).unwrap().mtime();
+        let before_len = fs::metadata(&hfs_copy).unwrap().len();
+        qmp.blockdev_add(build_blockdev_add_for_node(
+            "d_fmt_2",
+            &hfs_copy,
+            "raw",
+            true,
+            AioBackend::Threads,
+            false,
+            false,
+        ))
+        .await
+        .expect("blockdev-add RO");
+        qmp.blockdev_add(build_ro_overlay_blockdev_add("d_ovl_2", &ro_ovl, "d_fmt_2"))
+            .await
+            .expect("blockdev-add RO overlay");
+        qmp.blockdev_reopen(vec![build_slot_reopen_option(&fast_slot_raw_node(12), "d_ovl_2")])
+            .await
+            .expect("blockdev-reopen RO overlay onto 4Kn slot_s12");
+        qmp.blockdev_reopen(vec![build_slot_reopen_option(
+            &fast_slot_raw_node(12),
+            &fast_slot_null_node(12),
+        )])
+        .await
+        .expect("blockdev-reopen slot_s12 back to null_s12");
+        qmp.blockdev_del("d_ovl_2").await.expect("blockdev-del RO overlay");
+        qmp.blockdev_del("d_fmt_2").await.expect("blockdev-del RO backing");
+        assert_eq!(fs::metadata(&hfs_copy).unwrap().mtime(), before_mtime);
+        assert_eq!(fs::metadata(&hfs_copy).unwrap().len(), before_len);
+
+        // 3. Direct USB overflow + chained usb-hub dotted port paths on xhci.0.
+        qmp.blockdev_add(build_blockdev_add_for_node(
+            "d_fmt_3",
+            &hfs_copy,
+            "raw",
+            true,
+            AioBackend::Threads,
+            false,
+            false,
+        ))
+        .await
+        .expect("blockdev-add USB RO");
+        qmp.device_add(serde_json::json!({
+            "driver": "usb-storage",
+            "id": "usb_d3",
+            "bus": "xhci.0",
+            "port": "14",
+            "drive": "d_fmt_3",
+            "serial": "ANYMACFS-U3",
+            "removable": true
+        }))
+        .await
+        .expect("device_add usb-storage port 14");
+        qmp.device_add(serde_json::json!({
+            "driver": "usb-hub",
+            "id": "uhub_1",
+            "bus": "xhci.0",
+            "port": "15"
+        }))
+        .await
+        .expect("device_add usb-hub port 15");
+        qmp.blockdev_add(serde_json::json!({
+            "node-name": "d_fmt_4",
+            "driver": "null-co",
+            "size": 1048576
+        }))
+        .await
+        .unwrap();
+        qmp.device_add(serde_json::json!({
+            "driver": "usb-storage",
+            "id": "usb_d4",
+            "bus": "xhci.0",
+            "port": "15.1",
+            "drive": "d_fmt_4",
+            "serial": "ANYMACFS-U4",
+            "removable": true
+        }))
+        .await
+        .expect("device_add usb-storage port 15.1");
+        qmp.device_del("usb_d3").await.unwrap();
+        let mut del_ok = false;
+        for _ in 0..40 {
+            if qmp.blockdev_del("d_fmt_3").await.is_ok() {
+                del_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(del_ok, "blockdev-del d_fmt_3 timed out after device_del");
+
+        let _ = qmp.quit().await;
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "QEMU exited with {status}");
 
         let _ = fs::remove_dir_all(&dir);
     }

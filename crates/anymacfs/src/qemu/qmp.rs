@@ -228,6 +228,12 @@ impl QmpClient {
         Ok(())
     }
 
+    pub async fn blockdev_reopen(&mut self, options: Vec<Value>) -> Result<(), QmpError> {
+        self.execute("blockdev-reopen", Some(json!({ "options": options })))
+            .await?;
+        Ok(())
+    }
+
     pub async fn block_resize(&mut self, node_name: &str, size: u64) -> Result<(), QmpError> {
         self.execute(
             "block_resize",
@@ -363,6 +369,59 @@ mod tests {
             .unwrap();
         client
             .migrate_incoming("file:/cache/snap/vmstate.bin")
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qmp_client_blockdev_reopen_wire_format() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qmp-reopen")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_fd = std::fs::File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!(
+            "/proc/self/fd/{}/qmp.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+        ));
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "blockdev-reopen");
+            assert_eq!(v["arguments"]["options"][0]["node-name"], "slot_s0");
+            assert_eq!(v["arguments"]["options"][0]["driver"], "raw");
+            assert_eq!(v["arguments"]["options"][0]["file"], "d_fmt_1");
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+        });
+
+        let mut client = QmpClient::connect(&sock, Duration::from_secs(2))
+            .await
+            .unwrap();
+        client
+            .blockdev_reopen(vec![json!({
+                "node-name": "slot_s0",
+                "driver": "raw",
+                "file": "d_fmt_1"
+            })])
             .await
             .unwrap();
         server.await.unwrap();

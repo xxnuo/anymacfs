@@ -2,6 +2,7 @@ pub mod args;
 pub mod qmp;
 pub mod snapshot;
 
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -29,20 +30,24 @@ use crate::config::{is_container_env, DiskBus, RuntimeConfig};
 use crate::disk::try_set_nocow;
 use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
-    build_hotplug_blockdev_add, build_hotplug_device_adds, build_qemu_args, detect_disk_format,
-    is_block_device, normalize_cpu_cores, probe_block_sector_sizes, probe_host,
-    probe_target_size_bytes, resolve_recovery_raw_path, select_target_aio_and_cache_with_probes,
-    HostProbes, HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes,
-    TargetDiskSpec, FAST_BOOT_PLACEHOLDER_BYTES, HOTPLUG_BLOCKDEV_NODE,
+    build_blockdev_add_for_node, build_hotplug_blockdev_add, build_hotplug_device_adds,
+    build_qemu_args, build_ro_overlay_blockdev_add, build_slot_reopen_option,
+    create_ephemeral_ro_qcow2_overlay, detect_disk_format, fast_slot_raw_node,
+    fast_slot_serial, fast_slot_null_node, is_block_device, normalize_cpu_cores,
+    probe_block_sector_sizes, probe_disk_virtual_size_bytes, probe_host,
+    resolve_recovery_raw_path, select_target_aio_and_cache_with_probes, HostProbes, HotplugBus,
+    QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes, TargetDiskSpec,
+    FAST_BOOT_PLACEHOLDER_BYTES, FAST_SLOT_512_COUNT, FAST_SLOT_TOTAL_COUNT,
+    HOTPLUG_BLOCKDEV_NODE, HOTPLUG_USB_BUS,
 };
 use qmp::{QmpClient, QmpError};
 use snapshot::{
     build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
     check_zstd_available, copy_file_atomic, copy_staged_ram_to_readonly,
-    finalize_ram_file_readonly, net_vsock_cid, peek_snapshot_vsock_cid, probe_dir_avail_bytes,
-    probe_qemu_version, read_snapshot_token, set_dir_nocow, snapshot_dir_for_sector_size,
-    snapshots_root, validate_snapshot, validate_x_ignore_shared_vmstate_size,
-    write_snapshot_meta_atomic,
+    finalize_ram_file_readonly, net_vsock_cid, normalize_snapshot_sector_size,
+    peek_snapshot_vsock_cid, probe_dir_avail_bytes, probe_qemu_version, read_snapshot_token,
+    set_dir_nocow, snapshot_dir_for_hotplug_bus, snapshots_root, validate_snapshot,
+    validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
     write_snapshot_token_atomic, SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths,
     RAM_FILENAME, VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
@@ -74,6 +79,274 @@ pub enum QemuError {
 
 static VM_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const USB_HUB_LEAF_PORTS: usize = 7;
+const USB_HUB_CHAIN_PORT: usize = 8;
+const USB_HUB_PREFERRED_MAX_DEPTH: usize = 4;
+const USB_HUB_ABSOLUTE_MAX_DEPTH: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsbPortSlot {
+    bus: String,
+    port: String,
+}
+
+#[derive(Debug, Clone)]
+struct UsbHubChain {
+    root_port: usize,
+    next_hub_port: String,
+    depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsbHubCreatePlan {
+    hub_id: String,
+    bus: String,
+    hub_port: String,
+    root_port: usize,
+    depth: usize,
+    is_new_root_chain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsbAllocPlan {
+    Existing(UsbPortSlot),
+    CreateHub(UsbHubCreatePlan),
+}
+
+#[derive(Debug)]
+struct UsbPortTree {
+    root_ports: usize,
+    direct_free: VecDeque<String>,
+    direct_in_use: HashSet<usize>,
+    hub_free: VecDeque<String>,
+    hub_chains: Vec<UsbHubChain>,
+    hub_root_used: HashSet<usize>,
+    next_hub_id: u64,
+}
+
+impl UsbPortTree {
+    fn new(root_ports: usize) -> Self {
+        let usable_root_ports = root_ports.max(2);
+        let direct_free = (1..usable_root_ports).map(|p| p.to_string()).collect();
+        Self {
+            root_ports: usable_root_ports,
+            direct_free,
+            direct_in_use: HashSet::new(),
+            hub_free: VecDeque::new(),
+            hub_chains: Vec::new(),
+            hub_root_used: HashSet::new(),
+            next_hub_id: 1,
+        }
+    }
+
+    fn plan_allocate(&mut self) -> Result<UsbAllocPlan, QemuError> {
+        if let Some(port) = self.direct_free.pop_front() {
+            if let Ok(idx) = port.parse::<usize>() {
+                self.direct_in_use.insert(idx);
+            }
+            return Ok(UsbAllocPlan::Existing(UsbPortSlot {
+                bus: HOTPLUG_USB_BUS.to_string(),
+                port,
+            }));
+        }
+        if let Some(port) = self.hub_free.pop_front() {
+            return Ok(UsbAllocPlan::Existing(UsbPortSlot {
+                bus: HOTPLUG_USB_BUS.to_string(),
+                port,
+            }));
+        }
+
+        // 1. Mount first hub chain on highest root port (port 15 on p2=15,p3=15 xhci).
+        if !self.hub_root_used.contains(&self.root_ports) {
+            let hub_id = format!("uhub_{}", self.next_hub_id);
+            return Ok(UsbAllocPlan::CreateHub(UsbHubCreatePlan {
+                hub_id,
+                bus: HOTPLUG_USB_BUS.to_string(),
+                hub_port: self.root_ports.to_string(),
+                root_port: self.root_ports,
+                depth: 1,
+                is_new_root_chain: true,
+            }));
+        }
+
+        // 2. Extend an existing chain up to 4 tiers via hub port 8.
+        if let Some(chain) = self
+            .hub_chains
+            .iter()
+            .find(|c| c.depth < USB_HUB_PREFERRED_MAX_DEPTH)
+        {
+            let hub_id = format!("uhub_{}", self.next_hub_id);
+            return Ok(UsbAllocPlan::CreateHub(UsbHubCreatePlan {
+                hub_id,
+                bus: HOTPLUG_USB_BUS.to_string(),
+                hub_port: chain.next_hub_port.clone(),
+                root_port: chain.root_port,
+                depth: chain.depth + 1,
+                is_new_root_chain: false,
+            }));
+        }
+
+        // 3. Promote another free root port (14..=11) into a new hub chain when unoccupied.
+        let min_hub_root = self.root_ports.saturating_sub(4).max(1);
+        for rp in (min_hub_root..self.root_ports).rev() {
+            if !self.hub_root_used.contains(&rp) && !self.direct_in_use.contains(&rp) {
+                let hub_id = format!("uhub_{}", self.next_hub_id);
+                return Ok(UsbAllocPlan::CreateHub(UsbHubCreatePlan {
+                    hub_id,
+                    bus: HOTPLUG_USB_BUS.to_string(),
+                    hub_port: rp.to_string(),
+                    root_port: rp,
+                    depth: 1,
+                    is_new_root_chain: true,
+                }));
+            }
+        }
+
+        // 4. Fallback: QEMU 10.2.4 allows hub chaining up to depth 5 on port 8.
+        if let Some(chain) = self
+            .hub_chains
+            .iter()
+            .find(|c| c.depth < USB_HUB_ABSOLUTE_MAX_DEPTH)
+        {
+            let hub_id = format!("uhub_{}", self.next_hub_id);
+            return Ok(UsbAllocPlan::CreateHub(UsbHubCreatePlan {
+                hub_id,
+                bus: HOTPLUG_USB_BUS.to_string(),
+                hub_port: chain.next_hub_port.clone(),
+                root_port: chain.root_port,
+                depth: chain.depth + 1,
+                is_new_root_chain: false,
+            }));
+        }
+
+        Err(QemuError::Qmp(QmpError::Protocol(
+            "USB hub port tree exhausted (max chain depth reached on all available root ports)"
+                .into(),
+        )))
+    }
+
+    fn commit_hub(&mut self, plan: &UsbHubCreatePlan) -> UsbPortSlot {
+        self.next_hub_id = self.next_hub_id.saturating_add(1);
+        let next_hub_port = format!("{}.{USB_HUB_CHAIN_PORT}", plan.hub_port);
+        if plan.is_new_root_chain {
+            self.hub_root_used.insert(plan.root_port);
+            let rp_str = plan.root_port.to_string();
+            self.direct_free.retain(|p| p != &rp_str);
+            self.hub_chains.push(UsbHubChain {
+                root_port: plan.root_port,
+                next_hub_port,
+                depth: plan.depth,
+            });
+        } else if let Some(chain) = self
+            .hub_chains
+            .iter_mut()
+            .find(|c| c.root_port == plan.root_port)
+        {
+            chain.next_hub_port = next_hub_port;
+            chain.depth = plan.depth;
+        }
+        // Ports 2..=7 go to hub_free; port 1 is returned directly to the caller.
+        for leaf in 2..=USB_HUB_LEAF_PORTS {
+            self.hub_free
+                .push_back(format!("{}.{leaf}", plan.hub_port));
+        }
+        UsbPortSlot {
+            bus: plan.bus.clone(),
+            port: format!("{}.1", plan.hub_port),
+        }
+    }
+
+    fn release_port(&mut self, slot: UsbPortSlot, to_front: bool) {
+        if !slot.port.contains('.') {
+            if let Ok(idx) = slot.port.parse::<usize>() {
+                self.direct_in_use.remove(&idx);
+                if self.hub_root_used.contains(&idx) {
+                    return;
+                }
+            }
+            if to_front {
+                self.direct_free.push_front(slot.port);
+            } else {
+                self.direct_free.push_back(slot.port);
+            }
+        } else if to_front {
+            self.hub_free.push_front(slot.port);
+        } else {
+            self.hub_free.push_back(slot.port);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SlotTable {
+    free_512: VecDeque<usize>,
+    free_4kn: VecDeque<usize>,
+    usb_tree: UsbPortTree,
+    next_seq: u64,
+}
+
+impl SlotTable {
+    fn new(hotplug_bus: HotplugBus) -> Self {
+        let usb_root_ports = if hotplug_bus.is_preattached_swap() {
+            15
+        } else {
+            4
+        };
+        Self {
+            free_512: (0..FAST_SLOT_512_COUNT).collect(),
+            free_4kn: (FAST_SLOT_512_COUNT..FAST_SLOT_TOTAL_COUNT).collect(),
+            usb_tree: UsbPortTree::new(usb_root_ports),
+            next_seq: 1,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn alloc_fast_slot(&mut self, logical_block_size: u32) -> Option<usize> {
+        match logical_block_size {
+            512 => self.free_512.pop_front(),
+            4096 => self.free_4kn.pop_front(),
+            _ => None,
+        }
+    }
+
+    fn release_fast_slot(&mut self, idx: usize, to_front: bool) {
+        if idx < FAST_SLOT_512_COUNT {
+            if to_front {
+                self.free_512.push_front(idx);
+            } else {
+                self.free_512.push_back(idx);
+            }
+        } else if idx < FAST_SLOT_TOTAL_COUNT {
+            if to_front {
+                self.free_4kn.push_front(idx);
+            } else {
+                self.free_4kn.push_back(idx);
+            }
+        }
+    }
+}
+
+/// Handle representing a disk currently attached to a running [`QemuVm`] (either via a
+/// pre-attached `virtio-blk-pci` fast slot or a dynamically hotplugged `usb-storage` slot).
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct AttachedDiskSlot {
+    pub slot_index: Option<usize>,
+    pub serial_tag: String,
+    pub bus: DiskBus,
+    pub fast_disk_bus: bool,
+    fmt_node: String,
+    overlay_node: Option<String>,
+    ro_overlay_path: Option<PathBuf>,
+    usb_dev_id: Option<String>,
+    usb_port: Option<UsbPortSlot>,
+}
+
 pub struct QemuVm {
     run_dir: PathBuf,
     qmp_sock: PathBuf,
@@ -87,6 +360,9 @@ pub struct QemuVm {
     serial_tail_stop: Arc<AtomicBool>,
     serial_tail_task: Option<JoinHandle<()>>,
     target_hotplugged: Arc<tokio::sync::Mutex<bool>>,
+    slots: Arc<tokio::sync::Mutex<SlotTable>>,
+    qmp_lock: Arc<tokio::sync::Mutex<()>>,
+    initial_attached_slot: Arc<tokio::sync::Mutex<Option<AttachedDiskSlot>>>,
     hotplug_bus: HotplugBus,
     effective_target_bus: DiskBus,
     cleaned_up: bool,
@@ -131,15 +407,24 @@ impl QemuVm {
         .await
     }
 
+    /// Launches (or restores from snapshot) an idle shared `FAST_BOOT=1` VM with all 16
+    /// `virtio-blk-pci` fast slots left on `null_s*` so callers can attach disks explicitly via
+    /// [`QemuVm::attach_target_disk`].
+    pub async fn launch_fast_boot_idle(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+    ) -> Result<(Self, bool), QemuError> {
+        Self::launch_fast_boot_inner(cfg, recovery, boot_img, false).await
+    }
+
     /// Launches a `FAST_BOOT=1` VM:
     /// - Default (`SnapshotMode::SharedRam` + `HotplugBus::VirtioBlkSwap`):
     ///   restores guest RAM in <0.1s via read-only (`0444`) `ram.bin` (`MAP_PRIVATE` CoW
-    ///   `share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`), swapping the
-    ///   pre-attached 64 TiB `null-co` `virtio-blk-pci` (`serial=ANYMACFS-TGT`) directly to the
-    ///   real target `-drive id=target` at launch time.
-    /// - Native 4Kn (`logical_block_size == 4096`) physical block devices use a dedicated
-    ///   `{ver}-{cores}c-{ram}m-4kn` snapshot template with `logical_block_size=4096,physical_block_size=4096`
-    ///   baked into `vblk_target` (saving on 1st mount, hot-restoring in ~1.2s thereafter).
+    ///   `share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`), using a single
+    ///   unified `{ver}-{cores}c-{ram}m` snapshot with 12 x 512B + 4 x 4Kn `virtio-blk-pci` slots
+    ///   and `nec-usb-xhci` (`p2=15,p3=15`) for unlimited USB overflow. When `cfg.target` is `Some`,
+    ///   attaches it immediately via [`QemuVm::attach_target_disk`].
     /// - Safe fallbacks: `ANYMACFS_SNAPSHOT_MODE=zstd` (streaming `vmstate.zst`) and
     ///   `ANYMACFS_HOTPLUG_BUS=usb` (`nec-usb-xhci` + `usb-storage` QMP hotplug).
     pub async fn launch_fast_boot(
@@ -147,29 +432,41 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<(Self, bool), QemuError> {
-        let target_logical_block_size = cfg
+        Self::launch_fast_boot_inner(cfg, recovery, boot_img, true).await
+    }
+
+    async fn launch_fast_boot_inner(
+        cfg: &RuntimeConfig,
+        recovery: &RecoveryArtifacts,
+        boot_img: &BootImgArtifacts,
+        attach_initial_target: bool,
+    ) -> Result<(Self, bool), QemuError> {
+        let hotplug_bus = effective_hotplug_bus(cfg);
+        let raw_target_sector_size = cfg
             .target
             .as_deref()
             .map(|t| target_logical_block_size_for_sector_sizes(probe_block_sector_sizes(Path::new(t))))
             .unwrap_or(512);
+        let snap_sector_size =
+            normalize_snapshot_sector_size(hotplug_bus.tag(), raw_target_sector_size);
 
         let snap_mode = SnapshotMode::selected();
         if snap_mode == SnapshotMode::Zstd {
             check_zstd_available()?;
         }
-        let hotplug_bus = effective_hotplug_bus(cfg);
 
         let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
         let snaps_root = snapshots_root(&cfg.cache_dir);
         if fs::create_dir_all(&snaps_root).is_ok() {
             try_set_nocow(&snaps_root);
         }
-        let snap_dir = snapshot_dir_for_sector_size(
+        let snap_dir = snapshot_dir_for_hotplug_bus(
             &cfg.cache_dir,
             cfg.macos_version,
             norm_cores,
             cfg.ram_mib,
-            target_logical_block_size,
+            hotplug_bus.tag(),
+            raw_target_sector_size,
         );
         let qemu_bin = cfg.resolve_qemu_bin();
         let qemu_ver = probe_qemu_version(&qemu_bin);
@@ -194,7 +491,7 @@ impl QemuVm {
             hotplug_bus.tag(),
         )
         .with_snapshot_mode(snap_mode)
-        .with_target_logical_block_size(target_logical_block_size);
+        .with_target_logical_block_size(snap_sector_size);
 
         match validate_snapshot(&snap_dir, &expected) {
             Ok(_meta) => {
@@ -203,7 +500,7 @@ impl QemuVm {
                     net = tap.mode.label(),
                     mode = snap_mode.as_str(),
                     bus = hotplug_bus.tag(),
-                    sector_size = target_logical_block_size,
+                    sector_size = snap_sector_size,
                     "matched valid FAST_BOOT snapshot; restoring VM state"
                 );
                 match Self::try_restore_snapshot(
@@ -214,11 +511,21 @@ impl QemuVm {
                     &snap_dir,
                     snap_mode,
                     hotplug_bus,
-                    target_logical_block_size,
+                    snap_sector_size,
+                    attach_initial_target,
                 )
                 .await
                 {
-                    Ok(vm) => return Ok((vm, true)),
+                    Ok(vm) => {
+                        if attach_initial_target && hotplug_bus.is_preattached_swap() {
+                            if let Err(e) = vm.attach_initial_target_if_configured(cfg).await {
+                                let mut vm = vm;
+                                vm.shutdown(None).await;
+                                return Err(e);
+                            }
+                        }
+                        return Ok((vm, true));
+                    }
                     Err(err) => {
                         warn!(
                             error = %err,
@@ -235,7 +542,7 @@ impl QemuVm {
                     dir = %snap_dir.display(),
                     mode = snap_mode.as_str(),
                     bus = hotplug_bus.tag(),
-                    sector_size = target_logical_block_size,
+                    sector_size = snap_sector_size,
                     reason = %reason,
                     "no reusable FAST_BOOT snapshot; cold-booting to create snapshot"
                 );
@@ -263,7 +570,7 @@ impl QemuVm {
             true,
             true,
             hotplug_bus,
-            target_logical_block_size,
+            snap_sector_size,
             save_ram_backend.clone(),
             None,
         )
@@ -287,7 +594,7 @@ impl QemuVm {
                     true,
                     true,
                     hotplug_bus,
-                    target_logical_block_size,
+                    snap_sector_size,
                     save_ram_backend.clone(),
                     None,
                 )
@@ -341,7 +648,7 @@ impl QemuVm {
                     stage,
                     qemu_ver,
                     hotplug_bus,
-                    target_logical_block_size,
+                    snap_sector_size,
                 )
                 .await
                 {
@@ -353,15 +660,14 @@ impl QemuVm {
                 };
 
                 // Immediately restore from the read-only (`0444`) `ram.bin` via `MAP_PRIVATE` CoW
-                // (~60-90 ms) so cached `ram.bin` is NEVER mutated and `VirtioBlkSwap` attaches the
-                // real target disk on `-drive id=target`.
+                // (~60-90 ms) so cached `ram.bin` is NEVER mutated.
                 let restore_tap = TapHandle::setup_for_env_with_cid(
                     is_container_env(),
                     cfg.agent_mtu,
                     cfg.agent_port,
                     saved_cid,
                 );
-                let restored = Self::try_restore_snapshot(
+                let mut restored = Self::try_restore_snapshot(
                     cfg,
                     recovery,
                     boot_img,
@@ -369,9 +675,16 @@ impl QemuVm {
                     &snap_dir,
                     snap_mode,
                     hotplug_bus,
-                    target_logical_block_size,
+                    snap_sector_size,
+                    attach_initial_target,
                 )
                 .await?;
+                if attach_initial_target && hotplug_bus.is_preattached_swap() {
+                    if let Err(e) = restored.attach_initial_target_if_configured(cfg).await {
+                        restored.shutdown(None).await;
+                        return Err(e);
+                    }
+                }
                 Ok((restored, false))
             }
             SnapshotMode::Zstd => {
@@ -383,7 +696,7 @@ impl QemuVm {
                     &snap_dir,
                     qemu_ver,
                     hotplug_bus,
-                    target_logical_block_size,
+                    snap_sector_size,
                 )
                 .await
                 {
@@ -391,7 +704,8 @@ impl QemuVm {
                     return Err(e);
                 }
 
-                if hotplug_bus.is_preattached_swap() && cfg.target.is_some() {
+                if hotplug_bus.is_preattached_swap() && attach_initial_target && cfg.target.is_some()
+                {
                     let saved_cid = net_vsock_cid(&vm.tap.mode);
                     let _ = qmp.quit().await;
                     drop(qmp);
@@ -403,7 +717,7 @@ impl QemuVm {
                         cfg.agent_port,
                         saved_cid,
                     );
-                    let restored = Self::try_restore_snapshot(
+                    let mut restored = Self::try_restore_snapshot(
                         cfg,
                         recovery,
                         boot_img,
@@ -411,13 +725,19 @@ impl QemuVm {
                         &snap_dir,
                         snap_mode,
                         hotplug_bus,
-                        target_logical_block_size,
+                        snap_sector_size,
+                        attach_initial_target,
                     )
                     .await?;
+                    if let Err(e) = restored.attach_initial_target_if_configured(cfg).await {
+                        restored.shutdown(None).await;
+                        return Err(e);
+                    }
                     return Ok((restored, false));
                 }
 
-                if cfg.target.is_some() {
+                if attach_initial_target && !hotplug_bus.is_preattached_swap() && cfg.target.is_some()
+                {
                     if let Err(e) =
                         hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes, hotplug_bus).await
                     {
@@ -437,6 +757,61 @@ impl QemuVm {
         }
     }
 
+    async fn attach_initial_target_if_configured(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
+        let Some(ref target_str) = cfg.target else {
+            return Ok(());
+        };
+        let slot = self
+            .attach_target_disk(Path::new(target_str), cfg.read_only)
+            .await?;
+        *self.initial_attached_slot.lock().await = Some(slot);
+        *self.target_hotplugged.lock().await = true;
+        Ok(())
+    }
+
+    /// Takes ownership of the [`AttachedDiskSlot`] automatically attached during
+    /// [`QemuVm::launch_fast_boot`] (returns `None` if already taken or launched idle).
+    pub async fn take_initial_attached_slot(&self) -> Option<AttachedDiskSlot> {
+        self.initial_attached_slot.lock().await.take()
+    }
+
+    /// Attaches a target disk dynamically via QMP:
+    /// - Uses a pre-attached `virtio-blk-pci` fast slot (`0..12` for 512B, `12..16` for 4Kn)
+    ///   when `VirtioBlkSwap` is active and virtual size is `<= 64 TiB`.
+    /// - For read-only disks on fast slots, opens the target strictly `read-only: true` and wraps
+    ///   it in an ephemeral sparse QCOW2 v3 overlay inside `self.run_dir` (`ro-ovl-<seq>.qcow2`).
+    /// - Overflows cleanly to `usb-storage` on `xhci.0` (dynamically chaining 8-port `usb-hub`
+    ///   devices via dotted port paths) when fast slots are full, sector size is exotic, size
+    ///   exceeds 64 TiB, or `hotplug_bus` is non-`VirtioBlkSwap`.
+    pub async fn attach_target_disk(
+        &self,
+        target: &Path,
+        read_only: bool,
+    ) -> Result<AttachedDiskSlot, QemuError> {
+        let _qmp_guard = self.qmp_lock.lock().await;
+        let mut qmp = self.connect_qmp(Duration::from_secs(10)).await?;
+        let mut slots = self.slots.lock().await;
+        attach_target_disk_on_qmp(
+            &mut qmp,
+            &mut slots,
+            &self.run_dir,
+            &self.probes,
+            self.hotplug_bus,
+            target,
+            read_only,
+        )
+        .await
+    }
+
+    /// Detaches a previously attached disk slot cleanly via QMP and recycles its slot/USB port to
+    /// the back of the FIFO free queue.
+    pub async fn detach_target_disk(&self, slot: AttachedDiskSlot) -> Result<(), QemuError> {
+        let _qmp_guard = self.qmp_lock.lock().await;
+        let mut qmp = self.connect_qmp(Duration::from_secs(10)).await?;
+        let mut slots = self.slots.lock().await;
+        detach_target_disk_on_qmp(&mut qmp, &mut slots, slot).await
+    }
+
     /// Hotplugs `cfg.target` via QMP when using a QMP-hotplug bus (e.g. `usb-storage`).
     /// Idempotent / no-op when `VirtioBlkSwap` already attached the target at restore time.
     pub async fn hotplug_target(&self, cfg: &RuntimeConfig) -> Result<(), QemuError> {
@@ -447,6 +822,7 @@ impl QemuVm {
         if *attached {
             return Ok(());
         }
+        let _qmp_guard = self.qmp_lock.lock().await;
         let mut qmp = self.connect_qmp(Duration::from_secs(10)).await?;
         hotplug_target_on_qmp(&mut qmp, cfg, &self.probes, self.hotplug_bus).await?;
         *attached = true;
@@ -463,6 +839,7 @@ impl QemuVm {
         snap_mode: SnapshotMode,
         hotplug_bus: HotplugBus,
         target_logical_block_size: u32,
+        attach_initial_target: bool,
     ) -> Result<Self, QemuError> {
         let paths = SnapshotPaths::from_dir(snap_dir);
         let token = read_snapshot_token(&paths.token)?;
@@ -473,7 +850,7 @@ impl QemuVm {
             ),
             SnapshotMode::Zstd => (build_restore_incoming_uri(&paths.vmstate_zst), None),
         };
-        let omit_target = !hotplug_bus.is_preattached_swap();
+        let omit_target = true;
 
         let mut vm = Self::launch_internal(
             cfg,
@@ -504,7 +881,7 @@ impl QemuVm {
                 }
             }
 
-            if !hotplug_bus.is_preattached_swap() && cfg.target.is_some() {
+            if attach_initial_target && !hotplug_bus.is_preattached_swap() && cfg.target.is_some() {
                 hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes, hotplug_bus).await?;
                 *vm.target_hotplugged.lock().await = true;
             }
@@ -737,6 +1114,9 @@ impl QemuVm {
             serial_tail_stop,
             serial_tail_task,
             target_hotplugged: Arc::new(tokio::sync::Mutex::new(target_already_attached)),
+            slots: Arc::new(tokio::sync::Mutex::new(SlotTable::new(hotplug_bus))),
+            qmp_lock: Arc::new(tokio::sync::Mutex::new(())),
+            initial_attached_slot: Arc::new(tokio::sync::Mutex::new(None)),
             hotplug_bus,
             effective_target_bus,
             cleaned_up: false,
@@ -1278,6 +1658,283 @@ async fn wait_for_migrate_done(
     }
 }
 
+async fn attach_target_disk_on_qmp(
+    qmp: &mut QmpClient,
+    slots: &mut SlotTable,
+    run_dir: &Path,
+    probes: &HostProbes,
+    hotplug_bus: HotplugBus,
+    target: &Path,
+    read_only: bool,
+) -> Result<AttachedDiskSlot, QemuError> {
+    let format = detect_disk_format(target).to_string();
+    let sector_sizes = probe_block_sector_sizes(target);
+    let logical_sector = sector_sizes.map(|s| s.logical).unwrap_or(512);
+    let virtual_size_bytes = probe_disk_virtual_size_bytes(target, &format);
+    let is_blk = is_block_device(target);
+    let (aio, cache_mode, cache_direct) =
+        select_target_aio_and_cache_with_probes(target, read_only, probes);
+
+    let seq = slots.next_seq();
+    let fmt_node = format!("d_fmt_{seq}");
+
+    let fast_slot = if hotplug_bus.is_preattached_swap()
+        && matches!(logical_sector, 512 | 4096)
+        && virtual_size_bytes.is_some_and(|b| b > 0 && b <= FAST_BOOT_PLACEHOLDER_BYTES)
+    {
+        slots.alloc_fast_slot(logical_sector)
+    } else {
+        None
+    };
+
+    if let Some(slot_idx) = fast_slot {
+        let raw_node = fast_slot_raw_node(slot_idx);
+        let serial_tag = fast_slot_serial(slot_idx);
+        let fmt_opts = build_blockdev_add_for_node(
+            &fmt_node,
+            target,
+            &format,
+            read_only,
+            aio,
+            cache_direct,
+            is_blk,
+        );
+
+        if let Err(e) = qmp.blockdev_add(fmt_opts).await {
+            slots.release_fast_slot(slot_idx, true);
+            return Err(QemuError::Qmp(e));
+        }
+
+        if read_only {
+            let vsize = virtual_size_bytes.expect("checked Some(>0) above");
+            let ovl_node = format!("d_ovl_{seq}");
+            let ovl_path = run_dir.join(format!("ro-ovl-{seq}.qcow2"));
+            if let Err(e) = create_ephemeral_ro_qcow2_overlay(&ovl_path, vsize) {
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                let _ = fs::remove_file(&ovl_path);
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Io(e));
+            }
+            let ovl_opts = build_ro_overlay_blockdev_add(&ovl_node, &ovl_path, &fmt_node);
+            if let Err(e) = qmp.blockdev_add(ovl_opts).await {
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                let _ = fs::remove_file(&ovl_path);
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Qmp(e));
+            }
+            if let Err(e) = qmp
+                .blockdev_reopen(vec![build_slot_reopen_option(&raw_node, &ovl_node)])
+                .await
+            {
+                let _ = qmp.blockdev_del(&ovl_node).await;
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                let _ = fs::remove_file(&ovl_path);
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Qmp(e));
+            }
+            info!(
+                target = %target.display(),
+                slot_idx,
+                serial = %serial_tag,
+                format = %format,
+                read_only = true,
+                aio = aio.as_str(),
+                cache = cache_mode,
+                overlay = %ovl_path.display(),
+                "attached RO target disk to virtio-blk-pci fast slot via ephemeral QCOW2 overlay"
+            );
+            return Ok(AttachedDiskSlot {
+                slot_index: Some(slot_idx),
+                serial_tag,
+                bus: DiskBus::VirtioBlk,
+                fast_disk_bus: true,
+                fmt_node,
+                overlay_node: Some(ovl_node),
+                ro_overlay_path: Some(ovl_path),
+                usb_dev_id: None,
+                usb_port: None,
+            });
+        }
+
+        if let Err(e) = qmp
+            .blockdev_reopen(vec![build_slot_reopen_option(&raw_node, &fmt_node)])
+            .await
+        {
+            let _ = qmp.blockdev_del(&fmt_node).await;
+            slots.release_fast_slot(slot_idx, true);
+            return Err(QemuError::Qmp(e));
+        }
+
+        info!(
+            target = %target.display(),
+            slot_idx,
+            serial = %serial_tag,
+            format = %format,
+            read_only = false,
+            aio = aio.as_str(),
+            cache = cache_mode,
+            "attached RW target disk to virtio-blk-pci fast slot via blockdev-reopen"
+        );
+        return Ok(AttachedDiskSlot {
+            slot_index: Some(slot_idx),
+            serial_tag,
+            bus: DiskBus::VirtioBlk,
+            fast_disk_bus: true,
+            fmt_node,
+            overlay_node: None,
+            ro_overlay_path: None,
+            usb_dev_id: None,
+            usb_port: None,
+        });
+    }
+
+    // Overflow / exotic sector size / >64 TiB / non-VirtioBlkSwap -> USB storage on xhci.0.
+    let usb_port = match slots.usb_tree.plan_allocate()? {
+        UsbAllocPlan::Existing(slot) => slot,
+        UsbAllocPlan::CreateHub(plan) => {
+            let hub_opts = serde_json::json!({
+                "driver": "usb-hub",
+                "id": plan.hub_id,
+                "bus": plan.bus,
+                "port": plan.hub_port
+            });
+            qmp.device_add(hub_opts).await?;
+            info!(
+                hub_id = %plan.hub_id,
+                bus = %plan.bus,
+                port = %plan.hub_port,
+                depth = plan.depth,
+                "added dynamic 8-port usb-hub for overflow disk capacity"
+            );
+            slots.usb_tree.commit_hub(&plan)
+        }
+    };
+
+    let fmt_opts = build_blockdev_add_for_node(
+        &fmt_node,
+        target,
+        &format,
+        read_only,
+        aio,
+        cache_direct,
+        is_blk,
+    );
+    if let Err(e) = qmp.blockdev_add(fmt_opts).await {
+        slots.usb_tree.release_port(usb_port, true);
+        return Err(QemuError::Qmp(e));
+    }
+
+    let usb_dev_id = format!("usb_d{seq}");
+    let serial_tag = format!("ANYMACFS-U{seq}");
+    let mut dev_opts = serde_json::json!({
+        "driver": "usb-storage",
+        "id": usb_dev_id,
+        "bus": usb_port.bus,
+        "port": usb_port.port,
+        "drive": fmt_node,
+        "serial": serial_tag,
+        "removable": true
+    });
+    if let (Some(sz), Some(map)) = (sector_sizes.as_ref(), dev_opts.as_object_mut()) {
+        map.insert("logical_block_size".into(), serde_json::json!(sz.logical));
+        map.insert("physical_block_size".into(), serde_json::json!(sz.physical));
+    }
+    if let Err(e) = qmp.device_add(dev_opts).await {
+        let _ = qmp.blockdev_del(&fmt_node).await;
+        slots.usb_tree.release_port(usb_port, true);
+        return Err(QemuError::Qmp(e));
+    }
+
+    info!(
+        target = %target.display(),
+        usb_dev_id = %usb_dev_id,
+        bus = %usb_port.bus,
+        port = %usb_port.port,
+        serial = %serial_tag,
+        format = %format,
+        read_only,
+        aio = aio.as_str(),
+        cache = cache_mode,
+        "attached target disk via USB storage overflow"
+    );
+    Ok(AttachedDiskSlot {
+        slot_index: None,
+        serial_tag,
+        bus: DiskBus::Usb,
+        fast_disk_bus: false,
+        fmt_node,
+        overlay_node: None,
+        ro_overlay_path: None,
+        usb_dev_id: Some(usb_dev_id),
+        usb_port: Some(usb_port),
+    })
+}
+
+async fn detach_target_disk_on_qmp(
+    qmp: &mut QmpClient,
+    slots: &mut SlotTable,
+    slot: AttachedDiskSlot,
+) -> Result<(), QemuError> {
+    if let Some(slot_idx) = slot.slot_index {
+        let raw_node = fast_slot_raw_node(slot_idx);
+        let null_node = fast_slot_null_node(slot_idx);
+        qmp.blockdev_reopen(vec![build_slot_reopen_option(&raw_node, &null_node)])
+            .await?;
+
+        let mut first_err: Option<QmpError> = None;
+        if let Some(ref ovl_node) = slot.overlay_node {
+            if let Err(e) = qmp.blockdev_del(ovl_node).await {
+                warn!(node = %ovl_node, error = %e, "blockdev-del failed for RO overlay node");
+                first_err = Some(e);
+            }
+        }
+        if let Err(e) = qmp.blockdev_del(&slot.fmt_node).await {
+            warn!(node = %slot.fmt_node, error = %e, "blockdev-del failed for target format node");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        if let Some(ref ovl_path) = slot.ro_overlay_path {
+            let _ = fs::remove_file(ovl_path);
+        }
+        slots.release_fast_slot(slot_idx, false);
+        if let Some(err) = first_err {
+            return Err(QemuError::Qmp(err));
+        }
+        info!(
+            slot_idx,
+            serial = %slot.serial_tag,
+            "detached virtio-blk-pci fast slot back to null-co"
+        );
+        return Ok(());
+    }
+
+    if let Some(ref dev_id) = slot.usb_dev_id {
+        qmp.device_del(dev_id).await?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match qmp.blockdev_del(&slot.fmt_node).await {
+            Ok(()) => break,
+            Err(e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(QemuError::Qmp(e));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    if let Some(usb_port) = slot.usb_port {
+        slots.usb_tree.release_port(usb_port, false);
+    }
+    info!(
+        serial = %slot.serial_tag,
+        usb_dev_id = ?slot.usb_dev_id,
+        "detached USB overflow disk and recycled port"
+    );
+    Ok(())
+}
+
 async fn hotplug_target_on_qmp(
     qmp: &mut QmpClient,
     cfg: &RuntimeConfig,
@@ -1392,39 +2049,11 @@ async fn prepare_guest_snapshot_best_effort(pool: &AgentPool) {
     }
 }
 
-/// Resolves the effective FAST_BOOT hotplug bus, automatically falling back from `VirtioBlkSwap`
-/// to `UsbStorage` if the target has an unsupported logical sector size (neither 512B nor 4096B)
-/// or exceeds the 64 TiB placeholder capacity.
-fn effective_hotplug_bus(cfg: &RuntimeConfig) -> HotplugBus {
-    let selected = HotplugBus::selected();
-    if !selected.is_preattached_swap() {
-        return selected;
-    }
-    if let Some(ref target_str) = cfg.target {
-        let target_path = Path::new(target_str);
-        if let Some(sz) = probe_block_sector_sizes(target_path) {
-            if sz.logical != 512 && sz.logical != 4096 {
-                warn!(
-                    target = %target_str,
-                    logical_block_size = sz.logical,
-                    "target has unsupported logical sector size; falling back from virtio-blk-swap to usb-storage hotplug"
-                );
-                return HotplugBus::UsbStorage;
-            }
-        }
-        if let Some(bytes) = probe_target_size_bytes(target_path) {
-            if bytes > FAST_BOOT_PLACEHOLDER_BYTES {
-                warn!(
-                    target = %target_str,
-                    size_bytes = bytes,
-                    max_bytes = FAST_BOOT_PLACEHOLDER_BYTES,
-                    "target exceeds 64 TiB placeholder limit; falling back from virtio-blk-swap to usb-storage hotplug"
-                );
-                return HotplugBus::UsbStorage;
-            }
-        }
-    }
-    selected
+/// Resolves the effective FAST_BOOT hotplug bus.
+/// Multi-slot `VirtioBlkSwap` includes `nec-usb-xhci` (`p2=15,p3=15`) so exotic sector sizes and
+/// `>64 TiB` targets automatically overflow to `usb-storage` inside [`QemuVm::attach_target_disk`].
+fn effective_hotplug_bus(_cfg: &RuntimeConfig) -> HotplugBus {
+    HotplugBus::selected()
 }
 
 struct TempFileGuard {
@@ -2102,5 +2731,126 @@ mod tests {
             })),
             4096
         );
+    }
+
+    #[test]
+    fn slot_table_fifo_allocation_and_exhaustion_for_512_and_4kn() {
+        let mut table = SlotTable::new(HotplugBus::VirtioBlkSwap);
+
+        let mut allocated_512 = Vec::new();
+        for expected in 0..FAST_SLOT_512_COUNT {
+            assert_eq!(table.alloc_fast_slot(512), Some(expected));
+            allocated_512.push(expected);
+        }
+        assert_eq!(table.alloc_fast_slot(512), None);
+
+        // Freed slot rests at the back of the FIFO queue.
+        table.release_fast_slot(3, false);
+        table.release_fast_slot(7, false);
+        assert_eq!(table.alloc_fast_slot(512), Some(3));
+        assert_eq!(table.alloc_fast_slot(512), Some(7));
+        assert_eq!(table.alloc_fast_slot(512), None);
+
+        for expected in FAST_SLOT_512_COUNT..FAST_SLOT_TOTAL_COUNT {
+            assert_eq!(table.alloc_fast_slot(4096), Some(expected));
+        }
+        assert_eq!(table.alloc_fast_slot(4096), None);
+        assert_eq!(table.alloc_fast_slot(2048), None);
+
+        // Rollback pushes back to the front for immediate retry.
+        table.release_fast_slot(12, true);
+        table.release_fast_slot(15, false);
+        assert_eq!(table.alloc_fast_slot(4096), Some(12));
+        assert_eq!(table.alloc_fast_slot(4096), Some(15));
+        assert_eq!(allocated_512.len(), 12);
+    }
+
+    #[test]
+    fn usb_port_tree_allocates_direct_ports_then_chains_dotted_usb_hubs() {
+        let mut tree = UsbPortTree::new(15);
+
+        // First 14 USB disks land directly on xhci.0 ports 1..=14.
+        let mut direct_slots = Vec::new();
+        for p in 1..=14 {
+            match tree.plan_allocate().unwrap() {
+                UsbAllocPlan::Existing(slot) => {
+                    assert_eq!(slot.bus, "xhci.0");
+                    assert_eq!(slot.port, p.to_string());
+                    direct_slots.push(slot);
+                }
+                other => panic!("expected direct port {p}, got {other:?}"),
+            }
+        }
+
+        // Next 28 USB disks create 4 chained usb-hub tiers on port 15 (7 leaf ports per hub).
+        let expected_hub_ports = ["15", "15.8", "15.8.8", "15.8.8.8"];
+        for (tier, hub_port) in expected_hub_ports.iter().enumerate() {
+            let plan = match tree.plan_allocate().unwrap() {
+                UsbAllocPlan::CreateHub(p) => p,
+                other => panic!("expected hub creation for tier {tier}, got {other:?}"),
+            };
+            assert_eq!(plan.hub_id, format!("uhub_{}", tier + 1));
+            assert_eq!(plan.bus, "xhci.0");
+            assert_eq!(plan.hub_port, *hub_port);
+            assert_eq!(plan.depth, tier + 1);
+            let first = tree.commit_hub(&plan);
+            assert_eq!(first.port, format!("{hub_port}.1"));
+            for leaf in 2..=7 {
+                match tree.plan_allocate().unwrap() {
+                    UsbAllocPlan::Existing(s) => assert_eq!(s.port, format!("{hub_port}.{leaf}")),
+                    other => panic!("expected leaf {hub_port}.{leaf}, got {other:?}"),
+                }
+            }
+        }
+
+        // Tier 5 overflow succeeds when direct ports 11..=14 are occupied.
+        let tier5 = match tree.plan_allocate().unwrap() {
+            UsbAllocPlan::CreateHub(p) => p,
+            other => panic!("expected tier 5 hub overflow, got {other:?}"),
+        };
+        assert_eq!(tier5.hub_port, "15.8.8.8.8");
+        assert_eq!(tier5.depth, 5);
+        let t5_first = tree.commit_hub(&tier5);
+        assert_eq!(t5_first.port, "15.8.8.8.8.1");
+
+        // Releasing direct port 3 returns it to the queue and avoids creating a hub.
+        tree.release_port(direct_slots.remove(2), false);
+        assert_eq!(
+            tree.plan_allocate().unwrap(),
+            UsbAllocPlan::Existing(UsbPortSlot {
+                bus: "xhci.0".into(),
+                port: "3".into(),
+            })
+        );
+
+        // Releasing a hub leaf port returns it to hub_free FIFO.
+        tree.release_port(t5_first, false);
+        for leaf in 2..=7 {
+            let _ = tree.plan_allocate().unwrap();
+            let _ = leaf;
+        }
+        assert_eq!(
+            tree.plan_allocate().unwrap(),
+            UsbAllocPlan::Existing(UsbPortSlot {
+                bus: "xhci.0".into(),
+                port: "15.8.8.8.8.1".into(),
+            })
+        );
+
+        // 4-port xhci fallback puts direct disks on 1..=3 and hub chain on port 4.
+        let mut small = UsbPortTree::new(4);
+        for p in 1..=3 {
+            assert_eq!(
+                small.plan_allocate().unwrap(),
+                UsbAllocPlan::Existing(UsbPortSlot {
+                    bus: "xhci.0".into(),
+                    port: p.to_string(),
+                })
+            );
+        }
+        match small.plan_allocate().unwrap() {
+            UsbAllocPlan::CreateHub(p) => assert_eq!(p.hub_port, "4"),
+            other => panic!("expected hub on port 4, got {other:?}"),
+        }
     }
 }
