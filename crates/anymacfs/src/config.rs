@@ -537,7 +537,7 @@ impl RuntimeConfig {
             .cache_dir
             .clone()
             .or_else(|| env_nonempty("CACHE_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| resolve_default_cache_dir(container, env_nonempty));
+            .unwrap_or_else(|| resolve_default_cache_dir(container, euid, env_nonempty));
 
         let assets_dir = cli
             .assets_dir
@@ -747,10 +747,13 @@ impl RuntimeConfig {
     }
 
     fn extracted_runtime_root(&self) -> Option<PathBuf> {
-        crate::embedded::ensure_runtime_extracted(&self.cache_dir)
+        if let Some(r) = crate::embedded::ensure_runtime_extracted(&self.cache_dir)
             .ok()
             .flatten()
-            .map(|r| r.root)
+        {
+            return Some(r.root);
+        }
+        find_latest_extracted_runtime_dir(&self.cache_dir)
     }
 
     pub fn ensure_runtime_ready(&self) -> Result<(), anyhow::Error> {
@@ -761,6 +764,12 @@ impl RuntimeConfig {
     pub fn resolve_qemu_bin(&self) -> PathBuf {
         if let Some(p) = env_nonempty("ANYMACFS_QEMU_BIN") {
             return PathBuf::from(p);
+        }
+        if self.assets_dir_is_explicit() {
+            let candidate = self.assets_dir.join("bin/qemu-system-x86_64");
+            if candidate.is_file() {
+                return candidate;
+            }
         }
         if let Some(root) = self.extracted_runtime_root() {
             let candidate = root.join("bin/qemu-system-x86_64");
@@ -780,6 +789,12 @@ impl RuntimeConfig {
             let pb = PathBuf::from(p);
             if pb.is_dir() {
                 return Some(pb);
+            }
+        }
+        if self.assets_dir_is_explicit() {
+            let dir = self.assets_dir.join("share/qemu");
+            if dir.is_dir() {
+                return Some(dir);
             }
         }
         if let Some(root) = self.extracted_runtime_root() {
@@ -937,6 +952,26 @@ impl RuntimeConfig {
     }
 }
 
+fn find_latest_extracted_runtime_dir(cache_dir: &Path) -> Option<PathBuf> {
+    let runtime_root = cache_dir.join("runtime");
+    let entries = std::fs::read_dir(runtime_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(".ready").is_file() || !path.join("opencore/EFI").is_dir() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(best_t, _)| mtime > *best_t) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 pub fn is_container_env() -> bool {
     Path::new("/.dockerenv").exists()
         || Path::new("/run/.containerenv").exists()
@@ -955,6 +990,82 @@ pub fn probe_kvm_rw() -> bool {
 pub fn has_desktop_gui_session() -> bool {
     !is_container_env()
         && (env_nonempty("WAYLAND_DISPLAY").is_some() || env_nonempty("DISPLAY").is_some())
+}
+
+fn resolve_desktop_user_info<F, L, U>(
+    euid: u32,
+    get_env: &F,
+    lookup_home: L,
+    lookup_uid: U,
+) -> Option<(u32, u32, PathBuf)>
+where
+    F: Fn(&str) -> Option<String>,
+    L: Fn(&str) -> Option<PathBuf>,
+    U: Fn(u32) -> Option<(String, u32, PathBuf)>,
+{
+    if euid == 0 {
+        if let Some(sudo_user) = get_env("SUDO_USER") {
+            let trimmed = sudo_user.trim();
+            if !trimmed.is_empty() && trimmed != "root" {
+                if let Some(home) = lookup_home(trimmed) {
+                    let uid = get_env("SUDO_UID")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let gid = get_env("SUDO_GID")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(uid);
+                    return Some((uid, gid, home));
+                }
+            }
+        }
+        for key in ["PKEXEC_UID", "SUDO_UID"] {
+            if let Some(raw) = get_env(key) {
+                if let Ok(uid) = raw.trim().parse::<u32>() {
+                    if uid != 0 {
+                        if let Some((_name, gid, home)) = lookup_uid(uid) {
+                            if !home.as_os_str().is_empty() {
+                                return Some((uid, gid, home));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let home = get_env("HOME").map(PathBuf::from)?;
+    Some((euid, euid, home))
+}
+
+fn lookup_passwd_uid(target_uid: u32, passwd_content: &str) -> Option<(String, u32, PathBuf)> {
+    for line in passwd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        let _pw = fields.next()?;
+        let uid: u32 = fields.next()?.parse().ok()?;
+        if uid != target_uid {
+            continue;
+        }
+        let gid: u32 = fields.next()?.parse().ok()?;
+        let home = fields.nth(1)?.trim();
+        if !home.is_empty() {
+            return Some((name.to_string(), gid, PathBuf::from(home)));
+        }
+    }
+    None
+}
+
+fn lookup_system_uid_info(uid: u32) -> Option<(String, u32, PathBuf)> {
+    if let Ok(content) = std::fs::read_to_string("/etc/passwd") {
+        if let Some(info) = lookup_passwd_uid(uid, &content) {
+            return Some(info);
+        }
+    }
+    None
 }
 
 fn resolve_default_id(
@@ -978,15 +1089,48 @@ fn resolve_default_id(
             reason: format!("invalid u32 '{raw}': {e}"),
         });
     }
+    if let Some(raw) = env_nonempty("PKEXEC_UID") {
+        if let Ok(uid) = raw.parse::<u32>() {
+            if uid != 0 {
+                if primary_env == "PUID" {
+                    return Ok(uid);
+                }
+                if let Some((_name, gid, _home)) = lookup_system_uid_info(uid) {
+                    return Ok(gid);
+                }
+                return Ok(uid);
+            }
+        }
+    }
     Ok(current_id)
 }
 
-fn resolve_default_cache_dir<F>(container_mode: bool, get_env: F) -> PathBuf
+fn resolve_default_cache_dir_with<F, L, U>(
+    container_mode: bool,
+    euid: u32,
+    get_env: F,
+    lookup_home: L,
+    lookup_uid: U,
+) -> PathBuf
 where
     F: Fn(&str) -> Option<String>,
+    L: Fn(&str) -> Option<PathBuf>,
+    U: Fn(u32) -> Option<(String, u32, PathBuf)>,
 {
     if container_mode {
         return default_cache_dir();
+    }
+    if let Some(xdg) = get_env("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        let is_root_cache = euid == 0 && trimmed.starts_with("/root");
+        if !trimmed.is_empty() && !is_root_cache {
+            return PathBuf::from(trimmed).join("anymacfs");
+        }
+    }
+    if let Some((_uid, _gid, user_home)) =
+        resolve_desktop_user_info(euid, &get_env, lookup_home, lookup_uid)
+    {
+        return user_home.join(".cache").join("anymacfs");
     }
     if let Some(xdg) = get_env("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("anymacfs");
@@ -995,6 +1139,19 @@ where
         return PathBuf::from(home).join(".cache").join("anymacfs");
     }
     PathBuf::from(".tmp/cache")
+}
+
+fn resolve_default_cache_dir<F>(container_mode: bool, euid: u32, get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_default_cache_dir_with(
+        container_mode,
+        euid,
+        get_env,
+        lookup_system_user_home,
+        lookup_system_uid_info,
+    )
 }
 
 fn resolve_default_run_dir<F>(
@@ -1056,15 +1213,8 @@ where
     F: Fn(&str) -> Option<String>,
     L: Fn(&str) -> Option<PathBuf>,
 {
-    if euid == 0 {
-        let sudo_user = get_env("SUDO_USER")?;
-        let trimmed = sudo_user.trim();
-        if trimmed.is_empty() || trimmed == "root" {
-            return None;
-        }
-        return lookup_home(trimmed);
-    }
-    get_env("HOME").map(PathBuf::from)
+    resolve_desktop_user_info(euid, get_env, lookup_home, lookup_system_uid_info)
+        .map(|(_, _, home)| home)
 }
 
 fn resolve_default_mount_point_with<F, L>(
@@ -1359,7 +1509,7 @@ mod tests {
             PathBuf::from("/mnt/apfs")
         );
         assert_eq!(
-            resolve_default_cache_dir(true, env_full),
+            resolve_default_cache_dir(true, 1000, env_full),
             default_cache_dir()
         );
         assert_eq!(
@@ -1368,7 +1518,7 @@ mod tests {
         );
 
         // Native non-root with XDG & HOME => ~/MacDrives
-        let native_cache = resolve_default_cache_dir(false, env_full);
+        let native_cache = resolve_default_cache_dir(false, 1000, env_full);
         assert_eq!(native_cache, PathBuf::from("/home/u/.xdg-cache/anymacfs"));
         assert_eq!(
             resolve_default_run_dir(false, 1000, &native_cache, env_full),
@@ -1380,7 +1530,7 @@ mod tests {
         );
 
         // Native non-root without XDG (HOME fallback) => ~/MacDrives
-        let home_cache = resolve_default_cache_dir(false, env_home_only);
+        let home_cache = resolve_default_cache_dir(false, 1000, env_home_only);
         assert_eq!(home_cache, PathBuf::from("/home/u/.cache/anymacfs"));
         assert_eq!(
             resolve_default_run_dir(false, 1000, &home_cache, env_home_only),
@@ -1392,7 +1542,7 @@ mod tests {
         );
 
         // Native non-root without XDG or HOME
-        let bare_cache = resolve_default_cache_dir(false, env_none);
+        let bare_cache = resolve_default_cache_dir(false, 1000, env_none);
         assert_eq!(bare_cache, PathBuf::from(".tmp/cache"));
         assert_eq!(
             resolve_default_run_dir(false, 1000, &bare_cache, env_none),
@@ -1403,19 +1553,50 @@ mod tests {
             PathBuf::from("./MacDrives")
         );
 
-        // Native sudo desktop user (euid=0, SUDO_USER=alice) => /home/alice/MacDrives
+        // Native sudo desktop user (euid=0, SUDO_USER=alice, HOME=/root) => /home/alice/.cache/anymacfs & MacDrives
         let env_sudo = |k: &str| -> Option<String> {
             match k {
                 "SUDO_USER" => Some("alice".into()),
+                "HOME" => Some("/root".into()),
+                "XDG_CACHE_HOME" => Some("/root/.cache".into()),
+                _ => None,
+            }
+        };
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/zsh\n";
+        assert_eq!(
+            resolve_default_cache_dir_with(
+                false,
+                0,
+                env_sudo,
+                |u| lookup_passwd_home(u, passwd),
+                |uid| lookup_passwd_uid(uid, passwd),
+            ),
+            PathBuf::from("/home/alice/.cache/anymacfs")
+        );
+        assert_eq!(
+            resolve_default_mount_point_with(false, 0, env_sudo, |u| {
+                lookup_passwd_home(u, passwd)
+            }),
+            PathBuf::from("/home/alice/MacDrives")
+        );
+
+        // Native pkexec desktop user (euid=0, PKEXEC_UID=1000, HOME=/root) => /home/alice/.cache/anymacfs
+        let env_pkexec = |k: &str| -> Option<String> {
+            match k {
+                "PKEXEC_UID" => Some("1000".into()),
                 "HOME" => Some("/root".into()),
                 _ => None,
             }
         };
         assert_eq!(
-            resolve_default_mount_point_with(false, 0, env_sudo, |u| {
-                lookup_passwd_home(u, "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/zsh\n")
-            }),
-            PathBuf::from("/home/alice/MacDrives")
+            resolve_default_cache_dir_with(
+                false,
+                0,
+                env_pkexec,
+                |u| lookup_passwd_home(u, passwd),
+                |uid| lookup_passwd_uid(uid, passwd),
+            ),
+            PathBuf::from("/home/alice/.cache/anymacfs")
         );
 
         // Native pure root without SUDO_USER => /mnt/apfs

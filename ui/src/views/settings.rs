@@ -175,7 +175,11 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
             .child(
                 wp::button("立即释放内存")
                     .small()
-                    .disabled(move || store.action_busy.get() || store.mounted_count() > 0)
+                    .disabled(move || {
+                        store.action_busy.get()
+                            || store.has_transitional_activity()
+                            || store.mounted_count() == 0
+                    })
                     .on_press(move || store.sleep_now()),
             ),
     )
@@ -205,23 +209,40 @@ fn logs_section(store: AppStore) -> AnyElement {
     let loading = signal(false);
     let filtered = computed(move || lines.with(|l| filter_logs(l, &filter.get())));
 
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive_cleanup = std::sync::Arc::clone(&alive);
+    cleanup(move || alive_cleanup.store(false, std::sync::atomic::Ordering::Relaxed));
     let refresh = move || {
-        loading.set(true);
+        let _ = loading.try_set(true);
         spawn(async move {
             match store.api.get_logs(300).await {
                 Ok(resp) => {
-                    if lines.try_get().is_some() {
-                        lines.set(resp.lines);
+                    let _ = lines.try_set(resp.lines);
+                }
+                Err(err) => {
+                    if store.toast.try_get().is_some() {
+                        store.show_toast(err.to_string(), true);
                     }
                 }
-                Err(err) => store.show_toast(err.to_string(), true),
             }
-            if loading.try_get().is_some() {
-                loading.set(false);
-            }
+            let _ = loading.try_set(false);
         });
     };
     refresh();
+    spawn(async move {
+        loop {
+            timer(std::time::Duration::from_millis(2000)).await;
+            if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(resp) = store.api.get_logs(300).await {
+                if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = lines.try_set(resp.lines);
+            }
+        }
+    });
 
     section_card("运行日志", "最近 300 行后端运行日志（已脱敏）。")
         .child(

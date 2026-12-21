@@ -1183,25 +1183,32 @@ fn spawn_fusermount_once(mount_point: &Path, opts: &[String]) -> Result<OwnedFd,
     let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
     let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
 
-    // Parent end gets FD_CLOEXEC; child end must remain open across exec for _FUSE_COMMFD.
-    unsafe {
-        libc::fcntl(parent_sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::fcntl(child_sock.as_raw_fd(), libc::F_SETFD, 0);
-    }
-
     let opts_csv = opts.join(",");
+    let child_fd = child_sock.as_raw_fd();
     let (bin_name, mut child) = spawn_fusermount_cmd_with(
         mount_point,
         &opts_csv,
-        child_sock.as_raw_fd(),
+        child_fd,
         |bin, mp, o, fd| {
-            Command::new(bin)
-                .arg("-o")
+            use std::os::unix::process::CommandExt as _;
+            let mut cmd = Command::new(bin);
+            cmd.arg("-o")
                 .arg(o)
                 .arg("--")
                 .arg(mp)
-                .env("_FUSE_COMMFD", fd.to_string())
-                .spawn()
+                .env("_FUSE_COMMFD", fd.to_string());
+            // Clear FD_CLOEXEC ONLY in the forked fusermount child so concurrent forks in
+            // other threads never inherit `child_sock`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && (flags & libc::FD_CLOEXEC) != 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn()
         },
     )?;
 

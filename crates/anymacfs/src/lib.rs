@@ -148,6 +148,15 @@ impl InProcessReply {
 
 /// Headless, zero-TCP-port in-process AnyMacFS engine handle for embedding directly
 /// inside native desktop frontends or serving over an anonymous `AF_UNIX` `socketpair`.
+#[derive(Debug, Clone, Default)]
+pub struct NativeEngineOptions {
+    pub cache_dir: Option<PathBuf>,
+    pub run_dir: Option<PathBuf>,
+    pub mount_point: Option<PathBuf>,
+    pub assets_dir: Option<PathBuf>,
+    pub idle_timeout_secs: Option<u64>,
+}
+
 pub struct NativeEngineHandle {
     runtime: Option<tokio::runtime::Runtime>,
     state: WebAppState,
@@ -160,8 +169,28 @@ impl NativeEngineHandle {
     /// Starts the embedded engine with default configuration, zero TCP ports bound,
     /// and authentication disabled (trusted local in-process or socketpair caller).
     pub fn start() -> Result<Self> {
+        Self::start_with_options(NativeEngineOptions::default())
+    }
+
+    /// Starts the embedded engine with explicit directory / idle overrides for isolated testing.
+    pub fn start_with_options(opts: NativeEngineOptions) -> Result<Self> {
         let cli = Cli::try_parse_from(["anymacfs"]).context("解析默认配置参数失败")?;
         let mut cfg = RuntimeConfig::from_env_and_cli(&cli, None).context("加载默认配置失败")?;
+        if let Some(cache_dir) = opts.cache_dir {
+            cfg.cache_dir = cache_dir;
+        }
+        if let Some(run_dir) = opts.run_dir {
+            cfg.run_dir = run_dir;
+        }
+        if let Some(mount_point) = opts.mount_point {
+            cfg.mount_point = mount_point;
+        }
+        if let Some(assets_dir) = opts.assets_dir {
+            cfg.assets_dir = assets_dir;
+        }
+        if let Some(idle_timeout_secs) = opts.idle_timeout_secs {
+            cfg.idle_timeout_secs = idle_timeout_secs;
+        }
         cfg.web_token = None;
         cfg.web_no_auth = true;
 
@@ -401,6 +430,18 @@ enum IpcResponse {
     Error { message: String },
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct IpcRequestFrame {
+    req_id: u64,
+    cmd: IpcCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IpcResponseFrame {
+    req_id: u64,
+    resp: IpcResponse,
+}
+
 fn write_ipc_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<()> {
     let payload = serde_json::to_vec(msg).context("序列化 IPC 消息失败")?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
@@ -437,13 +478,23 @@ fn read_ipc_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Resu
     Ok(Some(msg))
 }
 
+fn send_ipc_response(writer: &StdMutex<UnixStream>, req_id: u64, resp: IpcResponse) -> Result<()> {
+    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+    write_ipc_frame(&mut guard, &IpcResponseFrame { req_id, resp })
+}
+
 /// Serves a `NativeEngineHandle` over an anonymous `AF_UNIX` `socketpair` stream using
-/// length-prefixed JSON framing. Cleanly shuts down the engine on `Shutdown` or EOF.
+/// multiplexed `req_id`-tagged length-prefixed JSON framing so long-polling requests
+/// (e.g. `terminal/poll`) never block concurrent requests. Cleanly shuts down the engine
+/// on `Shutdown` or EOF.
 pub fn serve_ipc_stream(handle: NativeEngineHandle, mut stream: UnixStream) -> Result<()> {
     let _ = stream.set_nonblocking(false);
+    let writer = Arc::new(StdMutex::new(
+        stream.try_clone().context("克隆 IPC 写通道失败")?,
+    ));
     loop {
-        let cmd = match read_ipc_frame::<IpcCommand>(&mut stream) {
-            Ok(Some(c)) => c,
+        let frame = match read_ipc_frame::<IpcRequestFrame>(&mut stream) {
+            Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
                 warn!(error = %e, "IPC 服务端读取命令失败，正在退出");
@@ -451,36 +502,94 @@ pub fn serve_ipc_stream(handle: NativeEngineHandle, mut stream: UnixStream) -> R
             }
         };
 
-        let should_exit = matches!(cmd, IpcCommand::Shutdown);
-        let resp = match cmd {
-            IpcCommand::Request(req) => IpcResponse::Reply(handle.call_in_process_sync(req)),
+        let req_id = frame.req_id;
+        match frame.cmd {
+            IpcCommand::Shutdown => {
+                let _ = send_ipc_response(&writer, req_id, IpcResponse::ShutdownOk);
+                break;
+            }
+            IpcCommand::Request(req) => {
+                let rx = handle.call_in_process(req);
+                let writer_bg = Arc::clone(&writer);
+                if let Some(ref rt) = handle.runtime {
+                    rt.spawn(async move {
+                        let reply = rx.await.unwrap_or_else(|_| {
+                            InProcessReply::error_json(
+                                503,
+                                "engine_stopped",
+                                "引擎已关闭或请求被取消",
+                            )
+                        });
+                        if let Err(e) =
+                            send_ipc_response(&writer_bg, req_id, IpcResponse::Reply(reply))
+                        {
+                            warn!(error = %e, req_id, "IPC 服务端回写响应失败");
+                        }
+                    });
+                } else {
+                    let _ = send_ipc_response(
+                        &writer,
+                        req_id,
+                        IpcResponse::Reply(InProcessReply::error_json(
+                            503,
+                            "engine_stopped",
+                            "引擎已关闭",
+                        )),
+                    );
+                }
+            }
             IpcCommand::ImportLocalFile {
                 local_src,
                 finder_dir,
-            } => match handle.import_local_file(&local_src, &finder_dir) {
-                Ok(finder_path) => IpcResponse::ImportOk { finder_path },
-                Err(e) => IpcResponse::Error {
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                let state = handle.state.clone();
+                let writer_bg = Arc::clone(&writer);
+                if let Some(ref rt) = handle.runtime {
+                    rt.spawn(async move {
+                        let resp = match web::finder::import_local_file_to_finder(
+                            &state,
+                            &local_src,
+                            &finder_dir,
+                        )
+                        .await
+                        {
+                            Ok(finder_path) => IpcResponse::ImportOk { finder_path },
+                            Err(e) => IpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        };
+                        if let Err(e) = send_ipc_response(&writer_bg, req_id, resp) {
+                            warn!(error = %e, req_id, "IPC 服务端回写导入结果失败");
+                        }
+                    });
+                }
+            }
             IpcCommand::ExportLocalFile {
                 finder_path,
                 local_dest,
-            } => match handle.export_local_file(&finder_path, &local_dest) {
-                Ok(bytes) => IpcResponse::ExportOk { bytes },
-                Err(e) => IpcResponse::Error {
-                    message: e.to_string(),
-                },
-            },
-            IpcCommand::Shutdown => IpcResponse::ShutdownOk,
-        };
-
-        if let Err(e) = write_ipc_frame(&mut stream, &resp) {
-            warn!(error = %e, "IPC 服务端回写响应失败，正在退出");
-            break;
-        }
-        if should_exit {
-            break;
+            } => {
+                let state = handle.state.clone();
+                let writer_bg = Arc::clone(&writer);
+                if let Some(ref rt) = handle.runtime {
+                    rt.spawn(async move {
+                        let resp = match web::finder::export_local_file_from_finder(
+                            &state,
+                            &finder_path,
+                            &local_dest,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => IpcResponse::ExportOk { bytes },
+                            Err(e) => IpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        };
+                        if let Err(e) = send_ipc_response(&writer_bg, req_id, resp) {
+                            warn!(error = %e, req_id, "IPC 服务端回写导出结果失败");
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -488,9 +597,15 @@ pub fn serve_ipc_stream(handle: NativeEngineHandle, mut stream: UnixStream) -> R
     Ok(())
 }
 
-/// Thread-safe client speaking to `serve_ipc_stream` over an anonymous `AF_UNIX` `socketpair`.
+type IpcPendingMap =
+    Arc<StdMutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<std::result::Result<IpcResponse, String>>>>>;
+
+/// Thread-safe multiplexed client speaking to `serve_ipc_stream` over an anonymous `AF_UNIX`
+/// `socketpair` without head-of-line blocking.
 pub struct IpcEngineClient {
-    stream: StdMutex<UnixStream>,
+    writer: StdMutex<UnixStream>,
+    next_id: AtomicU64,
+    pending: IpcPendingMap,
 }
 
 impl IpcEngineClient {
@@ -505,23 +620,74 @@ impl IpcEngineClient {
 
     pub fn from_stream(stream: UnixStream) -> Self {
         let _ = stream.set_nonblocking(false);
+        let mut reader = stream
+            .try_clone()
+            .expect("克隆 IPC 客户端读通道失败");
+        let pending: IpcPendingMap = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let pending_bg = Arc::clone(&pending);
+        std::thread::Builder::new()
+            .name("anymacfs-ipc-reader".to_string())
+            .spawn(move || {
+                loop {
+                    match read_ipc_frame::<IpcResponseFrame>(&mut reader) {
+                        Ok(Some(frame)) => {
+                            let tx = pending_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&frame.req_id);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(Ok(frame.resp));
+                            }
+                        }
+                        Ok(None) => {
+                            drain_pending_ipc(&pending_bg, "IPC 对端已关闭");
+                            break;
+                        }
+                        Err(e) => {
+                            drain_pending_ipc(&pending_bg, &format!("IPC 读通道错误: {e}"));
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("启动 IPC 客户端读取线程失败");
+
         Self {
-            stream: StdMutex::new(stream),
+            writer: StdMutex::new(stream),
+            next_id: AtomicU64::new(1),
+            pending,
         }
     }
 
-    fn exchange(&self, cmd: &IpcCommand) -> Result<IpcResponse> {
-        let mut guard = self
-            .stream
+    fn exchange(&self, cmd: IpcCommand) -> Result<IpcResponse> {
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        write_ipc_frame(&mut guard, cmd)?;
-        read_ipc_frame::<IpcResponse>(&mut guard)?
-            .ok_or_else(|| anyhow::anyhow!("IPC 对端已关闭"))
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, tx);
+
+        let write_res = {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            write_ipc_frame(&mut guard, &IpcRequestFrame { req_id, cmd })
+        };
+        if let Err(err) = write_res {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err(err);
+        }
+
+        match rx.recv() {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(msg)) => bail!("{msg}"),
+            Err(_) => bail!("IPC 对端已关闭"),
+        }
     }
 
     pub fn call_sync(&self, req: InProcessRequest) -> Result<InProcessReply> {
-        match self.exchange(&IpcCommand::Request(req))? {
+        match self.exchange(IpcCommand::Request(req))? {
             IpcResponse::Reply(reply) => Ok(reply),
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("意外的 IPC 响应类型: {other:?}"),
@@ -529,7 +695,7 @@ impl IpcEngineClient {
     }
 
     pub fn import_local_file(&self, local_src: &Path, finder_dir: &str) -> Result<String> {
-        match self.exchange(&IpcCommand::ImportLocalFile {
+        match self.exchange(IpcCommand::ImportLocalFile {
             local_src: local_src.to_path_buf(),
             finder_dir: finder_dir.to_string(),
         })? {
@@ -540,7 +706,7 @@ impl IpcEngineClient {
     }
 
     pub fn export_local_file(&self, finder_path: &str, local_dest: &Path) -> Result<u64> {
-        match self.exchange(&IpcCommand::ExportLocalFile {
+        match self.exchange(IpcCommand::ExportLocalFile {
             finder_path: finder_path.to_string(),
             local_dest: local_dest.to_path_buf(),
         })? {
@@ -551,11 +717,18 @@ impl IpcEngineClient {
     }
 
     pub fn shutdown(&self) -> Result<()> {
-        match self.exchange(&IpcCommand::Shutdown)? {
+        match self.exchange(IpcCommand::Shutdown)? {
             IpcResponse::ShutdownOk => Ok(()),
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("意外的 IPC 响应类型: {other:?}"),
         }
+    }
+}
+
+fn drain_pending_ipc(pending: &IpcPendingMap, reason: &str) {
+    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, tx) in guard.drain() {
+        let _ = tx.send(Err(reason.to_string()));
     }
 }
 
@@ -629,8 +802,8 @@ pub fn spawn_sudo_ui_child(
         if c_flags < 0 {
             return Err(std::io::Error::last_os_error()).context("读取子端 fd 标志失败");
         }
-        if libc::fcntl(child_fd, libc::F_SETFD, c_flags & !libc::FD_CLOEXEC) < 0 {
-            return Err(std::io::Error::last_os_error()).context("清除子端 FD_CLOEXEC 失败");
+        if libc::fcntl(child_fd, libc::F_SETFD, c_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(std::io::Error::last_os_error()).context("设置子端 FD_CLOEXEC 失败");
         }
     }
 
@@ -657,6 +830,15 @@ pub fn spawn_sudo_ui_child(
     let groups = resolve_user_groups(&session.user, session.gid);
     unsafe {
         cmd.pre_exec(move || {
+            let c_flags = libc::fcntl(child_fd, libc::F_GETFD);
+            if c_flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if (c_flags & libc::FD_CLOEXEC) != 0
+                && libc::fcntl(child_fd, libc::F_SETFD, c_flags & !libc::FD_CLOEXEC) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
             if libc::geteuid() == 0 {
                 if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -779,7 +961,45 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
 }
 
+struct GlobalLogWriter(Vec<u8>);
+
+impl std::io::Write for GlobalLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.0.is_empty() {
+            let text = String::from_utf8_lossy(&self.0);
+            for line in text.lines() {
+                web::record_global_log_line(line);
+            }
+            self.0.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GlobalLogWriter {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(self);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GlobalLogMakeWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for GlobalLogMakeWriter {
+    type Writer = GlobalLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        GlobalLogWriter(Vec::new())
+    }
+}
+
 fn init_tracing(debug: bool) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
     let default_level = if debug {
         "info,anymacfs=debug,anymacfs_dmg=debug"
     } else {
@@ -791,6 +1011,8 @@ fn init_tracing(debug: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(false)
+        .with_writer(std::io::stderr.and(GlobalLogMakeWriter))
         .try_init();
 }
 
@@ -2112,6 +2334,7 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         has_apple_fs: d.has_apple_fs,
         is_4kn,
         usb_external,
+        access_denied: d.access_denied,
         logical_sector_size,
         physical_sector_size,
         partitions,
@@ -2176,6 +2399,44 @@ impl MountController for LiveWebController {
                     "目标磁盘或镜像不存在: {}",
                     target_path.display()
                 )));
+            }
+
+            // Pre-flight permission check before registering session state or booting QEMU.
+            let preflight_path = target_path.clone();
+            let preflight_ro = effective_ro;
+            let preflight_res = tokio::task::spawn_blocking(move || {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(!preflight_ro)
+                    .open(&preflight_path)
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Err(format!(
+                            "无权访问 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                            preflight_path.display()
+                        ))
+                    }
+                    Err(e) if !preflight_ro && e.raw_os_error() == Some(libc::EROFS) => {
+                        // Hardware read-only device: verify read access succeeds.
+                        match std::fs::OpenOptions::new().read(true).open(&preflight_path) {
+                            Ok(_) => Ok(()),
+                            Err(re) if re.kind() == std::io::ErrorKind::PermissionDenied => {
+                                Err(format!(
+                                    "无权读取 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                                    preflight_path.display()
+                                ))
+                            }
+                            Err(_) => Ok(()),
+                        }
+                    }
+                    Err(_) => Ok(()),
+                }
+            })
+            .await
+            .map_err(|e| WebControllerError::Internal(format!("权限预检任务异常: {e}")))?;
+            if let Err(msg) = preflight_res {
+                return Err(WebControllerError::Forbidden(msg));
             }
 
             // Defense-in-depth duplicate target check inside controller.
@@ -3810,6 +4071,7 @@ mod tests {
             vendor: Some("ASMT".to_string()),
             removable: false,
             usb_external: true,
+            access_denied: false,
             read_only: false,
             partition_table: disk::PartitionTableKind::Gpt,
             has_apple_fs: true,
@@ -3836,6 +4098,7 @@ mod tests {
             vendor: None,
             removable: false,
             usb_external: false,
+            access_denied: false,
             read_only: false,
             partition_table: disk::PartitionTableKind::Gpt,
             has_apple_fs: true,
@@ -3970,5 +4233,166 @@ mod tests {
         client.shutdown().expect("ipc shutdown");
         let server_res = server_thread.join().expect("server thread join");
         assert!(server_res.is_ok());
+    }
+
+    #[test]
+    fn ipc_multiplexing_does_not_block_during_terminal_long_poll() {
+        let base_dir = PathBuf::from(format!(
+            ".tmp/autotest-ipc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+        let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+            cache_dir: Some(base_dir.join("cache")),
+            run_dir: Some(base_dir.join("run")),
+            mount_point: Some(base_dir.join("mnt")),
+            assets_dir: None,
+            idle_timeout_secs: Some(0),
+        })
+        .expect("start isolated engine");
+        let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+        let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
+        let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+
+        let open_reply = client
+            .call_sync(InProcessRequest {
+                method: "POST".into(),
+                path_and_query: "/api/v1/terminal/open".into(),
+                body: br#"{"target":"container","cols":80,"rows":24}"#.to_vec(),
+            })
+            .expect("open container pty");
+        assert_eq!(open_reply.status, 200);
+        let open_json: serde_json::Value = serde_json::from_slice(&open_reply.body).unwrap();
+        let sid = open_json["session_id"].as_str().unwrap().to_string();
+
+        // Thread A blocks inside a 5s terminal long-poll.
+        let client_poll = Arc::clone(&client);
+        let sid_poll = sid.clone();
+        let poll_thread = std::thread::spawn(move || {
+            let mut collected = String::new();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                let rep = client_poll
+                    .call_sync(InProcessRequest {
+                        method: "GET".into(),
+                        path_and_query: format!(
+                            "/api/v1/terminal/poll?session_id={sid_poll}&timeout_ms=5000"
+                        ),
+                        body: Vec::new(),
+                    })
+                    .expect("poll pty");
+                if rep.status != 200 {
+                    break;
+                }
+                let j: serde_json::Value = serde_json::from_slice(&rep.body).unwrap();
+                if let Some(h) = j["data_hex"].as_str() {
+                    if let Ok(bytes) = hex::decode(h) {
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                if collected.contains("IPC_CONCURRENT_OK") {
+                    break;
+                }
+            }
+            collected
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let st = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/status".into(),
+                    body: Vec::new(),
+                })
+                .expect("concurrent status");
+            assert_eq!(st.status, 200);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "status calls blocked behind terminal long-poll: {:?}",
+            t0.elapsed()
+        );
+
+        let inp = client
+            .call_sync(InProcessRequest {
+                method: "POST".into(),
+                path_and_query: "/api/v1/terminal/input".into(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "session_id": sid,
+                    "data_hex": hex::encode(b"echo IPC_CONCURRENT_OK\n"),
+                }))
+                .unwrap(),
+            })
+            .expect("concurrent terminal input");
+        assert_eq!(inp.status, 200);
+
+        let out = poll_thread.join().expect("poll thread");
+        assert!(
+            out.contains("IPC_CONCURRENT_OK"),
+            "expected echoed token from concurrent poll, got: {out:?}"
+        );
+
+        let _ = client.call_sync(InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/terminal/close".into(),
+            body: serde_json::to_vec(&serde_json::json!({ "session_id": sid })).unwrap(),
+        });
+
+        // Pre-flight permission check must return 403 immediately without booting QEMU.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let forbidden = base_dir.join("forbidden.img");
+            fs::write(&forbidden, b"x").unwrap();
+            fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o000)).unwrap();
+            let mr = client
+                .call_sync(InProcessRequest {
+                    method: "POST".into(),
+                    path_and_query: "/api/v1/mount".into(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "target": forbidden.to_string_lossy(),
+                        "read_only": true
+                    }))
+                    .unwrap(),
+                })
+                .expect("mount forbidden");
+            assert_eq!(mr.status, 202);
+            std::thread::sleep(Duration::from_millis(120));
+            let st_after = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/status".into(),
+                    body: Vec::new(),
+                })
+                .unwrap();
+            let sj: serde_json::Value = serde_json::from_slice(&st_after.body).unwrap();
+            assert_eq!(sj["mounts"].as_array().unwrap().len(), 0);
+            let logs_rep = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/logs?tail=50".into(),
+                    body: Vec::new(),
+                })
+                .unwrap();
+            let lj: serde_json::Value = serde_json::from_slice(&logs_rep.body).unwrap();
+            let joined = lj["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("权限不足"),
+                "expected permission error in logs, got: {joined}"
+            );
+            let _ = fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o644));
+        }
+
+        client.shutdown().expect("shutdown");
+        assert!(server_thread.join().unwrap().is_ok());
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

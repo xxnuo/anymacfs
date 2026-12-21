@@ -565,6 +565,11 @@ impl ApiClient {
         self.post_json("/api/v1/system/open-folder", &body).await
     }
 
+    pub async fn post_system_elevate(&self) -> Result<GenericOkResponse, ApiError> {
+        let body = serde_json::json!({});
+        self.post_json("/api/v1/system/elevate", &body).await
+    }
+
     pub async fn terminal_open(
         &self,
         target: &str,

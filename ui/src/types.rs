@@ -135,6 +135,10 @@ pub struct WebSessionSnapshot {
     pub web_mode: bool,
     pub runtime_mode: String,
     pub kvm_available: bool,
+    #[serde(default)]
+    pub effective_uid: u32,
+    #[serde(default)]
+    pub can_elevate: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,8 @@ pub struct HostDiskInfo {
     pub has_apple_fs: bool,
     pub is_4kn: bool,
     pub usb_external: bool,
+    #[serde(default)]
+    pub access_denied: bool,
     pub logical_sector_size: u32,
     pub physical_sector_size: u32,
     pub partitions: Vec<HostPartitionInfo>,

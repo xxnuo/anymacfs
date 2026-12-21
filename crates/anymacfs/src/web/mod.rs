@@ -49,6 +49,9 @@ pub enum WebControllerError {
     BadRequest(String),
 
     #[error("{0}")]
+    Forbidden(String),
+
+    #[error("{0}")]
     Conflict(String),
 
     #[error("{message}")]
@@ -71,6 +74,7 @@ impl WebControllerError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::MountBusy { .. } => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -81,6 +85,7 @@ impl WebControllerError {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "bad_request",
+            Self::Forbidden(_) => "permission_denied",
             Self::Conflict(_) => "conflict",
             Self::MountBusy { .. } => "mount_busy",
             Self::Unauthorized(_) => "unauthorized",
@@ -118,6 +123,8 @@ pub struct HostDiskInfo {
     pub is_4kn: bool,
     #[serde(default)]
     pub usb_external: bool,
+    #[serde(default)]
+    pub access_denied: bool,
     #[serde(default)]
     pub logical_sector_size: u32,
     #[serde(default)]
@@ -482,6 +489,10 @@ pub struct WebSessionSnapshot {
     pub web_mode: bool,
     pub runtime_mode: String,
     pub kvm_available: bool,
+    #[serde(default)]
+    pub effective_uid: u32,
+    #[serde(default)]
+    pub can_elevate: bool,
 }
 
 impl WebSessionSnapshot {
@@ -494,6 +505,8 @@ impl WebSessionSnapshot {
         let runtime_mode = detect_runtime_mode();
         let kvm_available = crate::config::probe_kvm_rw();
         let desktop_gui = crate::config::has_desktop_gui_session();
+        let effective_uid = unsafe { libc::geteuid() };
+        let can_elevate = effective_uid != 0 && crate::desktop::can_elevate_via_pkexec();
         let snapshot_cached = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
             .ok()
             .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
@@ -538,6 +551,8 @@ impl WebSessionSnapshot {
             web_mode,
             runtime_mode,
             kvm_available,
+            effective_uid,
+            can_elevate,
         }
     }
 
@@ -860,6 +875,89 @@ impl fmt::Debug for WebAppState {
     }
 }
 
+static GLOBAL_TRACING_LOGS: std::sync::OnceLock<std::sync::Mutex<VecDeque<String>>> =
+    std::sync::OnceLock::new();
+static LOG_SUBSCRIBERS: std::sync::OnceLock<
+    std::sync::Mutex<Vec<std::sync::Weak<RwLock<VecDeque<String>>>>>,
+> = std::sync::OnceLock::new();
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn record_global_log_line(raw: &str) {
+    let stripped = strip_ansi_escapes(raw);
+    let trimmed = stripped.trim_end_matches(&['\r', '\n'][..]).trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let sanitized = sanitize_log_line(trimmed);
+    let ring = GLOBAL_TRACING_LOGS
+        .get_or_init(|| std::sync::Mutex::new(VecDeque::with_capacity(256)));
+    {
+        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(sanitized.clone());
+    }
+    if let Some(subs) = LOG_SUBSCRIBERS.get() {
+        let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|weak| {
+            let Some(arc) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(mut logs) = arc.try_write() {
+                if logs.len() >= MAX_LOG_LINES {
+                    logs.pop_front();
+                }
+                logs.push_back(sanitized.clone());
+            }
+            true
+        });
+    }
+}
+
+fn register_log_subscriber(logs: &Arc<RwLock<VecDeque<String>>>) {
+    let subs = LOG_SUBSCRIBERS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(logs));
+}
+
+fn make_initial_logs(runtime_mode: &str, idle_secs: u64, auth_required: bool) -> VecDeque<String> {
+    let mut buf = VecDeque::with_capacity(256);
+    if let Some(ring) = GLOBAL_TRACING_LOGS.get() {
+        if let Ok(guard) = ring.lock() {
+            let skip = guard.len().saturating_sub(200);
+            for line in guard.iter().skip(skip) {
+                buf.push_back(line.clone());
+            }
+        }
+    }
+    buf.push_back(format!(
+        "INFO AnyMacFS 引擎已就绪 (mode={runtime_mode}, idle_timeout={idle_secs}s, auth={auth_required})"
+    ));
+    buf
+}
+
 #[allow(dead_code)]
 impl WebAppState {
     pub fn new(
@@ -869,31 +967,7 @@ impl WebAppState {
         controller: Arc<dyn MountController>,
     ) -> Self {
         let auth = WebAuthPolicy::from_config(&config, true);
-        let idle_secs = config.idle_timeout_secs;
-        let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
-            &config,
-            initial_phase,
-            auth.auth_required,
-            web_mode,
-        )));
-        Self {
-            config,
-            snapshot,
-            controller,
-            auth,
-            logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
-            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
-            active_web_ptys: Arc::new(AtomicUsize::new(0)),
-            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            last_mount_params: Arc::new(RwLock::new(None)),
-            saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
-            mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
-            hotplug_seq: Arc::new(AtomicU64::new(0)),
-            idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
-            idle_setting_epoch: Arc::new(AtomicU64::new(0)),
-            idle_reset_at: Arc::new(RwLock::new(Instant::now())),
-            next_mount_seq: Arc::new(AtomicU64::new(1)),
-        }
+        Self::with_auth_policy(config, initial_phase, web_mode, controller, auth)
     }
 
     pub fn with_auth_policy(
@@ -904,18 +978,22 @@ impl WebAppState {
         auth: WebAuthPolicy,
     ) -> Self {
         let idle_secs = config.idle_timeout_secs;
-        let snapshot = Arc::new(RwLock::new(WebSessionSnapshot::from_runtime_config(
+        let snap = WebSessionSnapshot::from_runtime_config(
             &config,
             initial_phase,
             auth.auth_required,
             web_mode,
-        )));
+        );
+        let init_logs = make_initial_logs(&snap.runtime_mode, idle_secs, auth.auth_required);
+        let logs = Arc::new(RwLock::new(init_logs));
+        register_log_subscriber(&logs);
+        let snapshot = Arc::new(RwLock::new(snap));
         Self {
             config,
             snapshot,
             controller,
             auth,
-            logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
+            logs,
             pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
             http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1369,6 +1447,7 @@ pub fn build_router(state: WebAppState) -> Router {
             post(finder::post_fs_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v1/system/open-folder", post(finder::post_system_open_folder))
+        .route("/api/v1/system/elevate", post(api::post_system_elevate))
         .route("/api/v1/terminal/open", post(terminal::post_terminal_open))
         .route("/api/v1/terminal/poll", get(terminal::get_terminal_poll))
         .route("/api/v1/terminal/input", post(terminal::post_terminal_input))
@@ -1958,6 +2037,7 @@ mod tests {
                         is_system_disk: false,
                         has_apple_fs: true,
                         is_4kn: false,
+                        access_denied: false,
                         usb_external: true,
                         logical_sector_size: 512,
                         physical_sector_size: 4096,
@@ -3464,6 +3544,7 @@ mod tests {
                 has_apple_fs: apple,
                 is_4kn: false,
                 usb_external: usb,
+                access_denied: false,
                 logical_sector_size: 512,
                 physical_sector_size: 512,
                 partitions: vec![
@@ -3669,5 +3750,30 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&busy_dir);
+    }
+
+    #[tokio::test]
+    async fn global_tracing_log_records_and_redacts_secrets() {
+        let cfg = test_cfg("127.0.0.1".parse().unwrap(), None, false);
+        let state = WebAppState::new(
+            cfg,
+            SessionPhase::Idle,
+            true,
+            Arc::new(NoopMountController),
+        );
+        record_global_log_line("\x1b[32mINFO\x1b[0m unlock passphrase=super-secret-value token=tok123");
+        let lines = state.tail_logs(50).await;
+        assert!(
+            lines.iter().any(|l| l.contains("AnyMacFS 引擎已就绪")),
+            "expected startup log line, got: {lines:?}"
+        );
+        let captured = lines
+            .iter()
+            .find(|l| l.contains("unlock"))
+            .expect("expected captured global log line");
+        assert!(!captured.contains("super-secret-value"));
+        assert!(!captured.contains("tok123"));
+        assert!(!captured.contains('\x1b'));
+        assert!(captured.contains("<redacted>"));
     }
 }

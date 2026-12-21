@@ -6,6 +6,7 @@ use nsh_platform_linux as platform;
 #[cfg(target_os = "linux")]
 struct DesktopArgs {
     api_url: String,
+    #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
     has_explicit_api_url: bool,
     token: Option<String>,
     #[cfg(not(feature = "native-engine"))]

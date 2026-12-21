@@ -47,6 +47,23 @@ fn native(registry: &mut Registry) {
 }
 
 pub fn main_shell(store: AppStore) -> AnyElement {
+    effect({
+        let pending = store.pending_terminal_closes;
+        let api = store.api;
+        move || {
+            let sids = pending.get();
+            if sids.is_empty() {
+                return;
+            }
+            let _ = pending.try_set(Vec::new());
+            for sid in sids {
+                spawn(async move {
+                    let _ = api.terminal_close(&sid).await;
+                });
+            }
+        }
+    });
+
     view()
         .relative()
         .size_full()
@@ -61,7 +78,6 @@ pub fn main_shell(store: AppStore) -> AnyElement {
         .child(hotplug_banner(store))
         .child(status_alerts_strip(store))
         .child(unplug_notices_strip(store))
-        .child(toast_banner(store))
         .child(
             view()
                 .flex_1()
@@ -87,7 +103,7 @@ pub fn main_shell(store: AppStore) -> AnyElement {
         )
         .child(views::detail::image_mount_modal(store))
         .child(views::detail::busy_process_dialog(store))
-        .child(wp::toaster())
+        .child(toast_banner(store))
         .into_element()
 }
 
@@ -432,9 +448,14 @@ fn toast_banner(store: AppStore) -> AnyElement {
             let is_err =
                 computed(move || store.toast.with(|t| t.as_ref().is_some_and(|x| x.is_error)));
             view()
-                .w_full()
+                .absolute()
+                .bottom(px(16.0))
+                .right(px(16.0))
+                .max_w(px(420.0))
                 .px(px(tokens::SPACE_4))
-                .py(px(6.0))
+                .py(px(8.0))
+                .border_1()
+                .border_color(move || tokens::border())
                 .bg(move || {
                     if is_err.get() {
                         tokens::danger()
@@ -445,7 +466,7 @@ fn toast_banner(store: AppStore) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(tokens::SPACE_2))
+                .gap(px(tokens::SPACE_3))
                 .child(
                     text(move || store.toast.get().map(|t| t.message).unwrap_or_default())
                         .text_size(px(tokens::TYPE_CAPTION))
@@ -795,6 +816,13 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    struct NativeBackendGuard;
+    impl Drop for NativeBackendGuard {
+        fn drop(&mut self) {
+            clear_native_backend();
+        }
+    }
+
     fn start_headless<C: Component>(viewport: Viewport<nsh_core::Points>) -> Headless
     where
         C::Props: Default,
@@ -811,6 +839,7 @@ mod tests {
     }
 
     fn start_app() -> Headless {
+        clear_native_backend();
         start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)))
     }
 
@@ -939,7 +968,7 @@ mod tests {
             .unwrap();
 
         app.press("text:文件").unwrap();
-        app.wait_for("text:当前路径: /").unwrap();
+        app.wait_for("text:当前路径: /TimeMachine/Macintosh HD").unwrap();
         app.press("text:终端").unwrap();
         app.wait_for("text:macos 恢复环境终端").unwrap();
         app.wait_for("text:宿主机终端").unwrap();
@@ -1030,12 +1059,27 @@ mod tests {
         wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
         let store = AppStore::create();
         store.connected.set(true);
+        store.status.set(WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m1".to_owned(),
+                display_name: "TimeMachine".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/anymacfs/m1".to_owned(),
+                finder_root: "/TimeMachine".to_owned(),
+                phase: SessionPhase::Mounted,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         store.show_settings.set(true);
         main_shell(store)
     }
 
     #[test]
     fn direct_native_backend_handles_sleep_without_fetch() {
+        let _guard = NativeBackendGuard;
         let called = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(MockBackend {
             called_sleep: Arc::clone(&called),
@@ -1044,8 +1088,499 @@ mod tests {
         app.wait_for("text:立即释放内存").unwrap();
         app.press("text:立即释放内存").unwrap();
         app.wait_for("text:slept").unwrap();
-        clear_native_backend();
         assert!(called.load(Ordering::SeqCst), "expected POST /api/v1/idle/sleep via NativeBackend");
+    }
+
+    struct StatefulUiBackend {
+        fs_list_calls: Arc<std::sync::atomic::AtomicUsize>,
+        term_close_calls: Arc<std::sync::atomic::AtomicUsize>,
+        force_unmount_called: Arc<AtomicBool>,
+        sleep_busy: bool,
+        png_bytes: Vec<u8>,
+        downloaded_image: Arc<AtomicBool>,
+    }
+
+    impl NativeBackend for StatefulUiBackend {
+        fn request(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            body: Vec<u8>,
+        ) -> Result<BackendReply, String> {
+            if method == "GET" && path_and_query == "/api/v1/status" {
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"mounted","idle_timeout_secs":300,"can_elevate":true,"mounts":[{"mount_id":"m1","display_name":"MacDisk","target":"/dev/sdb","mount_point":"/mnt/m1","finder_root":"/MacDisk","phase":"mounted","volumes":[{"vol_id":1,"name":"Data","dev":"disk4s1","fs_type":"apfs","capacity_bytes":1000,"free_bytes":500,"finder_path":"/MacDisk/Data"}]}]}"#.to_vec(),
+                });
+            }
+            if method == "GET" && path_and_query == "/api/v1/disks" {
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"disks":[]}"#.to_vec(),
+                });
+            }
+            if method == "GET" && path_and_query.starts_with("/api/v1/fs/list") {
+                self.fs_list_calls.fetch_add(1, Ordering::SeqCst);
+                let body = if path_and_query.contains("MacDisk2") {
+                    br#"{"path":"/MacDisk2","read_only":false,"entries":[{"name":"second.txt","path":"/MacDisk2/second.txt","kind":"file","size_bytes":12,"modified_ms":1000,"ext":"txt"}]}"#.to_vec()
+                } else {
+                    br#"{"path":"/MacDisk/Data","read_only":false,"entries":[{"name":"photo.png","path":"/MacDisk/Data/photo.png","kind":"file","size_bytes":68,"modified_ms":1000,"ext":"png"}]}"#.to_vec()
+                };
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body,
+                });
+            }
+            if method == "GET" && path_and_query.starts_with("/api/v1/fs/download") {
+                self.downloaded_image.store(true, Ordering::SeqCst);
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "image/png".to_owned(),
+                    body: self.png_bytes.clone(),
+                });
+            }
+            if method == "GET" && path_and_query.starts_with("/api/v1/snapshots") {
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"dev_id":"disk4s1","snapshots":[]}"#.to_vec(),
+                });
+            }
+            if method == "POST" && path_and_query == "/api/v1/idle/sleep" {
+                if self.sleep_busy {
+                    return Ok(BackendReply {
+                        status: 409,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":false,"error":"mount_busy","message":"busy by test","busy_processes":[{"pid":4242,"comm":"cat","kind":"fd","user":"xxnuo"}]}"#.to_vec(),
+                    });
+                }
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"message":"slept"}"#.to_vec(),
+                });
+            }
+            if method == "POST" && path_and_query == "/api/v1/unmount" {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or_default();
+                if json.get("force").and_then(|v| v.as_bool()) == Some(true) {
+                    self.force_unmount_called.store(true, Ordering::SeqCst);
+                }
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"message":"ejected"}"#.to_vec(),
+                });
+            }
+            if method == "POST" && path_and_query == "/api/v1/terminal/open" {
+                return Ok(BackendReply {
+                    status: 503,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":false,"error":"service_unavailable","message":"vm not booted detail"}"#.to_vec(),
+                });
+            }
+            if method == "POST" && path_and_query == "/api/v1/terminal/close" {
+                self.term_close_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true}"#.to_vec(),
+                });
+            }
+            if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
+                return Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"lines":["INFO ready"]}"#.to_vec(),
+                });
+            }
+            Err(format!("unexpected: {method} {path_and_query}"))
+        }
+    }
+
+    #[test]
+    fn polling_updates_preserve_finder_modal_snapshots_and_preview_bytes() {
+        let status_hit = Arc::new(AtomicBool::new(false));
+        let status_hit_clone = Arc::clone(&status_hit);
+        struct PollingMockBackend {
+            status_body: Arc<std::sync::Mutex<Vec<u8>>>,
+            status_hit: Arc<AtomicBool>,
+            fs_list_calls: Arc<std::sync::atomic::AtomicUsize>,
+            png_bytes: Vec<u8>,
+            downloaded_image: Arc<AtomicBool>,
+        }
+        impl NativeBackend for PollingMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    self.status_hit.store(true, Ordering::SeqCst);
+                    let body = self.status_body.lock().unwrap().clone();
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body,
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/disks" {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"disks":[]}"#.to_vec(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/fs/list") {
+                    self.fs_list_calls.fetch_add(1, Ordering::SeqCst);
+                    let body = if path_and_query.contains("MacDisk2") {
+                        br#"{"path":"/MacDisk2","read_only":false,"entries":[{"name":"second.txt","path":"/MacDisk2/second.txt","kind":"file","size_bytes":12,"modified_ms":1000,"ext":"txt"}]}"#.to_vec()
+                    } else {
+                        br#"{"path":"/MacDisk/Data","read_only":false,"entries":[{"name":"photo.png","path":"/MacDisk/Data/photo.png","kind":"file","size_bytes":68,"modified_ms":1000,"ext":"png"}]}"#.to_vec()
+                    };
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body,
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/fs/download") {
+                    self.downloaded_image.store(true, Ordering::SeqCst);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "image/png".to_owned(),
+                        body: self.png_bytes.clone(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/snapshots") {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"dev_id":"disk4s1","snapshots":[]}"#.to_vec(),
+                    });
+                }
+                Err(format!("unexpected: {method} {path_and_query}"))
+            }
+        }
+
+        let make_status_json = |ops: u64, free: u64| -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "phase": "mounted",
+                "idle_timeout_secs": 300,
+                "can_elevate": true,
+                "mounts": [
+                    {
+                        "mount_id": "m1",
+                        "display_name": "MacDisk",
+                        "target": "/dev/sdb",
+                        "mount_point": "/mnt/m1",
+                        "finder_root": "/MacDisk",
+                        "phase": "mounted",
+                        "stats": { "ops_total": ops, "read_bytes": ops * 1024, "write_bytes": 0 },
+                        "volumes": [{
+                            "vol_id": 1,
+                            "name": "Data",
+                            "dev": "disk4s1",
+                            "fs_type": "apfs",
+                            "capacity_bytes": 1000,
+                            "free_bytes": free,
+                            "finder_path": "/MacDisk/Data"
+                        }]
+                    },
+                    {
+                        "mount_id": "m2",
+                        "display_name": "MacDisk2",
+                        "target": "/dev/sdc",
+                        "mount_point": "/mnt/m2",
+                        "finder_root": "/MacDisk2",
+                        "phase": "mounted"
+                    }
+                ]
+            }))
+            .unwrap()
+        };
+
+        let _guard = NativeBackendGuard;
+        let status_body = Arc::new(std::sync::Mutex::new(make_status_json(0, 500)));
+        let fs_list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let downloaded_image = Arc::new(AtomicBool::new(false));
+        let png_bytes = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D', b'R',
+        ];
+        register_native_backend(Arc::new(PollingMockBackend {
+            status_body: Arc::clone(&status_body),
+            status_hit: status_hit_clone,
+            fs_list_calls: Arc::clone(&fs_list_calls),
+            png_bytes,
+            downloaded_image: Arc::clone(&downloaded_image),
+        }));
+
+        #[component]
+        fn StabilityHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                idle_timeout_secs: 300,
+                can_elevate: true,
+                mounts: vec![
+                    MountedDiskEntry {
+                        mount_id: "m1".to_owned(),
+                        display_name: "MacDisk".to_owned(),
+                        target: "/dev/sdb".to_owned(),
+                        mount_point: "/mnt/m1".to_owned(),
+                        finder_root: "/MacDisk".to_owned(),
+                        phase: SessionPhase::Mounted,
+                        volumes: vec![MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "Data".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            capacity_bytes: 1000,
+                            free_bytes: 500,
+                            finder_path: Some("/MacDisk/Data".to_owned()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    MountedDiskEntry {
+                        mount_id: "m2".to_owned(),
+                        display_name: "MacDisk2".to_owned(),
+                        target: "/dev/sdc".to_owned(),
+                        mount_point: "/mnt/m2".to_owned(),
+                        finder_root: "/MacDisk2".to_owned(),
+                        phase: SessionPhase::Mounted,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            store.start_polling();
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<StabilityHarness>(Viewport::new(px(1060.0), px(680.0)));
+
+        // Expand APFS snapshots and trigger refreshes changing stats/free_bytes; panel must stay expanded.
+        app.press("text:apfs 快照").unwrap();
+        app.wait_for("text:收起 apfs 快照").unwrap();
+        for i in 1..=3u64 {
+            *status_body.lock().unwrap() = make_status_json(i * 10, 500 - i);
+            app.press("text:刷新 >> nth=0").unwrap();
+            app.wait_for(&format!("text:已用 {} B / 1000 B · 可用 {} B", 500 + i, 500 - i))
+                .unwrap();
+        }
+        app.wait_for("text:收起 apfs 快照").unwrap();
+
+        // Open Finder -> must auto-enter /MacDisk/Data (not "/"), load photo.png once, keep modal alive across polling.
+        // Also start background polling so status updates run while the dialog overlay is open!
+        app.press("text:文件").unwrap();
+        app.wait_for("text:当前路径: /MacDisk/Data").unwrap();
+        app.wait_for("text:photo.png").unwrap();
+        let calls_before = fs_list_calls.load(Ordering::SeqCst);
+        app.press("text:新建文件夹").unwrap();
+        app.wait_for("text:确定").unwrap();
+        *status_body.lock().unwrap() = make_status_json(99, 401);
+        status_hit.store(false, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !status_hit.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = app.settle();
+        app.wait_for("text:确定").unwrap();
+        assert_eq!(fs_list_calls.load(Ordering::SeqCst), calls_before);
+        app.press("text:取消").unwrap();
+
+        // Open PNG preview -> must fetch image bytes via NativeBackend (zero HTTP).
+        app.press("text:photo.png").unwrap();
+        app.wait_for("text:导出...").unwrap();
+        assert!(downloaded_image.load(Ordering::SeqCst));
+
+        // Switch sidebar mount -> Finder automatically switches to /MacDisk2.
+        app.press("text:MacDisk2").unwrap();
+        app.wait_for("text:当前路径: /MacDisk2").unwrap();
+        app.wait_for("text:second.txt").unwrap();
+    }
+
+    #[test]
+    fn sleep_busy_dialog_and_access_denied_banner_work() {
+        let _guard = NativeBackendGuard;
+        let force_unmount = Arc::new(AtomicBool::new(false));
+        register_native_backend(Arc::new(StatefulUiBackend {
+            fs_list_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            term_close_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            force_unmount_called: Arc::clone(&force_unmount),
+            sleep_busy: true,
+            png_bytes: Vec::new(),
+            downloaded_image: Arc::new(AtomicBool::new(false)),
+        }));
+
+        #[component]
+        fn BusyAndPrivHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                idle_timeout_secs: 300,
+                can_elevate: true,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "MacDisk".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/m1".to_owned(),
+                    finder_root: "/MacDisk".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdc".to_owned(),
+                    model: "USB SSD".to_owned(),
+                    size_bytes: 500_000_000_000,
+                    usb_external: true,
+                    has_apple_fs: true,
+                    access_denied: true,
+                    partitions: vec![types::HostPartitionInfo {
+                        index: 1,
+                        name: "EFI".to_owned(),
+                        fs_type: "EFI".to_owned(),
+                        ..Default::default()
+                    }, types::HostPartitionInfo {
+                        index: 2,
+                        name: "MacData".to_owned(),
+                        fs_type: "APFS".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app =
+            start_headless::<BusyAndPrivHarness>(Viewport::new(px(1060.0), px(680.0)));
+        // Host disk summary prioritizes APFS ahead of EFI.
+        app.wait_for("text:500.0 GB · APFS / EFI").unwrap();
+        app.press("text:USB SSD").unwrap();
+        app.wait_for("text:需要管理员权限").unwrap();
+        app.wait_for("text:提权重启").unwrap();
+        app.wait_for("text:复制 sudo 命令").unwrap();
+
+        // Trigger sleep -> returns 409 mount_busy -> opens busy process modal -> force unmount.
+        app.press("text:设置与日志").unwrap();
+        app.wait_for("text:立即释放内存").unwrap();
+        app.press("text:立即释放内存").unwrap();
+        app.wait_for("text:硬盘正被程序占用").unwrap();
+        app.wait_for("text:4242").unwrap();
+        app.press("text:强制弹出").unwrap();
+        app.wait_for("text:ejected").unwrap();
+        assert!(force_unmount.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn terminal_tab_error_detail_fallback_and_cleanup_close() {
+        struct TermMockBackend {
+            term_close_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl NativeBackend for TermMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/terminal/open" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if j.get("target").and_then(|v| v.as_str()) == Some("guest") {
+                        return Ok(BackendReply {
+                            status: 503,
+                            content_type: "application/json".to_owned(),
+                            body: br#"{"ok":false,"error":"service_unavailable","message":"vm not booted detail"}"#.to_vec(),
+                        });
+                    }
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"session_id":"pty-host-1"}"#.to_vec(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/terminal/poll") {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"data_hex":""}"#.to_vec(),
+                    });
+                }
+                if method == "POST" && path_and_query == "/api/v1/terminal/close" {
+                    self.term_close_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true}"#.to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let _guard = NativeBackendGuard;
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        register_native_backend(Arc::new(TermMockBackend {
+            term_close_calls: Arc::clone(&close_calls),
+        }));
+
+        #[component]
+        fn TermHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdb".to_owned(),
+                    model: "External SSD".to_owned(),
+                    size_bytes: 500_000_000_000,
+                    usb_external: true,
+                    has_apple_fs: true,
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<TermHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:终端").unwrap();
+        app.wait_for("text:宿主机终端").unwrap();
+        app.wait_for("text:macos 恢复环境终端").unwrap();
+        // Switch to guest while no VM is booted -> shows exact error detail & fallback button.
+        app.press("text:macos 恢复环境终端").unwrap();
+        app.wait_for("text:vm not booted detail").unwrap();
+        app.wait_for("text:切换到宿主机终端").unwrap();
+        app.press("text:切换到宿主机终端").unwrap();
+        app.wait_for("text:已连接").unwrap();
+        app.press("text:卷与概览").unwrap();
+        app.wait_for("text:External SSD").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while close_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(close_calls.load(Ordering::SeqCst) >= 1, "expected terminal/close on tab exit");
     }
 
     #[test]

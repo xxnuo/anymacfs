@@ -3,7 +3,7 @@ use nsh_core::{
     desktop::{QuitMode, WindowKind},
     element::{
         ImageSrc,
-        desktop::{MenuItem, quit, set_quit_mode, set_tray, tray, window as app_window},
+        desktop::{MenuItem, set_quit_mode, set_tray, tray, window as app_window},
         show_notification,
     },
     notifications::Notification,
@@ -41,7 +41,7 @@ pub fn install_desktop_tray(store: AppStore) {
         let tooltip = tray_tooltip(store);
         let mounted = store.mounted_count();
         let busy = store.has_transitional_activity();
-        let can_sleep = !busy && mounted == 0 && !store.status.with(|s| s.auto_slept);
+        let can_sleep = !busy && mounted > 0;
         let icon = ImageSrc::svg_markup(TRAY_ICON_SVG);
 
         set_tray(
@@ -68,8 +68,7 @@ pub fn install_desktop_tray(store: AppStore) {
                         .on_select(move || store.unmount_all(false)),
                     MenuItem::separator(),
                     MenuItem::new("退出 AnyMacFS").on_select(move || {
-                        crate::backend::run_quit_hook();
-                        quit();
+                        store.request_safe_quit();
                     }),
                 ]),
         );
@@ -534,7 +533,13 @@ fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> An
                 .gap(px(tokens::SPACE_2))
                 .min_w_0()
                 .flex_1()
-                .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || tokens::dim()))
+                .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
+                    if disk_sig.with(|d| d.has_apple_fs) {
+                        tokens::accent_light()
+                    } else {
+                        tokens::dim()
+                    }
+                }))
                 .child(
                     view()
                         .flex_col()
@@ -554,13 +559,8 @@ fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> An
                         .child(
                             text(move || {
                                 let d = disk_sig.get();
-                                let fs = d
-                                    .partitions
-                                    .iter()
-                                    .map(|p| p.fs_type.as_str())
-                                    .find(|s| !s.trim().is_empty())
-                                    .unwrap_or("外置磁盘");
-                                format!("{} · {}", format_disk_size_decimal(d.size_bytes), fs)
+                                let fs = crate::views::detail::host_disk_fs_summary(&d);
+                                format!("{} · {fs}", format_disk_size_decimal(d.size_bytes))
                             })
                             .text_size(px(11.0))
                             .text_color(move || tokens::subtle())
@@ -622,7 +622,11 @@ fn tray_footer(
                     } else {
                         wp::button("释放内存")
                             .small()
-                            .disabled(move || store.action_busy.get() || mounted_count.get() > 0)
+                            .disabled(move || {
+                                store.action_busy.get()
+                                    || store.has_transitional_activity()
+                                    || mounted_count.get() == 0
+                            })
                             .on_press(move || store.sleep_now())
                             .into_element()
                     }
@@ -642,9 +646,9 @@ fn tray_footer(
             wp::button("退出")
                 .ghost()
                 .small()
+                .disabled(move || store.quitting.get())
                 .on_press(move || {
-                    crate::backend::run_quit_hook();
-                    quit();
+                    store.request_safe_quit();
                 }),
         )
         .into_element()

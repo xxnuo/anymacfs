@@ -53,7 +53,14 @@ pub struct ToastMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusyAction {
+    Unmount,
+    Sleep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusyModalState {
+    pub action: BusyAction,
     pub mount_id: Option<String>,
     pub target: Option<String>,
     pub all: bool,
@@ -117,7 +124,9 @@ pub struct AppStore {
     pub system_disks_expanded: Signal<bool>,
     pub system_disks_unlocked: Signal<bool>,
     pub refreshing: Signal<bool>,
+    pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
+    pub pending_terminal_closes: Signal<Vec<String>>,
 }
 
 impl AppStore {
@@ -156,7 +165,9 @@ impl AppStore {
             system_disks_expanded: signal(false),
             system_disks_unlocked: signal(false),
             refreshing: signal(false),
+            quitting: signal(false),
             idle_timeout_override: signal(None),
+            pending_terminal_closes: signal(Vec::new()),
         }
     }
 
@@ -261,9 +272,87 @@ impl AppStore {
         self.show_settings.set(false);
     }
 
+    pub fn preferred_finder_path_for_mount(entry: &MountedDiskEntry) -> String {
+        let unlocked_vols: Vec<_> = entry
+            .volumes
+            .iter()
+            .filter(|v| !v.locked)
+            .collect();
+        if unlocked_vols.len() == 1
+            && let Some(fp) = unlocked_vols[0]
+                .finder_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return fp.to_owned();
+        }
+        let root = entry.finder_root.trim();
+        if root.is_empty() {
+            "/".to_owned()
+        } else {
+            root.to_owned()
+        }
+    }
+
+    pub fn sync_finder_path_for_selection(self, force_when_root: bool) {
+        let cur = self.finder_path.get_untracked().to_string();
+        let target_entry = match self.effective_selection() {
+            Some(SelectedItem::Mount(mid)) => self
+                .active_mounts()
+                .into_iter()
+                .find(|m| m.mount_id == mid && m.phase == SessionPhase::Mounted),
+            _ => {
+                let mounted: Vec<_> = self
+                    .active_mounts()
+                    .into_iter()
+                    .filter(|m| m.phase == SessionPhase::Mounted)
+                    .collect();
+                if mounted.len() == 1 {
+                    mounted.into_iter().next()
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(entry) = target_entry else {
+            return;
+        };
+        let root = entry.finder_root.trim_end_matches('/');
+        let inside_entry = !root.is_empty()
+            && (cur.trim_end_matches('/') == root || cur.starts_with(&format!("{root}/")));
+        if (force_when_root && cur == "/") || (!root.is_empty() && !inside_entry && cur != "/") {
+            let next = Self::preferred_finder_path_for_mount(&entry);
+            if next != cur {
+                self.finder_path.set(SharedString::from(next));
+            }
+        }
+    }
+
     pub fn select_mount(self, mount_id: String) {
+        let entry_opt = self
+            .active_mounts()
+            .into_iter()
+            .find(|m| m.mount_id == mount_id && m.phase == SessionPhase::Mounted);
+        if let Some(entry) = entry_opt {
+            let cur = self.finder_path.get_untracked().to_string();
+            let root = entry.finder_root.trim_end_matches('/');
+            let inside = !root.is_empty()
+                && (cur.trim_end_matches('/') == root || cur.starts_with(&format!("{root}/")));
+            if !inside {
+                self.finder_path
+                    .set(SharedString::from(Self::preferred_finder_path_for_mount(&entry)));
+            }
+        }
         self.selected_item.set(Some(SelectedItem::Mount(mount_id)));
         self.show_settings.set(false);
+    }
+
+    pub fn set_detail_tab(self, tab: DetailTab) {
+        if tab == DetailTab::Files {
+            self.sync_finder_path_for_selection(true);
+        }
+        self.detail_tab.set(tab);
     }
 
     pub fn select_host_disk(self, path: String) {
@@ -828,6 +917,7 @@ impl AppStore {
                 busy_processes,
             }) => {
                 self.busy_modal.set(Some(BusyModalState {
+                    action: BusyAction::Unmount,
                     mount_id: busy_id.or(mount_id),
                     target,
                     all,
@@ -878,12 +968,72 @@ impl AppStore {
                     store.show_toast(msg, false);
                     store.poll_once(true).await;
                 }
+                Err(ApiError::Busy {
+                    message,
+                    mount_id,
+                    busy_processes,
+                }) => {
+                    store.busy_modal.set(Some(BusyModalState {
+                        action: BusyAction::Sleep,
+                        mount_id,
+                        target: None,
+                        all: true,
+                        display_name: "全部已挂载硬盘".to_owned(),
+                        message,
+                        busy_processes,
+                    }));
+                }
                 Err(err) => {
                     store.show_toast(err.to_string(), true);
                 }
             }
             store.action_busy.set(false);
         });
+    }
+
+    pub fn request_elevate_restart(self) {
+        let store = self;
+        store.action_busy.set(true);
+        spawn(async move {
+            match store.api.post_system_elevate().await {
+                Ok(resp) => {
+                    let msg = resp
+                        .message
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "已请求管理员权限重启应用".to_owned());
+                    store.show_toast(msg, false);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if store.is_desktop_native() {
+                        timer(Duration::from_millis(300)).await;
+                        crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
+                        nsh_core::element::desktop::quit();
+                    }
+                }
+                Err(err) => {
+                    store.show_toast(err.to_string(), true);
+                }
+            }
+            store.action_busy.set(false);
+        });
+    }
+
+    pub fn request_safe_quit(self) {
+        if self.quitting.get_untracked() {
+            return;
+        }
+        self.quitting.set(true);
+        self.show_toast("正在安全同步磁盘并退出...", false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            spawn(async move {
+                crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
+                nsh_core::element::desktop::quit();
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.quitting.set(false);
+        }
     }
 
     pub fn save_idle_timeout(self, secs: u64) {

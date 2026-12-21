@@ -246,7 +246,43 @@ enum PreviewState {
     Idle,
     Loading,
     Text { content: String, truncated: bool },
+    ImageReady { src: String },
     Failed(String),
+}
+
+fn image_mime_for_entry(entry: &FinderEntry) -> &'static str {
+    match entry_ext(entry).as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +293,7 @@ struct St {
     show_hidden: Signal<bool>,
     grid: Signal<bool>,
     search: Signal<SharedString>,
+    selected: Signal<Option<FinderEntry>>,
     modal: Signal<Modal>,
     input: Signal<SharedString>,
     input2: Signal<SharedString>,
@@ -280,6 +317,7 @@ impl St {
             show_hidden: signal(false),
             grid: signal(false),
             search: signal(SharedString::default()),
+            selected: signal(None),
             modal: signal(Modal::None),
             input: signal(SharedString::default()),
             input2: signal(SharedString::default()),
@@ -328,20 +366,20 @@ fn load_dir(store: AppStore, st: St) {
     st.loading.set(true);
     spawn(async move {
         let res = store.api.get_fs_list(&path, hidden).await;
-        if st.seq.get_untracked() != seq {
+        if st.seq.try_get() != Some(seq) {
             return;
         }
         match res {
             Ok(list) => {
-                st.error.set(None);
-                st.listing.set(Some(list));
+                let _ = st.error.try_set(None);
+                let _ = st.listing.try_set(Some(list));
             }
             Err(e) => {
-                st.listing.set(None);
-                st.error.set(Some(e.to_string()));
+                let _ = st.listing.try_set(None);
+                let _ = st.error.try_set(Some(e.to_string()));
             }
         }
-        st.loading.set(false);
+        let _ = st.loading.try_set(false);
     });
 }
 
@@ -367,11 +405,19 @@ fn open_download(store: AppStore, entry: &FinderEntry) {
     let _ = open_url(store.api.download_url(&entry.path, false));
 }
 
+fn download_or_export_entry(store: AppStore, entry: FinderEntry) {
+    if store.is_desktop_native() {
+        save_as(store, entry);
+    } else {
+        open_download(store, &entry);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn save_as(store: AppStore, entry: FinderEntry) {
     spawn(async move {
         let dlg = nsh_core::file_dialog::SaveDialog::new()
-            .title("另存为")
+            .title("导出文件")
             .file_name(entry.name.clone());
         match pick_save_path(dlg).await {
             Ok(Some(path)) => {
@@ -384,7 +430,7 @@ fn save_as(store: AppStore, entry: FinderEntry) {
                     .await;
                     match exported {
                         Ok(_) => {
-                            store.show_toast(format!("已保存到 {}", path.display()), false);
+                            store.show_toast(format!("已导出到 {}", path.display()), false);
                             return;
                         }
                         Err(err) if err == "unsupported" => {}
@@ -396,19 +442,17 @@ fn save_as(store: AppStore, entry: FinderEntry) {
                 }
                 match store.api.get_fs_download_bytes(&entry.path).await {
                     Ok(bytes) => match std::fs::write(&path, &bytes) {
-                        Ok(()) => store.show_toast(format!("已保存到 {}", path.display()), false),
+                        Ok(()) => store.show_toast(format!("已导出到 {}", path.display()), false),
                         Err(e) => store.show_toast(format!("写入失败: {e}"), true),
                     },
                     Err(e) => {
-                        store.show_toast(format!("下载失败: {e}"), true);
-                        open_download(store, &entry);
+                        store.show_toast(format!("导出失败: {e}"), true);
                     }
                 }
             }
             Ok(None) => {}
             Err(e) => {
                 store.show_toast(format!("无法打开保存对话框: {e}"), true);
-                open_download(store, &entry);
             }
         }
     });
@@ -423,7 +467,7 @@ async fn upload_files(store: AppStore, st: St, dir: String, files: Vec<(String, 
     let n = files.len();
     let mut okc = 0usize;
     for (i, (name, bytes)) in files.into_iter().enumerate() {
-        st.upload_msg.set(Some(upload_progress_text(
+        let _ = st.upload_msg.try_set(Some(upload_progress_text(
             i + 1,
             n,
             &name,
@@ -434,15 +478,73 @@ async fn upload_files(store: AppStore, st: St, dir: String, files: Vec<(String, 
             Err(e) => store.show_toast(format!("上传 {name} 失败: {e}"), true),
         }
     }
-    st.upload_msg.set(None);
+    let _ = st.upload_msg.try_set(None);
     if okc > 0 {
         store.show_toast(format!("已上传 {okc}/{n} 个文件"), false);
     }
-    st.bump();
+    if let Some(cur) = st.reload.try_get() {
+        let _ = st.reload.try_set(cur.wrapping_add(1));
+    }
 }
 
 fn pick_and_upload(store: AppStore, st: St) {
     let dir = store.finder_path.get_untracked().to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    if store.is_desktop_native() && crate::backend::native_backend().is_some() {
+        spawn(async move {
+            let dlg = nsh_core::file_dialog::OpenDialog::files()
+                .title("选择要导入的文件")
+                .button_label("导入")
+                .multiple(true);
+            match pick_paths(dlg).await {
+                Ok(Some(paths)) if !paths.is_empty() => {
+                    let mut imported = 0usize;
+                    let mut fallback_files = Vec::new();
+                    for path in paths {
+                        let mut handled = false;
+                        if let Some(backend) = crate::backend::native_backend() {
+                            let src = path.to_string_lossy().into_owned();
+                            let dst = dir.clone();
+                            let res = crate::backend::run_blocking(move || {
+                                backend.import_local_file(&src, &dst)
+                            })
+                            .await;
+                            match res {
+                                Ok(_) => {
+                                    imported += 1;
+                                    handled = true;
+                                }
+                                Err(err) if err == "unsupported" => {}
+                                Err(err) => {
+                                    store.show_toast(
+                                        format!("导入 {} 失败: {err}", path.display()),
+                                        true,
+                                    );
+                                    handled = true;
+                                }
+                            }
+                        }
+                        if !handled
+                            && let (Some(name), Ok(bytes)) =
+                                (path.file_name(), std::fs::read(&path))
+                        {
+                            fallback_files.push((name.to_string_lossy().into_owned(), bytes));
+                        }
+                    }
+                    if imported > 0 {
+                        store.show_toast(format!("已导入 {imported} 个文件"), false);
+                        st.bump();
+                    }
+                    if !fallback_files.is_empty() {
+                        upload_files(store, st, dir, fallback_files).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => store.show_toast(format!("无法打开文件选择器: {e}"), true),
+            }
+        });
+        return;
+    }
     spawn(async move {
         let picked = pick_files(nsh_core::picker::FilePickRequest::new(true, 64)).await;
         if picked.is_empty() {
@@ -527,32 +629,79 @@ fn handle_drop(store: AppStore, st: St, reason: Option<&'static str>, ev: &FileD
 }
 
 fn open_preview(store: AppStore, st: St, entry: FinderEntry) {
+    st.selected.set(Some(entry.clone()));
     st.preview.set(PreviewState::Idle);
-    if preview_kind(&entry) == PreviewKind::Text {
-        st.preview.set(PreviewState::Loading);
-        let path = entry.path.clone();
-        spawn(async move {
-            let res = store.api.get_fs_preview_text(&path).await;
-            let still = st
-                .modal
-                .with_untracked(|m| matches!(m, Modal::Preview(e) if e.path == path));
-            if !still {
-                return;
+    match preview_kind(&entry) {
+        PreviewKind::Text => {
+            st.preview.set(PreviewState::Loading);
+            let path = entry.path.clone();
+            spawn(async move {
+                let res = store.api.get_fs_preview_text(&path).await;
+                let still = st
+                    .modal
+                    .try_get()
+                    .is_some_and(|m| matches!(m, Modal::Preview(e) if e.path == path));
+                if !still {
+                    return;
+                }
+                match res {
+                    Ok(p) => {
+                        let _ = st.preview.try_set(PreviewState::Text {
+                            content: p.text_content.unwrap_or_default(),
+                            truncated: p.truncated,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = st.preview.try_set(PreviewState::Failed(e.to_string()));
+                    }
+                }
+            });
+        }
+        PreviewKind::Image => {
+            let use_native_bytes = cfg!(not(target_arch = "wasm32"))
+                && crate::backend::native_backend().is_some();
+            if use_native_bytes {
+                if entry.size_bytes > 16 * 1024 * 1024 {
+                    st.preview
+                        .set(PreviewState::Failed("图片超过 16 MiB，请导出后查看".to_owned()));
+                } else {
+                    st.preview.set(PreviewState::Loading);
+                    let path = entry.path.clone();
+                    let mime = image_mime_for_entry(&entry);
+                    spawn(async move {
+                        let res = store.api.get_fs_download_bytes(&path).await;
+                        let still = st
+                            .modal
+                            .try_get()
+                            .is_some_and(|m| matches!(m, Modal::Preview(e) if e.path == path));
+                        if !still {
+                            return;
+                        }
+                        match res {
+                            Ok(bytes) => {
+                                let src = format!("data:{mime};base64,{}", encode_base64(&bytes));
+                                let _ = st.preview.try_set(PreviewState::ImageReady { src });
+                            }
+                            Err(e) => {
+                                let _ = st.preview.try_set(PreviewState::Failed(e.to_string()));
+                            }
+                        }
+                    });
+                }
+            } else {
+                st.preview.set(PreviewState::ImageReady {
+                    src: store.api.download_url(&entry.path, true),
+                });
             }
-            match res {
-                Ok(p) => st.preview.set(PreviewState::Text {
-                    content: p.text_content.unwrap_or_default(),
-                    truncated: p.truncated,
-                }),
-                Err(e) => st.preview.set(PreviewState::Failed(e.to_string())),
-            }
-        });
+        }
+        PreviewKind::Binary => {}
     }
     st.modal.set(Modal::Preview(entry));
 }
 
 fn open_entry(store: AppStore, st: St, entry: FinderEntry) {
     if entry.is_dir() {
+        st.selected.set(None);
         store.finder_path.set(SharedString::from(entry.path));
     } else {
         open_preview(store, st, entry);
@@ -574,8 +723,10 @@ fn quick_copy(store: AppStore, st: St, entry: FinderEntry) {
             ),
             Err(e) => store.show_toast(format!("创建副本失败: {e}"), true),
         }
-        st.busy.set(false);
-        st.bump();
+        let _ = st.busy.try_set(false);
+        if let Some(cur) = st.reload.try_get() {
+        let _ = st.reload.try_set(cur.wrapping_add(1));
+    }
     });
 }
 
@@ -615,11 +766,11 @@ fn submit_copy_to(store: AppStore, st: St, entry: FinderEntry) {
         {
             Ok(r) => {
                 store.show_toast(format!("已复制到 {}", r.path), false);
-                st.copy_done.set(Some(dir));
+                let _ = st.copy_done.try_set(Some(dir));
             }
             Err(e) => store.show_toast(format!("跨盘复制失败: {e}"), true),
         }
-        st.busy.set(false);
+        let _ = st.busy.try_set(false);
     });
 }
 
@@ -652,12 +803,14 @@ fn submit_name_dialog(store: AppStore, st: St) {
         match res {
             Ok(msg) => {
                 store.show_toast(msg, false);
-                st.close();
-                st.bump();
+                let _ = st.modal.try_set(Modal::None);
+                if let Some(cur) = st.reload.try_get() {
+        let _ = st.reload.try_set(cur.wrapping_add(1));
+    }
             }
             Err(e) => store.show_toast(e.to_string(), true),
         }
-        st.busy.set(false);
+        let _ = st.busy.try_set(false);
     });
 }
 
@@ -667,12 +820,14 @@ fn submit_delete(store: AppStore, st: St, entry: FinderEntry) {
         match store.api.post_fs_delete(&[entry.path.clone()]).await {
             Ok(r) => {
                 store.show_toast(format!("已删除 {} 项", r.deleted.max(1)), false);
-                st.close();
-                st.bump();
+                let _ = st.modal.try_set(Modal::None);
+                if let Some(cur) = st.reload.try_get() {
+        let _ = st.reload.try_set(cur.wrapping_add(1));
+    }
             }
             Err(e) => store.show_toast(format!("删除失败: {e}"), true),
         }
-        st.busy.set(false);
+        let _ = st.busy.try_set(false);
     });
 }
 
@@ -681,6 +836,7 @@ fn submit_delete(store: AppStore, st: St, entry: FinderEntry) {
 // ---------------------------------------------------------------------------
 
 pub fn finder_view(store: AppStore) -> AnyElement {
+    store.sync_finder_path_for_selection(true);
     let st = St::new(&store.finder_path.get_untracked());
     effect(move || load_dir(store, st));
 
@@ -894,23 +1050,32 @@ fn toolbar(
                         .on_press(move || go_up(store)),
                 )
                 .child(each(
-                    move || breadcrumbs(&path.get()),
-                    |c: &(String, String)| c.1.clone(),
+                    move || {
+                        breadcrumbs(&path.get())
+                            .into_iter()
+                            .enumerate()
+                            .collect::<Vec<(usize, (String, String))>>()
+                    },
+                    |item: &(usize, (String, String))| item.1.1.clone(),
                     move |crumb, _| {
                         view()
                             .flex_row()
                             .items_center()
+                            .child(when(
+                                move || crumb.get().0 > 0,
+                                || wp::caption(">"),
+                            ))
                             .child(
-                                wp::button(move || crumb.get().0)
+                                wp::button(move || crumb.get().1.0)
                                     .ghost()
                                     .small()
                                     .on_press(move || {
+                                        st.selected.set(None);
                                         store
                                             .finder_path
-                                            .set(SharedString::from(crumb.get_untracked().1))
+                                            .set(SharedString::from(crumb.get_untracked().1.1))
                                     }),
                             )
-                            .child(wp::caption(">"))
                     },
                 ))
                 .child(when(
@@ -962,14 +1127,55 @@ fn toolbar(
                         }),
                 )
                 .child(
-                    wp::button("上传文件")
-                        .small()
-                        .primary()
-                        .disabled(move || {
-                            write_reason.get().is_some() || st.upload_msg.with(Option::is_some)
-                        })
-                        .on_press(move || pick_and_upload(store, st)),
+                    wp::button(move || {
+                        if store.is_desktop_native() && crate::backend::native_backend().is_some() {
+                            "导入文件"
+                        } else {
+                            "上传文件"
+                        }
+                    })
+                    .small()
+                    .primary()
+                    .disabled(move || {
+                        write_reason.get().is_some() || st.upload_msg.with(Option::is_some)
+                    })
+                    .on_press(move || pick_and_upload(store, st)),
                 )
+                .child(
+                    wp::button("创建副本")
+                        .small()
+                        .disabled(move || {
+                            write_reason.get().is_some()
+                                || st.busy.get()
+                                || st.selected.with(Option::is_none)
+                        })
+                        .on_press(move || {
+                            if let Some(e) = st.selected.get_untracked() {
+                                quick_copy(store, st, e);
+                            }
+                        }),
+                )
+                .child(when(
+                    move || store.active_mounts().len() >= 2,
+                    move || {
+                        let can_cross_selected = computed(move || {
+                            let Some(e) = st.selected.get() else {
+                                return false;
+                            };
+                            store
+                                .status
+                                .with(|s| !cross_copy_targets(&s.mounts, &e.path).is_empty())
+                        });
+                        wp::button("复制到其他硬盘...")
+                            .small()
+                            .disabled(move || !can_cross_selected.get())
+                            .on_press(move || {
+                                if let Some(e) = st.selected.get_untracked() {
+                                    open_copy_to(store, st, e);
+                                }
+                            })
+                    },
+                ))
                 .child(when(
                     move || store.is_desktop_native() || store.status.with(|s| s.desktop_gui),
                     move || {
@@ -1192,18 +1398,31 @@ fn list_row(
     sig: ReadSignal<FinderEntry>,
     write_reason: Memo<Option<&'static str>>,
 ) -> AnyElement {
+    let is_selected = computed(move || {
+        let p = sig.get().path;
+        st.selected
+            .with(|s| s.as_ref().is_some_and(|sel| sel.path == p))
+    });
     view()
         .w_full()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .gap(px(tokens::SPACE_2))
+        .px(px(tokens::SPACE_2))
         .py(px(tokens::SPACE_1))
+        .bg(move || {
+            if is_selected.get() {
+                tokens::selected_fill()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
         .border_t_1()
         .border_color(move || tokens::border())
+        .on_press(move || st.selected.set(Some(sig.get_untracked())))
         .child(entry_icon_el(sig, 16.0))
         .child(
-            view().flex_1().min_w(px(160.0)).child(
+            view().flex_1().min_w(px(140.0)).child(
                 wp::button(move || sig.get().name)
                     .ghost()
                     .small()
@@ -1212,12 +1431,14 @@ fn list_row(
         )
         .child(
             view()
-                .w(px(90.0))
+                .w(px(80.0))
+                .flex_shrink_0()
                 .child(wp::caption(move || entry_size_text(&sig.get()))),
         )
         .child(
             view()
-                .w(px(130.0))
+                .w(px(120.0))
+                .flex_shrink_0()
                 .child(wp::caption(move || format_time(sig.get().modified_ms))),
         )
         .child(entry_actions(store, st, sig, write_reason))
@@ -1230,20 +1451,32 @@ fn grid_tile(
     sig: ReadSignal<FinderEntry>,
     write_reason: Memo<Option<&'static str>>,
 ) -> AnyElement {
+    let is_selected = computed(move || {
+        let p = sig.get().path;
+        st.selected
+            .with(|s| s.as_ref().is_some_and(|sel| sel.path == p))
+    });
     view()
-        .w(px(180.0))
+        .w(px(184.0))
         .flex_col()
         .gap(px(tokens::SPACE_1))
         .p(px(tokens::SPACE_2))
-        .bg(move || tokens::inset())
+        .bg(move || {
+            if is_selected.get() {
+                tokens::selected_fill()
+            } else {
+                tokens::inset()
+            }
+        })
         .border_l(px(tokens::ACCENT_BAR))
         .border_l_color(move || {
-            if sig.get().is_dir() {
+            if sig.get().is_dir() || is_selected.get() {
                 tokens::accent()
             } else {
                 tokens::border()
             }
         })
+        .on_press(move || st.selected.set(Some(sig.get_untracked())))
         .child(entry_icon_el(sig, 28.0))
         .child(
             wp::button(move || sig.get().name)
@@ -1262,42 +1495,31 @@ fn entry_actions(
     sig: ReadSignal<FinderEntry>,
     write_reason: Memo<Option<&'static str>>,
 ) -> AnyElement {
-    let can_cross = computed(move || {
-        let p = sig.get().path;
-        store
-            .status
-            .with(|s| !cross_copy_targets(&s.mounts, &p).is_empty())
-    });
     view()
         .flex_row()
-        .flex_wrap()
+        .flex_shrink_0()
         .gap(px(tokens::SPACE_1))
         .child(when(
             move || !sig.get().is_dir(),
             move || {
-                wp::button("下载")
-                    .small()
-                    .on_press(move || open_download(store, &sig.get_untracked()))
+                wp::button(move || {
+                    if store.is_desktop_native() {
+                        "导出"
+                    } else {
+                        "下载"
+                    }
+                })
+                .small()
+                .on_press(move || download_or_export_entry(store, sig.get_untracked()))
             },
         ))
-        .child(
-            wp::button("快速创建副本")
-                .small()
-                .disabled(move || write_reason.get().is_some() || st.busy.get())
-                .on_press(move || quick_copy(store, st, sig.get_untracked())),
-        )
-        .child(
-            wp::button("复制到其他硬盘...")
-                .small()
-                .disabled(move || !can_cross.get())
-                .on_press(move || open_copy_to(store, st, sig.get_untracked())),
-        )
         .child(
             wp::button("重命名")
                 .small()
                 .disabled(move || write_reason.get().is_some())
                 .on_press(move || {
                     let e = sig.get_untracked();
+                    st.selected.set(Some(e.clone()));
                     st.input.set(SharedString::from(e.name.clone()));
                     st.modal.set(Modal::Rename(e));
                 }),
@@ -1307,7 +1529,11 @@ fn entry_actions(
                 .small()
                 .danger()
                 .disabled(move || write_reason.get().is_some())
-                .on_press(move || st.modal.set(Modal::Delete(sig.get_untracked()))),
+                .on_press(move || {
+                    let e = sig.get_untracked();
+                    st.selected.set(Some(e.clone()));
+                    st.modal.set(Modal::Delete(e));
+                }),
         )
         .into_element()
 }
@@ -1377,13 +1603,22 @@ fn inline_preview_pane(store: AppStore, st: St) -> AnyElement {
                     .child(when(
                         move || kind.get() == Some(PreviewKind::Image),
                         move || {
-                            image(move || {
-                                preview_entry(st)
-                                    .map(|e| store.api.download_url(&e.path, true))
-                                    .unwrap_or_default()
-                            })
-                            .w_full()
-                            .h(px(220.0))
+                            view()
+                                .w_full()
+                                .child(dynamic(move || match st.preview.get() {
+                                    PreviewState::Loading => {
+                                        wp::caption("正在加载图片预览...").into_element()
+                                    }
+                                    PreviewState::Failed(err) => text(format!("预览失败: {err}"))
+                                        .text_size(px(tokens::TYPE_CAPTION))
+                                        .text_color(move || tokens::danger())
+                                        .into_element(),
+                                    PreviewState::ImageReady { src } => image(src)
+                                        .w_full()
+                                        .h(px(220.0))
+                                        .into_element(),
+                                    _ => view().into_element(),
+                                }))
                         },
                     ))
                     .child(when(
@@ -1406,6 +1641,7 @@ fn inline_preview_pane(store: AppStore, st: St) -> AnyElement {
                                                 content
                                             }
                                         }
+                                        PreviewState::ImageReady { .. } => String::new(),
                                         PreviewState::Idle => String::new(),
                                     })
                                     .font_family(tokens::font_mono())
@@ -1429,25 +1665,39 @@ fn inline_preview_pane(store: AppStore, st: St) -> AnyElement {
                 .items_center()
                 .gap(px(tokens::SPACE_2))
                 .child(
-                    wp::button("下载")
-                        .primary()
+                    wp::button(move || {
+                        if store.is_desktop_native() {
+                            "导出..."
+                        } else {
+                            "下载"
+                        }
+                    })
+                    .primary()
+                    .small()
+                    .on_press(move || {
+                        if let Some(e) = preview_entry(st) {
+                            download_or_export_entry(store, e);
+                        }
+                    }),
+                )
+                .child(
+                    wp::button("创建副本")
                         .small()
+                        .disabled(move || {
+                            let Some(e) = preview_entry(st) else {
+                                return true;
+                            };
+                            let mounts = store.active_mounts();
+                            let ro = mount_for_path(&mounts, &e.path)
+                                .is_some_and(|m| m.read_only);
+                            ro || st.busy.get()
+                        })
                         .on_press(move || {
                             if let Some(e) = preview_entry(st) {
-                                open_download(store, &e);
+                                quick_copy(store, st, e);
                             }
                         }),
-                )
-                .child(when(
-                    move || store.is_desktop_native(),
-                    move || {
-                        wp::button("另存为...").small().on_press(move || {
-                            if let Some(e) = preview_entry(st) {
-                                save_as(store, e);
-                            }
-                        })
-                    },
-                )),
+                ),
         )
         .into_element()
 }
@@ -1479,7 +1729,12 @@ fn name_dialog(store: AppStore, st: St) -> AnyElement {
                     wp::field().label("名称").child(
                         wp::input()
                             .value(move || Some(st.input.get()))
-                            .on_change(move |v: &SharedString| st.input.set(v.clone())),
+                            .on_change(move |v: &SharedString| st.input.set(v.clone()))
+                            .on_submit(move |_: &SharedString| {
+                                if !st.busy.get_untracked() {
+                                    submit_name_dialog(store, st);
+                                }
+                            }),
                     ),
                 )
                 .child(
@@ -1610,7 +1865,14 @@ fn copy_to_dialog(store: AppStore, st: St) -> AnyElement {
                     wp::field().label("目标文件名").child(
                         wp::input()
                             .value(move || Some(st.input2.get()))
-                            .on_change(move |v: &SharedString| st.input2.set(v.clone())),
+                            .on_change(move |v: &SharedString| st.input2.set(v.clone()))
+                            .on_submit(move |_: &SharedString| {
+                                if !st.busy.get_untracked()
+                                    && let Some(e) = src()
+                                {
+                                    submit_copy_to(store, st, e);
+                                }
+                            }),
                     ),
                 )
                 .child(when(
@@ -1726,6 +1988,7 @@ mod tests {
 
     #[test]
     fn finder_view_renders_without_panic() {
+        crate::backend::clear_native_backend();
         let mut config = EngineConfig {
             viewport: Viewport::new(px(1060.0), px(680.0)),
             clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),

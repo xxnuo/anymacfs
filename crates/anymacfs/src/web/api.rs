@@ -273,8 +273,17 @@ pub async fn post_mount(
         if let Err(err) = st.controller.mount_with_id(mount_id_bg.clone(), params).await {
             error!(mount_id = %mount_id_bg, error = %err, "Web API 异步挂载失败");
             st.push_log(format!("挂载失败 [{mount_id_bg}]: {err}")).await;
-            let mut snap = st.snapshot.write().await;
-            mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
+            // If pre-flight rejects immediately (e.g. 403 permission_denied), drop the
+            // transient Booting placeholder instead of leaving a stale failed card behind.
+            if matches!(err, WebControllerError::Forbidden(_)) {
+                let mut snap = st.snapshot.write().await;
+                snap.mounts.retain(|m| m.mount_id != mount_id_bg);
+                snap.recompute_aggregate_from_mounts(&st.config);
+                st.remove_mount_params_for_id(&mount_id_bg).await;
+            } else {
+                let mut snap = st.snapshot.write().await;
+                mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
+            }
         }
     });
 
@@ -969,6 +978,8 @@ pub async fn post_snapshots_mount(
             snapshot = ?snap_opt,
             "切换 APFS 快照/实时卷挂载前，先安全卸载目标磁盘"
         );
+        let runtime_has_other = has_other_active;
+        let _ = runtime_has_other;
         if let Err(e) = state
             .controller
             .unmount(UnmountParams {
@@ -976,7 +987,7 @@ pub async fn post_snapshots_mount(
                 target: None,
                 all: false,
                 force: false,
-                stop_vm: !has_other_active,
+                stop_vm: false,
             })
             .await
         {
@@ -1009,7 +1020,7 @@ pub async fn post_snapshots_mount(
                     target: None,
                     all: true,
                     force: false,
-                    stop_vm: true,
+                    stop_vm: false,
                 })
                 .await
             {
@@ -1089,8 +1100,17 @@ pub async fn post_snapshots_mount(
             error!(mount_id = %mount_id_bg, error = %err, "快照/实时卷重新挂载失败");
             st.push_log(format!("快照/实时卷重新挂载失败 [{mount_id_bg}]: {err}"))
                 .await;
-            let mut snap = st.snapshot.write().await;
-            mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
+            // If pre-flight rejects immediately (e.g. 403 permission_denied), drop the
+            // transient Booting placeholder instead of leaving a stale failed card behind.
+            if matches!(err, WebControllerError::Forbidden(_)) {
+                let mut snap = st.snapshot.write().await;
+                snap.mounts.retain(|m| m.mount_id != mount_id_bg);
+                snap.recompute_aggregate_from_mounts(&st.config);
+                st.remove_mount_params_for_id(&mount_id_bg).await;
+            } else {
+                let mut snap = st.snapshot.write().await;
+                mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
+            }
         }
     });
 
@@ -1414,4 +1434,44 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
+    if unsafe { libc::geteuid() } == 0 {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "already_root": true,
+                "message": "当前已具备管理员权限",
+            })),
+        )
+            .into_response();
+    }
+    if !crate::desktop::can_elevate_via_pkexec() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "elevate_unavailable",
+            "当前环境不支持图形化提权 (pkexec)，请在终端使用 sudo anymacfs 运行",
+        );
+    }
+    match crate::desktop::spawn_pkexec_elevated_self(&[]) {
+        Ok(()) => {
+            state
+                .push_log("已通过 pkexec 请求管理员权限重启应用".to_string())
+                .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "message": "已请求管理员权限重启应用",
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            state.push_log(format!("图形化提权重启失败: {e}")).await;
+            err_response(StatusCode::INTERNAL_SERVER_ERROR, "elevate_failed", e)
+        }
+    }
 }

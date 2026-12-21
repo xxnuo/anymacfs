@@ -151,6 +151,8 @@ pub struct DiscoveredDisk {
     pub removable: bool,
     #[serde(default)]
     pub usb_external: bool,
+    #[serde(default)]
+    pub access_denied: bool,
     pub read_only: bool,
     pub partition_table: PartitionTableKind,
     pub has_apple_fs: bool,
@@ -568,6 +570,7 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
                         vendor: None,
                         removable: false,
                         usb_external: false,
+                        access_denied: false,
                         read_only: meta.permissions().readonly(),
                         partition_table: PartitionTableKind::Unknown,
                         has_apple_fs: false,
@@ -604,7 +607,12 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         let sysfs_dir = Path::new("/sys/block").join(&sys_name);
         if sysfs_dir.is_dir() {
             if let Some(info) = read_sysfs_disk_entry(&sysfs_dir, &sys_name, Path::new("/dev"))? {
-                return Ok(probe_sysfs_disk(info, Some(display_path)));
+                return Ok(probe_sysfs_disk_with_udev(
+                    info,
+                    Some(display_path),
+                    Path::new("/sys/block"),
+                    Path::new("/run/udev/data"),
+                ));
             }
         }
 
@@ -633,6 +641,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             vendor: None,
             removable: false,
             usb_external,
+            access_denied: false,
             read_only: false,
             partition_table: PartitionTableKind::Unknown,
             has_apple_fs: false,
@@ -679,6 +688,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             vendor: None,
             removable: false,
             usb_external: false,
+            access_denied: false,
             read_only: meta.permissions().readonly(),
             partition_table: PartitionTableKind::Unknown,
             has_apple_fs: false,
@@ -726,6 +736,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         vendor: None,
         removable: false,
         usb_external: false,
+        access_denied: false,
         read_only: meta.permissions().readonly(),
         partition_table: PartitionTableKind::Unknown,
         has_apple_fs: false,
@@ -766,6 +777,14 @@ fn should_include_sysfs_block_device(sys_block_root: &Path, name: &str) -> bool 
 }
 
 fn scan_sysfs_disks(sys_block_root: &Path, dev_root: &Path) -> Result<Vec<DiscoveredDisk>> {
+    scan_sysfs_disks_with_udev(sys_block_root, dev_root, Path::new("/run/udev/data"))
+}
+
+fn scan_sysfs_disks_with_udev(
+    sys_block_root: &Path,
+    dev_root: &Path,
+    udev_data_root: &Path,
+) -> Result<Vec<DiscoveredDisk>> {
     if !sys_block_root.is_dir() {
         return Ok(Vec::new());
     }
@@ -782,7 +801,12 @@ fn scan_sysfs_disks(sys_block_root: &Path, dev_root: &Path) -> Result<Vec<Discov
     for dev_name in entries {
         let dir = sys_block_root.join(&dev_name);
         match read_sysfs_disk_entry(&dir, &dev_name, dev_root) {
-            Ok(Some(info)) => out.push(probe_sysfs_disk(info, None)),
+            Ok(Some(info)) => out.push(probe_sysfs_disk_with_udev(
+                info,
+                None,
+                sys_block_root,
+                udev_data_root,
+            )),
             Ok(None) => {}
             Err(err) => {
                 debug!(device = %dev_name, error = %err, "跳过不可读取的 sysfs 块设备");
@@ -882,8 +906,170 @@ fn read_sysfs_disk_entry(
     }))
 }
 
-fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> DiscoveredDisk {
+#[derive(Debug, Default)]
+struct UdevBlockProps {
+    part_table_type: Option<String>,
+    part_entry_type: Option<String>,
+    part_entry_uuid: Option<String>,
+    part_entry_name: Option<String>,
+    fs_type: Option<String>,
+    fs_label: Option<String>,
+}
+
+fn decode_udev_escaped(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
+            if let Ok(val) = u8::from_str_radix(&raw[i + 2..i + 4], 16) {
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn read_udev_block_props(sys_dir: &Path, udev_data_root: &Path) -> Option<UdevBlockProps> {
+    let dev_num = read_trimmed_file(&sys_dir.join("dev"))?;
+    let data_path = udev_data_root.join(format!("b{dev_num}"));
+    let content = fs::read_to_string(data_path).ok()?;
+    let mut props = UdevBlockProps::default();
+    for line in content.lines() {
+        let Some(kv) = line.strip_prefix("E:") else {
+            continue;
+        };
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        let val = decode_udev_escaped(v);
+        if val.is_empty() {
+            continue;
+        }
+        match k {
+            "ID_PART_TABLE_TYPE" => props.part_table_type = Some(val),
+            "ID_PART_ENTRY_TYPE" => props.part_entry_type = Some(val.to_ascii_uppercase()),
+            "ID_PART_ENTRY_UUID" => props.part_entry_uuid = Some(val.to_ascii_uppercase()),
+            "ID_PART_ENTRY_NAME" => props.part_entry_name = Some(val),
+            "ID_FS_TYPE" => props.fs_type = Some(val.to_ascii_lowercase()),
+            "ID_FS_LABEL_ENC" => props.fs_label = Some(val),
+            "ID_FS_LABEL" if props.fs_label.is_none() => props.fs_label = Some(val),
+            _ => {}
+        }
+    }
+    Some(props)
+}
+
+fn udev_fs_label_and_kind(
+    props: &UdevBlockProps,
+    part_type_kind: AppleFsKind,
+) -> (AppleFsKind, Option<String>) {
+    if let Some(ref fs_type) = props.fs_type {
+        match fs_type.as_str() {
+            "apfs" => return (AppleFsKind::Apfs, Some("APFS".to_string())),
+            "hfsplus" | "hfs" | "hfsx" => return (AppleFsKind::HfsPlus, Some("HFS+".to_string())),
+            "vfat" => {
+                if part_type_kind == AppleFsKind::Efi {
+                    return (AppleFsKind::Efi, Some("EFI".to_string()));
+                }
+                return (AppleFsKind::Unknown, Some("FAT32".to_string()));
+            }
+            "exfat" => return (AppleFsKind::Unknown, Some("exFAT".to_string())),
+            "ntfs" => return (AppleFsKind::Unknown, Some("NTFS".to_string())),
+            "ext4" => return (AppleFsKind::Unknown, Some("ext4".to_string())),
+            "ext3" => return (AppleFsKind::Unknown, Some("ext3".to_string())),
+            "ext2" => return (AppleFsKind::Unknown, Some("ext2".to_string())),
+            "btrfs" => return (AppleFsKind::Unknown, Some("Btrfs".to_string())),
+            "xfs" => return (AppleFsKind::Unknown, Some("XFS".to_string())),
+            "swap" => return (AppleFsKind::Unknown, Some("Swap".to_string())),
+            other => return (part_type_kind, Some(other.to_ascii_uppercase())),
+        }
+    }
+    match part_type_kind {
+        AppleFsKind::Apfs => (AppleFsKind::Apfs, Some("APFS".to_string())),
+        AppleFsKind::HfsPlus => (AppleFsKind::HfsPlus, Some("HFS+".to_string())),
+        AppleFsKind::CoreStorage => (AppleFsKind::CoreStorage, Some("CoreStorage".to_string())),
+        AppleFsKind::Efi => (AppleFsKind::Efi, Some("EFI".to_string())),
+        AppleFsKind::Unknown => (AppleFsKind::Unknown, None),
+    }
+}
+
+fn enrich_partitions_from_udev(
+    disk: &mut DiscoveredDisk,
+    disk_sys_dir: &Path,
+    sysfs_parts: &[SysfsPartitionInfo],
+    udev_data_root: &Path,
+    fallback_mode: bool,
+) {
+    if disk.partition_table == PartitionTableKind::Unknown {
+        if let Some(disk_props) = read_udev_block_props(disk_sys_dir, udev_data_root) {
+            if let Some(ref pt) = disk_props.part_table_type {
+                disk.partition_table = match pt.to_ascii_lowercase().as_str() {
+                    "gpt" => PartitionTableKind::Gpt,
+                    "dos" | "mbr" => PartitionTableKind::Mbr,
+                    _ => PartitionTableKind::Unknown,
+                };
+            }
+        }
+    }
+
+    for part in &mut disk.partitions {
+        let Some(sp) = sysfs_parts
+            .iter()
+            .find(|sp| sp.index == part.index || sp.start_offset_bytes == part.start_offset_bytes)
+        else {
+            continue;
+        };
+        let part_sys_dir = disk_sys_dir.join(&sp.name);
+        let Some(props) = read_udev_block_props(&part_sys_dir, udev_data_root) else {
+            continue;
+        };
+
+        if fallback_mode {
+            if part.type_guid.is_none() {
+                part.type_guid = props.part_entry_type.clone();
+            }
+            if part.part_guid.is_none() {
+                part.part_guid = props.part_entry_uuid.clone();
+            }
+            let type_kind = props
+                .part_entry_type
+                .as_deref()
+                .map(classify_gpt_type_guid)
+                .unwrap_or(AppleFsKind::Unknown);
+            let (kind, label_opt) = udev_fs_label_and_kind(&props, type_kind);
+            if kind != AppleFsKind::Unknown {
+                part.fs_kind = kind;
+            }
+            if let Some(label) = label_opt {
+                part.fs_label = label;
+            }
+            if let Some(pretty) = props.fs_label.clone().or(props.part_entry_name.clone()) {
+                part.name = Some(pretty);
+            }
+        } else if part.fs_kind == AppleFsKind::Unknown
+            && (part.fs_label == "其他" || part.fs_label == "未知")
+        {
+            let (_kind, label_opt) = udev_fs_label_and_kind(&props, AppleFsKind::Unknown);
+            if let Some(label) = label_opt {
+                part.fs_label = label;
+            }
+        }
+    }
+}
+
+fn probe_sysfs_disk_with_udev(
+    info: SysfsDiskInfo,
+    override_path: Option<String>,
+    sys_block_root: &Path,
+    udev_data_root: &Path,
+) -> DiscoveredDisk {
     let path = override_path.unwrap_or_else(|| info.dev_path.clone());
+    let disk_sys_dir = sys_block_root.join(&info.name);
     let mut disk = DiscoveredDisk {
         path: path.clone(),
         name: info.name.clone(),
@@ -896,6 +1082,7 @@ fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> Disco
         vendor: info.vendor.clone(),
         removable: info.removable,
         usb_external: info.usb_external,
+        access_denied: false,
         read_only: info.read_only,
         partition_table: PartitionTableKind::Unknown,
         has_apple_fs: false,
@@ -920,10 +1107,20 @@ fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> Disco
                 size: disk.size_bytes,
             };
             probe_reader_into_disk(&reader, &info.partitions, &mut disk);
+            enrich_partitions_from_udev(
+                &mut disk,
+                &disk_sys_dir,
+                &info.partitions,
+                udev_data_root,
+                false,
+            );
         }
         Err(err) => {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                disk.access_denied = true;
+            }
             disk.note = Some(format!(
-                "无法直接读取设备扇区 ({err})；如需探测 GPT/APFS 请使用 root 或在容器内运行"
+                "无法直接读取设备扇区 ({err})；如需挂载物理块设备请使用管理员权限运行"
             ));
             disk.partitions = info
                 .partitions
@@ -951,6 +1148,13 @@ fn probe_sysfs_disk(info: SysfsDiskInfo, override_path: Option<String>) -> Disco
                     encrypted: None,
                 })
                 .collect();
+            enrich_partitions_from_udev(
+                &mut disk,
+                &disk_sys_dir,
+                &info.partitions,
+                udev_data_root,
+                true,
+            );
         }
     }
 
@@ -2351,5 +2555,69 @@ mod tests {
         assert_eq!(d4k.partitions[0].magic_detected.as_deref(), Some("NXSB"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udev_fallback_detects_apfs_exfat_efi_and_access_denied() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = make_temp_dir("sysfs_udev_fallback");
+        let sys_block = dir.join("sys_block");
+        let dev_dir = dir.join("dev");
+        let udev_dir = dir.join("udev");
+        fs::create_dir_all(&sys_block).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::create_dir_all(&udev_dir).unwrap();
+
+        let disk_sys = sys_block.join("sdb");
+        fs::create_dir_all(disk_sys.join("device")).unwrap();
+        fs::create_dir_all(disk_sys.join("queue")).unwrap();
+        fs::write(disk_sys.join("size"), "1000000\n").unwrap();
+        fs::write(disk_sys.join("removable"), "1\n").unwrap();
+        fs::write(disk_sys.join("ro"), "0\n").unwrap();
+        fs::write(disk_sys.join("dev"), "8:16\n").unwrap();
+        fs::write(disk_sys.join("device/model"), "NVME USB 3.2\n").unwrap();
+        fs::write(disk_sys.join("queue/logical_block_size"), "512\n").unwrap();
+        fs::write(disk_sys.join("queue/physical_block_size"), "4096\n").unwrap();
+
+        let parts = [
+            ("sdb1", 1, 2048, 409600, "8:17", "E:ID_PART_ENTRY_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\nE:ID_FS_TYPE=vfat\nE:ID_PART_ENTRY_NAME=EFI\\x20System\\x20Partition\n"),
+            ("sdb2", 2, 411648, 819200, "8:18", "E:ID_FS_TYPE=exfat\nE:ID_FS_LABEL_ENC=UNIXNU_XFER\n"),
+            ("sdb3", 3, 1230848, 100000, "8:19", "E:ID_PART_ENTRY_TYPE=7c3457ef-0000-11aa-aa11-00306543ecac\nE:ID_FS_TYPE=apfs\nE:ID_PART_ENTRY_NAME=Mac\\x20Data\n"),
+            ("sdb4", 4, 1330848, 100000, "8:20", "E:ID_PART_ENTRY_TYPE=7c3457ef-0000-11aa-aa11-00306543ecac\n"),
+        ];
+        fs::write(udev_dir.join("b8:16"), "E:ID_PART_TABLE_TYPE=gpt\n").unwrap();
+        for (name, idx, start, size, devnum, data) in parts {
+            let pd = disk_sys.join(name);
+            fs::create_dir_all(&pd).unwrap();
+            fs::write(pd.join("partition"), format!("{idx}\n")).unwrap();
+            fs::write(pd.join("start"), format!("{start}\n")).unwrap();
+            fs::write(pd.join("size"), format!("{size}\n")).unwrap();
+            fs::write(pd.join("dev"), format!("{devnum}\n")).unwrap();
+            fs::write(udev_dir.join(format!("b{devnum}")), data).unwrap();
+        }
+
+        let dev_file = dev_dir.join("sdb");
+        fs::write(&dev_file, b"fake").unwrap();
+        fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let disks = scan_sysfs_disks_with_udev(&sys_block, &dev_dir, &udev_dir).unwrap();
+        let _ = fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&dir);
+
+        let sdb = disks.iter().find(|d| d.name == "sdb").unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(sdb.access_denied);
+            assert_eq!(sdb.partition_table, PartitionTableKind::Gpt);
+            assert!(sdb.has_apple_fs);
+            assert_eq!(sdb.partitions.len(), 4);
+            assert_eq!(sdb.partitions[0].fs_label, "EFI");
+            assert_eq!(sdb.partitions[0].name.as_deref(), Some("EFI System Partition"));
+            assert_eq!(sdb.partitions[1].fs_label, "exFAT");
+            assert_eq!(sdb.partitions[1].name.as_deref(), Some("UNIXNU_XFER"));
+            assert_eq!(sdb.partitions[2].fs_label, "APFS");
+            assert_eq!(sdb.partitions[2].name.as_deref(), Some("Mac Data"));
+            assert_eq!(sdb.partitions[3].fs_label, "APFS");
+        }
     }
 }

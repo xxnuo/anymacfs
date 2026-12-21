@@ -64,7 +64,11 @@ where
     if euid != 0 {
         return None;
     }
-    let uid: u32 = get_env("SUDO_UID")?.trim().parse().ok()?;
+    let uid: u32 = get_env("SUDO_UID")
+        .or_else(|| get_env("PKEXEC_UID"))?
+        .trim()
+        .parse()
+        .ok()?;
     if uid == 0 {
         return None;
     }
@@ -105,11 +109,82 @@ where
     })
 }
 
-/// Returns `Some(SudoDesktopSession)` when running as root (`geteuid() == 0`) via `sudo`
-/// with a non-root `SUDO_UID` that owns `/run/user/$SUDO_UID/bus`.
+/// Returns `Some(SudoDesktopSession)` when running as root (`geteuid() == 0`) via `sudo` or
+/// `pkexec` with a non-root `SUDO_UID`/`PKEXEC_UID` that owns `/run/user/$UID/bus`.
 pub fn should_split_sudo_desktop_session() -> Option<SudoDesktopSession> {
     let euid = unsafe { libc::geteuid() };
     detect_sudo_desktop_session_with(euid, |k| env::var(k).ok(), resolve_user_by_uid)
+}
+
+fn find_pkexec_bin() -> Option<PathBuf> {
+    let usr_bin = Path::new("/usr/bin/pkexec");
+    if is_executable_file(usr_bin) {
+        return Some(usr_bin.to_path_buf());
+    }
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            let candidate = dir.join("pkexec");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when running unprivileged outside a container with `pkexec` available.
+pub fn can_elevate_via_pkexec() -> bool {
+    if crate::config::is_container_env() {
+        return false;
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return false;
+    }
+    find_pkexec_bin().is_some()
+}
+
+/// Spawns an elevated copy of the current executable via `pkexec`, forwarding desktop
+/// display and bus environment variables so the root parent can split out a user-owned UI.
+pub fn spawn_pkexec_elevated_self(extra_args: &[String]) -> Result<(), String> {
+    let pkexec = find_pkexec_bin().ok_or_else(|| "未找到 pkexec，请在终端运行 sudo anymacfs".to_string())?;
+    let exe = env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+    let mut env_pairs = collect_desktop_env_pairs();
+    if let Ok(home) = env::var("HOME") {
+        let h = home.trim();
+        if !h.is_empty() {
+            env_pairs.push(format!("HOME={h}"));
+        }
+    }
+    let mut cmd = Command::new(&pkexec);
+    cmd.arg("env");
+    for kv in &env_pairs {
+        cmd.arg(kv);
+    }
+    cmd.arg(&exe)
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| {
+            debug!(pkexec = %pkexec.display(), exe = %exe.display(), "已拉起 pkexec 提权实例");
+        })
+        .map_err(|e| format!("启动 pkexec 提权进程失败: {e}"))
+}
+
+fn resolve_elevating_desktop_user() -> Option<String> {
+    if let Some(u) = env::var("SUDO_USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "root")
+    {
+        return Some(u);
+    }
+    let uid: u32 = env::var("PKEXEC_UID").ok()?.trim().parse().ok()?;
+    if uid == 0 {
+        return None;
+    }
+    resolve_user_by_uid(uid).map(|(u, _, _)| u)
 }
 
 /// Launches the native `anymacfs-desktop` GUI when available (unless `force_browser` is true),
@@ -216,11 +291,7 @@ fn spawn_desktop_binary(
     let token = api_token.map(str::trim).filter(|s| !s.is_empty());
     let euid = unsafe { libc::geteuid() };
     if euid == 0 {
-        if let Some(sudo_user) = env::var("SUDO_USER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "root")
-        {
+        if let Some(sudo_user) = resolve_elevating_desktop_user() {
             let mut env_pairs = collect_desktop_env_pairs();
             if let Some(home) = resolve_user_home(&sudo_user) {
                 env_pairs.push(format!("HOME={home}"));
@@ -285,11 +356,7 @@ pub fn open_in_desktop_session(target: &str) -> Result<(), String> {
 
     let euid = unsafe { libc::geteuid() };
     if euid == 0 {
-        if let Some(sudo_user) = env::var("SUDO_USER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "root")
-        {
+        if let Some(sudo_user) = resolve_elevating_desktop_user() {
             return spawn_as_desktop_user(&sudo_user, trimmed);
         }
     }
@@ -336,9 +403,10 @@ pub fn collect_desktop_env_pairs() -> Vec<String> {
     }
 
     let sudo_uid = env::var("SUDO_UID")
+        .or_else(|_| env::var("PKEXEC_UID"))
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && s != "0");
 
     if let Ok(xdg_rt) = env::var("XDG_RUNTIME_DIR") {
         let v = xdg_rt.trim();
