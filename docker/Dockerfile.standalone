@@ -315,7 +315,10 @@ RUN if [ -n "${CARGO_SPARSE_MIRROR}" ]; then \
     && file /out/anymacfs
 
 # -----------------------------------------------------------------------------
-# Stage 5: export
+# Stage 5: export & export-bundle
 # -----------------------------------------------------------------------------
+FROM scratch AS export-bundle
+COPY --from=rust-builder /build/runtime-bundle.amfs.zst /runtime-bundle.amfs.zst
+
 FROM scratch AS export
-COPY --from=rust-builder /out/anymacfs /anymacfs
+COPY --from=rust-builder /out/anymacfs /anymacfs-server

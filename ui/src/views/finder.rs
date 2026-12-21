@@ -943,11 +943,14 @@ fn toolbar(
                         .small()
                         .on_press(move || st.grid.update(|g| *g = !*g)),
                 )
-                .child(
-                    wp::toggle_switch("显示隐藏文件")
-                        .checked(move || Some(st.show_hidden.get()))
-                        .on_change(move |v: &bool| st.show_hidden.set(*v)),
-                )
+                .child(crate::views::compact_toggle(
+                    "显示隐藏文件",
+                    move || st.show_hidden.get(),
+                    false,
+                    "",
+                    "",
+                    move |v| st.show_hidden.set(v),
+                ))
                 .child(wp::button("刷新").small().on_press(move || st.bump()))
                 .child(
                     wp::button("新建文件夹")

@@ -14,6 +14,11 @@ name = "anymacfs_ui"
 name = "anymacfs"
 path = "src/main.rs"
 
+[features]
+default = []
+native-engine = ["dep:anymacfs"]
+embedded-runtime = ["native-engine", "anymacfs/embedded-runtime"]
+
 [dependencies]
 nsh-wpui = { path = "/home/xxnuo/projects/nsh-wpui", default-features = false }
 nsh-core = "0.10.1"
@@ -26,6 +31,7 @@ hex = "0.4"
 gtk4 = "0.11"
 env_logger = "0.11"
 nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["net", "svg", "term"] }
+anymacfs = { path = "../crates/anymacfs", optional = true }
 
 [dev-dependencies]
 nsh-engine = { version = "0.10.1", default-features = false }

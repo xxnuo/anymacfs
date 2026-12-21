@@ -6,15 +6,18 @@ use nsh_platform_linux as platform;
 #[cfg(target_os = "linux")]
 struct DesktopArgs {
     api_url: String,
+    has_explicit_api_url: bool,
     token: Option<String>,
+    #[cfg(not(feature = "native-engine"))]
     no_spawn_backend: bool,
+    tray_minimized: bool,
     exit_after_ms: Option<u64>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 struct BackendChildGuard(Option<std::process::Child>);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 impl Drop for BackendChildGuard {
     fn drop(&mut self) {
         let Some(mut child) = self.0.take() else {
@@ -38,15 +41,19 @@ impl Drop for BackendChildGuard {
 
 #[cfg(target_os = "linux")]
 fn parse_args() -> DesktopArgs {
-    let mut api_url = std::env::var("ANYMACFS_API_URL")
+    let env_api_url = std::env::var("ANYMACFS_API_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut has_explicit_api_url = env_api_url.is_some();
+    let mut api_url = env_api_url.unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
     let mut token = std::env::var("ANYMACFS_API_TOKEN")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    #[cfg(not(feature = "native-engine"))]
     let mut no_spawn_backend = false;
+    let mut tray_minimized = false;
     let mut exit_after_ms = std::env::var("ANYMACFS_DESKTOP_EXIT_AFTER_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -57,12 +64,14 @@ fn parse_args() -> DesktopArgs {
         if let Some(val) = arg.strip_prefix("--api-url=") {
             if !val.trim().is_empty() {
                 api_url = val.trim().to_owned();
+                has_explicit_api_url = true;
             }
         } else if arg == "--api-url" {
             if let Some(val) = args.next()
                 && !val.trim().is_empty()
             {
                 api_url = val.trim().to_owned();
+                has_explicit_api_url = true;
             }
         } else if let Some(val) = arg.strip_prefix("--token=") {
             let trimmed = val.trim();
@@ -81,7 +90,12 @@ fn parse_args() -> DesktopArgs {
                 };
             }
         } else if arg == "--no-spawn-backend" {
-            no_spawn_backend = true;
+            #[cfg(not(feature = "native-engine"))]
+            {
+                no_spawn_backend = true;
+            }
+        } else if arg == "--tray" || arg == "--minimized" {
+            tray_minimized = true;
         } else if let Some(val) = arg.strip_prefix("--exit-after-ms=") {
             exit_after_ms = val.trim().parse::<u64>().ok().filter(|&v| v > 0);
         } else if arg == "--exit-after-ms" {
@@ -93,13 +107,366 @@ fn parse_args() -> DesktopArgs {
 
     DesktopArgs {
         api_url: anymacfs_ui::api::normalize_api_base(&api_url),
+        has_explicit_api_url,
         token,
+        #[cfg(not(feature = "native-engine"))]
         no_spawn_backend,
+        tray_minimized,
         exit_after_ms,
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+mod native_glue {
+    use std::ffi::OsString;
+    use std::os::unix::io::RawFd;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    use anymacfs::{InProcessRequest, IpcEngineClient, NativeEngineHandle};
+    use anymacfs_ui::backend::{BackendReply, NativeBackend};
+
+    const CLI_SUBCOMMANDS: &[&str] = &[
+        "mount",
+        "unmount",
+        "list",
+        "status",
+        "shell",
+        "bench",
+        "cache",
+        "probe",
+        "web",
+        "serve",
+        "app",
+        "__internal-zstd",
+    ];
+
+    const VALUE_FLAGS: &[&str] = &[
+        "--cache-dir",
+        "--assets-dir",
+        "--idle-timeout",
+        "--api-url",
+        "--token",
+        "--exit-after-ms",
+    ];
+
+    pub const IPC_FD_ENV: &str = "ANYMACFS_IPC_FD";
+
+    pub fn build_cli_delegation_args(args: &[OsString]) -> Option<Vec<OsString>> {
+        if args.len() <= 1 {
+            return None;
+        }
+        let mut delegate = false;
+        let mut has_web_cmd = false;
+        let mut first_positional: Option<String> = None;
+        let mut skip_next = false;
+
+        for raw in &args[1..] {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let s = raw.to_string_lossy();
+            if s == "--" {
+                break;
+            }
+            if matches!(
+                s.as_ref(),
+                "--help" | "-h" | "--version" | "-V" | "--headless" | "--server"
+            ) {
+                delegate = true;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&s.as_ref()) {
+                skip_next = true;
+                continue;
+            }
+            if s.starts_with('-') {
+                continue;
+            }
+            if first_positional.is_none() {
+                if matches!(s.as_ref(), "web" | "serve" | "app") {
+                    has_web_cmd = true;
+                }
+                if CLI_SUBCOMMANDS.contains(&s.as_ref()) {
+                    delegate = true;
+                }
+                first_positional = Some(s.into_owned());
+            }
+        }
+
+        if !delegate {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(args.len());
+        out.push(args[0].clone());
+        let mut inserted_web = has_web_cmd;
+        for raw in &args[1..] {
+            let s = raw.to_string_lossy();
+            if s == "--headless" || s == "--server" {
+                if !inserted_web {
+                    out.push(OsString::from("web"));
+                    inserted_web = true;
+                }
+                continue;
+            }
+            out.push(raw.clone());
+        }
+        Some(out)
+    }
+
+    pub struct InProcessBackend {
+        handle: RwLock<Option<NativeEngineHandle>>,
+    }
+
+    impl InProcessBackend {
+        pub fn new(handle: NativeEngineHandle) -> Self {
+            Self {
+                handle: RwLock::new(Some(handle)),
+            }
+        }
+    }
+
+    impl NativeBackend for InProcessBackend {
+        fn request(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            body: Vec<u8>,
+        ) -> Result<BackendReply, String> {
+            let guard = self
+                .handle
+                .read()
+                .map_err(|_| "引擎状态锁异常".to_owned())?;
+            let Some(handle) = guard.as_ref() else {
+                return Err("引擎已关闭".to_owned());
+            };
+            let reply = handle.call_in_process_sync(InProcessRequest {
+                method: method.to_owned(),
+                path_and_query: path_and_query.to_owned(),
+                body,
+            });
+            Ok(BackendReply {
+                status: reply.status,
+                content_type: reply.content_type,
+                body: reply.body,
+            })
+        }
+
+        fn import_local_file(&self, local_src: &str, finder_dir: &str) -> Result<String, String> {
+            let guard = self
+                .handle
+                .read()
+                .map_err(|_| "引擎状态锁异常".to_owned())?;
+            let Some(handle) = guard.as_ref() else {
+                return Err("引擎已关闭".to_owned());
+            };
+            handle
+                .import_local_file(Path::new(local_src), finder_dir)
+                .map_err(|e| e.to_string())
+        }
+
+        fn export_local_file(&self, finder_path: &str, local_dest: &str) -> Result<u64, String> {
+            let guard = self
+                .handle
+                .read()
+                .map_err(|_| "引擎状态锁异常".to_owned())?;
+            let Some(handle) = guard.as_ref() else {
+                return Err("引擎已关闭".to_owned());
+            };
+            handle
+                .export_local_file(finder_path, Path::new(local_dest))
+                .map_err(|e| e.to_string())
+        }
+
+        fn open_path(&self, path: &str) -> Result<(), String> {
+            anymacfs::desktop::open_in_desktop_session(path)
+        }
+
+        fn shutdown(&self) {
+            let handle = self.handle.write().ok().and_then(|mut slot| slot.take());
+            if let Some(h) = handle {
+                h.shutdown();
+            }
+        }
+    }
+
+    pub struct IpcBackend {
+        client: Arc<IpcEngineClient>,
+        shutdown_done: AtomicBool,
+    }
+
+    impl IpcBackend {
+        pub fn new(client: Arc<IpcEngineClient>) -> Self {
+            Self {
+                client,
+                shutdown_done: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl NativeBackend for IpcBackend {
+        fn request(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            body: Vec<u8>,
+        ) -> Result<BackendReply, String> {
+            let reply = self
+                .client
+                .call_sync(InProcessRequest {
+                    method: method.to_owned(),
+                    path_and_query: path_and_query.to_owned(),
+                    body,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(BackendReply {
+                status: reply.status,
+                content_type: reply.content_type,
+                body: reply.body,
+            })
+        }
+
+        fn import_local_file(&self, local_src: &str, finder_dir: &str) -> Result<String, String> {
+            self.client
+                .import_local_file(Path::new(local_src), finder_dir)
+                .map_err(|e| e.to_string())
+        }
+
+        fn export_local_file(&self, finder_path: &str, local_dest: &str) -> Result<u64, String> {
+            self.client
+                .export_local_file(finder_path, Path::new(local_dest))
+                .map_err(|e| e.to_string())
+        }
+
+        fn open_path(&self, path: &str) -> Result<(), String> {
+            anymacfs::desktop::open_in_desktop_session(path)
+        }
+
+        fn shutdown(&self) {
+            if !self.shutdown_done.swap(true, Ordering::SeqCst) {
+                let _ = self.client.shutdown();
+            }
+        }
+    }
+
+    pub fn parse_ipc_fd_env() -> Option<Result<RawFd, String>> {
+        let raw = std::env::var(IPC_FD_ENV).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(
+            trimmed
+                .parse::<RawFd>()
+                .ok()
+                .filter(|&fd| fd >= 0)
+                .ok_or_else(|| format!("无效的 {IPC_FD_ENV} 值: {trimmed}")),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn to_os(items: &[&str]) -> Vec<OsString> {
+            items.iter().map(OsString::from).collect()
+        }
+
+        #[test]
+        fn cli_delegation_detects_subcommands_and_flags() {
+            assert_eq!(build_cli_delegation_args(&to_os(&["anymacfs"])), None);
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--tray"])),
+                None
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&[
+                    "anymacfs",
+                    "--api-url",
+                    "http://127.0.0.1:8080",
+                    "--minimized"
+                ])),
+                None
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "list", "--json"])),
+                Some(to_os(&["anymacfs", "list", "--json"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--debug", "mount", "/dev/sdb"])),
+                Some(to_os(&["anymacfs", "--debug", "mount", "/dev/sdb"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&[
+                    "anymacfs",
+                    "--headless",
+                    "--no-open",
+                    "--port",
+                    "18090"
+                ])),
+                Some(to_os(&["anymacfs", "web", "--no-open", "--port", "18090"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--server", "web"])),
+                Some(to_os(&["anymacfs", "web"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--help"])),
+                Some(to_os(&["anymacfs", "--help"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "-V"])),
+                Some(to_os(&["anymacfs", "-V"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "__internal-zstd", "--compress", "a"])),
+                Some(to_os(&["anymacfs", "__internal-zstd", "--compress", "a"]))
+            );
+        }
+
+        #[test]
+        fn ipc_backend_roundtrips_over_socketpair() {
+            use std::os::unix::net::UnixStream;
+
+            let (parent, child) = UnixStream::pair().expect("socketpair");
+            let server = std::thread::spawn(move || {
+                let handle = NativeEngineHandle::start().expect("start native engine");
+                anymacfs::serve_ipc_stream(handle, parent).expect("serve ipc stream");
+            });
+
+            let client = Arc::new(IpcEngineClient::from_stream(child));
+            let backend = IpcBackend::new(client);
+
+            let health = backend
+                .request("GET", "/api/v1/health", Vec::new())
+                .expect("health request");
+            assert_eq!(health.status, 200);
+            let json: serde_json::Value =
+                serde_json::from_slice(&health.body).expect("health json");
+            assert_eq!(json.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+            let status = backend
+                .request("GET", "/api/v1/status", Vec::new())
+                .expect("status request");
+            assert_eq!(status.status, 200);
+            let sjson: serde_json::Value =
+                serde_json::from_slice(&status.body).expect("status json");
+            assert_eq!(
+                sjson.get("idle_timeout_secs").and_then(|v| v.as_u64()),
+                Some(300)
+            );
+
+            backend.shutdown();
+            backend.shutdown();
+            server.join().expect("ipc server thread");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 fn parse_loopback_host_port(api_url: &str) -> Option<(String, u16)> {
     let without_scheme = api_url
         .strip_prefix("http://")
@@ -122,7 +489,7 @@ fn parse_loopback_host_port(api_url: &str) -> Option<(String, u16)> {
     is_loopback.then(|| (host.to_owned(), port))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 fn is_backend_reachable(host: &str, port: u16) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let timeout = std::time::Duration::from_millis(150);
@@ -137,7 +504,7 @@ fn is_backend_reachable(host: &str, port: u16) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 fn is_effective_root() -> bool {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return false;
@@ -154,7 +521,7 @@ fn is_effective_root() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 fn can_rw_device(path: &str) -> bool {
     std::fs::OpenOptions::new()
         .read(true)
@@ -163,7 +530,7 @@ fn can_rw_device(path: &str) -> bool {
         .is_ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 fn maybe_spawn_backend(args: &DesktopArgs) -> BackendChildGuard {
     if args.no_spawn_backend {
         return BackendChildGuard(None);
@@ -181,7 +548,7 @@ fn maybe_spawn_backend(args: &DesktopArgs) -> BackendChildGuard {
         return BackendChildGuard(None);
     };
     let backend_bin = exe_dir.join("anymacfs");
-    if !backend_bin.is_file() {
+    if backend_bin == exe || !backend_bin.is_file() {
         return BackendChildGuard(None);
     }
     if !(is_effective_root() || (can_rw_device("/dev/kvm") && can_rw_device("/dev/fuse"))) {
@@ -224,24 +591,126 @@ fn install_linux_popup_css_reset() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "native-engine")))]
 static BACKEND_GUARD: std::sync::Mutex<Option<BackendChildGuard>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
 fn release_backend_guard() {
+    #[cfg(not(feature = "native-engine"))]
     if let Ok(mut slot) = BACKEND_GUARD.lock() {
         drop(slot.take());
     }
 }
 
 #[cfg(target_os = "linux")]
-fn main() -> impl std::process::Termination {
+fn main() -> std::process::ExitCode {
+    #[cfg(feature = "native-engine")]
+    {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if let Some(cli_args) = native_glue::build_cli_delegation_args(&raw_args) {
+            return match anymacfs::run_cli_from_iter(cli_args) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     env_logger::init();
     let args = parse_args();
-    anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
-    let guard = maybe_spawn_backend(&args);
-    if let Ok(mut slot) = BACKEND_GUARD.lock() {
-        *slot = Some(guard);
+    if args.tray_minimized {
+        anymacfs_ui::backend::set_startup_minimized(true);
+    }
+
+    #[cfg(feature = "native-engine")]
+    {
+        use anymacfs_ui::backend::NativeBackend as _;
+        if args.has_explicit_api_url {
+            anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
+        } else if let Some(fd_res) = native_glue::parse_ipc_fd_env() {
+            let fd = match fd_res {
+                Ok(fd) => fd,
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let client = std::sync::Arc::new(unsafe { anymacfs::IpcEngineClient::from_raw_fd(fd) });
+            let backend = std::sync::Arc::new(native_glue::IpcBackend::new(client));
+            let hook_backend = std::sync::Arc::clone(&backend);
+            anymacfs_ui::backend::register_native_backend(backend);
+            anymacfs_ui::backend::set_quit_hook(move || {
+                hook_backend.shutdown();
+            });
+        } else if let Some(session) = anymacfs::desktop::should_split_sudo_desktop_session() {
+            let handle = match anymacfs::NativeEngineHandle::start() {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("Error: 启动内置引擎失败: {e:#}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error: 获取当前可执行文件路径失败: {e}");
+                    handle.shutdown();
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let ui_args: Vec<String> = std::env::args().skip(1).collect();
+            let (mut child, parent_stream) = match anymacfs::spawn_sudo_ui_child(
+                &session,
+                &exe,
+                &ui_args,
+                native_glue::IPC_FD_ENV,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("Error: 启动桌面用户会话界面进程失败: {e:#}");
+                    handle.shutdown();
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = anymacfs::serve_ipc_stream(handle, parent_stream) {
+                eprintln!("Warning: IPC 引擎通道异常结束: {e:#}");
+            }
+            return match child.wait() {
+                Ok(status) => {
+                    let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+                    std::process::ExitCode::from(code)
+                }
+                Err(e) => {
+                    eprintln!("Error: 等待界面子进程失败: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        } else {
+            let handle = match anymacfs::NativeEngineHandle::start() {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("Error: 启动内置引擎失败: {e:#}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
+            let hook_backend = std::sync::Arc::clone(&backend);
+            anymacfs_ui::backend::register_native_backend(backend);
+            anymacfs_ui::backend::set_quit_hook(move || {
+                hook_backend.shutdown();
+            });
+        }
+    }
+
+    #[cfg(not(feature = "native-engine"))]
+    {
+        anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
+        let guard = maybe_spawn_backend(&args);
+        if let Ok(mut slot) = BACKEND_GUARD.lock() {
+            *slot = Some(guard);
+        }
     }
 
     install_linux_popup_css_reset();
@@ -266,8 +735,8 @@ fn main() -> impl std::process::Termination {
     );
     anymacfs_ui::backend::run_quit_hook();
     release_backend_guard();
-    exit
+    std::process::Termination::report(exit)
 }
 
 #[cfg(not(target_os = "linux"))]
-compile_error!("Run anymacfs-desktop on Linux; use `nsh package --target web` for Web.");
+compile_error!("Run anymacfs desktop binary on Linux; use `nsh package --target web` for Web.");

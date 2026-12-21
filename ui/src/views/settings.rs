@@ -188,14 +188,14 @@ fn hotplug_section(store: AppStore) -> AnyElement {
         "热插拔提示",
         "插入新的外置硬盘或 Mac 移动硬盘时，在界面顶部显示提示条；桌面端同时发送系统通知。",
     )
-    .child(
-        wp::toggle_switch("启用热插拔提示")
-            .checked(move || Some(store.hotplug_prompt_enabled.get()))
-            .show_state_label(true)
-            .on_label("已开启")
-            .off_label("已关闭")
-            .on_change(move |v: &bool| store.hotplug_prompt_enabled.set(*v)),
-    )
+    .child(crate::views::compact_toggle(
+        "启用热插拔提示",
+        move || store.hotplug_prompt_enabled.get(),
+        false,
+        "已开启",
+        "已关闭",
+        move |v| store.hotplug_prompt_enabled.set(v),
+    ))
     .into_element()
 }
 

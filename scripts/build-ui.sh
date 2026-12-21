@@ -6,8 +6,10 @@ UI_DIR="$REPO_ROOT/ui"
 WEB_TMP_OUT="$REPO_ROOT/.tmp/nsh-web-out"
 WEB_DIST_DIR="$UI_DIR/dist-web"
 DIST_DIR="$REPO_ROOT/dist"
-DESKTOP_SRC_BIN="$UI_DIR/target/release/anymacfs-desktop"
-DESKTOP_OUT_BIN="$DIST_DIR/anymacfs-desktop"
+DESKTOP_SRC_BIN="$UI_DIR/target/release/anymacfs"
+DESKTOP_OUT_BIN="$DIST_DIR/anymacfs"
+STALE_DESKTOP_BIN="$DIST_DIR/anymacfs-desktop"
+DEFAULT_BUNDLE="$REPO_ROOT/.tmp/runtime-bundle.amfs.zst"
 
 export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$HOME/.cargo/bin:$PATH"
 
@@ -121,8 +123,24 @@ build_desktop() {
         exit 1
     fi
 
-    echo "[build-ui] Building desktop client via cargo..."
-    cargo build --release --manifest-path "$UI_DIR/Cargo.toml" --bin anymacfs-desktop
+    local features="${ANYMACFS_UI_FEATURES:-embedded-runtime}"
+    local bundle="${ANYMACFS_RUNTIME_BUNDLE:-$DEFAULT_BUNDLE}"
+
+    if [[ "$features" == *"embedded-runtime"* ]]; then
+        if [[ ! -s "$bundle" ]]; then
+            echo "[build-ui] ERROR: missing runtime bundle at $bundle" >&2
+            echo "[build-ui] Run scripts/build-standalone.sh first (or set ANYMACFS_RUNTIME_BUNDLE)." >&2
+            exit 1
+        fi
+        echo "[build-ui] Building unified desktop binary (features=$features, bundle=$bundle)..."
+        ANYMACFS_WEB_DIST="$WEB_DIST_DIR" \
+        ANYMACFS_RUNTIME_BUNDLE="$bundle" \
+        cargo build --release --manifest-path "$UI_DIR/Cargo.toml" --bin anymacfs --features "$features"
+    else
+        echo "[build-ui] Building desktop binary (features=$features)..."
+        ANYMACFS_WEB_DIST="$WEB_DIST_DIR" \
+        cargo build --release --manifest-path "$UI_DIR/Cargo.toml" --bin anymacfs --features "$features"
+    fi
 
     if [[ ! -s "$DESKTOP_SRC_BIN" ]]; then
         echo "[build-ui] ERROR: missing or empty $DESKTOP_SRC_BIN" >&2
@@ -132,9 +150,14 @@ build_desktop() {
     mkdir -p "$DIST_DIR"
     cp "$DESKTOP_SRC_BIN" "$DESKTOP_OUT_BIN"
     chmod 0755 "$DESKTOP_OUT_BIN"
+    rm -f "$STALE_DESKTOP_BIN"
 
-    echo "[build-ui] Desktop artifact: $DESKTOP_OUT_BIN"
+    echo "[build-ui] Unified desktop artifact: $DESKTOP_OUT_BIN"
     ls -lh "$DESKTOP_OUT_BIN"
+    if command -v readelf >/dev/null 2>&1; then
+        echo "[build-ui] readelf -d NEEDED entries:"
+        readelf -d "$DESKTOP_OUT_BIN" 2>/dev/null | grep 'NEEDED' || true
+    fi
     sha256sum "$DESKTOP_OUT_BIN"
 }
 

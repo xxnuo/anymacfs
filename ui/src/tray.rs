@@ -187,8 +187,9 @@ fn tray_header(store: AppStore) -> AnyElement {
 
     view()
         .w_full()
-        .h(px(48.0))
+        .h(px(54.0))
         .px(px(tokens::SPACE_3))
+        .py(px(6.0))
         .bg(move || tokens::chrome())
         .border_b_1()
         .border_color(move || tokens::border())
@@ -206,6 +207,7 @@ fn tray_header(store: AppStore) -> AnyElement {
                 .child(
                     view()
                         .flex_col()
+                        .gap(px(2.0))
                         .child(
                             text("AnyMacFS")
                                 .text_size(px(14.0))

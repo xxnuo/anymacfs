@@ -544,19 +544,18 @@ fn host_disk_hero_header(
                             .on_press(move || store.wake_from_sleep())
                     },
                 ))
-                .child(
-                    wp::toggle_switch("只读保护")
-                        .checked(move || Some(store.is_ro_preferred(&path_ro, hw_ro)))
-                        .disabled(hw_ro)
-                        .show_state_label(true)
-                        .on_label("RO")
-                        .off_label("RW")
-                        .on_change(move |v: &bool| {
-                            if !hw_ro {
-                                store.set_ro_preferred(path_toggle.clone(), *v);
-                            }
-                        }),
-                )
+                .child(crate::views::compact_toggle(
+                    "只读保护",
+                    move || store.is_ro_preferred(&path_ro, hw_ro),
+                    hw_ro,
+                    "RO",
+                    "RW",
+                    move |v| {
+                        if !hw_ro {
+                            store.set_ro_preferred(path_toggle.clone(), v);
+                        }
+                    },
+                ))
                 .child(
                     wp::button("挂载硬盘")
                         .primary()
@@ -1375,14 +1374,14 @@ fn host_disk_overview_tab(
                             .child(wp::caption(
                                 "此磁盘为系统内置磁盘，默认已锁定以防误操作。",
                             ))
-                            .child(
-                                wp::toggle_switch("解除保护锁")
-                                    .checked(move || Some(store.system_disks_unlocked.get()))
-                                    .show_state_label(true)
-                                    .on_change(move |v: &bool| {
-                                        store.system_disks_unlocked.set(*v)
-                                    }),
-                            )
+                            .child(crate::views::compact_toggle(
+                                "解除保护锁",
+                                move || store.system_disks_unlocked.get(),
+                                false,
+                                "已解锁",
+                                "已锁定",
+                                move |v| store.system_disks_unlocked.set(v),
+                            ))
                     },
                 ))
                 .child(
@@ -1518,14 +1517,14 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                     },
                                 )),
                         )
-                        .child(
-                            wp::toggle_switch("只读保护")
-                                .checked(move || Some(store.image_ro.get()))
-                                .show_state_label(true)
-                                .on_label("RO 只读")
-                                .off_label("RW 可读写")
-                                .on_change(move |v: &bool| store.image_ro.set(*v)),
-                        ),
+                        .child(crate::views::compact_toggle(
+                            "只读保护",
+                            move || store.image_ro.get(),
+                            false,
+                            "RO 只读",
+                            "RW 可读写",
+                            move |v| store.image_ro.set(v),
+                        )),
                 )
                 .child(
                     wp::dialog_footer()
