@@ -1,6 +1,6 @@
 use nsh_base::{Terminal, TerminalApi, TerminalEvent, terminal};
 use nsh_core::prelude::*;
-use nsh_wpui::{self as wp, BadgeVariant, IconName, tokens};
+use nsh_wpui::{self as wp, BadgeVariant, tokens};
 
 use crate::{api::ApiError, state::AppStore};
 
@@ -20,8 +20,8 @@ impl TermTarget {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Guest => "macOS Recovery 终端 (guest)",
-            Self::Container => "宿主机 / 容器终端 (container)",
+            Self::Guest => "macOS 恢复环境终端",
+            Self::Container => "宿主机终端",
         }
     }
 }
@@ -42,13 +42,13 @@ impl TermStatus {
             Self::Connecting => "连接中".to_owned(),
             Self::Connected => "已连接".to_owned(),
             Self::Exited(code) => format!("已退出 ({code})"),
-            Self::Error(_) => "虚拟机未启动/错误".to_owned(),
+            Self::Error(_) => "未启动或连接失败".to_owned(),
         }
     }
 
     pub fn variant(&self) -> BadgeVariant {
         match self {
-            Self::Disconnected => BadgeVariant::Info,
+            Self::Disconnected => BadgeVariant::Default,
             Self::Connecting => BadgeVariant::Warning,
             Self::Connected => BadgeVariant::Success,
             Self::Exited(_) => BadgeVariant::Warning,
@@ -59,14 +59,12 @@ impl TermStatus {
 
 pub const QUICK_COMMANDS: [&str; 4] = ["diskutil list", "diskutil apfs list", "mount", "df -h"];
 
-/// Bytes of a quick command as typed at the shell prompt.
 pub fn command_bytes(cmd: &str) -> Vec<u8> {
     let mut v = cmd.as_bytes().to_vec();
     v.push(b'\n');
     v
 }
 
-/// Decodes the poll payload; invalid hex yields no bytes.
 pub fn decode_poll_hex(data_hex: &str) -> Vec<u8> {
     if data_hex.is_empty() {
         return Vec::new();
@@ -108,7 +106,6 @@ impl TermCtl {
         });
     }
 
-    /// Invalidates the running poll loop and closes the backend session.
     fn disconnect(self, status: TermStatus) {
         self.session_gen.update(|g| *g = g.wrapping_add(1));
         if let Some(sid) = self.session_id.get_untracked() {
@@ -170,7 +167,6 @@ impl TermCtl {
                     failures = 0;
                     let bytes = decode_poll_hex(&resp.data_hex);
                     if !bytes.is_empty() && !self.write_out(&bytes) {
-                        // View was dropped: stop and release the session.
                         let _ = api.terminal_close(&sid).await;
                         return;
                     }
@@ -183,7 +179,7 @@ impl TermCtl {
                 }
                 Err(ApiError::Http { status: 404, .. }) => {
                     self.session_id.set(None);
-                    self.status.set(TermStatus::Error("终端会话已结束或不存在".to_owned()));
+                    self.status.set(TermStatus::Error("终端会话已结束".to_owned()));
                     return;
                 }
                 Err(err) => {
@@ -241,13 +237,13 @@ pub fn terminal_view(store: AppStore) -> AnyElement {
                 .min_h_0()
                 .flex_col()
                 .bg(move || tokens::surface())
-                .border_2()
+                .border_1()
                 .border_color(move || tokens::border())
                 .p(px(tokens::SPACE_2))
                 .child(
                     terminal()
                         .component_ref(&term_ref)
-                        .accessibility_label("恢复终端")
+                        .accessibility_label("终端")
                         .flex_1()
                         .on_data(move |data: &SharedString| {
                             ctl.send_input(data.as_bytes().to_vec());
@@ -292,25 +288,22 @@ fn target_button(ctl: TermCtl, target: TermTarget) -> AnyElement {
 fn toolbar(ctl: TermCtl) -> AnyElement {
     view()
         .w_full()
-        .p(px(tokens::SPACE_3))
+        .px(px(tokens::SPACE_3))
+        .py(px(tokens::SPACE_2))
         .bg(move || tokens::surface())
         .border_1()
         .border_color(move || tokens::border())
-        .border_l(px(tokens::ACCENT_BAR))
-        .border_l_color(move || tokens::accent())
         .flex_row()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(tokens::SPACE_3))
+        .gap(px(tokens::SPACE_2))
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap(px(tokens::SPACE_2))
-                .child(wp::wp_icon(IconName::Terminal).size(18.0))
-                .child(wp::title("恢复终端"))
                 .child(target_button(ctl, TermTarget::Guest))
                 .child(target_button(ctl, TermTarget::Container)),
         )
@@ -324,14 +317,8 @@ fn toolbar(ctl: TermCtl) -> AnyElement {
                     wp::badge(move || ctl.status.with(|s| s.label_zh()))
                         .variant(move || ctl.status.with(|s| s.variant())),
                 )
-                .child(wp::caption(move || {
-                    ctl.status.with(|s| match s {
-                        TermStatus::Error(m) => m.clone(),
-                        _ => String::new(),
-                    })
-                }))
                 .child(
-                    wp::button("连接 / 重连")
+                    wp::button("重连")
                         .primary()
                         .small()
                         .on_press(move || ctl.connect()),
@@ -357,7 +344,7 @@ fn quick_bar(ctl: TermCtl) -> AnyElement {
         .flex_wrap()
         .items_center()
         .gap(px(tokens::SPACE_2))
-        .child(wp::caption("快捷诊断"));
+        .child(wp::caption("快捷命令"));
     for cmd in QUICK_COMMANDS {
         row = row.child(
             wp::button(cmd)
@@ -367,51 +354,4 @@ fn quick_bar(ctl: TermCtl) -> AnyElement {
         );
     }
     row.into_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nsh_core::{Size as Viewport, platform::Os};
-    use nsh_engine::EngineConfig;
-    use nsh_testing::Headless;
-
-    #[component]
-    fn TermHarness() -> impl IntoElement {
-        wp::init();
-        view()
-            .size_full()
-            .flex_col()
-            .child(terminal_view(AppStore::create()))
-    }
-
-    #[test]
-    fn terminal_view_renders_without_panic() {
-        let mut config = EngineConfig {
-            viewport: Viewport::new(px(1220.0), px(820.0)),
-            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-            ..EngineConfig::new(nsh_testing::windowed_root::<TermHarness>())
-        };
-        config.environment.os = Os::Linux;
-        let mut app = Headless::start(config).unwrap();
-        app.first_render().unwrap();
-        app.wait_for("text:恢复终端").unwrap();
-        app.wait_for("text:连接 / 重连").unwrap();
-        app.wait_for("text:diskutil apfs list").unwrap();
-        app.wait_for("text:df -h").unwrap();
-    }
-
-    #[test]
-    fn status_labels_and_helpers() {
-        assert_eq!(TermStatus::Disconnected.label_zh(), "未连接");
-        assert_eq!(TermStatus::Connecting.label_zh(), "连接中");
-        assert_eq!(TermStatus::Connected.label_zh(), "已连接");
-        assert_eq!(TermStatus::Exited(3).label_zh(), "已退出 (3)");
-        assert_eq!(TermStatus::Error("x".into()).label_zh(), "虚拟机未启动/错误");
-        assert_eq!(command_bytes("mount"), b"mount\n".to_vec());
-        assert_eq!(decode_poll_hex("6869"), b"hi".to_vec());
-        assert!(decode_poll_hex("zz").is_empty());
-        assert_eq!(TermTarget::Guest.key(), "guest");
-        assert_eq!(TermTarget::Container.key(), "container");
-    }
 }

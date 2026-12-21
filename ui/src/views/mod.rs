@@ -1,4 +1,4 @@
-pub mod advanced;
+pub mod detail;
 pub mod finder;
-pub mod storage;
+pub mod settings;
 pub mod terminal_view;

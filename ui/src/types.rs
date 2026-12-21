@@ -87,6 +87,18 @@ pub struct MountedDiskEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct HotplugPromptEvent {
+    pub seq: u64,
+    pub device: String,
+    pub model: String,
+    pub size_bytes: u64,
+    pub has_apple_fs: bool,
+    pub fs_summary: String,
+    pub detected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WebSessionSnapshot {
     pub state: SessionPhase,
     pub phase: SessionPhase,
@@ -108,6 +120,8 @@ pub struct WebSessionSnapshot {
     pub auto_slept: bool,
     pub last_target: Option<String>,
     pub recent_hotplug: Option<String>,
+    #[serde(default)]
+    pub recent_hotplug_event: Option<HotplugPromptEvent>,
     pub stage: Option<String>,
     pub stage_detail: Option<String>,
     pub stage_pct: Option<u8>,
