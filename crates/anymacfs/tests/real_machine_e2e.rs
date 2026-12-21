@@ -581,3 +581,487 @@ fn percent_encode(raw: &str) -> String {
     }
     out
 }
+
+fn clone_file_range_cow(src_path: &Path, src_off: u64, len: u64, dst_path: &Path, dst_off: u64) {
+    let script = r#"
+import fcntl, os, struct, sys
+src_path, src_off, length, dst_path, dst_off = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+FICLONERANGE = 0x4020940D
+with open(src_path, "rb") as sf, open(dst_path, "r+b") as df:
+    try:
+        fcntl.ioctl(df.fileno(), FICLONERANGE, struct.pack("qQQQ", sf.fileno(), src_off, length, dst_off))
+        sys.exit(0)
+    except OSError:
+        pass
+    sf.seek(src_off)
+    df.seek(dst_off)
+    rem = length
+    buf_sz = 4 * 1024 * 1024
+    while rem > 0:
+        chunk = sf.read(min(buf_sz, rem))
+        if not chunk:
+            break
+        df.write(chunk)
+        rem -= len(chunk)
+"#;
+    let status = Command::new("uv")
+        .args([
+            "run",
+            "python",
+            "-c",
+            script,
+            src_path.to_str().unwrap(),
+            &src_off.to_string(),
+            &len.to_string(),
+            dst_path.to_str().unwrap(),
+            &dst_off.to_string(),
+        ])
+        .status()
+        .expect("clone_file_range_cow via uv run python");
+    assert!(
+        status.success(),
+        "clone_file_range_cow failed for {} -> {}",
+        src_path.display(),
+        dst_path.display()
+    );
+}
+
+fn parse_apfs_gpt_slice(img_path: &Path) -> (u64, u64) {
+    let out = Command::new("sfdisk")
+        .args(["-J", img_path.to_str().unwrap()])
+        .output()
+        .expect("sfdisk -J");
+    assert!(
+        out.status.success(),
+        "sfdisk -J failed on {}: {}",
+        img_path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: Value = serde_json::from_slice(&out.stdout).expect("parse sfdisk json");
+    let parts = j["partitiontable"]["partitions"]
+        .as_array()
+        .expect("gpt partitions");
+    let apfs = parts
+        .iter()
+        .find(|p| {
+            p["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("7C3457EF-0000-11AA-AA11-00306543ECAC"))
+        })
+        .unwrap_or_else(|| panic!("no APFS partition found in {}", img_path.display()));
+    (apfs["start"].as_u64().unwrap(), apfs["size"].as_u64().unwrap())
+}
+
+#[test]
+fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
+    let repo_root = find_repo_root();
+    let bench_dir = repo_root.join(".tmp").join("bench-disks");
+    let plain_src = bench_dir.join("bench_plain.img");
+    let fv_src = bench_dir.join("bench_fv.img");
+    let fv_key = bench_dir.join("fv.keyfile");
+    let Some(user_cache) = find_user_cache_dir() else {
+        eprintln!("skipping multi_container E2E: ~/.cache/anymacfs/boot.img missing");
+        return;
+    };
+    if !Path::new("/dev/kvm").exists()
+        || !Path::new("/dev/fuse").exists()
+        || !plain_src.is_file()
+        || !fv_src.is_file()
+        || !fv_key.is_file()
+    {
+        eprintln!("skipping multi_container E2E: prerequisites missing");
+        return;
+    }
+
+    let fv_pass = fs::read_to_string(&fv_key)
+        .expect("read fv keyfile")
+        .trim()
+        .to_string();
+    let (p1_start_src, p1_size) = parse_apfs_gpt_slice(&plain_src);
+    let (p2_start_src, p2_size) = parse_apfs_gpt_slice(&fv_src);
+
+    let sandbox_root = repo_root
+        .join(".tmp")
+        .join(format!("autotest-multi-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sandbox_root);
+    let cache_dir = sandbox_root.join("cache");
+    let run_dir = sandbox_root.join("run");
+    let mnt_dir = sandbox_root.join("mnt");
+    let work_dir = sandbox_root.join("work");
+    for d in [&cache_dir, &run_dir, &mnt_dir, &work_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    for entry in [
+        "boot.img",
+        "boot.sig",
+        "identity.json",
+        "sequoia",
+        "snapshots",
+    ] {
+        let src = user_cache.join(entry);
+        if src.exists() {
+            let status = Command::new("cp")
+                .args([
+                    "-a",
+                    "--reflink=auto",
+                    src.to_str().unwrap(),
+                    cache_dir.join(entry).to_str().unwrap(),
+                ])
+                .status()
+                .expect("cp -a --reflink=auto cache entry");
+            assert!(status.success(), "copy failed for {}", src.display());
+        }
+    }
+    let runtime_src = user_cache.join("runtime");
+    if runtime_src.exists() {
+        std::os::unix::fs::symlink(&runtime_src, cache_dir.join("runtime")).unwrap();
+    }
+
+    let multi_img = work_dir.join("multi_apfs.img");
+    let align_up_8 = |s: u64| (s + 7) & !7;
+    let dst_p1_start = 409640u64;
+    let dst_p2_start = align_up_8(dst_p1_start + p1_size + 2048);
+    let total_sectors = align_up_8(dst_p2_start + p2_size + 2048);
+    let f = fs::File::create(&multi_img).unwrap();
+    f.set_len(total_sectors * 512).unwrap();
+    drop(f);
+
+    let sfdisk_spec = format!(
+        "label: gpt\n\
+         first-lba: 34\n\
+         unit: sectors\n\
+         start={dst_p1_start}, size={p1_size}, type=7C3457EF-0000-11AA-AA11-00306543ECAC, name=\"PlainAPFS\"\n\
+         start={dst_p2_start}, size={p2_size}, type=7C3457EF-0000-11AA-AA11-00306543ECAC, name=\"VaultAPFS\"\n"
+    );
+    let mut sf_child = Command::new("sfdisk")
+        .args(["--no-reread", multi_img.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sfdisk");
+    {
+        use std::io::Write;
+        sf_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(sfdisk_spec.as_bytes())
+            .unwrap();
+    }
+    let sf_out = sf_child.wait_with_output().expect("wait sfdisk");
+    assert!(
+        sf_out.status.success(),
+        "sfdisk failed: {}",
+        String::from_utf8_lossy(&sf_out.stderr)
+    );
+
+    clone_file_range_cow(
+        &plain_src,
+        p1_start_src * 512,
+        p1_size * 512,
+        &multi_img,
+        dst_p1_start * 512,
+    );
+    clone_file_range_cow(
+        &fv_src,
+        p2_start_src * 512,
+        p2_size * 512,
+        &multi_img,
+        dst_p2_start * 512,
+    );
+
+    let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+        cache_dir: Some(cache_dir),
+        run_dir: Some(run_dir),
+        mount_point: Some(mnt_dir),
+        assets_dir: None,
+        idle_timeout_secs: Some(0),
+    })
+    .expect("start isolated engine for multi-container test");
+
+    let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+    let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let sb = E2eSandbox {
+        root: sandbox_root,
+        client: Some(client),
+        server_thread: Some(server_thread),
+    };
+
+    let (st, m) = sb.req_json(
+        "POST",
+        "/api/v1/mount",
+        Some(json!({
+            "target": multi_img.to_string_lossy(),
+            "read_only": false,
+            "fast_boot": true
+        })),
+    );
+    assert_eq!(st, 202, "mount multi_apfs.img: {m}");
+    let mid = m["mount_id"].as_str().unwrap().to_string();
+
+    // Must detect the FileVault container on the second APFS partition and prompt for unlock.
+    let locked = sb.wait_mount_phase(&mid, "locked", Duration::from_secs(120));
+    let locked_devs = locked["locked_devices"].as_array().expect("locked_devices");
+    assert_eq!(
+        locked_devs.len(),
+        1,
+        "expected exactly 1 locked FileVault volume on dual-APFS GPT disk: {locked}"
+    );
+    let locked_dev = locked_devs[0].as_str().unwrap().to_string();
+
+    let (ust, ubody) = sb.req_json(
+        "POST",
+        "/api/v1/unlock",
+        Some(json!({
+            "mount_id": mid,
+            "device": locked_dev,
+            "passphrase": fv_pass
+        })),
+    );
+    assert_eq!(ust, 200, "unlock second APFS container: {ubody}");
+
+    let mounted = sb.wait_mount_phase(&mid, "mounted", Duration::from_secs(60));
+    let vols = mounted["volumes"].as_array().expect("volumes array");
+    assert_eq!(
+        vols.len(),
+        2,
+        "expected BOTH APFS containers mounted from multi_apfs.img, got: {mounted}"
+    );
+    let mp = PathBuf::from(mounted["mount_point"].as_str().unwrap());
+
+    for (idx, vol) in vols.iter().enumerate() {
+        let froot = vol["finder_path"].as_str().expect("finder_path");
+        let subpath = vol["mount_subpath"]
+            .as_str()
+            .unwrap_or("/")
+            .trim_start_matches('/');
+        let sample = work_dir.join(format!("multi_sample_{idx}.txt"));
+        let payload = format!("multi-container-vol-{idx}-payload-").repeat(64);
+        fs::write(&sample, payload.as_bytes()).unwrap();
+        let expected_sha = sha256_bytes(payload.as_bytes());
+
+        let imported = sb
+            .client()
+            .import_local_file(&sample, froot)
+            .unwrap_or_else(|e| panic!("import into vol {idx} ({froot}) failed: {e}"));
+        let exported = work_dir.join(format!("multi_export_{idx}.txt"));
+        sb.client()
+            .export_local_file(&imported, &exported)
+            .unwrap_or_else(|e| panic!("export from vol {idx} failed: {e}"));
+        assert_eq!(sha256_file(&exported), expected_sha);
+
+        let fuse_file = mp.join(subpath).join(format!("multi_sample_{idx}.txt"));
+        assert_eq!(
+            sha256_file(&fuse_file),
+            expected_sha,
+            "FUSE path sha256 mismatch at {}",
+            fuse_file.display()
+        );
+    }
+
+    let (est, ebody) = sb.req_json(
+        "POST",
+        "/api/v1/unmount",
+        Some(json!({ "all": true, "force": false, "stop_vm": true })),
+    );
+    assert_eq!(est, 200, "unmount multi_apfs.img: {ebody}");
+}
+
+#[test]
+fn real_machine_sudo_split_process_ipc_e2e() {
+    use std::os::unix::io::FromRawFd;
+
+    const ROLE_ENV: &str = "ANYMACFS_SUDO_TEST_ROLE";
+    const FD_ENV: &str = "ANYMACFS_TEST_IPC_FD";
+
+    match std::env::var(ROLE_ENV).ok().as_deref() {
+        Some("child") => {
+            let euid = unsafe { libc::geteuid() };
+            assert_ne!(euid, 0, "split UI child must drop privileges to non-root");
+            let fd: i32 = std::env::var(FD_ENV)
+                .expect("ipc fd env")
+                .parse()
+                .expect("parse ipc fd");
+            let client = Arc::new(unsafe { IpcEngineClient::from_raw_fd(fd) });
+
+            let rep = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/status".into(),
+                    body: Vec::new(),
+                })
+                .expect("status over split IPC");
+            assert_eq!(rep.status, 200);
+            let status: Value = serde_json::from_slice(&rep.body).unwrap();
+            assert_eq!(status["effective_uid"], 0);
+            assert_eq!(status["can_elevate"], false);
+
+            let drep = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/disks".into(),
+                    body: Vec::new(),
+                })
+                .expect("disks over split IPC");
+            assert_eq!(drep.status, 200);
+            let disks: Value = serde_json::from_slice(&drep.body).unwrap();
+            let list = disks["disks"].as_array().expect("disks array");
+            if let Some(sdb) = list.iter().find(|d| d["path"] == "/dev/sdb") {
+                assert_eq!(sdb["access_denied"], false, "root scan must read /dev/sdb");
+                let model = sdb["model"].as_str().unwrap_or("");
+                assert!(
+                    model.contains("NVME USB") && model.contains("3.2"),
+                    "unexpected /dev/sdb model: {model}"
+                );
+                if let Some(p2) = sdb["partitions"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|p| p["index"] == 2))
+                {
+                    assert_eq!(p2["fs_type"], "exFAT");
+                    assert_eq!(p2["name"], "UNIXNU_XFER");
+                }
+            }
+            if let Some(sda) = list.iter().find(|d| d["path"] == "/dev/sda") {
+                let model = sda["model"].as_str().unwrap_or("");
+                assert!(
+                    !model.starts_with("ATA "),
+                    "generic ATA prefix should be stripped from model: {model}"
+                );
+            }
+
+            // Concurrent container terminal long-poll must not block /api/v1/status.
+            let orep = client
+                .call_sync(InProcessRequest {
+                    method: "POST".into(),
+                    path_and_query: "/api/v1/terminal/open".into(),
+                    body: serde_json::to_vec(&json!({ "target": "container", "cols": 80, "rows": 24 }))
+                        .unwrap(),
+                })
+                .expect("terminal open");
+            assert_eq!(orep.status, 200);
+            let opened: Value = serde_json::from_slice(&orep.body).unwrap();
+            let sid = opened["session_id"].as_str().unwrap().to_string();
+            let client_poll = Arc::clone(&client);
+            let sid_poll = sid.clone();
+            let poll_th = std::thread::spawn(move || {
+                let _ = client_poll.call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: format!(
+                        "/api/v1/terminal/poll?session_id={sid_poll}&timeout_ms=2500"
+                    ),
+                    body: Vec::new(),
+                });
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            let t0 = Instant::now();
+            let srep = client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/status".into(),
+                    body: Vec::new(),
+                })
+                .expect("concurrent status");
+            assert_eq!(srep.status, 200);
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "status blocked during terminal long-poll: {:?}",
+                t0.elapsed()
+            );
+            let _ = client.call_sync(InProcessRequest {
+                method: "POST".into(),
+                path_and_query: "/api/v1/terminal/close".into(),
+                body: serde_json::to_vec(&json!({ "session_id": sid })).unwrap(),
+            });
+            let _ = poll_th.join();
+            let _ = client.shutdown();
+        }
+        Some("parent") => {
+            assert_eq!(unsafe { libc::geteuid() }, 0, "parent role must run as root");
+            let repo_root = find_repo_root();
+            let sandbox_root = repo_root
+                .join(".tmp")
+                .join(format!("autotest-sudo-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&sandbox_root);
+            let cache_dir = sandbox_root.join("cache");
+            let run_dir = sandbox_root.join("run");
+            let mnt_dir = sandbox_root.join("mnt");
+            for d in [&cache_dir, &run_dir, &mnt_dir] {
+                fs::create_dir_all(d).unwrap();
+            }
+
+            let session = anymacfs::desktop::should_split_sudo_desktop_session()
+                .expect("expected sudo desktop session under sudo");
+            let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+                cache_dir: Some(cache_dir),
+                run_dir: Some(run_dir),
+                mount_point: Some(mnt_dir),
+                assets_dir: None,
+                idle_timeout_secs: Some(0),
+            })
+            .expect("start root engine handle");
+            let exe = std::env::current_exe().expect("current test exe");
+            unsafe {
+                std::env::set_var(ROLE_ENV, "child");
+            }
+            let child_args = vec![
+                "--exact".to_string(),
+                "real_machine_sudo_split_process_ipc_e2e".to_string(),
+                "--nocapture".to_string(),
+            ];
+            let (mut child, parent_stream) =
+                anymacfs::spawn_sudo_ui_child(&session, &exe, &child_args, FD_ENV)
+                    .expect("spawn_sudo_ui_child");
+            let _ = serve_ipc_stream(handle, parent_stream);
+            let status = child.wait().expect("wait split child");
+            let _ = fs::remove_dir_all(&sandbox_root);
+            assert!(status.success(), "split child failed: {status}");
+        }
+        _ => {
+            let passwordless = Command::new("sudo")
+                .args(["-n", "true"])
+                .status()
+                .is_ok_and(|s| s.success());
+            let sudo_pass = std::env::var("ANYMACFS_TEST_SUDO_PASS").ok();
+            if !passwordless && sudo_pass.is_none() {
+                eprintln!(
+                    "skipping real_machine_sudo_split_process_ipc_e2e: neither passwordless sudo nor ANYMACFS_TEST_SUDO_PASS available"
+                );
+                return;
+            }
+            let exe = std::env::current_exe().expect("current test exe");
+            let mut cmd = Command::new("sudo");
+            if !passwordless {
+                cmd.arg("-S");
+            }
+            cmd.args([
+                "env",
+                &format!("{ROLE_ENV}=parent"),
+                exe.to_str().unwrap(),
+                "--exact",
+                "real_machine_sudo_split_process_ipc_e2e",
+                "--nocapture",
+            ]);
+            if !passwordless {
+                cmd.stdin(std::process::Stdio::piped());
+            }
+            let mut child = cmd.spawn().expect("spawn sudo parent test");
+            if let Some(pass) = sudo_pass {
+                if !passwordless {
+                    use std::io::Write;
+                    child
+                        .stdin
+                        .as_mut()
+                        .unwrap()
+                        .write_all(format!("{pass}\n").as_bytes())
+                        .unwrap();
+                    drop(child.stdin.take());
+                }
+            }
+            let status = child.wait().expect("wait sudo parent test");
+            assert!(status.success(), "sudo split-process E2E failed: {status}");
+        }
+    }
+}

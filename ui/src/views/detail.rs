@@ -1460,7 +1460,7 @@ fn host_disk_overview_tab(
                                             wp::button("提权重启")
                                                 .primary()
                                                 .small()
-                                                .disabled(move || store.action_busy.get())
+                                                .disabled(move || store.elevating.get())
                                                 .on_press(move || store.request_elevate_restart())
                                         },
                                     ))
@@ -1529,10 +1529,10 @@ fn host_disk_overview_tab(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(tokens::SPACE_3))
-                                .child(view().flex_1().child(wp::caption("分区名称")))
-                                .child(view().w(px(120.0)).child(wp::caption("文件系统")))
-                                .child(view().w(px(100.0)).child(wp::caption("容量")))
-                                .child(view().w(px(90.0)).child(wp::caption("加密"))),
+                                .child(view().flex_1().min_w(px(120.0)).child(wp::caption("分区名称")))
+                                .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption("文件系统")))
+                                .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption("容量")))
+                                .child(view().w(px(80.0)).flex_shrink_0().child(wp::caption("加密"))),
                         )
                         .child(when(
                             move || partitions_memo.with(Vec::is_empty),
@@ -1556,15 +1556,22 @@ fn host_disk_overview_tab(
                                     .items_center()
                                     .justify_between()
                                     .gap(px(tokens::SPACE_3))
-                                    .child(view().flex_1().child(wp::body(move || {
-                                        let p = part_sig.get();
-                                        if p.name.trim().is_empty() {
-                                            format!("分区 {}", p.index)
-                                        } else {
-                                            p.name
-                                        }
-                                    })))
-                                    .child(view().w(px(120.0)).child(wp::caption(move || {
+                                    .child(
+                                        view().flex_1().min_w(px(120.0)).child(
+                                            text(move || {
+                                                let p = part_sig.get();
+                                                if p.name.trim().is_empty() {
+                                                    format!("分区 {}", p.index)
+                                                } else {
+                                                    p.name
+                                                }
+                                            })
+                                            .text_size(px(tokens::TYPE_BODY))
+                                            .text_color(move || tokens::foreground())
+                                            .number_of_lines(1),
+                                        ),
+                                    )
+                                    .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption(move || {
                                         let p = part_sig.get();
                                         if p.fs_type.trim().is_empty() {
                                             "未知".to_owned()
@@ -1573,7 +1580,7 @@ fn host_disk_overview_tab(
                                         }
                                     })))
                                     .child(
-                                        view().w(px(100.0)).child(
+                                        view().w(px(100.0)).flex_shrink_0().child(
                                             text(move || {
                                                 format_disk_size_decimal(part_sig.get().size_bytes)
                                             })
@@ -1582,14 +1589,19 @@ fn host_disk_overview_tab(
                                             .text_size(px(tokens::TYPE_CAPTION)),
                                         ),
                                     )
-                                    .child(view().w(px(90.0)).child(when(
-                                        move || part_sig.get().encrypted,
-                                        || wp::badge("FileVault").variant(BadgeVariant::Warning),
-                                    )))
-                                    .child(when(
-                                        move || !part_sig.get().encrypted,
-                                        || view().w(px(90.0)).child(wp::caption("-")),
-                                    ))
+                                    .child(
+                                        view()
+                                            .w(px(80.0))
+                                            .flex_shrink_0()
+                                            .child(when(
+                                                move || part_sig.get().encrypted,
+                                                || wp::badge("FileVault").variant(BadgeVariant::Warning),
+                                            ))
+                                            .child(when(
+                                                move || !part_sig.get().encrypted,
+                                                || wp::caption("-"),
+                                            )),
+                                    )
                             },
                         )),
                 ),

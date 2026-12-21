@@ -1051,12 +1051,19 @@ fn enrich_partitions_from_udev(
             if let Some(pretty) = props.fs_label.clone().or(props.part_entry_name.clone()) {
                 part.name = Some(pretty);
             }
-        } else if part.fs_kind == AppleFsKind::Unknown
-            && (part.fs_label == "其他" || part.fs_label == "未知")
-        {
-            let (_kind, label_opt) = udev_fs_label_and_kind(&props, AppleFsKind::Unknown);
-            if let Some(label) = label_opt {
-                part.fs_label = label;
+        } else {
+            if part.fs_kind == AppleFsKind::Unknown
+                && (part.fs_label == "其他" || part.fs_label == "未知")
+            {
+                let (_kind, label_opt) = udev_fs_label_and_kind(&props, AppleFsKind::Unknown);
+                if let Some(label) = label_opt {
+                    part.fs_label = label;
+                }
+            }
+            if part.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(pretty) = props.fs_label.clone().or(props.part_entry_name.clone()) {
+                    part.name = Some(pretty);
+                }
             }
         }
     }
@@ -2603,6 +2610,56 @@ mod tests {
 
         let disks = scan_sysfs_disks_with_udev(&sys_block, &dev_dir, &udev_dir).unwrap();
         let _ = fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o644));
+
+        // Also verify root-mode enrichment (fallback_mode = false) populates empty partition names.
+        let mut root_disk = DiscoveredDisk {
+            path: "/dev/sdb".to_string(),
+            name: "sdb".to_string(),
+            kind: DiskKind::BlockDevice,
+            size_bytes: 512_000_000_000,
+            sector_size: 512,
+            physical_sector_size: 4096,
+            is_4kn: false,
+            model: Some("3.2".to_string()),
+            vendor: Some("NVME USB".to_string()),
+            removable: false,
+            usb_external: true,
+            access_denied: false,
+            read_only: false,
+            partition_table: PartitionTableKind::Gpt,
+            has_apple_fs: true,
+            partitions: vec![DiscoveredPartition {
+                index: 2,
+                node: Some("/dev/sdb2".to_string()),
+                name: None,
+                type_guid: Some("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7".to_string()),
+                part_guid: None,
+                mbr_type: None,
+                start_lba: 411648,
+                end_lba: 1230847,
+                start_offset_bytes: 411648 * 512,
+                size_bytes: 819200 * 512,
+                fs_kind: AppleFsKind::Unknown,
+                fs_label: "其他".to_string(),
+                magic_detected: None,
+                apfs_info: None,
+                hfs_info: None,
+                encrypted: None,
+            }],
+            mount_command: None,
+            note: None,
+        };
+        let sysfs_parts = vec![SysfsPartitionInfo {
+            name: "sdb2".to_string(),
+            node: "/dev/sdb2".to_string(),
+            index: 2,
+            start_offset_bytes: 411648 * 512,
+            size_bytes: 819200 * 512,
+        }];
+        enrich_partitions_from_udev(&mut root_disk, &disk_sys, &sysfs_parts, &udev_dir, false);
+        assert_eq!(root_disk.partitions[0].fs_label, "exFAT");
+        assert_eq!(root_disk.partitions[0].name.as_deref(), Some("UNIXNU_XFER"));
+
         let _ = fs::remove_dir_all(&dir);
 
         let sdb = disks.iter().find(|d| d.name == "sdb").unwrap();

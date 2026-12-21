@@ -823,6 +823,7 @@ pub fn spawn_sudo_ui_child(
         .env("LOGNAME", &session.user)
         .env("XDG_RUNTIME_DIR", &session.runtime_dir)
         .env("DBUS_SESSION_BUS_ADDRESS", &session.dbus_addr)
+        .env_remove(desktop::ELEVATE_READY_SOCK_ENV)
         .env(child_fd_env_key, child_fd.to_string());
 
     let uid = session.uid as libc::uid_t;
@@ -1156,7 +1157,7 @@ fn derive_target_display_name(target: &str) -> String {
         .unwrap_or_else(|| target.trim().to_string())
 }
 
-fn selection_for_disk_id(
+pub(crate) fn selection_for_disk_id(
     list: &anymacfs_proto::control::ListDisksResponse,
     target_disk_id: &str,
 ) -> Option<TargetDiskSelection> {
@@ -2273,6 +2274,36 @@ fn resolve_auto_apple_disk() -> Result<String> {
     }
 }
 
+fn format_disk_vendor_model(
+    vendor: Option<&str>,
+    model: Option<&str>,
+    fallback_name: &str,
+) -> String {
+    let v = vendor.map(str::trim).filter(|s| !s.is_empty());
+    let m = model.map(str::trim).filter(|s| !s.is_empty());
+    let v_clean = v.filter(|vendor_str| {
+        if m.is_none() {
+            return true;
+        }
+        !matches!(
+            vendor_str.to_ascii_uppercase().as_str(),
+            "ATA" | "SCSI" | "GENERIC" | "UNKNOWN"
+        )
+    });
+    match (v_clean, m) {
+        (Some(vs), Some(ms)) => {
+            if ms.len() >= vs.len() && ms[..vs.len()].eq_ignore_ascii_case(vs) {
+                ms.to_string()
+            } else {
+                format!("{vs} {ms}")
+            }
+        }
+        (None, Some(ms)) => ms.to_string(),
+        (Some(vs), None) => vs.to_string(),
+        (None, None) => fallback_name.to_string(),
+    }
+}
+
 fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     let mounted_on_host = check_host_mount_conflicts(&d.path, false, false).is_err();
     let is_system_disk = disk::is_host_system_disk(&d.path);
@@ -2285,12 +2316,7 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     }
     .to_string();
 
-    let model = match (&d.vendor, &d.model) {
-        (Some(v), Some(m)) => format!("{v} {m}"),
-        (None, Some(m)) => m.clone(),
-        (Some(v), None) => v.clone(),
-        (None, None) => d.name.clone(),
-    };
+    let model = format_disk_vendor_model(d.vendor.as_deref(), d.model.as_deref(), &d.name);
 
     let partitions = d
         .partitions
@@ -2655,6 +2681,9 @@ impl MountController for LiveWebController {
                 containers: probe_resp.containers,
                 hfs_volumes: probe_resp.hfs_volumes,
             };
+            selection =
+                lifecycle::await_all_apfs_containers_synthesized(&pool, selection, Duration::from_secs(5))
+                    .await;
 
             // Step 5: Handle FileVault locked encrypted volumes per-disk (never blocks other disks).
             let locked_vols =
@@ -4111,6 +4140,27 @@ mod tests {
         assert!(mapped_4kn.is_4kn);
         assert_eq!(mapped_4kn.logical_sector_size, 4096);
         assert_eq!(mapped_4kn.physical_sector_size, 4096);
+    }
+
+    #[test]
+    fn format_disk_vendor_model_cleans_ata_and_duplicates_while_preserving_usb_vendor() {
+        assert_eq!(
+            format_disk_vendor_model(Some("ATA"), Some("TOSHIBA MQ04ABB4"), "sda"),
+            "TOSHIBA MQ04ABB4"
+        );
+        assert_eq!(
+            format_disk_vendor_model(Some("SanDisk"), Some("SanDisk Extreme"), "sdc"),
+            "SanDisk Extreme"
+        );
+        assert_eq!(
+            format_disk_vendor_model(Some("NVME USB"), Some("3.2"), "sdb"),
+            "NVME USB 3.2"
+        );
+        assert_eq!(
+            format_disk_vendor_model(Some("scsi"), Some("Generic Disk"), "sdd"),
+            "Generic Disk"
+        );
+        assert_eq!(format_disk_vendor_model(None, None, "nvme0n1"), "nvme0n1");
     }
 
     #[test]

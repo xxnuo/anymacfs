@@ -653,6 +653,7 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            anymacfs::desktop::notify_elevate_ready_from_env();
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -675,6 +676,7 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            anymacfs::desktop::notify_elevate_ready_from_env();
             if let Err(e) = anymacfs::serve_ipc_stream(handle, parent_stream) {
                 eprintln!("Warning: IPC 引擎通道异常结束: {e:#}");
             }
@@ -696,6 +698,7 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            anymacfs::desktop::notify_elevate_ready_from_env();
             let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
             let hook_backend = std::sync::Arc::clone(&backend);
             anymacfs_ui::backend::register_native_backend(backend);

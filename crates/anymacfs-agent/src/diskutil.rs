@@ -875,8 +875,23 @@ pub fn extract_probe_disk_response(
     }
 }
 
+fn expected_apfs_store_count(disk: Option<&DiskInfo>) -> usize {
+    disk.map(|d| {
+        d.partitions
+            .iter()
+            .filter(|p| matches!(p.fs_type.as_str(), "apfs_container_store" | "apfs"))
+            .count()
+    })
+    .unwrap_or(0)
+}
+
 fn probe_disk_response_is_ready(resp: &ProbeDiskSlotResponse) -> bool {
-    resp.containers.iter().any(|c| !c.volumes.is_empty())
+    let expected_apfs = expected_apfs_store_count(resp.disk.as_ref());
+    if expected_apfs > 0 {
+        return resp.containers.len() >= expected_apfs
+            && resp.containers.iter().all(|c| !c.volumes.is_empty());
+    }
+    (!resp.containers.is_empty() && resp.containers.iter().all(|c| !c.volumes.is_empty()))
         || !resp.hfs_volumes.is_empty()
         || resp.has_corestorage
 }
@@ -1133,13 +1148,32 @@ fn take_fresh_cached_list_for_mount(disk_id: &str) -> Option<ListDisksResponse> 
     if cached.fetched_at.elapsed() > LIST_CACHE_TTL {
         return None;
     }
-    let has_target_apfs = cached.response.containers.iter().any(|c| {
-        let store_matches = c
-            .physical_store
-            .split(',')
-            .any(|s| !s.is_empty() && dev_belongs_to_disk(s, disk_id));
-        (normalize_dev_id(&c.container_dev) == disk_id || store_matches) && !c.volumes.is_empty()
-    });
+    let matching_containers: Vec<&ApfsContainerInfo> = cached
+        .response
+        .containers
+        .iter()
+        .filter(|c| {
+            let store_matches = c
+                .physical_store
+                .split(',')
+                .any(|s| !s.is_empty() && dev_belongs_to_disk(s, disk_id));
+            normalize_dev_id(&c.container_dev) == disk_id || store_matches
+        })
+        .collect();
+    let expected_apfs = expected_apfs_store_count(
+        cached
+            .response
+            .disks
+            .iter()
+            .find(|d| dev_belongs_to_disk(&d.dev_id, disk_id)),
+    );
+    let has_target_apfs = if expected_apfs > 0 {
+        matching_containers.len() >= expected_apfs
+            && matching_containers.iter().all(|c| !c.volumes.is_empty())
+    } else {
+        !matching_containers.is_empty()
+            && matching_containers.iter().all(|c| !c.volumes.is_empty())
+    };
     let has_target_hfs = cached.response.disks.iter().any(|d| {
         dev_belongs_to_disk(&d.dev_id, disk_id)
             && d.partitions.iter().any(|p| p.fs_type == "hfs")
@@ -5847,5 +5881,109 @@ mod tests {
 
         // next_vol_id remains monotonically increasing.
         assert_eq!(reg.allocate_vol_id(), 4);
+    }
+
+    #[test]
+    fn probe_disk_response_waits_for_all_apfs_containers_on_multi_partition_disk() {
+        let disk = DiskInfo {
+            dev_id: "disk5".into(),
+            media_name: "ANYMACFS-S00".into(),
+            size_bytes: 512_000_000_000,
+            sector_size: 512,
+            protocol: "PCI-Express".into(),
+            removable: false,
+            internal: false,
+            ejectable: false,
+            partitions: vec![
+                VolumeInfo {
+                    dev_id: "disk5s3".into(),
+                    name: "sdb3".into(),
+                    uuid: "U-STORE-1".into(),
+                    fs_type: "apfs_container_store".into(),
+                    role: "None".into(),
+                    encrypted: false,
+                    locked: false,
+                    mount_point: None,
+                    capacity_bytes: 100_000_000_000,
+                    free_bytes: 0,
+                },
+                VolumeInfo {
+                    dev_id: "disk5s4".into(),
+                    name: "sdb4".into(),
+                    uuid: "U-STORE-2".into(),
+                    fs_type: "apfs_container_store".into(),
+                    role: "None".into(),
+                    encrypted: false,
+                    locked: false,
+                    mount_point: None,
+                    capacity_bytes: 100_000_000_000,
+                    free_bytes: 0,
+                },
+            ],
+        };
+        let c1 = ApfsContainerInfo {
+            container_dev: "disk6".into(),
+            uuid: "C-1".into(),
+            physical_store: "disk5s3".into(),
+            capacity_bytes: 100_000_000_000,
+            free_bytes: 50_000_000_000,
+            volumes: vec![VolumeInfo {
+                dev_id: "disk6s1".into(),
+                name: "Plain".into(),
+                uuid: "V-1".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: None,
+                capacity_bytes: 100_000_000_000,
+                free_bytes: 50_000_000_000,
+            }],
+        };
+        let c2_empty = ApfsContainerInfo {
+            container_dev: "disk7".into(),
+            uuid: "C-2".into(),
+            physical_store: "disk5s4".into(),
+            capacity_bytes: 100_000_000_000,
+            free_bytes: 50_000_000_000,
+            volumes: vec![],
+        };
+        let c2_ready = ApfsContainerInfo {
+            volumes: vec![VolumeInfo {
+                dev_id: "disk7s1".into(),
+                name: "Vault".into(),
+                uuid: "V-2".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                encrypted: true,
+                locked: true,
+                mount_point: None,
+                capacity_bytes: 100_000_000_000,
+                free_bytes: 50_000_000_000,
+            }],
+            ..c2_empty.clone()
+        };
+
+        let one_container = ProbeDiskSlotResponse {
+            disk_id: Some("disk5".into()),
+            reprobed: true,
+            disk: Some(disk.clone()),
+            containers: vec![c1.clone()],
+            hfs_volumes: vec![],
+            has_corestorage: false,
+        };
+        assert!(!probe_disk_response_is_ready(&one_container));
+
+        let second_empty = ProbeDiskSlotResponse {
+            containers: vec![c1.clone(), c2_empty],
+            ..one_container.clone()
+        };
+        assert!(!probe_disk_response_is_ready(&second_empty));
+
+        let both_ready = ProbeDiskSlotResponse {
+            containers: vec![c1, c2_ready],
+            ..one_container
+        };
+        assert!(probe_disk_response_is_ready(&both_ready));
     }
 }

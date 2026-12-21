@@ -119,6 +119,7 @@ pub struct AppStore {
     pub unlock_errors: Signal<HashMap<String, String>>,
     pub unlock_busy: Signal<HashSet<String>>,
     pub action_busy: Signal<bool>,
+    pub elevating: Signal<bool>,
     pub image_path_input: Signal<SharedString>,
     pub image_ro: Signal<bool>,
     pub system_disks_expanded: Signal<bool>,
@@ -160,6 +161,7 @@ impl AppStore {
             unlock_errors: signal(HashMap::new()),
             unlock_busy: signal(HashSet::new()),
             action_busy: signal(false),
+            elevating: signal(false),
             image_path_input: signal(SharedString::default()),
             image_ro: signal(false),
             system_disks_expanded: signal(false),
@@ -992,28 +994,52 @@ impl AppStore {
     }
 
     pub fn request_elevate_restart(self) {
+        if self.elevating.get_untracked() {
+            return;
+        }
         let store = self;
-        store.action_busy.set(true);
+        store.elevating.set(true);
         spawn(async move {
             match store.api.post_system_elevate().await {
+                Ok(resp) if resp.launched => {
+                    let msg = resp
+                        .message
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "已启动管理员权限实例，正在切换窗口".to_owned());
+                    store.show_toast(msg, false);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if store.is_desktop_native() {
+                        crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
+                        nsh_core::element::desktop::quit();
+                    }
+                }
+                Ok(resp) if resp.already_root => {
+                    let msg = resp
+                        .message
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "当前已具备管理员权限".to_owned());
+                    store.show_toast(msg, false);
+                    store.poll_once(true).await;
+                }
+                Ok(resp) if resp.cancelled => {
+                    let msg = resp
+                        .message
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "已取消管理员授权".to_owned());
+                    store.show_toast(msg, false);
+                }
                 Ok(resp) => {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "已请求管理员权限重启应用".to_owned());
-                    store.show_toast(msg, false);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if store.is_desktop_native() {
-                        timer(Duration::from_millis(300)).await;
-                        crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
-                        nsh_core::element::desktop::quit();
-                    }
+                        .unwrap_or_else(|| "管理员权限实例未启动".to_owned());
+                    store.show_toast(msg, true);
                 }
                 Err(err) => {
                     store.show_toast(err.to_string(), true);
                 }
             }
-            store.action_busy.set(false);
+            store.elevating.set(false);
         });
     }
 

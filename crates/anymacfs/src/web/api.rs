@@ -1442,7 +1442,9 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
+                "launched": false,
                 "already_root": true,
+                "cancelled": false,
                 "message": "当前已具备管理员权限",
             })),
         )
@@ -1455,21 +1457,48 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
             "当前环境不支持图形化提权 (pkexec)，请在终端使用 sudo anymacfs 运行",
         );
     }
-    match crate::desktop::spawn_pkexec_elevated_self(&[]) {
-        Ok(()) => {
+    let outcome = tokio::task::spawn_blocking(|| {
+        crate::desktop::spawn_pkexec_elevated_self_and_wait_ready(
+            &[],
+            std::time::Duration::from_secs(120),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| {
+        crate::desktop::ElevateOutcome::Failed(format!("提权等待任务异常: {e}"))
+    });
+    match outcome {
+        crate::desktop::ElevateOutcome::Launched => {
             state
-                .push_log("已通过 pkexec 请求管理员权限重启应用".to_string())
+                .push_log("已通过 pkexec 启动管理员权限实例，正在切换窗口".to_string())
                 .await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
-                    "message": "已请求管理员权限重启应用",
+                    "launched": true,
+                    "already_root": false,
+                    "cancelled": false,
+                    "message": "已启动管理员权限实例，正在切换窗口",
                 })),
             )
                 .into_response()
         }
-        Err(e) => {
+        crate::desktop::ElevateOutcome::Cancelled => {
+            state.push_log("用户已取消管理员授权".to_string()).await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "launched": false,
+                    "already_root": false,
+                    "cancelled": true,
+                    "message": "已取消管理员授权",
+                })),
+            )
+                .into_response()
+        }
+        crate::desktop::ElevateOutcome::Failed(e) => {
             state.push_log(format!("图形化提权重启失败: {e}")).await;
             err_response(StatusCode::INTERNAL_SERVER_ERROR, "elevate_failed", e)
         }

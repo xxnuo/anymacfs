@@ -477,6 +477,62 @@ fn is_excluded_system_or_ram_disk(
 /// Inspects `OP_LIST_DISKS` response and selects the attached target disk,
 /// filtering out `boot.img` (256 MiB OpenCore ESP), `BaseSystem.dmg`, and
 /// macOS internal RAM disks (`Disk Image`).
+/// Returns `true` when every APFS container store partition reported on `sel.disk`
+/// has a synthesized APFS container with at least one volume.
+pub fn apfs_containers_fully_synthesized(sel: &TargetDiskSelection) -> bool {
+    let expected_apfs = sel
+        .disk
+        .partitions
+        .iter()
+        .filter(|p| matches!(p.fs_type.as_str(), "apfs_container_store" | "apfs"))
+        .count();
+    if expected_apfs == 0 {
+        return true;
+    }
+    sel.containers.len() >= expected_apfs && sel.containers.iter().all(|c| !c.volumes.is_empty())
+}
+
+/// Waits briefly for XNU `apfs.kext` to finish synthesizing all APFS containers on a
+/// multi-APFS GPT disk so a slower second container (e.g. FileVault) is not missed.
+pub async fn await_all_apfs_containers_synthesized(
+    pool: &AgentPool,
+    initial: TargetDiskSelection,
+    timeout: Duration,
+) -> TargetDiskSelection {
+    if apfs_containers_fully_synthesized(&initial) {
+        return initial;
+    }
+    let known_disk_id = initial.disk.dev_id.clone();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut best = initial;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            warn!(
+                disk_id = %known_disk_id,
+                containers = best.containers.len(),
+                "等待多分区 APFS 容器全部合成超时，使用当前已识别结果继续"
+            );
+            return best;
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
+        if let Ok(list) = pool.list_disks().await {
+            if let Some(candidate) = crate::selection_for_disk_id(&list, &known_disk_id) {
+                let best_vols: usize = best.containers.iter().map(|c| c.volumes.len()).sum();
+                let cand_vols: usize = candidate.containers.iter().map(|c| c.volumes.len()).sum();
+                if candidate.containers.len() > best.containers.len()
+                    || (candidate.containers.len() == best.containers.len() && cand_vols > best_vols)
+                {
+                    best = candidate;
+                }
+                if apfs_containers_fully_synthesized(&best) {
+                    return best;
+                }
+            }
+        }
+    }
+}
+
 pub fn select_target_disk(
     list: &ListDisksResponse,
     expected_size_bytes: Option<u64>,
@@ -2502,6 +2558,8 @@ where
             }
         }
     };
+    let selection =
+        await_all_apfs_containers_synthesized(&pool, selection, Duration::from_secs(5)).await;
 
     let locked_vols = collect_locked_target_volumes(&selection, cfg.volume.as_deref());
     let mut unlocked_via_web = false;
@@ -3197,6 +3255,85 @@ mod tests {
 
         let err = select_target_disk(&cs_list, None).unwrap_err();
         assert!(matches!(err, LifecycleError::CoreStorageUnsupported));
+    }
+
+    #[test]
+    fn apfs_containers_fully_synthesized_checks_multi_store_disks() {
+        let mk_store = |dev: &str| VolumeInfo {
+            dev_id: dev.into(),
+            name: dev.into(),
+            uuid: "".into(),
+            fs_type: "apfs_container_store".into(),
+            role: "None".into(),
+            encrypted: false,
+            locked: false,
+            mount_point: None,
+            capacity_bytes: 100_000_000_000,
+            free_bytes: 0,
+        };
+        let disk = DiskInfo {
+            dev_id: "disk5".into(),
+            media_name: "ANYMACFS-S00".into(),
+            size_bytes: 512_000_000_000,
+            sector_size: 512,
+            protocol: "PCI-Express".into(),
+            removable: false,
+            internal: false,
+            ejectable: false,
+            partitions: vec![mk_store("disk5s3"), mk_store("disk5s4")],
+        };
+        let c1 = ApfsContainerInfo {
+            container_dev: "disk6".into(),
+            uuid: "C1".into(),
+            physical_store: "disk5s3".into(),
+            capacity_bytes: 100_000_000_000,
+            free_bytes: 50_000_000_000,
+            volumes: vec![VolumeInfo {
+                dev_id: "disk6s1".into(),
+                name: "Plain".into(),
+                uuid: "V1".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: None,
+                capacity_bytes: 100_000_000_000,
+                free_bytes: 50_000_000_000,
+            }],
+        };
+        let c2 = ApfsContainerInfo {
+            container_dev: "disk7".into(),
+            uuid: "C2".into(),
+            physical_store: "disk5s4".into(),
+            capacity_bytes: 100_000_000_000,
+            free_bytes: 50_000_000_000,
+            volumes: vec![VolumeInfo {
+                dev_id: "disk7s1".into(),
+                name: "Vault".into(),
+                uuid: "V2".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                encrypted: true,
+                locked: true,
+                mount_point: None,
+                capacity_bytes: 100_000_000_000,
+                free_bytes: 50_000_000_000,
+            }],
+        };
+
+        let one = TargetDiskSelection {
+            disk: disk.clone(),
+            containers: vec![c1.clone()],
+            hfs_volumes: vec![],
+        };
+        assert!(!apfs_containers_fully_synthesized(&one));
+
+        let both = TargetDiskSelection {
+            disk,
+            containers: vec![c1, c2],
+            hfs_volumes: vec![],
+        };
+        assert!(apfs_containers_fully_synthesized(&both));
     }
 
     #[test]

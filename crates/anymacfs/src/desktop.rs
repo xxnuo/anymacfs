@@ -1,10 +1,22 @@
 use std::env;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use tracing::debug;
+
+pub const ELEVATE_READY_SOCK_ENV: &str = "ANYMACFS_ELEVATE_READY_SOCK";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevateOutcome {
+    Launched,
+    Cancelled,
+    Failed(String),
+}
 
 /// Desktop user session metadata discovered when running as root via `sudo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,33 +155,213 @@ pub fn can_elevate_via_pkexec() -> bool {
     find_pkexec_bin().is_some()
 }
 
-/// Spawns an elevated copy of the current executable via `pkexec`, forwarding desktop
-/// display and bus environment variables so the root parent can split out a user-owned UI.
-pub fn spawn_pkexec_elevated_self(extra_args: &[String]) -> Result<(), String> {
-    let pkexec = find_pkexec_bin().ok_or_else(|| "未找到 pkexec，请在终端运行 sudo anymacfs".to_string())?;
-    let exe = env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-    let mut env_pairs = collect_desktop_env_pairs();
+/// Signals the unprivileged parent process that this elevated instance has finished
+/// starting its engine (and user UI child, if split) and is ready to take over.
+pub fn notify_elevate_ready_from_env() {
+    let Some(sock_path) = env::var(ELEVATE_READY_SOCK_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    unsafe {
+        env::remove_var(ELEVATE_READY_SOCK_ENV);
+    }
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.write_all(b"ok");
+        let _ = stream.flush();
+    }
+}
+
+struct ElevateSockGuard(PathBuf);
+
+impl Drop for ElevateSockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn resolve_elevate_sock_dir() -> Result<PathBuf, String> {
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() && p.to_string_lossy().len() <= 72 {
+                return Ok(p);
+            }
+        }
+    }
+    let tmp = PathBuf::from(".tmp");
+    std::fs::create_dir_all(&tmp)
+        .map_err(|e| format!("创建提权通信目录失败 ({}): {e}", tmp.display()))?;
+    let canon = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    if canon.to_string_lossy().len() <= 72 {
+        Ok(canon)
+    } else {
+        Ok(tmp)
+    }
+}
+
+fn spawn_elevated_with_program_and_wait_ready(
+    program: &Path,
+    full_args: &[OsString],
+    sock_dir: &Path,
+    timeout: Duration,
+    label: &str,
+) -> ElevateOutcome {
+    let nonce = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)) as u32;
+    let sock_name = format!("amfs-{}-{nonce:08x}.sock", std::process::id());
+    let sock_path = sock_dir.join(&sock_name);
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => return ElevateOutcome::Failed(format!("创建提权就绪监听失败: {e}")),
+    };
+    let _guard = ElevateSockGuard(sock_path.clone());
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    if let Err(e) = listener.set_nonblocking(true) {
+        return ElevateOutcome::Failed(format!("配置提权监听非阻塞失败: {e}"));
+    }
+
+    let abs_sock_path = std::fs::canonicalize(&sock_path).unwrap_or_else(|_| sock_path.clone());
+    let mut cmd = Command::new(program);
+    let mut final_args = Vec::with_capacity(full_args.len() + 2);
+    if label == "pkexec" {
+        let mut inserted = false;
+        for a in full_args {
+            if !inserted && a == "__ELEV_SOCK_PLACEHOLDER__" {
+                final_args.push(OsString::from(format!(
+                    "{ELEVATE_READY_SOCK_ENV}={}",
+                    abs_sock_path.display()
+                )));
+                inserted = true;
+            } else {
+                final_args.push(a.clone());
+            }
+        }
+    } else {
+        cmd.env(ELEVATE_READY_SOCK_ENV, &abs_sock_path);
+        final_args.extend_from_slice(full_args);
+    }
+
+    cmd.args(&final_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ElevateOutcome::Failed(format!("启动 {label} 提权进程失败: {e}")),
+    };
+    debug!(program = %program.display(), "已拉起 {label} 提权实例，等待就绪握手");
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut buf = [0u8; 8];
+            let _ = stream.read(&mut buf);
+            return ElevateOutcome::Launched;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 8];
+                    let _ = stream.read(&mut buf);
+                    return ElevateOutcome::Launched;
+                }
+                if status.code() == Some(126) {
+                    return ElevateOutcome::Cancelled;
+                }
+                let mut err_buf = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut err_buf);
+                }
+                let trimmed = err_buf.trim();
+                let msg = if trimmed.is_empty() {
+                    format!(
+                        "{label} 提权进程退出 (code={})",
+                        status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    )
+                } else {
+                    trimmed.to_string()
+                };
+                return ElevateOutcome::Failed(msg);
+            }
+            Ok(None) => {}
+            Err(e) => return ElevateOutcome::Failed(format!("等待 {label} 提权进程失败: {e}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return ElevateOutcome::Failed("等待管理员授权超时".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Spawns an elevated copy of the current executable via `pkexec` and waits until the
+/// elevated child confirms readiness over a local UNIX socket (or exits / cancels).
+pub fn spawn_pkexec_elevated_self_and_wait_ready(
+    extra_args: &[String],
+    timeout: Duration,
+) -> ElevateOutcome {
+    let Some(pkexec) = find_pkexec_bin() else {
+        return ElevateOutcome::Failed("未找到 pkexec，请在终端运行 sudo anymacfs".to_string());
+    };
+    let exe = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return ElevateOutcome::Failed(format!("获取当前程序路径失败: {e}")),
+    };
+    let sock_dir = match resolve_elevate_sock_dir() {
+        Ok(d) => d,
+        Err(e) => return ElevateOutcome::Failed(e),
+    };
+
+    let mut args = Vec::new();
+    args.push(OsString::from("env"));
+    for kv in collect_desktop_env_pairs() {
+        args.push(OsString::from(kv));
+    }
     if let Ok(home) = env::var("HOME") {
         let h = home.trim();
         if !h.is_empty() {
-            env_pairs.push(format!("HOME={h}"));
+            args.push(OsString::from(format!("HOME={h}")));
         }
     }
-    let mut cmd = Command::new(&pkexec);
-    cmd.arg("env");
-    for kv in &env_pairs {
-        cmd.arg(kv);
+    for key in ["CACHE_DIR", "RUN_DIR", "MOUNT_POINT", "RUST_LOG"] {
+        if let Ok(val) = env::var(key) {
+            let v = val.trim();
+            if !v.is_empty() {
+                args.push(OsString::from(format!("{key}={v}")));
+            }
+        }
     }
-    cmd.arg(&exe)
-        .args(extra_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(|_| {
-            debug!(pkexec = %pkexec.display(), exe = %exe.display(), "已拉起 pkexec 提权实例");
-        })
-        .map_err(|e| format!("启动 pkexec 提权进程失败: {e}"))
+    args.push(OsString::from("__ELEV_SOCK_PLACEHOLDER__"));
+    args.push(exe.into_os_string());
+    for a in extra_args {
+        args.push(OsString::from(a));
+    }
+
+    spawn_elevated_with_program_and_wait_ready(&pkexec, &args, &sock_dir, timeout, "pkexec")
+}
+
+/// Spawns an elevated copy of the current executable via `pkexec`, forwarding desktop
+/// display and bus environment variables so the root parent can split out a user-owned UI.
+#[allow(dead_code)]
+pub fn spawn_pkexec_elevated_self(extra_args: &[String]) -> Result<(), String> {
+    match spawn_pkexec_elevated_self_and_wait_ready(extra_args, Duration::from_secs(120)) {
+        ElevateOutcome::Launched => Ok(()),
+        ElevateOutcome::Cancelled => Err("已取消管理员授权".to_string()),
+        ElevateOutcome::Failed(msg) => Err(msg),
+    }
 }
 
 fn resolve_elevating_desktop_user() -> Option<String> {
@@ -432,6 +624,45 @@ pub fn collect_desktop_env_pairs() -> Vec<String> {
         }
     }
 
+    let has_display = env::var("DISPLAY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_wayland = env::var("WAYLAND_DISPLAY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_xauth = env::var("XAUTHORITY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if !has_xauth {
+        let home_opt = resolve_elevating_desktop_user()
+            .and_then(|u| resolve_user_home(&u))
+            .or_else(|| {
+                env::var("HOME")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(home) = home_opt {
+            let xauth = PathBuf::from(home).join(".Xauthority");
+            if xauth.is_file() {
+                pairs.push(format!("XAUTHORITY={}", xauth.display()));
+            }
+        }
+    }
+
+    if !has_wayland && !has_display {
+        if let Some(ref uid) = sudo_uid {
+            for candidate in ["wayland-0", "wayland-1"] {
+                let sock = PathBuf::from(format!("/run/user/{uid}/{candidate}"));
+                if sock.exists() {
+                    pairs.push(format!("WAYLAND_DISPLAY={candidate}"));
+                    break;
+                }
+            }
+        }
+    }
+
     pairs
 }
 
@@ -512,5 +743,67 @@ mod tests {
             |_| Some(("nobody_test".into(), 99999999, "/home/nobody_test".into())),
         );
         assert!(missing_bus.is_none());
+    }
+
+    #[test]
+    fn elevate_handshake_returns_launched_when_child_signals_ready_and_stays_alive() {
+        let dir = Path::new(".tmp/te-l");
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let py = "import os, socket, time; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(os.environ['ANYMACFS_ELEVATE_READY_SOCK']); s.sendall(b'ok'); s.close(); time.sleep(1)";
+        let args = vec![
+            OsString::from("run"),
+            OsString::from("python"),
+            OsString::from("-c"),
+            OsString::from(py),
+        ];
+        let start = Instant::now();
+        let out = spawn_elevated_with_program_and_wait_ready(
+            Path::new("uv"),
+            &args,
+            dir,
+            Duration::from_secs(5),
+            "test",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(out, ElevateOutcome::Launched);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn elevate_handshake_returns_cancelled_on_exit_126() {
+        let dir = Path::new(".tmp/te-c");
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let args = vec![OsString::from("-c"), OsString::from("exit 126")];
+        let out = spawn_elevated_with_program_and_wait_ready(
+            Path::new("sh"),
+            &args,
+            dir,
+            Duration::from_secs(5),
+            "test",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(out, ElevateOutcome::Cancelled);
+    }
+
+    #[test]
+    fn elevate_handshake_returns_failed_with_stderr_on_nonzero_exit() {
+        let dir = Path::new(".tmp/te-f");
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let args = vec![OsString::from("-c"), OsString::from("echo boom >&2; exit 1")];
+        let out = spawn_elevated_with_program_and_wait_ready(
+            Path::new("sh"),
+            &args,
+            dir,
+            Duration::from_secs(5),
+            "test",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        match out {
+            ElevateOutcome::Failed(msg) => assert!(msg.contains("boom"), "got: {msg}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

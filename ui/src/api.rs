@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult, FsCopyResponse,
     FsDeleteResponse, FsListResponse, FsPathOkResponse, FsPreviewResponse, FsUploadResponse,
-    GenericOkResponse, IdleSettingsResponse, ListSnapshotsResponse, LogsResponse,
+    GenericOkResponse, ElevateResponse, IdleSettingsResponse, ListSnapshotsResponse, LogsResponse,
     MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse, TerminalOpenResponse,
     TerminalPollResponse, UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse,
     UsageGuideResponse, WebSessionSnapshot,
@@ -565,7 +565,7 @@ impl ApiClient {
         self.post_json("/api/v1/system/open-folder", &body).await
     }
 
-    pub async fn post_system_elevate(&self) -> Result<GenericOkResponse, ApiError> {
+    pub async fn post_system_elevate(&self) -> Result<ElevateResponse, ApiError> {
         let body = serde_json::json!({});
         self.post_json("/api/v1/system/elevate", &body).await
     }

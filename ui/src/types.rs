@@ -488,6 +488,16 @@ pub struct GenericOkResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ElevateResponse {
+    pub ok: bool,
+    pub launched: bool,
+    pub already_root: bool,
+    pub cancelled: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalOpenResponse {
     pub ok: bool,
     pub session_id: String,
