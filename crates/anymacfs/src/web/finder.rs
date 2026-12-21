@@ -1581,6 +1581,176 @@ pub struct OpenFolderBody {
     pub mount_id: Option<String>,
 }
 
+async fn response_to_anyhow(resp: Response) -> anyhow::Error {
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+            return anyhow::anyhow!("{msg}");
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        anyhow::anyhow!("操作失败 (HTTP {})", status.as_u16())
+    } else {
+        anyhow::anyhow!("{}", text.trim())
+    }
+}
+
+/// Directly copies a local host file into a mounted writable Finder directory (zero HTTP).
+pub(crate) async fn import_local_file_to_finder(
+    state: &WebAppState,
+    local_src: &Path,
+    finder_dir: &str,
+) -> anyhow::Result<String> {
+    let src_path = local_src.to_path_buf();
+    let src_name = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("源文件路径缺少有效文件名: {}", src_path.display()))?
+        .to_string();
+    let clean_name = match validate_single_name(&src_name) {
+        Ok(n) => n,
+        Err(resp) => return Err(response_to_anyhow(resp).await),
+    };
+
+    let table = match require_mount_table(state).await {
+        Ok(t) => t,
+        Err(resp) => return Err(response_to_anyhow(resp).await),
+    };
+
+    let raw_dir = finder_dir.to_string();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, Result<Response, anyhow::Error>> {
+        let src_meta = fs::metadata(&src_path)
+            .map_err(|e| Err(anyhow::anyhow!("无法读取源文件 {}: {e}", src_path.display())))?;
+        if !src_meta.is_file() {
+            return Err(Err(anyhow::anyhow!("仅支持导入普通文件: {}", src_path.display())));
+        }
+
+        let (entry, dir_full, dir_sub) = match resolve_virtual_path(&table, &raw_dir) {
+            Ok(ResolvedVirtualTarget::VirtualRoot) => return Err(Ok(virtual_root_readonly_err())),
+            Ok(ResolvedVirtualTarget::Disk {
+                entry,
+                full_logical,
+                sub_logical,
+            }) => (entry, full_logical, sub_logical),
+            Err(resp) => return Err(Ok(resp)),
+        };
+        if let Err(resp) = ensure_entry_writable(&entry) {
+            return Err(Ok(resp));
+        }
+        let mount_root = canonicalize_mount_root_blocking(&entry.mount_point).map_err(Ok)?;
+        let (_sub, dir_path) = resolve_existing_readable(&mount_root, &dir_sub).map_err(Ok)?;
+        if !dir_path.is_dir() {
+            return Err(Err(anyhow::anyhow!("目标路径不是目录: {dir_full}")));
+        }
+
+        let dest_logical = join_logical(&dir_full, &clean_name);
+        let dest_path = dir_path.join(&clean_name);
+        if fs::symlink_metadata(&dest_path).is_ok() {
+            return Err(Err(anyhow::anyhow!("目标文件已存在: {dest_logical}")));
+        }
+
+        let part_path = dir_path.join(format!(".anymacfs-import-{}.part", uuid::Uuid::new_v4()));
+        let copy_res = (|| -> anyhow::Result<()> {
+            fs::copy(&src_path, &part_path)?;
+            if let Ok(f) = fs::File::open(&part_path) {
+                let _ = f.sync_all();
+            }
+            fs::rename(&part_path, &dest_path)?;
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&part_path);
+            return Err(Err(anyhow::anyhow!("导入文件失败: {e}")));
+        }
+        Ok(dest_logical)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("导入任务异常: {e}"))?;
+
+    match res {
+        Ok(path) => Ok(path),
+        Err(Ok(resp)) => Err(response_to_anyhow(resp).await),
+        Err(Err(err)) => Err(err),
+    }
+}
+
+/// Directly copies a file from a mounted Finder path to a local host destination (zero HTTP).
+pub(crate) async fn export_local_file_from_finder(
+    state: &WebAppState,
+    finder_path: &str,
+    local_dest: &Path,
+) -> anyhow::Result<u64> {
+    let table = match require_mount_table(state).await {
+        Ok(t) => t,
+        Err(resp) => return Err(response_to_anyhow(resp).await),
+    };
+
+    let raw_path = finder_path.to_string();
+    let dest_path = local_dest.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> Result<u64, Result<Response, anyhow::Error>> {
+        let (entry, sub_logical) = match resolve_virtual_path(&table, &raw_path) {
+            Ok(ResolvedVirtualTarget::VirtualRoot) => {
+                return Err(Err(anyhow::anyhow!("仅支持导出普通文件")));
+            }
+            Ok(ResolvedVirtualTarget::Disk {
+                entry,
+                sub_logical,
+                ..
+            }) => (entry, sub_logical),
+            Err(resp) => return Err(Ok(resp)),
+        };
+        let mount_root = canonicalize_mount_root_blocking(&entry.mount_point).map_err(Ok)?;
+        let (_sub, src_path) = resolve_existing_readable(&mount_root, &sub_logical).map_err(Ok)?;
+        let src_meta = fs::metadata(&src_path)
+            .map_err(|e| Err(anyhow::anyhow!("读取源文件失败: {e}")))?;
+        if !src_meta.is_file() {
+            return Err(Err(anyhow::anyhow!("仅支持导出普通文件")));
+        }
+
+        if dest_path.is_dir() {
+            return Err(Err(anyhow::anyhow!(
+                "导出目标路径是目录: {}",
+                dest_path.display()
+            )));
+        }
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| Err(anyhow::anyhow!("创建导出目录失败: {e}")))?;
+
+        let part_path = parent.join(format!(".anymacfs-export-{}.part", uuid::Uuid::new_v4()));
+        let copy_res = (|| -> anyhow::Result<u64> {
+            let copied = fs::copy(&src_path, &part_path)?;
+            if let Ok(f) = fs::File::open(&part_path) {
+                let _ = f.sync_all();
+            }
+            fs::rename(&part_path, &dest_path)?;
+            Ok(copied)
+        })();
+        match copy_res {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                let _ = fs::remove_file(&part_path);
+                Err(Err(anyhow::anyhow!("导出文件失败: {e}")))
+            }
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("导出任务异常: {e}"))?;
+
+    match res {
+        Ok(bytes) => Ok(bytes),
+        Err(Ok(resp)) => Err(response_to_anyhow(resp).await),
+        Err(Err(err)) => Err(err),
+    }
+}
+
 pub async fn post_system_open_folder(
     State(state): State<WebAppState>,
     body: Bytes,

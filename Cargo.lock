@@ -103,6 +103,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",

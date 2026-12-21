@@ -1,10 +1,116 @@
 use std::env;
 use std::ffi::{CStr, CString};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tracing::debug;
+
+/// Desktop user session metadata discovered when running as root via `sudo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SudoDesktopSession {
+    pub uid: u32,
+    pub gid: u32,
+    pub user: String,
+    pub home: String,
+    pub runtime_dir: String,
+    pub dbus_addr: String,
+}
+
+fn resolve_user_by_uid(uid: u32) -> Option<(String, u32, String)> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        let user = if !pwd.pw_name.is_null() {
+            unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let home = if !pwd.pw_dir.is_null() {
+            unsafe { CStr::from_ptr(pwd.pw_dir) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        if !user.is_empty() {
+            return Some((user, pwd.pw_gid, home));
+        }
+    }
+    None
+}
+
+fn detect_sudo_desktop_session_with<F, L>(
+    euid: u32,
+    get_env: F,
+    lookup_uid: L,
+) -> Option<SudoDesktopSession>
+where
+    F: Fn(&str) -> Option<String>,
+    L: Fn(u32) -> Option<(String, u32, String)>,
+{
+    if euid != 0 {
+        return None;
+    }
+    let uid: u32 = get_env("SUDO_UID")?.trim().parse().ok()?;
+    if uid == 0 {
+        return None;
+    }
+    let runtime_dir = format!("/run/user/{uid}");
+    let bus_sock = format!("{runtime_dir}/bus");
+    let meta = std::fs::metadata(&bus_sock).ok()?;
+    if meta.uid() != uid {
+        return None;
+    }
+
+    let passwd_info = lookup_uid(uid);
+    let user = get_env("SUDO_USER")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "root")
+        .or_else(|| passwd_info.as_ref().map(|(u, _, _)| u.clone()))?;
+    let gid = get_env("SUDO_GID")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .or_else(|| passwd_info.as_ref().map(|(_, g, _)| *g))
+        .unwrap_or(uid);
+    let home = passwd_info
+        .as_ref()
+        .map(|(_, _, h)| h.clone())
+        .filter(|h| !h.is_empty())
+        .or_else(|| resolve_user_home(&user))
+        .unwrap_or_else(|| format!("/home/{user}"));
+    let dbus_addr = get_env("DBUS_SESSION_BUS_ADDRESS")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("unix:path={bus_sock}"));
+
+    Some(SudoDesktopSession {
+        uid,
+        gid,
+        user,
+        home,
+        runtime_dir,
+        dbus_addr,
+    })
+}
+
+/// Returns `Some(SudoDesktopSession)` when running as root (`geteuid() == 0`) via `sudo`
+/// with a non-root `SUDO_UID` that owns `/run/user/$SUDO_UID/bus`.
+pub fn should_split_sudo_desktop_session() -> Option<SudoDesktopSession> {
+    let euid = unsafe { libc::geteuid() };
+    detect_sudo_desktop_session_with(euid, |k| env::var(k).ok(), resolve_user_by_uid)
+}
 
 /// Launches the native `anymacfs-desktop` GUI when available (unless `force_browser` is true),
 /// otherwise falls back to opening the WebUI URL (with optional `?token=`) in the desktop browser.
@@ -212,7 +318,7 @@ fn spawn_direct(target: &str) -> Result<(), String> {
     Err("未找到可用的桌面打开工具 (xdg-open / gio)".to_string())
 }
 
-fn collect_desktop_env_pairs() -> Vec<String> {
+pub fn collect_desktop_env_pairs() -> Vec<String> {
     let mut pairs = Vec::new();
     for key in [
         "DISPLAY",
@@ -302,5 +408,41 @@ mod tests {
             build_browser_launch_url("http://127.0.0.1:8080/", Some("abc123")),
             "http://127.0.0.1:8080/?token=abc123"
         );
+    }
+
+    #[test]
+    fn detect_sudo_desktop_session_checks_euid_uid_and_bus_owner() {
+        let non_root = detect_sudo_desktop_session_with(
+            1000,
+            |k| match k {
+                "SUDO_UID" => Some("1000".into()),
+                "SUDO_USER" => Some("alice".into()),
+                _ => None,
+            },
+            |_| Some(("alice".into(), 1000, "/home/alice".into())),
+        );
+        assert!(non_root.is_none());
+
+        let root_sudo = detect_sudo_desktop_session_with(
+            0,
+            |k| match k {
+                "SUDO_UID" => Some("0".into()),
+                "SUDO_USER" => Some("root".into()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert!(root_sudo.is_none());
+
+        let missing_bus = detect_sudo_desktop_session_with(
+            0,
+            |k| match k {
+                "SUDO_UID" => Some("99999999".into()),
+                "SUDO_USER" => Some("nobody_test".into()),
+                _ => None,
+            },
+            |_| Some(("nobody_test".into(), 99999999, "/home/nobody_test".into())),
+        );
+        assert!(missing_bus.is_none());
     }
 }

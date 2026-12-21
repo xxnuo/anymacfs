@@ -51,6 +51,12 @@ pub enum WebControllerError {
     #[error("{0}")]
     Conflict(String),
 
+    #[error("{message}")]
+    MountBusy {
+        message: String,
+        busy_processes: Vec<crate::disk::BusyProcessInfo>,
+    },
+
     #[error("{0}")]
     Unauthorized(String),
 
@@ -65,7 +71,7 @@ impl WebControllerError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::MountBusy { .. } => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -76,6 +82,7 @@ impl WebControllerError {
         match self {
             Self::BadRequest(_) => "bad_request",
             Self::Conflict(_) => "conflict",
+            Self::MountBusy { .. } => "mount_busy",
             Self::Unauthorized(_) => "unauthorized",
             Self::ServiceUnavailable(_) => "service_unavailable",
             Self::Internal(_) => "internal_error",
@@ -305,6 +312,20 @@ pub trait MountController: Send + Sync {
         dev_id: String,
         snapshot_name: String,
     ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>>;
+
+    fn sleep_now(&self) -> BoxFuture<'_, Result<usize, WebControllerError>> {
+        Box::pin(async move {
+            self.unmount(UnmountParams {
+                mount_id: None,
+                target: None,
+                all: true,
+                force: false,
+                stop_vm: true,
+            })
+            .await?;
+            Ok(0)
+        })
+    }
 }
 
 /// Minimal fallback controller for standalone testing or unmounted previews.
@@ -401,6 +422,17 @@ pub fn format_host_usage_hint(runtime_mode: &str, mount_point: &std::path::Path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotplugPromptEvent {
+    pub seq: u64,
+    pub device: String,
+    pub model: String,
+    pub size_bytes: u64,
+    pub has_apple_fs: bool,
+    pub fs_summary: String,
+    pub detected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSessionSnapshot {
     pub state: SessionPhase,
     pub phase: SessionPhase,
@@ -427,6 +459,10 @@ pub struct WebSessionSnapshot {
     pub last_target: Option<String>,
     #[serde(default)]
     pub recent_hotplug: Option<String>,
+    #[serde(default)]
+    pub hotplug_seq: u64,
+    #[serde(default)]
+    pub recent_hotplug_event: Option<HotplugPromptEvent>,
     #[serde(default)]
     pub stage: Option<String>,
     #[serde(default)]
@@ -487,6 +523,8 @@ impl WebSessionSnapshot {
             auto_slept: false,
             last_target: cfg.target.clone(),
             recent_hotplug: None,
+            hotplug_seq: 0,
+            recent_hotplug_event: None,
             stage: None,
             stage_detail: None,
             stage_pct: None,
@@ -548,11 +586,15 @@ impl WebSessionSnapshot {
             let auto_slept = self.auto_slept;
             let last_target = self.last_target.clone();
             let recent_hotplug = self.recent_hotplug.clone();
+            let hotplug_seq = self.hotplug_seq;
+            let recent_hotplug_event = self.recent_hotplug_event.clone();
             let idle_timeout_secs = self.idle_timeout_secs;
             self.reset_to_idle(base_cfg);
             self.auto_slept = auto_slept;
             self.last_target = last_target;
             self.recent_hotplug = recent_hotplug;
+            self.hotplug_seq = hotplug_seq;
+            self.recent_hotplug_event = recent_hotplug_event;
             self.idle_timeout_secs = idle_timeout_secs;
             return;
         }
@@ -799,6 +841,9 @@ pub struct WebAppState {
     pub active_web_ptys: Arc<AtomicUsize>,
     pub http_ptys: Arc<tokio::sync::Mutex<HashMap<String, Arc<terminal::HttpPtySession>>>>,
     pub last_mount_params: Arc<RwLock<Option<MountParams>>>,
+    pub saved_sleep_mounts: Arc<RwLock<Vec<MountParams>>>,
+    pub mount_params_by_id: Arc<RwLock<HashMap<String, MountParams>>>,
+    pub hotplug_seq: Arc<AtomicU64>,
     pub idle_timeout_secs: Arc<AtomicU64>,
     pub idle_setting_epoch: Arc<AtomicU64>,
     pub idle_reset_at: Arc<RwLock<Instant>>,
@@ -841,6 +886,9 @@ impl WebAppState {
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
             http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
+            saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
+            mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
+            hotplug_seq: Arc::new(AtomicU64::new(0)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
@@ -872,6 +920,9 @@ impl WebAppState {
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
             http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
+            saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
+            mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
+            hotplug_seq: Arc::new(AtomicU64::new(0)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
@@ -907,17 +958,81 @@ impl WebAppState {
     }
 
     pub async fn save_last_mount_params(&self, params: &MountParams) {
-        let mut sanitized = params.clone();
-        // Never retain FileVault passphrases in cached wake/remount parameters.
-        if let Some(ref mut p) = sanitized.passphrase {
-            p.zeroize();
-        }
-        sanitized.passphrase = None;
+        let sanitized = sanitize_mount_params(params);
         let target = sanitized.target.trim().to_string();
         if !target.is_empty() {
             self.snapshot.write().await.last_target = Some(target);
         }
         *self.last_mount_params.write().await = Some(sanitized);
+    }
+
+    pub async fn save_mount_params_for_id(&self, mount_id: &str, params: &MountParams) {
+        let sanitized = sanitize_mount_params(params);
+        let target = sanitized.target.trim().to_string();
+        if !target.is_empty() {
+            self.snapshot.write().await.last_target = Some(target);
+        }
+        *self.last_mount_params.write().await = Some(sanitized.clone());
+        self.mount_params_by_id
+            .write()
+            .await
+            .insert(mount_id.to_string(), sanitized);
+    }
+
+    pub async fn remove_mount_params_for_id(&self, mount_id: &str) {
+        self.mount_params_by_id.write().await.remove(mount_id);
+    }
+
+    pub async fn snapshot_active_sleep_mounts(&self) -> Vec<MountParams> {
+        let by_id = self.mount_params_by_id.read().await.clone();
+        let snap = self.snapshot.read().await.clone();
+        let mut out = Vec::new();
+        for m in snap.mounts.iter().filter(|m| m.phase == SessionPhase::Mounted) {
+            if let Some(saved) = by_id.get(&m.mount_id) {
+                out.push(sanitize_mount_params(saved));
+            } else if !m.target.trim().is_empty() {
+                out.push(MountParams {
+                    target: m.target.clone(),
+                    mount_point: Some(m.mount_point.clone()),
+                    read_only: Some(m.read_only),
+                    ignore_permissions: Some(m.ignore_permissions),
+                    puid: Some(snap.puid),
+                    pgid: Some(snap.pgid),
+                    volume: self.config.volume.clone(),
+                    snapshot: m.active_snapshot.clone(),
+                    passphrase: None,
+                    key_file: self.config.key_file.clone(),
+                    fast_boot: Some(snap.fast_boot),
+                    macos_version: Some(snap.macos_version.clone()),
+                    disk_bus: m.disk_bus.clone().or_else(|| Some(snap.disk_bus.clone())),
+                });
+            }
+        }
+        if out.is_empty() && snap.mounts.is_empty() && snap.phase == SessionPhase::Mounted {
+            drop(by_id);
+            drop(snap);
+            if let Some(single) = self.get_or_synthesize_last_mount_params().await {
+                out.push(sanitize_mount_params(&single));
+            }
+        }
+        out
+    }
+
+    pub async fn save_sleep_mounts(&self, mounts: Vec<MountParams>) {
+        let sanitized: Vec<MountParams> = mounts.iter().map(sanitize_mount_params).collect();
+        if let Some(first) = sanitized.first() {
+            let target = first.target.trim().to_string();
+            if !target.is_empty() {
+                self.snapshot.write().await.last_target = Some(target);
+            }
+            *self.last_mount_params.write().await = Some(first.clone());
+        }
+        *self.saved_sleep_mounts.write().await = sanitized;
+    }
+
+    pub async fn take_sleep_mounts(&self) -> Vec<MountParams> {
+        let mut guard = self.saved_sleep_mounts.write().await;
+        std::mem::take(&mut *guard)
     }
 
     pub async fn get_or_synthesize_last_mount_params(&self) -> Option<MountParams> {
@@ -1238,6 +1353,7 @@ pub fn build_router(state: WebAppState) -> Router {
             "/api/v1/settings/idle",
             get(api::get_idle_settings).post(api::post_idle_settings),
         )
+        .route("/api/v1/idle/sleep", post(api::post_idle_sleep))
         .route("/api/v1/wake", post(api::post_wake))
         .route("/api/v1/usage", get(api::get_usage))
         .route("/api/v1/logs", get(api::get_logs))
@@ -1278,6 +1394,11 @@ pub fn build_router(state: WebAppState) -> Router {
         .merge(protected_api)
         .merge(public_routes)
         .with_state(state)
+}
+
+/// Public alias for constructing the in-memory Axum router without binding a TCP listener.
+pub fn build_web_router(state: WebAppState) -> Router {
+    build_router(state)
 }
 
 #[allow(dead_code)]
@@ -1332,9 +1453,96 @@ pub async fn serve_web_with_listener(
     Ok(())
 }
 
+/// Returns a copy of `MountParams` with any FileVault passphrase zeroized and stripped.
+pub(crate) fn sanitize_mount_params(params: &MountParams) -> MountParams {
+    let mut sanitized = params.clone();
+    if let Some(ref mut p) = sanitized.passphrase {
+        p.zeroize();
+    }
+    sanitized.passphrase = None;
+    sanitized
+}
+
+/// Scans `/proc` across all provided mountpoints and deduplicates `(pid, kind)` entries.
+pub(crate) async fn detect_busy_processes_for_mountpoints(
+    mps: Vec<PathBuf>,
+) -> Vec<crate::disk::BusyProcessInfo> {
+    if mps.is_empty() {
+        return Vec::new();
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mp in mps {
+            for p in crate::disk::detect_mount_busy_processes(&mp) {
+                if seen.insert((p.pid, p.kind.clone())) {
+                    all.push(p);
+                }
+            }
+        }
+        all
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(crate) fn is_hotplug_prompt_eligible(
+    disk: &HostDiskInfo,
+    mounted_targets: &BTreeSet<String>,
+) -> bool {
+    if disk.is_system_disk || disk.mounted_on_host {
+        return false;
+    }
+    if mounted_targets.contains(&disk.path) {
+        return false;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&disk.path) {
+        if mounted_targets.contains(&canon.to_string_lossy().into_owned()) {
+            return false;
+        }
+    }
+    disk.removable || disk.usb_external || disk.has_apple_fs
+}
+
+pub(crate) fn build_hotplug_fs_summary(disk: &HostDiskInfo) -> String {
+    let mut labels = Vec::new();
+    for p in &disk.partitions {
+        let raw = p.fs_type.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") {
+            continue;
+        }
+        let formatted = match raw.to_ascii_lowercase().as_str() {
+            "apfs" => {
+                if p.encrypted {
+                    "APFS (FileVault)".to_string()
+                } else {
+                    "APFS".to_string()
+                }
+            }
+            "hfs" | "hfs+" | "hfsplus" => "HFS+".to_string(),
+            "efi" => "EFI".to_string(),
+            "exfat" => "exFAT".to_string(),
+            "fat32" | "vfat" => "FAT32".to_string(),
+            "ntfs" => "NTFS".to_string(),
+            "ext4" => "ext4".to_string(),
+            _ => raw.to_string(),
+        };
+        if !labels.contains(&formatted) {
+            labels.push(formatted);
+        }
+    }
+    if !labels.is_empty() {
+        labels.join(", ")
+    } else if disk.has_apple_fs {
+        "APFS / HFS+".to_string()
+    } else {
+        "未识别文件系统".to_string()
+    }
+}
+
 /// Triggers non-blocking `posix_fadvise(POSIX_FADV_WILLNEED)` page-cache pre-warming for cached
 /// `vmstate.bin` and `OVMF_VARS.fd` files unless `ANYMACFS_WEB_PREWARM=0`.
-fn spawn_prewarm_snapshot_files(cache_dir: PathBuf, trigger: &'static str) {
+pub(crate) fn spawn_prewarm_snapshot_files(cache_dir: PathBuf, trigger: &'static str) {
     if !crate::qemu::snapshot::web_prewarm_enabled() {
         return;
     }
@@ -1373,7 +1581,7 @@ pub(crate) fn scan_sys_block_names(sys_block_dir: &Path) -> BTreeSet<String> {
     out
 }
 
-fn spawn_web_background_monitors(
+pub(crate) fn spawn_web_background_monitors(
     state: WebAppState,
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let idle_state = state.clone();
@@ -1390,7 +1598,7 @@ fn spawn_web_background_monitors(
             let timeout_secs = idle_state.get_idle_timeout_secs();
             let cur_epoch = idle_state.idle_setting_epoch.load(Ordering::SeqCst);
 
-            let (phase, ops_total, has_pending) = {
+            let (phase, ops_total, has_pending, active_mps) = {
                 let snap = idle_state.snapshot.read().await;
                 let pending = snap.mounts.iter().any(|m| {
                     matches!(
@@ -1398,7 +1606,23 @@ fn spawn_web_background_monitors(
                         SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Unmounting
                     )
                 });
-                (snap.phase, snap.stats.ops_total, pending)
+                let mounts_ops: u64 = snap
+                    .mounts
+                    .iter()
+                    .fold(0u64, |acc, m| acc.saturating_add(m.stats.ops_total));
+                let total_ops = mounts_ops.saturating_add(snap.stats.ops_total);
+                let mps: Vec<PathBuf> = if !snap.mounts.is_empty() {
+                    snap.mounts
+                        .iter()
+                        .filter(|m| m.phase == SessionPhase::Mounted)
+                        .map(|m| m.mount_point.clone())
+                        .collect()
+                } else if snap.phase == SessionPhase::Mounted {
+                    vec![snap.mount_point.clone()]
+                } else {
+                    Vec::new()
+                };
+                (snap.phase, total_ops, pending, mps)
             };
 
             if timeout_secs == 0 || phase != SessionPhase::Mounted || has_pending {
@@ -1424,26 +1648,39 @@ fn spawn_web_background_monitors(
                 Some(prev) if prev == ops_total => {
                     let started = *idle_since.get_or_insert_with(Instant::now);
                     if started.elapsed() >= Duration::from_secs(timeout_secs) {
-                        if let Some(saved) = idle_state.get_or_synthesize_last_mount_params().await {
-                            idle_state.save_last_mount_params(&saved).await;
+                        let busy_procs =
+                            detect_busy_processes_for_mountpoints(active_mps).await;
+                        if !busy_procs.is_empty() {
+                            let summary: Vec<String> = busy_procs
+                                .iter()
+                                .map(|p| format!("{} (PID {})", p.comm, p.pid))
+                                .collect();
+                            info!(
+                                idle_timeout_secs = timeout_secs,
+                                busy = %summary.join(", "),
+                                "检测到宿主机进程仍占用挂载点，跳过自动休眠并重置空闲计时"
+                            );
+                            last_ops = Some(ops_total);
+                            idle_since = Some(Instant::now());
+                            continue;
                         }
+
+                        let saved_mounts = idle_state.snapshot_active_sleep_mounts().await;
+                        let saved_count = saved_mounts.len();
                         let target_for_log = {
-                            let mut snap = idle_state.snapshot.write().await;
+                            let snap = idle_state.snapshot.read().await;
                             if snap.phase != SessionPhase::Mounted {
                                 last_ops = None;
                                 idle_since = None;
                                 continue;
                             }
-                            if snap.last_target.is_none() {
-                                snap.last_target = snap.target.clone();
-                            }
-                            snap.auto_slept = true;
-                            snap.set_phase(SessionPhase::Unmounting);
-                            snap.last_target.clone()
+                            snap.last_target.clone().or_else(|| snap.target.clone())
                         };
+                        idle_state.save_sleep_mounts(saved_mounts).await;
 
                         info!(
                             idle_timeout_secs = timeout_secs,
+                            mounts = saved_count,
                             target = ?target_for_log,
                             "空闲超时，自动休眠卸载并停止 QEMU 以释放内存"
                         );
@@ -1453,29 +1690,44 @@ fn spawn_web_background_monitors(
                             ))
                             .await;
 
-                        match idle_state
-                            .controller
-                            .unmount(UnmountParams {
-                                mount_id: None,
-                                target: None,
-                                all: true,
-                                force: false,
-                                stop_vm: true,
-                            })
-                            .await
-                        {
-                            Ok(res) => {
+                        match idle_state.controller.sleep_now().await {
+                            Ok(slept) => {
+                                let effective_slept = if slept > 0 { slept } else { saved_count };
                                 let mut snap = idle_state.snapshot.write().await;
-                                if snap.web_mode || res.ok {
+                                let last_target = snap.last_target.clone();
+                                let recent_hotplug = snap.recent_hotplug.clone();
+                                let hotplug_seq = snap.hotplug_seq;
+                                let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                                let idle_timeout_secs = snap.idle_timeout_secs;
+                                if snap.web_mode {
                                     snap.reset_to_idle(&idle_state.config);
-                                    snap.auto_slept = true;
+                                    snap.auto_slept = effective_slept > 0;
+                                    snap.last_target = last_target;
+                                    snap.recent_hotplug = recent_hotplug;
+                                    snap.hotplug_seq = hotplug_seq;
+                                    snap.recent_hotplug_event = recent_hotplug_event;
+                                    snap.idle_timeout_secs = idle_timeout_secs;
                                 }
+                                drop(snap);
                                 idle_state
                                     .push_log(format!(
-                                        "自动休眠完成（已释放 QEMU 内存）: {}",
-                                        res.message
+                                        "自动休眠完成（已释放 QEMU 内存，休眠 {effective_slept} 块硬盘）"
                                     ))
                                     .await;
+                                last_ops = None;
+                                idle_since = None;
+                            }
+                            Err(WebControllerError::MountBusy {
+                                message,
+                                busy_processes,
+                            }) => {
+                                info!(
+                                    busy_count = busy_processes.len(),
+                                    reason = %message,
+                                    "自动休眠前发现挂载点被占用，已跳过并重置空闲计时"
+                                );
+                                last_ops = Some(ops_total);
+                                idle_since = Some(Instant::now());
                             }
                             Err(e) => {
                                 warn!(error = %e, "空闲自动休眠卸载失败");
@@ -1483,11 +1735,10 @@ fn spawn_web_background_monitors(
                                 idle_state
                                     .push_log(format!("空闲自动休眠卸载失败: {e}"))
                                     .await;
+                                last_ops = None;
+                                idle_since = None;
                             }
                         }
-
-                        last_ops = None;
-                        idle_since = None;
                     }
                 }
                 _ => {
@@ -1508,7 +1759,7 @@ fn spawn_web_background_monitors(
         .await
         .unwrap_or_default();
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        let mut ticker = tokio::time::interval(Duration::from_millis(1500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
 
@@ -1520,24 +1771,84 @@ fn spawn_web_background_monitors(
                 .unwrap_or_default();
 
             let added: Vec<String> = current.difference(&known).cloned().collect();
+            let removed: Vec<String> = known.difference(&current).cloned().collect();
+            // Always update known set on both additions and removals so replugging the same device
+            // (e.g. /dev/sdb) emits a fresh monotonically increasing hotplug_seq.
             known = current;
+
+            if !removed.is_empty() {
+                debug!(removed = ?removed, "热插拔监控检测到块设备移除");
+            }
 
             if let Some(new_dev_name) = added.first() {
                 let dev_path = format!("/dev/{new_dev_name}");
                 info!(device = %dev_path, "热插拔监控检测到新接入块设备，刷新磁盘列表");
                 let disks_res = hotplug_state.controller.list_disks().await;
+
+                let mounted_targets: BTreeSet<String> = {
+                    let snap = hotplug_state.snapshot.read().await;
+                    let mut set = BTreeSet::new();
+                    for m in &snap.mounts {
+                        if m.phase != SessionPhase::Error {
+                            set.insert(m.target.clone());
+                            if !m.canon_target.is_empty() {
+                                set.insert(m.canon_target.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref t) = snap.target {
+                        if snap.phase != SessionPhase::Idle && snap.phase != SessionPhase::Error {
+                            set.insert(t.clone());
+                        }
+                    }
+                    set
+                };
+
+                let mut prompt_event = None;
+                let mut has_new_apple_disk = false;
+                if let Ok(ref res) = disks_res {
+                    let added_paths: BTreeSet<String> =
+                        added.iter().map(|n| format!("/dev/{n}")).collect();
+                    let matching: Vec<&HostDiskInfo> = res
+                        .disks
+                        .iter()
+                        .filter(|d| added_paths.contains(&d.path))
+                        .collect();
+                    has_new_apple_disk = matching.iter().any(|d| d.has_apple_fs);
+                    let picked = matching
+                        .iter()
+                        .copied()
+                        .filter(|d| is_hotplug_prompt_eligible(d, &mounted_targets))
+                        .max_by_key(|d| d.has_apple_fs);
+                    if let Some(disk) = picked {
+                        let seq = hotplug_state.hotplug_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let detected_at_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        prompt_event = Some(HotplugPromptEvent {
+                            seq,
+                            device: disk.path.clone(),
+                            model: disk.model.clone(),
+                            size_bytes: disk.size_bytes,
+                            has_apple_fs: disk.has_apple_fs,
+                            fs_summary: build_hotplug_fs_summary(disk),
+                            detected_at_ms,
+                        });
+                    }
+                }
+
                 {
                     let mut snap = hotplug_state.snapshot.write().await;
                     snap.recent_hotplug = Some(dev_path.clone());
+                    if let Some(evt) = prompt_event {
+                        snap.hotplug_seq = evt.seq;
+                        snap.recent_hotplug_event = Some(evt);
+                    }
                 }
                 hotplug_state
                     .push_log(format!("检测到新接入块设备: {dev_path}"))
                     .await;
-                let has_new_apple_disk = disks_res.ok().is_some_and(|res| {
-                    res.disks.iter().any(|d| {
-                        d.has_apple_fs && added.iter().any(|name| d.path == format!("/dev/{name}"))
-                    })
-                });
                 if has_new_apple_disk {
                     spawn_prewarm_snapshot_files(
                         hotplug_state.config.cache_dir.clone(),
@@ -1853,6 +2164,9 @@ mod tests {
             active_web_ptys: Arc::new(AtomicUsize::new(0)),
             http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
+            saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
+            mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
+            hotplug_seq: Arc::new(AtomicU64::new(0)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
@@ -3130,5 +3444,230 @@ mod tests {
         assert!(!scanned.contains("loop0"));
         assert!(!scanned.contains("ram0"));
         assert!(!scanned.contains("zram0"));
+    }
+
+    #[test]
+    fn hotplug_prompt_filter_and_fs_summary() {
+        let mut mounted = BTreeSet::new();
+        mounted.insert("/dev/sdc".to_string());
+
+        let make_disk = |path: &str, sys: bool, mounted_host: bool, rem: bool, usb: bool, apple: bool| {
+            HostDiskInfo {
+                path: path.to_string(),
+                kind: "block".to_string(),
+                size_bytes: 512 * 1024 * 1024 * 1024,
+                model: "Test Disk".to_string(),
+                removable: rem,
+                read_only: false,
+                mounted_on_host: mounted_host,
+                is_system_disk: sys,
+                has_apple_fs: apple,
+                is_4kn: false,
+                usb_external: usb,
+                logical_sector_size: 512,
+                physical_sector_size: 512,
+                partitions: vec![
+                    HostPartitionInfo {
+                        index: 1,
+                        name: "EFI".to_string(),
+                        type_guid: String::new(),
+                        fs_type: "efi".to_string(),
+                        start_lba: 40,
+                        size_bytes: 200 * 1024 * 1024,
+                        encrypted: false,
+                    },
+                    HostPartitionInfo {
+                        index: 2,
+                        name: "Macintosh HD".to_string(),
+                        type_guid: String::new(),
+                        fs_type: "apfs".to_string(),
+                        start_lba: 409640,
+                        size_bytes: 500 * 1024 * 1024 * 1024,
+                        encrypted: true,
+                    },
+                ],
+                recommended_mount_cmd: String::new(),
+            }
+        };
+
+        let apple_usb = make_disk("/dev/sdb", false, false, false, true, true);
+        assert!(is_hotplug_prompt_eligible(&apple_usb, &mounted));
+        assert_eq!(build_hotplug_fs_summary(&apple_usb), "EFI, APFS (FileVault)");
+
+        let sys_disk = make_disk("/dev/sda", true, false, true, true, true);
+        assert!(!is_hotplug_prompt_eligible(&sys_disk, &mounted));
+
+        let host_mounted = make_disk("/dev/sdd", false, true, true, true, true);
+        assert!(!is_hotplug_prompt_eligible(&host_mounted, &mounted));
+
+        let already_mounted = make_disk("/dev/sdc", false, false, true, true, true);
+        assert!(!is_hotplug_prompt_eligible(&already_mounted, &mounted));
+
+        let internal_non_apple = make_disk("/dev/nvme1n1", false, false, false, false, false);
+        assert!(!is_hotplug_prompt_eligible(&internal_non_apple, &mounted));
+
+        let removable_exfat = make_disk("/dev/sde", false, false, true, false, false);
+        assert!(is_hotplug_prompt_eligible(&removable_exfat, &mounted));
+    }
+
+    #[tokio::test]
+    async fn manual_sleep_saves_all_mounts_and_wake_restores_all() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, true);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        for target in ["/dev/sdb", "/dev/sdc"] {
+            let resp = client
+                .post(format!("{base}/api/v1/mount"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "target": target,
+                        "read_only": false,
+                        "fast_boot": true
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Seed hotplug metadata and ensure it survives sleep/reset.
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.hotplug_seq = 7;
+            snap.recent_hotplug_event = Some(HotplugPromptEvent {
+                seq: 7,
+                device: "/dev/sdd".to_string(),
+                model: "External SSD".to_string(),
+                size_bytes: 1_000_000,
+                has_apple_fs: true,
+                fs_summary: "APFS".to_string(),
+                detected_at_ms: 12345,
+            });
+        }
+
+        let sleep_resp = client
+            .post(format!("{base}/api/v1/idle/sleep"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sleep_resp.status(), StatusCode::OK);
+        let sleep_json: serde_json::Value =
+            serde_json::from_slice(&sleep_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(sleep_json["ok"], true);
+        assert_eq!(sleep_json["slept_count"], 2);
+
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_json["state"], "idle");
+        assert_eq!(status_json["auto_slept"], true);
+        assert_eq!(status_json["hotplug_seq"], 7);
+        assert_eq!(status_json["recent_hotplug_event"]["device"], "/dev/sdd");
+
+        // Disable idle timeout before waking so both disks stay mounted during assertions.
+        let _ = client
+            .post(format!("{base}/api/v1/settings/idle"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "idle_timeout_secs": 0 })).unwrap())
+            .send()
+            .await
+            .unwrap();
+
+        let wake_resp = client
+            .post(format!("{base}/api/v1/wake"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wake_resp.status(), StatusCode::ACCEPTED);
+        let wake_json: serde_json::Value =
+            serde_json::from_slice(&wake_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(wake_json["targets"].as_array().unwrap().len(), 2);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = state.snapshot.read().await;
+        assert_eq!(snap.mounts.len(), 2);
+        assert!(snap.mounts.iter().all(|m| m.phase == SessionPhase::Mounted));
+        assert!(!snap.auto_slept);
+    }
+
+    #[tokio::test]
+    async fn idle_sleep_skips_when_mount_is_busy_with_child_cwd() {
+        let busy_dir = PathBuf::from(format!(".tmp/idle-busy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&busy_dir);
+        std::fs::create_dir_all(&busy_dir).unwrap();
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .current_dir(&busy_dir)
+            .spawn()
+            .unwrap();
+
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, true);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let m = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "/dev/sdb",
+                    "mount_point": busy_dir,
+                    "read_only": false,
+                    "fast_boot": true
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Manual sleep must return 409 mount_busy.
+        let manual_sleep = client
+            .post(format!("{base}/api/v1/idle/sleep"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manual_sleep.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&manual_sleep.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"], "mount_busy");
+        assert!(!body["busy_processes"].as_array().unwrap().is_empty());
+
+        // Auto-sleep must also skip while busy_dir is occupied.
+        let _ = client
+            .post(format!("{base}/api/v1/settings/idle"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "idle_timeout_secs": 1 })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        {
+            let snap = state.snapshot.read().await;
+            assert_eq!(snap.phase, SessionPhase::Mounted);
+            assert!(!snap.auto_slept);
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&busy_dir);
     }
 }

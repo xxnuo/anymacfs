@@ -199,7 +199,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub assets_dir: Option<PathBuf>,
 
-    /// Automatically unmount and stop QEMU after SECS of FUSE/terminal inactivity (0 = disabled, env: IDLE_UNMOUNT_SECS)
+    /// Automatically unmount and stop QEMU after SECS of FUSE/terminal inactivity (default: 300, 0 = disabled, env: IDLE_UNMOUNT_SECS)
     #[arg(long, global = true, value_name = "SECS")]
     pub idle_timeout: Option<u64>,
 
@@ -611,7 +611,7 @@ impl RuntimeConfig {
 
         let idle_timeout_secs = match cli.idle_timeout {
             Some(v) => v,
-            None => parse_env_u64("IDLE_UNMOUNT_SECS", 0)?,
+            None => parse_env_u64("IDLE_UNMOUNT_SECS", 300)?,
         };
 
         let cpu_cores = parse_env_u32("CPU_CORES", 4)?;
@@ -1524,5 +1524,15 @@ mod tests {
         let cfg_web = RuntimeConfig::from_env_and_cli(&cli_web, None).unwrap();
         assert_eq!(cfg_web.snapshot, None);
         assert_eq!(cfg_web.idle_timeout_secs, 900);
+
+        let cli_default = Cli::try_parse_from(["anymacfs", "web"]).unwrap();
+        let cfg_default = RuntimeConfig::from_env_and_cli(&cli_default, None).unwrap();
+        if env_nonempty("IDLE_UNMOUNT_SECS").is_none() {
+            assert_eq!(cfg_default.idle_timeout_secs, 300);
+        }
+
+        let cli_zero = Cli::try_parse_from(["anymacfs", "web", "--idle-timeout", "0"]).unwrap();
+        let cfg_zero = RuntimeConfig::from_env_and_cli(&cli_zero, None).unwrap();
+        assert_eq!(cfg_zero.idle_timeout_secs, 0);
     }
 }
