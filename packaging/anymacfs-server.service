@@ -1,0 +1,13 @@
+[Unit]
+Description=AnyMacFS Headless WebUI and APFS/HFS+ Mount Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/anymacfs-server web --no-open --bind 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

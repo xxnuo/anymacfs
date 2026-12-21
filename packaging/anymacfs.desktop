@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AnyMacFS
+GenericName=Mac Disk Mounter
+GenericName[zh_CN]=Mac 磁盘挂载工具
+Comment=Mount and manage macOS APFS and HFS+ drives on Linux
+Comment[zh_CN]=在 Linux 上安全读写 macOS APFS 与 HFS+ 硬盘及加密卷
+Exec=anymacfs
+TryExec=anymacfs
+Icon=anymacfs
+Terminal=false
+Categories=System;Filesystem;Utility;
+Keywords=APFS;HFS+;macOS;FileVault;Disk;Mount;
+StartupWMClass=io.anymacfs.ui
