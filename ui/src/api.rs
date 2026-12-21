@@ -15,6 +15,12 @@ use crate::types::{
     UsageGuideResponse, WebSessionSnapshot,
 };
 
+#[derive(Debug, Clone)]
+struct RawReply {
+    status: u16,
+    body: Vec<u8>,
+}
+
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080";
 
 #[derive(Debug, Clone)]
@@ -260,23 +266,69 @@ impl ApiClient {
         req
     }
 
-    async fn send_json<T: DeserializeOwned>(&self, req: HttpRequest) -> Result<T, ApiError> {
+    async fn send_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<RawReply, ApiError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(backend) = crate::backend::native_backend() {
+            let method_owned = method.to_owned();
+            let path_owned = path_and_query.to_owned();
+            let reply = crate::backend::run_blocking(move || {
+                backend.request(&method_owned, &path_owned, body)
+            })
+            .await
+            .map_err(ApiError::Network)?;
+            return Ok(RawReply {
+                status: reply.status,
+                body: reply.body,
+            });
+        }
+
+        let url = self.endpoint_url(path_and_query);
+        let mut req = match method {
+            "GET" => HttpRequest::get(url),
+            "POST" => HttpRequest::post(url, body),
+            other if !body.is_empty() => HttpRequest::new(other, url).body(body),
+            other => HttpRequest::new(other, url),
+        };
+        if let Some(ct) = content_type {
+            req = req.header("Content-Type", ct);
+        }
         let resp = fetch(self.apply_auth(req))
             .await
             .map_err(ApiError::Network)?;
-        let status = resp.status();
-        let body_text = resp.text();
-        if (200..300).contains(&status) {
+        Ok(RawReply {
+            status: resp.status(),
+            body: resp.body,
+        })
+    }
+
+    async fn send_json_raw<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<T, ApiError> {
+        let reply = self
+            .send_raw(method, path_and_query, content_type, body)
+            .await?;
+        let body_text = String::from_utf8_lossy(&reply.body);
+        if (200..300).contains(&reply.status) {
             serde_json::from_str::<T>(&body_text)
                 .map_err(|e| ApiError::Parse(format!("{e}: {}", truncate_snippet(&body_text))))
         } else {
-            Err(parse_error_response(status, &body_text))
+            Err(parse_error_response(reply.status, &body_text))
         }
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T, ApiError> {
-        let req = HttpRequest::get(self.endpoint_url(path_and_query));
-        self.send_json(req).await
+        self.send_json_raw("GET", path_and_query, None, Vec::new())
+            .await
     }
 
     async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -285,9 +337,26 @@ impl ApiClient {
         body: &B,
     ) -> Result<T, ApiError> {
         let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Parse(e.to_string()))?;
-        let req = HttpRequest::post(self.endpoint_url(path_and_query), bytes)
-            .header("Content-Type", "application/json");
-        self.send_json(req).await
+        self.send_json_raw("POST", path_and_query, Some("application/json"), bytes)
+            .await
+    }
+
+    pub async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        self.send_json_raw("PUT", path_and_query, Some("application/json"), bytes)
+            .await
+    }
+
+    pub async fn delete_json<T: DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+    ) -> Result<T, ApiError> {
+        self.send_json_raw("DELETE", path_and_query, None, Vec::new())
+            .await
     }
 
     pub async fn get_status(&self) -> Result<WebSessionSnapshot, ApiError> {
@@ -384,6 +453,11 @@ impl ApiClient {
         self.post_json("/api/v1/wake", &body).await
     }
 
+    pub async fn sleep_now(&self) -> Result<GenericOkResponse, ApiError> {
+        let body = serde_json::json!({});
+        self.post_json("/api/v1/idle/sleep", &body).await
+    }
+
     pub async fn get_usage(&self) -> Result<UsageGuideResponse, ApiError> {
         self.get_json("/api/v1/usage").await
     }
@@ -449,6 +523,20 @@ impl ApiClient {
         self.post_json("/api/v1/fs/delete", &body).await
     }
 
+    pub async fn get_fs_download_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let q = format!(
+            "/api/v1/fs/download?path={}",
+            url_encode_component(path)
+        );
+        let reply = self.send_raw("GET", &q, None, Vec::new()).await?;
+        if (200..300).contains(&reply.status) {
+            Ok(reply.body)
+        } else {
+            let body_text = String::from_utf8_lossy(&reply.body);
+            Err(parse_error_response(reply.status, &body_text))
+        }
+    }
+
     pub async fn post_fs_upload(
         &self,
         dir: &str,
@@ -461,9 +549,8 @@ impl ApiClient {
             url_encode_component(dir),
             url_encode_component(name)
         );
-        let req = HttpRequest::post(self.endpoint_url(&path), bytes)
-            .header("Content-Type", "application/octet-stream");
-        self.send_json(req).await
+        self.send_json_raw("POST", &path, Some("application/octet-stream"), bytes)
+            .await
     }
 
     pub async fn post_system_open_folder(

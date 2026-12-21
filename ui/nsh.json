@@ -6,7 +6,7 @@
   "theme": "themes/wpui.json",
   "window": {
     "title": "AnyMacFS",
-    "defaultSize": { "width": 1220, "height": 820 }
+    "defaultSize": { "width": 1060, "height": 680 }
   },
   "rust": ".",
   "root": "AnymacfsApp"

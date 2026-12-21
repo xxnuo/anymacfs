@@ -4,61 +4,46 @@ use std::{
 };
 
 use nsh_core::{platform::Os, prelude::*};
-use nsh_wpui::{self as wp, ThemeMode, WpAccent};
+use nsh_wpui::{self as wp, ThemeMode};
 
 use crate::{
     api::{ApiClient, ApiError},
     types::{
-        BusyProcessInfo, DiskListResult, MountRequest, MountedDiskEntry, SessionPhase,
-        UnmountRequest, WebSessionSnapshot,
+        BusyProcessInfo, DiskListResult, HostDiskInfo, HotplugPromptEvent, MountRequest,
+        MountedDiskEntry, SessionPhase, UnmountRequest, WebSessionSnapshot,
     },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainTab {
-    Storage,
-    Finder,
+pub enum DetailTab {
+    Overview,
+    Files,
     Terminal,
-    Advanced,
-    ApiLogs,
 }
 
-impl MainTab {
+impl DetailTab {
     pub fn key(self) -> &'static str {
         match self {
-            Self::Storage => "storage",
-            Self::Finder => "finder",
+            Self::Overview => "overview",
+            Self::Files => "files",
             Self::Terminal => "terminal",
-            Self::Advanced => "advanced",
-            Self::ApiLogs => "api_logs",
         }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Storage => "我的硬盘",
-            Self::Finder => "文件管理",
-            Self::Terminal => "恢复终端",
-            Self::Advanced => "快照与高级",
-            Self::ApiLogs => "API 与日志",
+            Self::Overview => "卷与概览",
+            Self::Files => "文件",
+            Self::Terminal => "终端",
         }
-    }
-
-    pub fn is_advanced_only(self) -> bool {
-        matches!(self, Self::Terminal | Self::Advanced | Self::ApiLogs)
     }
 }
 
-pub const ACCENT_PRESETS: [(&str, WpAccent); 8] = [
-    ("青蓝 Cyan", WpAccent::Cyan),
-    ("翠绿 Emerald", WpAccent::Emerald),
-    ("钴蓝 Cobalt", WpAccent::Cobalt),
-    ("洋红 Magenta", WpAccent::Magenta),
-    ("琥珀 Amber", WpAccent::Amber),
-    ("绯红 Crimson", WpAccent::Crimson),
-    ("紫罗兰 Violet", WpAccent::Violet),
-    ("青碧 Teal", WpAccent::Teal),
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedItem {
+    Mount(String),
+    HostDisk(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
@@ -84,6 +69,20 @@ pub struct UnplugNotice {
     pub message: String,
 }
 
+pub fn is_image_target(target: &str) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if !t.starts_with("/dev/") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    [".dmg", ".img", ".qcow2", ".raw", ".iso"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 #[derive(Clone, Copy)]
 pub struct AppStore {
     pub api: ApiClient,
@@ -93,10 +92,16 @@ pub struct AppStore {
     pub conn_error: Signal<Option<SharedString>>,
     pub auth_unauthorized: Signal<bool>,
     pub token_input: Signal<SharedString>,
-    pub active_tab: Signal<MainTab>,
-    pub advanced_mode: Signal<bool>,
+    pub detail_tab: Signal<DetailTab>,
+    pub show_settings: Signal<bool>,
+    pub show_image_modal: Signal<bool>,
+    pub selected_item: Signal<Option<SelectedItem>>,
+    pub main_window_open: Signal<bool>,
+    pub tray_popup_open: Signal<bool>,
+    pub hotplug_prompt_enabled: Signal<bool>,
+    pub dismissed_hotplug_seq: Signal<u64>,
+    pub last_notified_hotplug_seq: Signal<u64>,
     pub theme_mode: Signal<ThemeMode>,
-    pub accent: Signal<WpAccent>,
     pub toast: Signal<Option<ToastMessage>>,
     pub toast_seq: Signal<u64>,
     pub finder_path: Signal<SharedString>,
@@ -109,10 +114,10 @@ pub struct AppStore {
     pub action_busy: Signal<bool>,
     pub image_path_input: Signal<SharedString>,
     pub image_ro: Signal<bool>,
-    pub protected_expanded: Signal<bool>,
-    pub protected_unlocked: Signal<bool>,
+    pub system_disks_expanded: Signal<bool>,
+    pub system_disks_unlocked: Signal<bool>,
     pub refreshing: Signal<bool>,
-    pub last_unmount_busy_check_done: Signal<bool>,
+    pub idle_timeout_override: Signal<Option<u64>>,
 }
 
 impl AppStore {
@@ -126,10 +131,16 @@ impl AppStore {
             conn_error: signal(None),
             auth_unauthorized: signal(false),
             token_input: signal(SharedString::default()),
-            active_tab: signal(MainTab::Storage),
-            advanced_mode: signal(false),
+            detail_tab: signal(DetailTab::Overview),
+            show_settings: signal(false),
+            show_image_modal: signal(false),
+            selected_item: signal(None),
+            main_window_open: signal(!crate::backend::startup_minimized()),
+            tray_popup_open: signal(false),
+            hotplug_prompt_enabled: signal(true),
+            dismissed_hotplug_seq: signal(0),
+            last_notified_hotplug_seq: signal(0),
             theme_mode: signal(ThemeMode::Dark),
-            accent: signal(WpAccent::Cyan),
             toast: signal(None),
             toast_seq: signal(0),
             finder_path: signal(SharedString::from("/")),
@@ -142,10 +153,10 @@ impl AppStore {
             action_busy: signal(false),
             image_path_input: signal(SharedString::default()),
             image_ro: signal(false),
-            protected_expanded: signal(false),
-            protected_unlocked: signal(false),
+            system_disks_expanded: signal(false),
+            system_disks_unlocked: signal(false),
             refreshing: signal(false),
-            last_unmount_busy_check_done: signal(false),
+            idle_timeout_override: signal(None),
         }
     }
 
@@ -155,6 +166,10 @@ impl AppStore {
 
     pub fn is_desktop_native(self) -> bool {
         cfg!(not(target_arch = "wasm32")) && !self.is_web()
+    }
+
+    pub fn is_direct_backend(self) -> bool {
+        crate::backend::native_backend().is_some()
     }
 
     pub fn has_transitional_activity(self) -> bool {
@@ -168,22 +183,61 @@ impl AppStore {
         s.mounts.iter().any(|m| m.phase.is_transitional())
     }
 
+    pub fn mounted_count(self) -> usize {
+        self.status.with(|s| {
+            let n = s
+                .mounts
+                .iter()
+                .filter(|m| m.phase == SessionPhase::Mounted)
+                .count();
+            if n == 0 && s.phase == SessionPhase::Mounted {
+                1
+            } else {
+                n
+            }
+        })
+    }
+
+    pub fn status_pill_text(self) -> String {
+        if self.auth_unauthorized.get() {
+            return "需要认证".to_owned();
+        }
+        if self.has_transitional_activity() {
+            return "处理中...".to_owned();
+        }
+        let count = self.mounted_count();
+        if count > 0 {
+            return format!("已挂载 {count} 盘");
+        }
+        if self.status.with(|s| s.auto_slept) {
+            return "已休眠 · 内存已释放".to_owned();
+        }
+        if !self.connected.get() && self.conn_error.with(Option::is_some) {
+            return "后端离线".to_owned();
+        }
+        "待命 · 内存已释放".to_owned()
+    }
+
     pub fn show_toast(self, message: impl Into<String>, is_error: bool) {
         let msg = message.into();
         let next_id = self.toast_seq.with_untracked(|n| n.wrapping_add(1));
         self.toast_seq.set(next_id);
         self.toast.set(Some(ToastMessage {
             id: next_id,
-            message: msg.clone(),
+            message: msg,
             is_error,
         }));
         let toast = self.toast;
-        set_timeout(Duration::from_millis(if is_error { 5200 } else { 3600 }), move || {
-            let matches = toast.with_untracked(|t| t.as_ref().is_some_and(|x| x.id == next_id));
-            if matches {
-                toast.set(None);
-            }
-        });
+        set_timeout(
+            Duration::from_millis(if is_error { 5200 } else { 3600 }),
+            move || {
+                let matches =
+                    toast.with_untracked(|t| t.as_ref().is_some_and(|x| x.id == next_id));
+                if matches {
+                    toast.set(None);
+                }
+            },
+        );
     }
 
     pub fn dismiss_toast(self) {
@@ -197,39 +251,135 @@ impl AppStore {
         };
         self.theme_mode.set(next);
         wp::set_mode(next);
-        let label = match next {
-            ThemeMode::Dark => "已切换为深色 OLED 主题",
-            _ => "已切换为浅色主题",
-        };
-        self.show_toast(label, false);
     }
 
-    pub fn set_accent(self, accent: WpAccent) {
-        self.accent.set(accent);
-        wp::set_accent(accent);
-        let name = ACCENT_PRESETS
-            .iter()
-            .find(|(_, a)| *a == accent)
-            .map(|(n, _)| *n)
-            .unwrap_or("自定义");
-        self.show_toast(format!("强调色已切换为 {name}"), false);
+    pub fn open_settings(self) {
+        self.show_settings.set(true);
     }
 
-    pub fn cycle_accent(self) {
-        let cur = self.accent.get_untracked();
-        let idx = ACCENT_PRESETS
-            .iter()
-            .position(|(_, a)| *a == cur)
-            .unwrap_or(0);
-        let (_, next) = ACCENT_PRESETS[(idx + 1) % ACCENT_PRESETS.len()];
-        self.set_accent(next);
+    pub fn close_settings(self) {
+        self.show_settings.set(false);
     }
 
-    pub fn set_advanced_mode(self, enabled: bool) {
-        self.advanced_mode.set(enabled);
-        if !enabled && self.active_tab.get_untracked().is_advanced_only() {
-            self.active_tab.set(MainTab::Storage);
+    pub fn select_mount(self, mount_id: String) {
+        self.selected_item.set(Some(SelectedItem::Mount(mount_id)));
+        self.show_settings.set(false);
+    }
+
+    pub fn select_host_disk(self, path: String) {
+        self.selected_item.set(Some(SelectedItem::HostDisk(path)));
+        self.show_settings.set(false);
+        if self.detail_tab.get_untracked() == DetailTab::Files {
+            self.detail_tab.set(DetailTab::Overview);
         }
+    }
+
+    pub fn effective_selection(self) -> Option<SelectedItem> {
+        let mounts = self.active_mounts();
+        let disks = self.disks.with(|d| d.disks.clone());
+        let current = self.selected_item.get();
+        if let Some(sel) = current {
+            match &sel {
+                SelectedItem::Mount(id) if mounts.iter().any(|m| m.mount_id == *id) => {
+                    return Some(sel);
+                }
+                SelectedItem::HostDisk(p) if disks.iter().any(|d| d.path.trim() == p.trim()) => {
+                    return Some(sel);
+                }
+                _ => {}
+            }
+        }
+        if let Some(first_mount) = mounts.first() {
+            return Some(SelectedItem::Mount(first_mount.mount_id.clone()));
+        }
+        if let Some(first_ext) = disks
+            .iter()
+            .find(|d| !d.is_system_disk && (d.has_apple_fs || d.usb_external || d.removable))
+        {
+            return Some(SelectedItem::HostDisk(first_ext.path.clone()));
+        }
+        None
+    }
+
+    pub fn external_host_disks(self) -> Vec<HostDiskInfo> {
+        let mounted: HashSet<String> = self
+            .active_mounts()
+            .into_iter()
+            .filter(|m| m.phase != SessionPhase::Error)
+            .map(|m| m.target.trim().to_owned())
+            .collect();
+        self.disks.with(|d| {
+            d.disks
+                .iter()
+                .filter(|disk| !mounted.contains(disk.path.trim()))
+                .filter(|disk| {
+                    !disk.is_system_disk
+                        && (disk.has_apple_fs || disk.usb_external || disk.removable)
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub fn system_host_disks(self) -> Vec<HostDiskInfo> {
+        let mounted: HashSet<String> = self
+            .active_mounts()
+            .into_iter()
+            .filter(|m| m.phase != SessionPhase::Error)
+            .map(|m| m.target.trim().to_owned())
+            .collect();
+        self.disks.with(|d| {
+            d.disks
+                .iter()
+                .filter(|disk| !mounted.contains(disk.path.trim()))
+                .filter(|disk| {
+                    disk.is_system_disk
+                        || !(disk.has_apple_fs || disk.usb_external || disk.removable)
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub fn mounted_devices(self) -> Vec<MountedDiskEntry> {
+        self.active_mounts()
+            .into_iter()
+            .filter(|m| !is_image_target(&m.target))
+            .collect()
+    }
+
+    pub fn mounted_images(self) -> Vec<MountedDiskEntry> {
+        self.active_mounts()
+            .into_iter()
+            .filter(|m| is_image_target(&m.target))
+            .collect()
+    }
+
+    pub fn active_hotplug_event(self) -> Option<HotplugPromptEvent> {
+        if !self.hotplug_prompt_enabled.get() {
+            return None;
+        }
+        let dismissed = self.dismissed_hotplug_seq.get();
+        let ev = self.status.with(|s| s.recent_hotplug_event.clone())?;
+        if ev.seq == 0 || ev.seq <= dismissed {
+            return None;
+        }
+        let already_mounted = self
+            .active_mounts()
+            .iter()
+            .any(|m| m.target.trim() == ev.device.trim() && m.phase == SessionPhase::Mounted);
+        if already_mounted {
+            return None;
+        }
+        Some(ev)
+    }
+
+    pub fn dismiss_hotplug(self, seq: u64) {
+        self.dismissed_hotplug_seq.update(|cur| {
+            if seq > *cur {
+                *cur = seq;
+            }
+        });
     }
 
     pub fn navigate_finder(self, path: impl Into<String>) {
@@ -241,7 +391,14 @@ impl AppStore {
             p.insert(0, '/');
         }
         self.finder_path.set(SharedString::from(p));
-        self.active_tab.set(MainTab::Finder);
+        self.show_settings.set(false);
+        self.detail_tab.set(DetailTab::Files);
+    }
+
+    pub fn open_main_to_files(self, path: impl Into<String>) {
+        self.navigate_finder(path);
+        self.tray_popup_open.set(false);
+        self.main_window_open.set(true);
     }
 
     pub fn is_ro_preferred(self, target: &str, hardware_ro: bool) -> bool {
@@ -358,6 +515,15 @@ impl AppStore {
     ) {
         let store = self;
         spawn(async move {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(backend) = crate::backend::native_backend()
+                && let Some(ref hp) = host_fallback
+                && std::path::Path::new(hp).is_absolute()
+                && let Ok(()) = backend.open_path(hp)
+            {
+                store.show_toast("已在系统文件管理器中打开", false);
+                return;
+            }
             match store
                 .api
                 .post_system_open_folder(logical_path.as_deref(), mount_id.as_deref())
@@ -414,11 +580,27 @@ impl AppStore {
     async fn poll_once(self, fetch_disks: bool) {
         match self.api.get_status().await {
             Ok(snap) => {
-                // Re-show error record if mount_id is no longer present.
                 let active_ids: HashSet<String> =
                     snap.mounts.iter().map(|m| m.mount_id.clone()).collect();
                 self.dismissed_error_ids
                     .update(|set| set.retain(|id| active_ids.contains(id)));
+
+                if let Some(ref ev) = snap.recent_hotplug_event {
+                    let prev_seq = self.last_notified_hotplug_seq.get_untracked();
+                    if ev.seq > prev_seq && ev.seq > self.dismissed_hotplug_seq.get_untracked() {
+                        self.last_notified_hotplug_seq.set(ev.seq);
+                        if self.hotplug_prompt_enabled.get_untracked()
+                            && self.is_desktop_native()
+                        {
+                            crate::tray::notify_hotplug(
+                                ev,
+                                self.main_window_open.get_untracked(),
+                                self.tray_popup_open,
+                            );
+                        }
+                    }
+                }
+
                 self.status.set(snap);
                 self.connected.set(true);
                 self.auth_unauthorized.set(false);
@@ -441,9 +623,7 @@ impl AppStore {
                 return;
             }
         }
-        if fetch_disks
-            && let Ok(list) = self.api.get_disks().await
-        {
+        if fetch_disks && let Ok(list) = self.api.get_disks().await {
             self.disks.set(list);
         }
     }
@@ -471,6 +651,12 @@ impl AppStore {
                     } else {
                         resp.message
                     };
+                    if let Some(mid) = resp.mount_id {
+                        store.selected_item.set(Some(SelectedItem::Mount(mid)));
+                    }
+                    store.show_image_modal.set(false);
+                    store.show_settings.set(false);
+                    store.detail_tab.set(DetailTab::Overview);
                     store.show_toast(msg, false);
                     store.poll_once(true).await;
                 }
@@ -618,9 +804,13 @@ impl AppStore {
                 } else {
                     resp.message
                 };
-                let notice_id = mount_id
-                    .clone()
-                    .unwrap_or_else(|| if all { "all".to_owned() } else { display_name.clone() });
+                let notice_id = mount_id.clone().unwrap_or_else(|| {
+                    if all {
+                        "all".to_owned()
+                    } else {
+                        display_name.clone()
+                    }
+                });
                 self.pending_unplug_notices.update(|list| {
                     list.retain(|n| n.id != notice_id);
                     list.push(UnplugNotice {
@@ -675,11 +865,54 @@ impl AppStore {
         });
     }
 
+    pub fn sleep_now(self) {
+        let store = self;
+        store.action_busy.set(true);
+        spawn(async move {
+            match store.api.sleep_now().await {
+                Ok(resp) => {
+                    let msg = resp
+                        .message
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "已释放虚拟机内存，进入待命休眠状态".to_owned());
+                    store.show_toast(msg, false);
+                    store.poll_once(true).await;
+                }
+                Err(err) => {
+                    store.show_toast(err.to_string(), true);
+                }
+            }
+            store.action_busy.set(false);
+        });
+    }
+
+    pub fn save_idle_timeout(self, secs: u64) {
+        let store = self;
+        spawn(async move {
+            match store.api.post_idle_settings(secs).await {
+                Ok(resp) => {
+                    store.idle_timeout_override.set(Some(resp.idle_timeout_secs));
+                    store.show_toast(
+                        format!(
+                            "自动释放设置已更新: {}",
+                            crate::views::settings::idle_label(resp.idle_timeout_secs)
+                        ),
+                        false,
+                    );
+                    store.poll_once(false).await;
+                }
+                Err(err) => {
+                    store.show_toast(err.to_string(), true);
+                }
+            }
+        });
+    }
+
     pub fn pick_local_image(self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if !self.is_desktop_native() {
-                self.show_toast("当前环境不支持系统文件选择器，请手动输入镜像路径", true);
+                self.show_image_modal.set(true);
                 return;
             }
             let store = self;
@@ -697,18 +930,20 @@ impl AppStore {
                             store
                                 .image_path_input
                                 .set(SharedString::from(first.display().to_string()));
+                            store.show_image_modal.set(true);
                         }
                     }
                     Ok(None) => {}
                     Err(err) => {
                         store.show_toast(format!("无法打开文件选择器: {err}"), true);
+                        store.show_image_modal.set(true);
                     }
                 }
             });
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.show_toast("浏览器端请直接输入宿主机或容器内的镜像路径", false);
+            self.show_image_modal.set(true);
         }
     }
 }

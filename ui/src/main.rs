@@ -247,6 +247,7 @@ fn main() -> impl std::process::Termination {
     install_linux_popup_css_reset();
     if let Some(ms) = args.exit_after_ms {
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), || {
+            anymacfs_ui::backend::run_quit_hook();
             release_backend_guard();
             std::process::exit(0);
         });
@@ -259,10 +260,11 @@ fn main() -> impl std::process::Termination {
         platform::AppOptions {
             title: "AnyMacFS".to_owned(),
             app_id: "io.anymacfs.ui".to_owned(),
-            size: (1220, 820),
+            size: (1060, 680),
             ..Default::default()
         },
     );
+    anymacfs_ui::backend::run_quit_hook();
     release_backend_guard();
     exit
 }

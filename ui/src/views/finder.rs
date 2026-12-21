@@ -375,19 +375,32 @@ fn save_as(store: AppStore, entry: FinderEntry) {
             .file_name(entry.name.clone());
         match pick_save_path(dlg).await {
             Ok(Some(path)) => {
-                let req = nsh_core::platform::HttpRequest::get(
-                    store.api.download_url(&entry.path, false),
-                );
-                match fetch(req).await {
-                    Ok(resp) if resp.ok() => match std::fs::write(&path, &resp.body) {
+                if let Some(backend) = crate::backend::native_backend() {
+                    let src = entry.path.clone();
+                    let dest = path.to_string_lossy().into_owned();
+                    let exported = crate::backend::run_blocking(move || {
+                        backend.export_local_file(&src, &dest)
+                    })
+                    .await;
+                    match exported {
+                        Ok(_) => {
+                            store.show_toast(format!("已保存到 {}", path.display()), false);
+                            return;
+                        }
+                        Err(err) if err == "unsupported" => {}
+                        Err(err) => {
+                            store.show_toast(format!("导出失败: {err}"), true);
+                            return;
+                        }
+                    }
+                }
+                match store.api.get_fs_download_bytes(&entry.path).await {
+                    Ok(bytes) => match std::fs::write(&path, &bytes) {
                         Ok(()) => store.show_toast(format!("已保存到 {}", path.display()), false),
                         Err(e) => store.show_toast(format!("写入失败: {e}"), true),
                     },
-                    Ok(resp) => {
-                        store.show_toast(format!("下载失败: HTTP {}", resp.status()), true)
-                    }
                     Err(e) => {
-                        store.show_toast(format!("下载失败，改用浏览器下载: {e:?}"), true);
+                        store.show_toast(format!("下载失败: {e}"), true);
                         open_download(store, &entry);
                     }
                 }
@@ -456,13 +469,56 @@ fn handle_drop(store: AppStore, st: St, reason: Option<&'static str>, ev: &FileD
         .map(|f| (f.name.clone(), f.data.bytes().to_vec()))
         .collect();
     #[cfg(not(target_arch = "wasm32"))]
+    let mut local_paths: Vec<String> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
     for uri in &ev.uris {
         if let Some(p) = file_uri_to_path(uri) {
-            let path = std::path::Path::new(&p);
-            if let (Some(name), Ok(bytes)) = (path.file_name(), std::fs::read(path)) {
-                files.push((name.to_string_lossy().into_owned(), bytes));
-            }
+            local_paths.push(p);
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !local_paths.is_empty() {
+        let dir_for_import = dir.clone();
+        spawn(async move {
+            let mut imported = 0usize;
+            let mut remaining: Vec<(String, Vec<u8>)> = files;
+            for p in local_paths {
+                let mut done = false;
+                if let Some(backend) = crate::backend::native_backend() {
+                    let src = p.clone();
+                    let dst = dir_for_import.clone();
+                    let res = crate::backend::run_blocking(move || {
+                        backend.import_local_file(&src, &dst)
+                    })
+                    .await;
+                    match res {
+                        Ok(_) => {
+                            imported += 1;
+                            done = true;
+                        }
+                        Err(err) if err == "unsupported" => {}
+                        Err(err) => {
+                            store.show_toast(format!("导入 {p} 失败: {err}"), true);
+                            done = true;
+                        }
+                    }
+                }
+                if !done {
+                    let path = std::path::Path::new(&p);
+                    if let (Some(name), Ok(bytes)) = (path.file_name(), std::fs::read(path)) {
+                        remaining.push((name.to_string_lossy().into_owned(), bytes));
+                    }
+                }
+            }
+            if imported > 0 {
+                store.show_toast(format!("已导入 {imported} 个文件"), false);
+                st.bump();
+            }
+            if !remaining.is_empty() {
+                upload_files(store, st, dir_for_import, remaining).await;
+            }
+        });
+        return;
     }
     if files.is_empty() {
         return;
@@ -650,162 +706,105 @@ pub fn finder_view(store: AppStore) -> AnyElement {
         .w_full()
         .flex_1()
         .min_h_0()
-        .flex_row()
+        .flex_col()
         .bg(move || tokens::background())
         .child(when(
             move || mounts_count.get() > 0,
-            move || sidebar(store, path, mounts_count),
+            move || volume_switcher_strip(store, path, mounts_count),
         ))
         .child(main_panel(store, st, path, read_only, write_reason))
-        .child(preview_dialog(store, st))
         .child(name_dialog(store, st))
         .child(delete_dialog(store, st))
         .child(copy_to_dialog(store, st))
         .into_element()
 }
 
-fn nav_item(
-    label: impl IntoReactive<SharedString>,
-    icon: IconName,
-    active: impl Fn() -> bool + Clone + 'static,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let a2 = active.clone();
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(tokens::SPACE_2))
-        .px(px(tokens::SPACE_2))
-        .py(px(tokens::SPACE_1))
-        .bg(move || {
-            if a2() {
-                tokens::selected_fill()
-            } else {
-                tokens::surface()
-            }
-        })
-        .border_l(px(tokens::ACCENT_BAR))
-        .border_l_color(move || {
-            if active() {
-                tokens::accent()
-            } else {
-                tokens::border()
-            }
-        })
-        .child(wp::wp_icon(icon).size(16.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .child(wp::button(label).ghost().small().on_press(on_press)),
-        )
-        .into_element()
-}
-
-fn sidebar(store: AppStore, path: Memo<String>, mounts_count: Memo<usize>) -> AnyElement {
-    view()
-        .w(px(240.0))
-        .h_full()
-        .flex_col()
-        .bg(move || tokens::surface())
-        .border_r(px(tokens::BORDER))
-        .border_color(move || tokens::border())
-        .child(
-            scroll().w_full().flex_1().min_h_0().child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .p(px(tokens::SPACE_2))
-                    .gap(px(tokens::SPACE_2))
-                    .child(wp::subtitle("硬盘"))
-                    .child(when(
-                        move || mounts_count.get() >= 2,
-                        move || {
-                            nav_item(
-                                "全部已挂载硬盘 (/)",
-                                IconName::Home,
-                                move || path.get() == "/",
-                                move || store.finder_path.set(SharedString::from("/")),
-                            )
-                        },
-                    ))
-                    .child(each(
-                        move || store.active_mounts(),
-                        |m: &MountedDiskEntry| m.mount_id.clone(),
-                        move |sig, _| mount_group(store, path, sig),
-                    )),
-            ),
-        )
-        .into_element()
-}
-
-fn mount_group(
+fn volume_switcher_strip(
     store: AppStore,
     path: Memo<String>,
-    sig: ReadSignal<MountedDiskEntry>,
+    mounts_count: Memo<usize>,
 ) -> AnyElement {
-    view()
+    scroll()
+        .horizontal()
+        .scrollbar(false)
         .w_full()
-        .flex_col()
-        .gap(px(tokens::SPACE_1))
+        .bg(move || tokens::surface())
+        .border_b_1()
+        .border_color(move || tokens::border())
         .child(
             view()
-                .w_full()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
-                .gap(px(tokens::SPACE_1))
-                .child(wp::wp_icon(IconName::Disk).size(16.0))
-                .child(
-                    wp::button(move || sig.get().display_name)
-                        .ghost()
-                        .small()
-                        .on_press(move || {
-                            let r = sig.get_untracked().finder_root;
-                            if !r.is_empty() {
-                                store.finder_path.set(SharedString::from(r));
-                            }
-                        }),
-                )
-                .child(
-                    wp::badge(move || if sig.get().read_only { "只读" } else { "读写" })
-                        .variant(BadgeVariant::Accent),
-                )
-                .child(
-                    wp::button("弹出")
-                        .small()
-                        .disabled(move || store.has_transitional_activity())
-                        .on_press(move || {
-                            let m = sig.get_untracked();
-                            store.unmount_disk(m.mount_id, m.display_name, false);
-                        }),
-                ),
+                .px(px(tokens::SPACE_4))
+                .py(px(6.0))
+                .gap(px(tokens::SPACE_2))
+                .child(when(
+                    move || mounts_count.get() >= 2,
+                    move || {
+                        wp::button("全部已挂载盘")
+                            .small()
+                            .variant(move || {
+                                if path.get() == "/" {
+                                    wp::ButtonVariant::Primary
+                                } else {
+                                    wp::ButtonVariant::Secondary
+                                }
+                            })
+                            .on_press(move || store.finder_path.set(SharedString::from("/")))
+                    },
+                ))
+                .child(each(
+                    move || store.active_mounts(),
+                    |m: &MountedDiskEntry| m.mount_id.clone(),
+                    move |sig, _| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::SPACE_1))
+                            .child(each(
+                                move || {
+                                    let m = sig.get();
+                                    if m.volumes.is_empty() {
+                                        vec![(m.display_name.clone(), m.finder_root.clone())]
+                                    } else {
+                                        m.volumes
+                                            .iter()
+                                            .map(|v| {
+                                                let fp = v
+                                                    .finder_path
+                                                    .clone()
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or_else(|| m.finder_root.clone());
+                                                (v.name.clone(), fp)
+                                            })
+                                            .collect()
+                                    }
+                                },
+                                |item: &(String, String)| format!("{}:{}", item.0, item.1),
+                                move |vol_sig, _| {
+                                    let fp_cmp = vol_sig.get_untracked().1;
+                                    let fp_click = fp_cmp.clone();
+                                    wp::button(move || vol_sig.get().0)
+                                        .small()
+                                        .variant(move || {
+                                            if !fp_cmp.is_empty() && path.get() == fp_cmp {
+                                                wp::ButtonVariant::Primary
+                                            } else {
+                                                wp::ButtonVariant::Secondary
+                                            }
+                                        })
+                                        .on_press(move || {
+                                            if !fp_click.is_empty() {
+                                                store
+                                                    .finder_path
+                                                    .set(SharedString::from(fp_click.clone()));
+                                            }
+                                        })
+                                },
+                            ))
+                    },
+                )),
         )
-        .child(each(
-            move || sig.get().volumes,
-            |v| format!("{}-{}", v.vol_id, v.name),
-            move |vol, _| {
-                let target = move || vol.get().finder_path.unwrap_or_default();
-                nav_item(
-                    move || {
-                        let v = vol.get();
-                        format!("{}  {}", v.name, format_bytes(v.capacity_bytes))
-                    },
-                    IconName::Folder,
-                    move || {
-                        let t = target();
-                        !t.is_empty() && path.get() == t
-                    },
-                    move || {
-                        let t = target();
-                        if !t.is_empty() {
-                            store.finder_path.set(SharedString::from(t));
-                        }
-                    },
-                )
-            },
-        ))
         .into_element()
 }
 
@@ -816,10 +815,12 @@ fn main_panel(
     read_only: Memo<bool>,
     write_reason: Memo<Option<&'static str>>,
 ) -> AnyElement {
+    let preview_open = computed(move || st.modal.with(|m| matches!(m, Modal::Preview(_))));
     view()
         .flex_1()
         .min_w_0()
-        .h_full()
+        .min_h_0()
+        .w_full()
         .flex_col()
         .p(px(tokens::SPACE_4))
         .gap(px(tokens::SPACE_3))
@@ -829,18 +830,30 @@ fn main_panel(
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .bg(move || tokens::surface())
-                .border_2()
-                .border_color(move || tokens::border())
-                .on_file_drop(move |ev: &FileDropEvent| {
-                    handle_drop(store, st, write_reason.get_untracked(), ev);
-                })
+                .flex_row()
+                .gap(px(tokens::SPACE_3))
                 .child(
-                    scroll()
-                        .w_full()
+                    view()
+                        .flex_1()
+                        .min_w_0()
                         .h_full()
-                        .child(content_area(store, st, path, write_reason)),
-                ),
+                        .bg(move || tokens::surface())
+                        .border_1()
+                        .border_color(move || tokens::border())
+                        .on_file_drop(move |ev: &FileDropEvent| {
+                            handle_drop(store, st, write_reason.get_untracked(), ev);
+                        })
+                        .child(
+                            scroll()
+                                .w_full()
+                                .h_full()
+                                .child(content_area(store, st, path, write_reason)),
+                        ),
+                )
+                .child(when(
+                    move || preview_open.get(),
+                    move || inline_preview_pane(store, st),
+                )),
         )
         .into_element()
 }
@@ -859,8 +872,8 @@ fn toolbar(
         .gap(px(tokens::SPACE_2))
         .p(px(tokens::SPACE_3))
         .bg(move || tokens::surface())
-        .border_l(px(tokens::ACCENT_BAR))
-        .border_l_color(move || tokens::accent())
+        .border_1()
+        .border_color(move || tokens::border())
         .child(
             view()
                 .w_full()
@@ -868,8 +881,6 @@ fn toolbar(
                 .flex_wrap()
                 .items_center()
                 .gap(px(tokens::SPACE_2))
-                .child(wp::wp_icon(IconName::FolderOpen).size(18.0))
-                .child(wp::title("文件管理"))
                 .child(
                     wp::button("后退")
                         .small()
@@ -1103,7 +1114,7 @@ fn virtual_root(store: AppStore) -> AnyElement {
         .child(wp::subtitle("已挂载硬盘"))
         .child(when(
             move || store.status.with(|s| s.mounts.is_empty()),
-            || wp::caption("当前没有已挂载硬盘，请先在“我的硬盘”中挂载。"),
+            || wp::caption("当前没有已挂载硬盘，请先在“卷与概览”中挂载。"),
         ))
         .child(
             view()
@@ -1313,135 +1324,127 @@ fn preview_entry(st: St) -> Option<FinderEntry> {
     }
 }
 
-fn preview_dialog(store: AppStore, st: St) -> AnyElement {
+fn inline_preview_pane(store: AppStore, st: St) -> AnyElement {
     let kind = computed(move || preview_entry(st).map(|e| preview_kind(&e)));
-    wp::dialog()
-        .open(modal_open(st, |m| matches!(m, Modal::Preview(_))))
-        .on_open_change(move |o: &bool| {
-            if !*o {
-                st.close();
-            }
-        })
+    view()
+        .w(px(300.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .bg(move || tokens::surface())
+        .border_1()
+        .border_color(move || tokens::border())
         .child(
-            wp::dialog_content()
+            view()
+                .w_full()
+                .px(px(tokens::SPACE_3))
+                .py(px(tokens::SPACE_2))
+                .border_b_1()
+                .border_color(move || tokens::border())
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens::SPACE_2))
                 .child(
-                    wp::dialog_header()
-                        .child(
-                            wp::dialog_title()
-                                .text(move || preview_entry(st).map(|e| e.name).unwrap_or_default()),
-                        )
-                        .child(wp::dialog_description().text(move || {
-                            preview_entry(st)
-                                .map(|e| {
-                                    format!(
-                                        "{}  |  修改于 {}  |  {}",
-                                        format_bytes(e.size_bytes),
-                                        format_time(e.modified_ms),
-                                        e.path
-                                    )
-                                })
-                                .unwrap_or_default()
-                        })),
+                    text(move || preview_entry(st).map(|e| e.name).unwrap_or_default())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1),
+                )
+                .child(wp::button("关闭").ghost().small().on_press(move || st.close())),
+        )
+        .child(
+            scroll().w_full().flex_1().min_h_0().child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .p(px(tokens::SPACE_3))
+                    .gap(px(tokens::SPACE_2))
+                    .child(wp::caption(move || {
+                        preview_entry(st)
+                            .map(|e| {
+                                format!(
+                                    "{} · {}",
+                                    format_bytes(e.size_bytes),
+                                    format_time(e.modified_ms)
+                                )
+                            })
+                            .unwrap_or_default()
+                    }))
+                    .child(when(
+                        move || kind.get() == Some(PreviewKind::Image),
+                        move || {
+                            image(move || {
+                                preview_entry(st)
+                                    .map(|e| store.api.download_url(&e.path, true))
+                                    .unwrap_or_default()
+                            })
+                            .w_full()
+                            .h(px(220.0))
+                        },
+                    ))
+                    .child(when(
+                        move || kind.get() == Some(PreviewKind::Text),
+                        move || {
+                            view()
+                                .w_full()
+                                .p(px(tokens::SPACE_2))
+                                .bg(move || tokens::inset())
+                                .border_1()
+                                .border_color(move || tokens::border())
+                                .child(
+                                    text(move || match st.preview.get() {
+                                        PreviewState::Loading => "正在加载预览...".to_owned(),
+                                        PreviewState::Failed(e) => format!("预览失败: {e}"),
+                                        PreviewState::Text { content, truncated } => {
+                                            if truncated {
+                                                format!("{content}\n\n[已截断，仅显示前 128 KiB]")
+                                            } else {
+                                                content
+                                            }
+                                        }
+                                        PreviewState::Idle => String::new(),
+                                    })
+                                    .font_family(tokens::font_mono())
+                                    .text_size(px(12.0)),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || kind.get() == Some(PreviewKind::Binary),
+                        || wp::caption("此文件类型暂不支持预览。"),
+                    )),
+            ),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(tokens::SPACE_2))
+                .border_t_1()
+                .border_color(move || tokens::border())
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::SPACE_2))
+                .child(
+                    wp::button("下载")
+                        .primary()
+                        .small()
+                        .on_press(move || {
+                            if let Some(e) = preview_entry(st) {
+                                open_download(store, &e);
+                            }
+                        }),
                 )
                 .child(when(
-                    move || kind.get() == Some(PreviewKind::Image),
+                    move || store.is_desktop_native(),
                     move || {
-                        image(move || {
-                            preview_entry(st)
-                                .map(|e| store.api.download_url(&e.path, true))
-                                .unwrap_or_default()
+                        wp::button("另存为...").small().on_press(move || {
+                            if let Some(e) = preview_entry(st) {
+                                save_as(store, e);
+                            }
                         })
-                        .w(px(520.0))
-                        .h(px(360.0))
                     },
-                ))
-                .child(when(
-                    move || kind.get() == Some(PreviewKind::Text),
-                    move || {
-                        view()
-                            .w_full()
-                            .h(px(320.0))
-                            .bg(move || tokens::inset())
-                            .border_2()
-                            .border_color(move || tokens::border())
-                            .child(
-                                scroll().w_full().h_full().child(
-                                    view().p(px(tokens::SPACE_2)).child(
-                                        text(move || match st.preview.get() {
-                                            PreviewState::Loading => "正在加载预览...".to_owned(),
-                                            PreviewState::Failed(e) => format!("预览失败: {e}"),
-                                            PreviewState::Text { content, truncated } => {
-                                                if truncated {
-                                                    format!(
-                                                        "{content}\n\n[内容已截断，仅显示前 128 KiB]"
-                                                    )
-                                                } else {
-                                                    content
-                                                }
-                                            }
-                                            PreviewState::Idle => String::new(),
-                                        })
-                                        .font_family(tokens::font_mono())
-                                        .text_size(px(tokens::TYPE_CAPTION)),
-                                    ),
-                                ),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || kind.get() == Some(PreviewKind::Binary),
-                    move || {
-                        view()
-                            .flex_col()
-                            .gap(px(tokens::SPACE_1))
-                            .child(wp::body("此文件类型暂不支持预览。"))
-                            .child(wp::caption(move || {
-                                preview_entry(st)
-                                    .map(|e| {
-                                        format!(
-                                            "大小: {}  修改时间: {}  类型: {}",
-                                            format_bytes(e.size_bytes),
-                                            format_time(e.modified_ms),
-                                            if entry_ext(&e).is_empty() {
-                                                "未知".to_owned()
-                                            } else {
-                                                entry_ext(&e).to_uppercase()
-                                            }
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            }))
-                    },
-                ))
-                .child(
-                    wp::dialog_footer()
-                        .child(
-                            wp::button(move || {
-                                if kind.get() == Some(PreviewKind::Binary) {
-                                    "下载文件"
-                                } else {
-                                    "下载原文件"
-                                }
-                            })
-                            .primary()
-                            .on_press(move || {
-                                if let Some(e) = preview_entry(st) {
-                                    open_download(store, &e);
-                                }
-                            }),
-                        )
-                        .child(when(
-                            move || store.is_desktop_native(),
-                            move || {
-                                wp::button("另存为...").on_press(move || {
-                                    if let Some(e) = preview_entry(st) {
-                                        save_as(store, e);
-                                    }
-                                })
-                            },
-                        ))
-                        .child(wp::button("关闭").on_press(move || st.close())),
-                ),
+                )),
         )
         .into_element()
 }
@@ -1721,14 +1724,13 @@ mod tests {
     #[test]
     fn finder_view_renders_without_panic() {
         let mut config = EngineConfig {
-            viewport: Viewport::new(px(1220.0), px(820.0)),
+            viewport: Viewport::new(px(1060.0), px(680.0)),
             clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
             ..EngineConfig::new(nsh_testing::windowed_root::<crate::AnymacfsApp>())
         };
         config.environment.os = Os::Linux;
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
-        app.press("text:文件管理").unwrap();
-        app.wait_for("text:当前路径: /").unwrap();
+        app.wait_for("text:插入 Mac 移动硬盘，或选择磁盘镜像文件").unwrap();
     }
 }
