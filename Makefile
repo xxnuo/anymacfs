@@ -15,7 +15,7 @@ IMAGE ?= anymacfs
 DEV_MODE ?= auto
 DEV_BIND ?= 127.0.0.1
 DEV_PORT ?= 8080
-SUDO ?= 0
+SUDO ?= auto
 WITH_RUNTIME ?= 0
 WITH_SERVER ?= 0
 FORCE_BUNDLE ?= 0
@@ -52,7 +52,7 @@ help:
 	@echo "  DEV_MODE=auto|desktop|web  dev 启动模式 (默认: $(DEV_MODE))"
 	@echo "  DEV_BIND=127.0.0.1         Web 开发绑定地址 (默认: $(DEV_BIND))"
 	@echo "  DEV_PORT=8080              Web 开发端口 (默认: $(DEV_PORT))"
-	@echo "  SUDO=1                     以 sudo 运行已编译的调试程序 (不以 root 编译)"
+	@echo "  SUDO=auto|1|0              开发运行时是否自动申请管理员权限 (默认: auto，不以 root 编译)"
 	@echo "  WITH_RUNTIME=1             dev 模式下若缺失运行时包则自动构建并嵌入"
 	@echo "  WITH_SERVER=1              Linux build 时一并构建静态服务端"
 	@echo "  FORCE_BUNDLE=1             强制重新导出 $(RUNTIME_BUNDLE)"
@@ -91,8 +91,16 @@ dev:
 			cargo build --manifest-path ui/Cargo.toml --bin anymacfs --features "$$features"; \
 		fi; \
 		echo "[dev] 启动桌面开发版: ui/target/debug/anymacfs $(ARGS)"; \
+		use_sudo=0; \
 		if [[ "$(SUDO)" == "1" ]]; then \
-			exec sudo --preserve-env=RUST_LOG,ANYMACFS_WEB_DIST,DISPLAY,WAYLAND_DISPLAY,XAUTHORITY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS env RUST_LOG="$(RUST_LOG)" ui/target/debug/anymacfs $(ARGS); \
+			use_sudo=1; \
+		elif [[ "$(SUDO)" == "auto" && "$$(id -u)" -ne 0 && ! -f /.dockerenv && ! -f /run/.containerenv ]]; then \
+			use_sudo=1; \
+		fi; \
+		if [[ "$$use_sudo" == "1" ]]; then \
+			exec sudo --preserve-env=RUST_LOG,ANYMACFS_WEB_DIST,DISPLAY,WAYLAND_DISPLAY,XAUTHORITY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS,XDG_CURRENT_DESKTOP,XDG_SESSION_TYPE env RUST_LOG="$(RUST_LOG)" ui/target/debug/anymacfs $(ARGS); \
+		elif [[ "$(SUDO)" == "0" ]]; then \
+			exec env RUST_LOG="$(RUST_LOG)" ANYMACFS_NO_ELEVATE=1 ui/target/debug/anymacfs $(ARGS); \
 		else \
 			exec env RUST_LOG="$(RUST_LOG)" ui/target/debug/anymacfs $(ARGS); \
 		fi; \
@@ -111,7 +119,13 @@ dev:
 			cargo build -p anymacfs; \
 		fi; \
 		echo "[dev] 启动 Web 开发版: http://$(DEV_BIND):$(DEV_PORT)"; \
+		use_sudo=0; \
 		if [[ "$(SUDO)" == "1" ]]; then \
+			use_sudo=1; \
+		elif [[ "$(SUDO)" == "auto" && "$$(id -u)" -ne 0 && ! -f /.dockerenv && ! -f /run/.containerenv ]]; then \
+			use_sudo=1; \
+		fi; \
+		if [[ "$$use_sudo" == "1" ]]; then \
 			exec sudo --preserve-env=RUST_LOG,ANYMACFS_WEB_DIST env RUST_LOG="$(RUST_LOG)" target/debug/anymacfs web --no-open --bind "$(DEV_BIND)" --port "$(DEV_PORT)" $(ARGS); \
 		else \
 			exec env RUST_LOG="$(RUST_LOG)" target/debug/anymacfs web --no-open --bind "$(DEV_BIND)" --port "$(DEV_PORT)" $(ARGS); \

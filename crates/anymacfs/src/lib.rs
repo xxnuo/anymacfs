@@ -9,6 +9,8 @@ mod net;
 mod qemu;
 mod web;
 
+pub use config::has_desktop_gui_session;
+pub use config::is_container_env;
 pub use desktop::SudoDesktopSession;
 pub use web::HotplugPromptEvent;
 
@@ -48,7 +50,7 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    is_container_env, probe_kvm_rw, BenchArgs, CacheAction, Cli, Command, DiskBus,
+    probe_kvm_rw, BenchArgs, CacheAction, Cli, Command, DiskBus,
     InternalZstdArgs, MountArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
 };
 use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};

@@ -913,6 +913,7 @@ struct UdevBlockProps {
     part_entry_uuid: Option<String>,
     part_entry_name: Option<String>,
     fs_type: Option<String>,
+    fs_version: Option<String>,
     fs_label: Option<String>,
 }
 
@@ -956,6 +957,7 @@ fn read_udev_block_props(sys_dir: &Path, udev_data_root: &Path) -> Option<UdevBl
             "ID_PART_ENTRY_UUID" => props.part_entry_uuid = Some(val.to_ascii_uppercase()),
             "ID_PART_ENTRY_NAME" => props.part_entry_name = Some(val),
             "ID_FS_TYPE" => props.fs_type = Some(val.to_ascii_lowercase()),
+            "ID_FS_VERSION" => props.fs_version = Some(val),
             "ID_FS_LABEL_ENC" => props.fs_label = Some(val),
             "ID_FS_LABEL" if props.fs_label.is_none() => props.fs_label = Some(val),
             _ => {}
@@ -976,7 +978,16 @@ fn udev_fs_label_and_kind(
                 if part_type_kind == AppleFsKind::Efi {
                     return (AppleFsKind::Efi, Some("EFI".to_string()));
                 }
-                return (AppleFsKind::Unknown, Some("FAT32".to_string()));
+                let ver_label = props
+                    .fs_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| v.to_ascii_uppercase().starts_with("FAT"))
+                    .map(|v| v.to_ascii_uppercase());
+                return (
+                    AppleFsKind::Unknown,
+                    Some(ver_label.unwrap_or_else(|| "FAT32".to_string())),
+                );
             }
             "exfat" => return (AppleFsKind::Unknown, Some("exFAT".to_string())),
             "ntfs" => return (AppleFsKind::Unknown, Some("NTFS".to_string())),
@@ -1005,9 +1016,10 @@ fn enrich_partitions_from_udev(
     udev_data_root: &Path,
     fallback_mode: bool,
 ) {
+    let disk_props = read_udev_block_props(disk_sys_dir, udev_data_root);
     if disk.partition_table == PartitionTableKind::Unknown {
-        if let Some(disk_props) = read_udev_block_props(disk_sys_dir, udev_data_root) {
-            if let Some(ref pt) = disk_props.part_table_type {
+        if let Some(ref dp) = disk_props {
+            if let Some(ref pt) = dp.part_table_type {
                 disk.partition_table = match pt.to_ascii_lowercase().as_str() {
                     "gpt" => PartitionTableKind::Gpt,
                     "dos" | "mbr" => PartitionTableKind::Mbr,
@@ -1015,6 +1027,43 @@ fn enrich_partitions_from_udev(
                 };
             }
         }
+    }
+
+    if disk.partitions.is_empty() {
+        if let Some(ref dp) = disk_props {
+            if dp.fs_type.is_some() {
+                let (fs_kind, label_opt) = udev_fs_label_and_kind(dp, AppleFsKind::Unknown);
+                if let Some(fs_label) = label_opt {
+                    let sector_sz = u64::from(disk.sector_size.max(512));
+                    let total_sectors = disk.size_bytes / sector_sz;
+                    disk.partitions.push(DiscoveredPartition {
+                        index: 1,
+                        node: Some(disk.path.clone()),
+                        name: dp.fs_label.clone().or_else(|| dp.part_entry_name.clone()),
+                        type_guid: None,
+                        part_guid: None,
+                        mbr_type: None,
+                        start_lba: 0,
+                        end_lba: total_sectors.saturating_sub(1),
+                        start_offset_bytes: 0,
+                        size_bytes: disk.size_bytes,
+                        fs_kind,
+                        fs_label,
+                        magic_detected: None,
+                        apfs_info: None,
+                        hfs_info: None,
+                        encrypted: None,
+                    });
+                    if matches!(
+                        fs_kind,
+                        AppleFsKind::Apfs | AppleFsKind::HfsPlus | AppleFsKind::CoreStorage
+                    ) {
+                        disk.has_apple_fs = true;
+                    }
+                }
+            }
+        }
+        return;
     }
 
     for part in &mut disk.partitions {
@@ -2676,5 +2725,49 @@ mod tests {
             assert_eq!(sdb.partitions[2].name.as_deref(), Some("Mac Data"));
             assert_eq!(sdb.partitions[3].fs_label, "APFS");
         }
+    }
+
+    #[test]
+    fn udev_whole_disk_vfat_gadget_is_detected_as_non_apple_fat16() {
+        let dir = make_temp_dir("sysfs_udev_whole_disk_gadget");
+        let disk_sys = dir.join("sdb");
+        let udev_dir = dir.join("udev");
+        fs::create_dir_all(&disk_sys).unwrap();
+        fs::create_dir_all(&udev_dir).unwrap();
+        fs::write(disk_sys.join("dev"), "8:16\n").unwrap();
+        fs::write(
+            udev_dir.join("b8:16"),
+            "E:ID_FS_TYPE=vfat\nE:ID_FS_VERSION=FAT16\nE:ID_FS_LABEL_ENC=L4T-README\n",
+        )
+        .unwrap();
+
+        let mut gadget = DiscoveredDisk {
+            path: "/dev/sdb".to_string(),
+            name: "sdb".to_string(),
+            kind: DiskKind::BlockDevice,
+            size_bytes: 16 * 1024 * 1024,
+            sector_size: 512,
+            physical_sector_size: 512,
+            is_4kn: false,
+            model: Some("File-Stor Gadget".to_string()),
+            vendor: Some("Linux".to_string()),
+            removable: true,
+            usb_external: true,
+            access_denied: true,
+            read_only: true,
+            partition_table: PartitionTableKind::Unknown,
+            has_apple_fs: false,
+            partitions: Vec::new(),
+            mount_command: None,
+            note: None,
+        };
+        enrich_partitions_from_udev(&mut gadget, &disk_sys, &[], &udev_dir, true);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!gadget.has_apple_fs);
+        assert_eq!(gadget.partitions.len(), 1);
+        assert_eq!(gadget.partitions[0].name.as_deref(), Some("L4T-README"));
+        assert_eq!(gadget.partitions[0].fs_label, "FAT16");
+        assert_eq!(gadget.partitions[0].fs_kind, AppleFsKind::Unknown);
     }
 }

@@ -13,6 +13,8 @@ struct DesktopArgs {
     no_spawn_backend: bool,
     tray_minimized: bool,
     exit_after_ms: Option<u64>,
+    #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
+    no_elevate: bool,
 }
 
 #[cfg(all(target_os = "linux", not(feature = "native-engine")))]
@@ -59,6 +61,10 @@ fn parse_args() -> DesktopArgs {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v > 0);
+    let mut no_elevate = std::env::var("ANYMACFS_NO_ELEVATE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -97,6 +103,8 @@ fn parse_args() -> DesktopArgs {
             }
         } else if arg == "--tray" || arg == "--minimized" {
             tray_minimized = true;
+        } else if arg == "--no-elevate" {
+            no_elevate = true;
         } else if let Some(val) = arg.strip_prefix("--exit-after-ms=") {
             exit_after_ms = val.trim().parse::<u64>().ok().filter(|&v| v > 0);
         } else if arg == "--exit-after-ms" {
@@ -114,7 +122,48 @@ fn parse_args() -> DesktopArgs {
         no_spawn_backend,
         tray_minimized,
         exit_after_ms,
+        no_elevate,
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+#[allow(clippy::too_many_arguments)]
+fn should_auto_elevate_on_startup(
+    euid: u32,
+    has_explicit_api_url: bool,
+    has_ipc_fd: bool,
+    no_elevate: bool,
+    has_exit_after_ms: bool,
+    is_container: bool,
+    can_pkexec: bool,
+    has_gui: bool,
+) -> bool {
+    euid != 0
+        && !has_explicit_api_url
+        && !has_ipc_fd
+        && !no_elevate
+        && !has_exit_after_ms
+        && !is_container
+        && can_pkexec
+        && has_gui
+}
+
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+fn effective_uid_from_proc() -> u32 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut cols = rest.split_whitespace();
+                let _real = cols.next();
+                if let Some(effective) = cols.next()
+                    && let Ok(uid) = effective.parse::<u32>()
+                {
+                    return uid;
+                }
+            }
+        }
+    }
+    1000
 }
 
 #[cfg(all(target_os = "linux", feature = "native-engine"))]
@@ -464,6 +513,38 @@ mod native_glue {
             backend.shutdown();
             server.join().expect("ipc server thread");
         }
+
+        #[test]
+        fn auto_elevate_startup_policy_checks_all_guards() {
+            use crate::should_auto_elevate_on_startup;
+            assert!(should_auto_elevate_on_startup(
+                1000, false, false, false, false, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                0, false, false, false, false, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, true, false, false, false, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, true, false, false, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, false, true, false, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, false, false, true, false, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, false, false, false, true, true, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, false, false, false, false, false, true
+            ));
+            assert!(!should_auto_elevate_on_startup(
+                1000, false, false, false, false, false, true, false
+            ));
+        }
     }
 }
 
@@ -653,7 +734,6 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
-            anymacfs::desktop::notify_elevate_ready_from_env();
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -691,6 +771,32 @@ fn main() -> std::process::ExitCode {
                 }
             };
         } else {
+            if should_auto_elevate_on_startup(
+                effective_uid_from_proc(),
+                args.has_explicit_api_url,
+                false,
+                args.no_elevate,
+                args.exit_after_ms.is_some(),
+                anymacfs::is_container_env(),
+                anymacfs::desktop::can_elevate_via_pkexec(),
+                anymacfs::has_desktop_gui_session(),
+            ) {
+                let forward_args: Vec<String> = std::env::args().skip(1).collect();
+                match anymacfs::desktop::spawn_pkexec_elevated_self_and_wait_ready(
+                    &forward_args,
+                    std::time::Duration::from_secs(120),
+                ) {
+                    anymacfs::desktop::ElevateOutcome::Launched => {
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    anymacfs::desktop::ElevateOutcome::Cancelled => {
+                        eprintln!("Info: 已取消管理员授权，将以普通用户模式继续启动");
+                    }
+                    anymacfs::desktop::ElevateOutcome::Failed(err) => {
+                        eprintln!("Warning: 自动申请管理员权限失败，将以普通用户模式继续启动: {err}");
+                    }
+                }
+            }
             let handle = match anymacfs::NativeEngineHandle::start() {
                 Ok(h) => h,
                 Err(e) => {

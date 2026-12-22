@@ -519,7 +519,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                     view()
                                         .px(px(tokens::SPACE_2))
                                         .py(px(6.0))
-                                        .child(wp::caption("暂无外置磁盘"))
+                                        .child(wp::caption("暂无外置 Mac 磁盘"))
                                 },
                             ))
                             .child(each(
@@ -578,7 +578,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             })
                             .child(
                                 text(move || {
-                                    format!("系统内置磁盘 ({})", sys_disks.with(Vec::len))
+                                    format!("其他非 Mac 磁盘 ({})", sys_disks.with(Vec::len))
                                 })
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -953,7 +953,7 @@ mod tests {
         app.wait_for("text:只读挂载").unwrap();
         app.wait_for("text:Macintosh HD").unwrap();
         app.wait_for("text:apfs 快照").unwrap();
-        app.wait_for("text:系统内置磁盘 (1)").unwrap();
+        app.wait_for("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for_gone("text:System NVMe", std::time::Duration::from_millis(50))
             .unwrap();
 
@@ -961,9 +961,9 @@ mod tests {
         app.wait_for_gone("text:Samsung T7", std::time::Duration::from_millis(100))
             .unwrap();
 
-        app.press("text:系统内置磁盘 (1)").unwrap();
+        app.press("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for("text:System NVMe").unwrap();
-        app.press("text:系统内置磁盘 (1)").unwrap();
+        app.press("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for_gone("text:System NVMe", std::time::Duration::from_millis(100))
             .unwrap();
 
@@ -974,6 +974,51 @@ mod tests {
         app.wait_for("text:宿主机终端").unwrap();
         app.press("text:卷与概览").unwrap();
         app.wait_for("text:Macintosh HD").unwrap();
+    }
+
+    #[test]
+    fn non_apple_usb_gadget_is_hidden_from_mac_disk_list() {
+        #[component]
+        fn GadgetHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdb".to_owned(),
+                    model: "Linux File-Stor Gadget".to_owned(),
+                    size_bytes: 16 * 1024 * 1024,
+                    removable: true,
+                    usb_external: true,
+                    read_only: true,
+                    mounted_on_host: true,
+                    has_apple_fs: false,
+                    access_denied: true,
+                    partitions: vec![types::HostPartitionInfo {
+                        index: 1,
+                        name: "L4T-README".to_owned(),
+                        fs_type: "FAT16".to_owned(),
+                        size_bytes: 16 * 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<GadgetHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:暂无外置 Mac 磁盘").unwrap();
+        app.wait_for("text:其他非 Mac 磁盘 (1)").unwrap();
+        app.wait_for_gone(
+            "text:Linux File-Stor Gadget",
+            std::time::Duration::from_millis(80),
+        )
+        .unwrap();
+
+        app.press("text:其他非 Mac 磁盘 (1)").unwrap();
+        app.wait_for("text:Linux File-Stor Gadget").unwrap();
     }
 
     #[component]

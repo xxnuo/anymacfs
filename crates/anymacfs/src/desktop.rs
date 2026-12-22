@@ -326,7 +326,12 @@ pub fn spawn_pkexec_elevated_self_and_wait_ready(
     };
 
     let mut args = Vec::new();
-    args.push(OsString::from("env"));
+    let env_bin = if Path::new("/usr/bin/env").is_file() {
+        "/usr/bin/env"
+    } else {
+        "env"
+    };
+    args.push(OsString::from(env_bin));
     for kv in collect_desktop_env_pairs() {
         args.push(OsString::from(kv));
     }

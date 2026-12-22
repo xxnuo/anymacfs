@@ -76,6 +76,20 @@ pub struct UnplugNotice {
     pub message: String,
 }
 
+pub fn is_apple_candidate_disk(disk: &HostDiskInfo) -> bool {
+    if disk.is_system_disk {
+        return false;
+    }
+    if disk.has_apple_fs {
+        return true;
+    }
+    disk.access_denied
+        && (disk.usb_external || disk.removable)
+        && !disk.mounted_on_host
+        && disk.partitions.is_empty()
+        && disk.size_bytes >= 64 * 1024 * 1024
+}
+
 pub fn is_image_target(target: &str) -> bool {
     let t = target.trim();
     if t.is_empty() {
@@ -383,10 +397,7 @@ impl AppStore {
         if let Some(first_mount) = mounts.first() {
             return Some(SelectedItem::Mount(first_mount.mount_id.clone()));
         }
-        if let Some(first_ext) = disks
-            .iter()
-            .find(|d| !d.is_system_disk && (d.has_apple_fs || d.usb_external || d.removable))
-        {
+        if let Some(first_ext) = disks.iter().find(|d| is_apple_candidate_disk(d)) {
             return Some(SelectedItem::HostDisk(first_ext.path.clone()));
         }
         None
@@ -403,10 +414,7 @@ impl AppStore {
             d.disks
                 .iter()
                 .filter(|disk| !mounted.contains(disk.path.trim()))
-                .filter(|disk| {
-                    !disk.is_system_disk
-                        && (disk.has_apple_fs || disk.usb_external || disk.removable)
-                })
+                .filter(|disk| is_apple_candidate_disk(disk))
                 .cloned()
                 .collect()
         })
@@ -423,10 +431,7 @@ impl AppStore {
             d.disks
                 .iter()
                 .filter(|disk| !mounted.contains(disk.path.trim()))
-                .filter(|disk| {
-                    disk.is_system_disk
-                        || !(disk.has_apple_fs || disk.usb_external || disk.removable)
-                })
+                .filter(|disk| !is_apple_candidate_disk(disk))
                 .cloned()
                 .collect()
         })

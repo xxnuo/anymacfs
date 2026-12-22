@@ -1565,6 +1565,20 @@ pub(crate) async fn detect_busy_processes_for_mountpoints(
     .unwrap_or_default()
 }
 
+pub(crate) fn is_apple_candidate_disk(disk: &HostDiskInfo) -> bool {
+    if disk.is_system_disk {
+        return false;
+    }
+    if disk.has_apple_fs {
+        return true;
+    }
+    disk.access_denied
+        && (disk.usb_external || disk.removable)
+        && !disk.mounted_on_host
+        && disk.partitions.is_empty()
+        && disk.size_bytes >= 64 * 1024 * 1024
+}
+
 pub(crate) fn is_hotplug_prompt_eligible(
     disk: &HostDiskInfo,
     mounted_targets: &BTreeSet<String>,
@@ -1580,7 +1594,7 @@ pub(crate) fn is_hotplug_prompt_eligible(
             return false;
         }
     }
-    disk.removable || disk.usb_external || disk.has_apple_fs
+    is_apple_candidate_disk(disk)
 }
 
 pub(crate) fn build_hotplug_fs_summary(disk: &HostDiskInfo) -> String {
@@ -3588,7 +3602,26 @@ mod tests {
         assert!(!is_hotplug_prompt_eligible(&internal_non_apple, &mounted));
 
         let removable_exfat = make_disk("/dev/sde", false, false, true, false, false);
-        assert!(is_hotplug_prompt_eligible(&removable_exfat, &mounted));
+        assert!(!is_hotplug_prompt_eligible(&removable_exfat, &mounted));
+
+        let mut jetson_gadget = make_disk("/dev/sdf", false, true, true, true, false);
+        jetson_gadget.size_bytes = 16 * 1024 * 1024;
+        jetson_gadget.read_only = true;
+        jetson_gadget.partitions = vec![HostPartitionInfo {
+            index: 1,
+            name: "L4T-README".to_string(),
+            type_guid: String::new(),
+            fs_type: "FAT16".to_string(),
+            start_lba: 0,
+            size_bytes: 16 * 1024 * 1024,
+            encrypted: false,
+        }];
+        assert!(!is_hotplug_prompt_eligible(&jetson_gadget, &mounted));
+
+        let mut unreadable_large_usb = make_disk("/dev/sdg", false, false, false, true, false);
+        unreadable_large_usb.access_denied = true;
+        unreadable_large_usb.partitions.clear();
+        assert!(is_hotplug_prompt_eligible(&unreadable_large_usb, &mounted));
     }
 
     #[tokio::test]

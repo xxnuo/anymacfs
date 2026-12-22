@@ -521,10 +521,8 @@ fn host_disk_hero_header(
     let hw_ro_memo = computed(move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.read_only)));
     let is_protected_memo = computed(move || {
         disk_memo.with(|d| {
-            d.as_ref().is_some_and(|snapshot| {
-                snapshot.is_system_disk
-                    || !(snapshot.has_apple_fs || snapshot.usb_external || snapshot.removable)
-            })
+            d.as_ref()
+                .is_some_and(|snapshot| !crate::state::is_apple_candidate_disk(snapshot))
         })
     });
     let access_denied_memo =
@@ -575,6 +573,26 @@ fn host_disk_hero_header(
                         .child(when(
                             move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.is_system_disk)),
                             || wp::badge("系统盘").variant(BadgeVariant::Danger),
+                        ))
+                        .child(when(
+                            move || {
+                                disk_memo.with(|d| {
+                                    d.as_ref().is_some_and(|x| {
+                                        !x.is_system_disk && x.mounted_on_host && !x.has_apple_fs
+                                    })
+                                })
+                            },
+                            || wp::badge("宿主已挂载").variant(BadgeVariant::Warning),
+                        ))
+                        .child(when(
+                            move || {
+                                disk_memo.with(|d| {
+                                    d.as_ref().is_some_and(|x| {
+                                        !x.is_system_disk && !x.has_apple_fs && !x.access_denied
+                                    })
+                                })
+                            },
+                            || wp::badge("非 Mac 格式").variant(BadgeVariant::Default),
                         )),
                 )
                 .child(
@@ -1477,10 +1495,8 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || {
                         disk_memo.with(|d| {
-                            d.as_ref().is_some_and(|x| {
-                                x.is_system_disk
-                                    || !(x.has_apple_fs || x.usb_external || x.removable)
-                            })
+                            d.as_ref()
+                                .is_some_and(|x| !crate::state::is_apple_candidate_disk(x))
                         })
                     },
                     move || {
@@ -1497,9 +1513,17 @@ fn host_disk_overview_tab(
                             .items_center()
                             .justify_between()
                             .gap(px(tokens::SPACE_3))
-                            .child(wp::caption(
-                                "此磁盘为系统内置磁盘，默认已锁定以防误操作。",
-                            ))
+                            .child(wp::caption(move || {
+                                disk_memo.with(|opt| match opt.as_ref() {
+                                    Some(x) if x.is_system_disk => {
+                                        "此磁盘为系统内置磁盘，默认已锁定以防误操作。".to_owned()
+                                    }
+                                    Some(x) if x.mounted_on_host => {
+                                        "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Linux 系统挂载，默认已锁定以防误操作。".to_owned()
+                                    }
+                                    _ => "此磁盘未检测到 Apple (APFS/HFS+) 分区，默认已锁定以防误操作。".to_owned(),
+                                })
+                            }))
                             .child(crate::views::compact_toggle(
                                 "解除保护锁",
                                 move || store.system_disks_unlocked.get(),
