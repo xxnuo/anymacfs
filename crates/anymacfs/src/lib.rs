@@ -3597,6 +3597,7 @@ impl MountController for LiveWebController {
                     let recent_hotplug = snap.recent_hotplug.clone();
                     let hotplug_seq = snap.hotplug_seq;
                     let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                    let disk_topology_seq = snap.disk_topology_seq;
                     let idle_timeout_secs = snap.idle_timeout_secs;
                     snap.reset_to_idle(&self.base_cfg);
                     snap.auto_slept = true;
@@ -3604,6 +3605,7 @@ impl MountController for LiveWebController {
                     snap.recent_hotplug = recent_hotplug;
                     snap.hotplug_seq = hotplug_seq;
                     snap.recent_hotplug_event = recent_hotplug_event;
+                    snap.disk_topology_seq = disk_topology_seq;
                     snap.idle_timeout_secs = idle_timeout_secs;
                 }
             }

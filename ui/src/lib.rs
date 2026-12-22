@@ -22,6 +22,22 @@ pub fn AnymacfsApp() -> impl IntoElement {
     let store = AppStore::create();
     tray::install_desktop_tray(store);
     store.start_polling();
+    if store.is_desktop_native() {
+        store.spawn_root(async move {
+            let mut last_seq = 0u64;
+            loop {
+                timer(std::time::Duration::from_millis(150)).await;
+                if let Some(show_tray) = backend::poll_window_activate(&mut last_seq) {
+                    if show_tray {
+                        store.tray_popup_open.set(true);
+                    } else {
+                        store.tray_popup_open.set(false);
+                        store.main_window_open.set(true);
+                    }
+                }
+            }
+        });
+    }
 
     view()
         .size_full()
@@ -2303,5 +2319,153 @@ mod tests {
             texts.iter().any(|t| *t == "弹出"),
             "missing eject button on long-named sidebar row, got {texts:?}"
         );
+    }
+
+    #[test]
+    fn idle_status_polling_skips_disks_until_topology_or_mount_changes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct DiskPollMockBackend {
+            status_hits: Arc<AtomicU64>,
+            disk_hits: Arc<AtomicU64>,
+            topo_seq: Arc<AtomicU64>,
+            phase_str: Arc<std::sync::Mutex<String>>,
+        }
+
+        impl NativeBackend for DiskPollMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    self.status_hits.fetch_add(1, Ordering::SeqCst);
+                    let seq = self.topo_seq.load(Ordering::SeqCst);
+                    let ph = self.phase_str.lock().unwrap().clone();
+                    let body = serde_json::json!({
+                        "state": ph,
+                        "phase": ph,
+                        "disk_topology_seq": seq,
+                        "mounts": if ph == "mounted" {
+                            serde_json::json!([{
+                                "mount_id": "m-1",
+                                "target": "/dev/sdb",
+                                "mount_point": "/mnt/mac",
+                                "phase": "mounted",
+                                "volumes": []
+                            }])
+                        } else {
+                            serde_json::json!([])
+                        },
+                        "volumes": [],
+                        "stats": { "read_bytes": 0, "write_bytes": 0, "ops_total": 0 }
+                    });
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/disks" {
+                    self.disk_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({ "disks": [], "guest_disks": null });
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 404,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"error":"not_found"}"#.to_vec(),
+                })
+            }
+        }
+
+        let status_hits = Arc::new(AtomicU64::new(0));
+        let disk_hits = Arc::new(AtomicU64::new(0));
+        let topo_seq = Arc::new(AtomicU64::new(0));
+        let phase_str = Arc::new(std::sync::Mutex::new("idle".to_owned()));
+
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(DiskPollMockBackend {
+            status_hits: Arc::clone(&status_hits),
+            disk_hits: Arc::clone(&disk_hits),
+            topo_seq: Arc::clone(&topo_seq),
+            phase_str: Arc::clone(&phase_str),
+        }));
+
+        #[component]
+        fn DiskPollHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.start_polling();
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<DiskPollHarness>(Viewport::new(px(1060.0), px(680.0)));
+        let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (status_hits.load(Ordering::SeqCst) < 1 || disk_hits.load(Ordering::SeqCst) < 1)
+            && std::time::Instant::now() < init_deadline
+        {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert_eq!(disk_hits.load(Ordering::SeqCst), 1);
+
+        // Advance manual clock through two idle poll ticks (2.5s each): disks must NOT be re-fetched.
+        for expected in 2..=3u64 {
+            app.fast_forward(std::time::Duration::from_millis(2600))
+                .unwrap();
+            let tick_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while status_hits.load(Ordering::SeqCst) < expected
+                && std::time::Instant::now() < tick_deadline
+            {
+                let _ = app.settle();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let got_status = status_hits.load(Ordering::SeqCst);
+        let got_disks = disk_hits.load(Ordering::SeqCst);
+        assert!(
+            got_status >= 3,
+            "expected >=3 status hits after 2 manual-clock ticks, got status={got_status}, disks={got_disks}"
+        );
+        assert_eq!(
+            got_disks, 1,
+            "idle polling must not re-fetch /api/v1/disks when topology is unchanged"
+        );
+
+        // Advance disk_topology_seq: next poll must fetch disks exactly once.
+        topo_seq.store(1, Ordering::SeqCst);
+        let prev_status = status_hits.load(Ordering::SeqCst);
+        app.fast_forward(std::time::Duration::from_millis(2600))
+            .unwrap();
+        let topo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (status_hits.load(Ordering::SeqCst) <= prev_status
+            || disk_hits.load(Ordering::SeqCst) < 2)
+            && std::time::Instant::now() < topo_deadline
+        {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(disk_hits.load(Ordering::SeqCst), 2);
+
+        // Change mount phase: next poll must fetch disks once more.
+        *phase_str.lock().unwrap() = "mounted".to_owned();
+        let prev_status = status_hits.load(Ordering::SeqCst);
+        app.fast_forward(std::time::Duration::from_millis(2600))
+            .unwrap();
+        let mount_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (status_hits.load(Ordering::SeqCst) <= prev_status
+            || disk_hits.load(Ordering::SeqCst) < 3)
+            && std::time::Instant::now() < mount_deadline
+        {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(disk_hits.load(Ordering::SeqCst), 3);
     }
 }

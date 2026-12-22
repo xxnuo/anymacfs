@@ -199,6 +199,7 @@ pub fn build_openapi_spec() -> serde_json::Value {
                     "auto_slept": { "type": "boolean" },
                     "last_target": { "type": ["string", "null"] },
                     "recent_hotplug": { "type": ["string", "null"] },
+                    "disk_topology_seq": { "type": "integer", "format": "uint64" },
                     "volumes": { "type": "array", "items": { "$ref": "#/components/schemas/MountedVolumeStatus" } },
                     "stats": { "$ref": "#/components/schemas/IoStats" },
                     "error": { "type": ["string", "null"] },

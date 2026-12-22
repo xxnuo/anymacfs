@@ -670,6 +670,7 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
                             let recent_hotplug = snap.recent_hotplug.clone();
                             let hotplug_seq = snap.hotplug_seq;
                             let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                            let disk_topology_seq = snap.disk_topology_seq;
                             let idle_timeout_secs = snap.idle_timeout_secs;
                             snap.reset_to_idle(&state.config);
                             snap.auto_slept = false;
@@ -677,6 +678,7 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
                             snap.recent_hotplug = recent_hotplug;
                             snap.hotplug_seq = hotplug_seq;
                             snap.recent_hotplug_event = recent_hotplug_event;
+                            snap.disk_topology_seq = disk_topology_seq;
                             snap.idle_timeout_secs = idle_timeout_secs;
                         } else {
                             snap.recompute_aggregate_from_mounts(&state.config);
@@ -685,12 +687,14 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
                         let recent_hotplug = snap.recent_hotplug.clone();
                         let hotplug_seq = snap.hotplug_seq;
                         let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                        let disk_topology_seq = snap.disk_topology_seq;
                         let idle_timeout_secs = snap.idle_timeout_secs;
                         snap.reset_to_idle(&state.config);
                         snap.auto_slept = false;
                         snap.recent_hotplug = recent_hotplug;
                         snap.hotplug_seq = hotplug_seq;
                         snap.recent_hotplug_event = recent_hotplug_event;
+                        snap.disk_topology_seq = disk_topology_seq;
                         snap.idle_timeout_secs = idle_timeout_secs;
                     }
                 }
@@ -1385,6 +1389,7 @@ pub async fn post_idle_sleep(State(state): State<WebAppState>) -> Response {
                 let recent_hotplug = snap.recent_hotplug.clone();
                 let hotplug_seq = snap.hotplug_seq;
                 let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                let disk_topology_seq = snap.disk_topology_seq;
                 let idle_timeout_secs = snap.idle_timeout_secs;
                 if snap.web_mode {
                     snap.reset_to_idle(&state.config);
@@ -1393,6 +1398,7 @@ pub async fn post_idle_sleep(State(state): State<WebAppState>) -> Response {
                     snap.recent_hotplug = recent_hotplug;
                     snap.hotplug_seq = hotplug_seq;
                     snap.recent_hotplug_event = recent_hotplug_event;
+                    snap.disk_topology_seq = disk_topology_seq;
                     snap.idle_timeout_secs = idle_timeout_secs;
                 }
             }

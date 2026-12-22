@@ -214,7 +214,7 @@ impl AppStore {
         crate::backend::native_backend().is_some()
     }
 
-    fn spawn_root(self, future: impl std::future::Future<Output = ()> + 'static) {
+    pub(crate) fn spawn_root(self, future: impl std::future::Future<Output = ()> + 'static) {
         self.root_owner.run(move || {
             let _ = spawn(future);
         });
@@ -707,18 +707,51 @@ impl AppStore {
         store.spawn_root(async move {
             store.api.init_web_endpoint_from_app_url().await;
             store.poll_once(true).await;
-            let mut tick: u32 = 0;
+            let mut prev_connected = store.connected.get_untracked();
+            let (mut prev_topo_seq, mut prev_mounts_sig) = store.status.with_untracked(|s| {
+                (
+                    s.disk_topology_seq,
+                    s.mounts
+                        .iter()
+                        .map(|m| (m.mount_id.clone(), m.phase, m.volumes.len()))
+                        .collect::<Vec<_>>(),
+                )
+            });
             loop {
                 let fast = store.status.with_untracked(|s| {
                     s.phase.is_transitional() || s.mounts.iter().any(|m| m.phase.is_transitional())
                 });
                 let delay_ms = if fast { 800 } else { 2500 };
                 timer(Duration::from_millis(delay_ms)).await;
-                tick = tick.wrapping_add(1);
-                let fetch_disks = !fast || tick.is_multiple_of(3);
-                store.poll_once(fetch_disks).await;
+                store.poll_once(false).await;
+                let is_connected = store.connected.get_untracked();
+                let (new_topo_seq, new_mounts_sig) = store.status.with_untracked(|s| {
+                    (
+                        s.disk_topology_seq,
+                        s.mounts
+                            .iter()
+                            .map(|m| (m.mount_id.clone(), m.phase, m.volumes.len()))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                let should_fetch_disks = is_connected
+                    && (!prev_connected
+                        || new_topo_seq != prev_topo_seq
+                        || new_mounts_sig != prev_mounts_sig);
+                prev_connected = is_connected;
+                prev_topo_seq = new_topo_seq;
+                prev_mounts_sig = new_mounts_sig;
+                if should_fetch_disks {
+                    store.fetch_disks_only().await;
+                }
             }
         });
+    }
+
+    async fn fetch_disks_only(self) {
+        if let Ok(list) = self.api.get_disks().await {
+            self.disks.set(list);
+        }
     }
 
     async fn poll_once(self, fetch_disks: bool) {
@@ -767,8 +800,8 @@ impl AppStore {
                 return;
             }
         }
-        if fetch_disks && let Ok(list) = self.api.get_disks().await {
-            self.disks.set(list);
+        if fetch_disks {
+            self.fetch_disks_only().await;
         }
     }
 

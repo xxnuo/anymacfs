@@ -481,6 +481,8 @@ pub struct WebSessionSnapshot {
     #[serde(default)]
     pub recent_hotplug_event: Option<HotplugPromptEvent>,
     #[serde(default)]
+    pub disk_topology_seq: u64,
+    #[serde(default)]
     pub stage: Option<String>,
     #[serde(default)]
     pub stage_detail: Option<String>,
@@ -548,6 +550,7 @@ impl WebSessionSnapshot {
             recent_hotplug: None,
             hotplug_seq: 0,
             recent_hotplug_event: None,
+            disk_topology_seq: 0,
             stage: None,
             stage_detail: None,
             stage_pct: None,
@@ -613,6 +616,7 @@ impl WebSessionSnapshot {
             let recent_hotplug = self.recent_hotplug.clone();
             let hotplug_seq = self.hotplug_seq;
             let recent_hotplug_event = self.recent_hotplug_event.clone();
+            let disk_topology_seq = self.disk_topology_seq;
             let idle_timeout_secs = self.idle_timeout_secs;
             self.reset_to_idle(base_cfg);
             self.auto_slept = auto_slept;
@@ -620,6 +624,7 @@ impl WebSessionSnapshot {
             self.recent_hotplug = recent_hotplug;
             self.hotplug_seq = hotplug_seq;
             self.recent_hotplug_event = recent_hotplug_event;
+            self.disk_topology_seq = disk_topology_seq;
             self.idle_timeout_secs = idle_timeout_secs;
             return;
         }
@@ -869,6 +874,7 @@ pub struct WebAppState {
     pub saved_sleep_mounts: Arc<RwLock<Vec<MountParams>>>,
     pub mount_params_by_id: Arc<RwLock<HashMap<String, MountParams>>>,
     pub hotplug_seq: Arc<AtomicU64>,
+    pub disk_topology_seq: Arc<AtomicU64>,
     pub idle_timeout_secs: Arc<AtomicU64>,
     pub idle_setting_epoch: Arc<AtomicU64>,
     pub idle_reset_at: Arc<RwLock<Instant>>,
@@ -1011,6 +1017,7 @@ impl WebAppState {
             saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
             mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
             hotplug_seq: Arc::new(AtomicU64::new(0)),
+            disk_topology_seq: Arc::new(AtomicU64::new(0)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
@@ -1690,6 +1697,30 @@ pub(crate) fn scan_sys_block_names(sys_block_dir: &Path) -> BTreeSet<String> {
     out
 }
 
+/// Parses a `/proc/self/mountinfo`-like file into a set of `(mount_source, mount_point)` pairs
+/// for `/dev/*` sources. Pure procfs/RAM read (zero block-device I/O).
+pub(crate) fn read_dev_mountinfo_signature(mountinfo_path: &Path) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let Ok(text) = std::fs::read_to_string(mountinfo_path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(mount_source) = right.split_whitespace().nth(1) else {
+            continue;
+        };
+        if mount_source.starts_with("/dev/") {
+            out.insert((mount_source.to_string(), mount_point.to_string()));
+        }
+    }
+    out
+}
+
 pub(crate) fn spawn_web_background_monitors(
     state: WebAppState,
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
@@ -1807,6 +1838,7 @@ pub(crate) fn spawn_web_background_monitors(
                                 let recent_hotplug = snap.recent_hotplug.clone();
                                 let hotplug_seq = snap.hotplug_seq;
                                 let recent_hotplug_event = snap.recent_hotplug_event.clone();
+                                let disk_topology_seq = snap.disk_topology_seq;
                                 let idle_timeout_secs = snap.idle_timeout_secs;
                                 if snap.web_mode {
                                     snap.reset_to_idle(&idle_state.config);
@@ -1815,6 +1847,7 @@ pub(crate) fn spawn_web_background_monitors(
                                     snap.recent_hotplug = recent_hotplug;
                                     snap.hotplug_seq = hotplug_seq;
                                     snap.recent_hotplug_event = recent_hotplug_event;
+                                    snap.disk_topology_seq = disk_topology_seq;
                                     snap.idle_timeout_secs = idle_timeout_secs;
                                 }
                                 drop(snap);
@@ -1861,9 +1894,16 @@ pub(crate) fn spawn_web_background_monitors(
     let hotplug_state = state;
     let hotplug_task = tokio::spawn(async move {
         let sys_block = PathBuf::from("/sys/block");
+        let mountinfo = PathBuf::from("/proc/self/mountinfo");
         let mut known = tokio::task::spawn_blocking({
             let p = sys_block.clone();
             move || scan_sys_block_names(&p)
+        })
+        .await
+        .unwrap_or_default();
+        let mut known_mount_sig = tokio::task::spawn_blocking({
+            let m = mountinfo.clone();
+            move || read_dev_mountinfo_signature(&m)
         })
         .await
         .unwrap_or_default();
@@ -1875,15 +1915,30 @@ pub(crate) fn spawn_web_background_monitors(
         loop {
             ticker.tick().await;
             let p = sys_block.clone();
-            let current = tokio::task::spawn_blocking(move || scan_sys_block_names(&p))
-                .await
-                .unwrap_or_default();
+            let m = mountinfo.clone();
+            let (current, mount_sig) = tokio::task::spawn_blocking(move || {
+                (
+                    scan_sys_block_names(&p),
+                    read_dev_mountinfo_signature(&m),
+                )
+            })
+            .await
+            .unwrap_or_default();
 
             let added: Vec<String> = current.difference(&known).cloned().collect();
             let removed: Vec<String> = known.difference(&current).cloned().collect();
             // Always update known set on both additions and removals so replugging the same device
             // (e.g. /dev/sdb) emits a fresh monotonically increasing hotplug_seq.
             known = current;
+            let mount_changed = mount_sig != known_mount_sig;
+            if !added.is_empty() || !removed.is_empty() || mount_changed {
+                known_mount_sig = mount_sig;
+                let topo_seq = hotplug_state
+                    .disk_topology_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
+                hotplug_state.snapshot.write().await.disk_topology_seq = topo_seq;
+            }
 
             if !removed.is_empty() {
                 debug!(removed = ?removed, "热插拔监控检测到块设备移除");
@@ -2278,6 +2333,7 @@ mod tests {
             saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
             mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
             hotplug_seq: Arc::new(AtomicU64::new(0)),
+            disk_topology_seq: Arc::new(AtomicU64::new(0)),
             idle_timeout_secs: Arc::new(AtomicU64::new(idle_secs)),
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
@@ -3829,5 +3885,34 @@ mod tests {
         assert!(!captured.contains("tok123"));
         assert!(!captured.contains('\x1b'));
         assert!(captured.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mountinfo_signature_tracks_only_dev_mounts_and_topo_seq_survives_reset() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".tmp")
+            .join(format!("mountinfo-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("mountinfo");
+        let sample = "\
+22 1 0:21 / /proc rw,nosuid,nodev - proc proc rw
+30 29 259:2 / /home rw,relatime - ext4 /dev/nvme0n1p2 rw
+45 29 8:18 / /run/media/user/USB rw,nosuid - exfat /dev/sdb2 rw
+46 29 0:42 / /mnt/mac rw,nosuid - fuse.anymacfs anymacfs rw
+";
+        std::fs::write(&path, sample).unwrap();
+        let sig = read_dev_mountinfo_signature(&path);
+        assert_eq!(sig.len(), 2);
+        assert!(sig.contains(&("/dev/nvme0n1p2".to_string(), "/home".to_string())));
+        assert!(sig.contains(&("/dev/sdb2".to_string(), "/run/media/user/USB".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg = test_cfg("127.0.0.1".parse().unwrap(), None, false);
+        let mut snap = WebSessionSnapshot::from_runtime_config(&cfg, SessionPhase::Idle, false, true);
+        snap.disk_topology_seq = 7;
+        snap.mounts.clear();
+        snap.recompute_aggregate_from_mounts(&cfg);
+        assert_eq!(snap.disk_topology_seq, 7);
     }
 }

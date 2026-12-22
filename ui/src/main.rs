@@ -177,29 +177,14 @@ mod native_glue {
     use anymacfs::{InProcessRequest, IpcEngineClient, NativeEngineHandle};
     use anymacfs_ui::backend::{BackendReply, NativeBackend};
 
-    const CLI_SUBCOMMANDS: &[&str] = &[
-        "mount",
-        "unmount",
-        "list",
-        "status",
-        "shell",
-        "bench",
-        "cache",
-        "probe",
-        "web",
-        "serve",
-        "app",
-        "__internal-zstd",
+    const DESKTOP_BOOL_FLAGS: &[&str] = &[
+        "--tray",
+        "--minimized",
+        "--no-elevate",
+        "--no-spawn-backend",
     ];
 
-    const VALUE_FLAGS: &[&str] = &[
-        "--cache-dir",
-        "--assets-dir",
-        "--idle-timeout",
-        "--api-url",
-        "--token",
-        "--exit-after-ms",
-    ];
+    const DESKTOP_VALUE_FLAGS: &[&str] = &["--api-url", "--token", "--exit-after-ms"];
 
     pub const IPC_FD_ENV: &str = "ANYMACFS_IPC_FD";
 
@@ -209,41 +194,38 @@ mod native_glue {
         }
         let mut delegate = false;
         let mut has_web_cmd = false;
-        let mut first_positional: Option<String> = None;
-        let mut skip_next = false;
+        let mut idx = 1;
 
-        for raw in &args[1..] {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            let s = raw.to_string_lossy();
+        while idx < args.len() {
+            let s = args[idx].to_string_lossy();
             if s == "--" {
+                delegate = true;
                 break;
             }
-            if matches!(
-                s.as_ref(),
-                "--help" | "-h" | "--version" | "-V" | "--headless" | "--server"
-            ) {
-                delegate = true;
+            if DESKTOP_BOOL_FLAGS.contains(&s.as_ref()) {
+                idx += 1;
                 continue;
             }
-            if VALUE_FLAGS.contains(&s.as_ref()) {
-                skip_next = true;
-                continue;
-            }
-            if s.starts_with('-') {
-                continue;
-            }
-            if first_positional.is_none() {
-                if matches!(s.as_ref(), "web" | "serve" | "app") {
-                    has_web_cmd = true;
-                }
-                if CLI_SUBCOMMANDS.contains(&s.as_ref()) {
+            if DESKTOP_VALUE_FLAGS.contains(&s.as_ref()) {
+                if idx + 1 >= args.len() {
                     delegate = true;
+                    break;
                 }
-                first_positional = Some(s.into_owned());
+                idx += 2;
+                continue;
             }
+            if let Some((flag, val)) = s.split_once('=')
+                && DESKTOP_VALUE_FLAGS.contains(&flag)
+                && !val.is_empty()
+            {
+                idx += 1;
+                continue;
+            }
+            if matches!(s.as_ref(), "web" | "serve" | "app") {
+                has_web_cmd = true;
+            }
+            delegate = true;
+            idx += 1;
         }
 
         if !delegate {
@@ -475,6 +457,22 @@ mod native_glue {
                 build_cli_delegation_args(&to_os(&["anymacfs", "__internal-zstd", "--compress", "a"])),
                 Some(to_os(&["anymacfs", "__internal-zstd", "--compress", "a"]))
             );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--no-elevate"])),
+                None
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "disks"])),
+                Some(to_os(&["anymacfs", "disks"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "/dev/sdb"])),
+                Some(to_os(&["anymacfs", "/dev/sdb"]))
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--unknown"])),
+                Some(to_os(&["anymacfs", "--unknown"]))
+            );
         }
 
         #[test]
@@ -685,6 +683,297 @@ fn release_backend_guard() {
 }
 
 #[cfg(target_os = "linux")]
+mod single_instance {
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    const LOCK_FILE_NAME: &str = "desktop.lock";
+    const SOCK_FILE_NAME: &str = "desktop.sock";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ActivateProbe {
+        Activated,
+        Starting,
+        NotRunning,
+    }
+
+    #[derive(Debug)]
+    pub enum AcquireError {
+        AlreadyRunning(ActivateProbe),
+        Io(std::io::Error),
+    }
+
+    pub struct SingleInstanceGuard {
+        sock_path: PathBuf,
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+        _lock_file: File,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.sock_path);
+            let _ = std::fs::remove_file(&self.sock_path);
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub fn should_enforce_single_instance(
+        has_exit_after_ms: bool,
+        has_explicit_api_url: bool,
+    ) -> bool {
+        let allow_multi = std::env::var("ANYMACFS_ALLOW_MULTI_INSTANCE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
+        !allow_multi && !has_exit_after_ms && !has_explicit_api_url
+    }
+
+    pub fn resolve_single_instance_dir(runtime_dir_override: Option<&str>) -> Option<PathBuf> {
+        if let Some(dir) = runtime_dir_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(dir).join("anymacfs"));
+        }
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return Some(PathBuf::from(trimmed).join("anymacfs"));
+            }
+        }
+        let is_root = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    let rest = line.strip_prefix("Uid:")?;
+                    let mut cols = rest.split_whitespace();
+                    let _real = cols.next();
+                    cols.next().map(|eff| eff == "0")
+                })
+            })
+            .unwrap_or(false);
+        if is_root && Path::new("/run").is_dir() {
+            return Some(PathBuf::from("/run/anymacfs"));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join(".cache").join("anymacfs"));
+            }
+        }
+        None
+    }
+
+    fn send_activate_command(sock_path: &Path, show_tray: bool) -> bool {
+        let Ok(mut stream) = UnixStream::connect(sock_path) else {
+            return false;
+        };
+        let timeout = Some(Duration::from_millis(500));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        let cmd = if show_tray { b"TRAY\n" } else { b"SHOW\n" };
+        if stream.write_all(cmd).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => buf[..n].starts_with(b"OK"),
+            _ => false,
+        }
+    }
+
+    fn wait_for_existing_socket(sock_path: &Path, show_tray: bool) -> ActivateProbe {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if send_activate_command(sock_path, show_tray) {
+                return ActivateProbe::Activated;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ActivateProbe::Starting
+    }
+
+    pub fn try_activate_existing(
+        dir: &Path,
+        show_tray: bool,
+        allow_create_lock: bool,
+    ) -> ActivateProbe {
+        let sock_path = dir.join(SOCK_FILE_NAME);
+        if send_activate_command(&sock_path, show_tray) {
+            return ActivateProbe::Activated;
+        }
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let file_res = if allow_create_lock {
+            let _ = std::fs::create_dir_all(dir);
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+        } else {
+            OpenOptions::new().read(true).write(true).open(&lock_path)
+        };
+        let Ok(file) = file_res else {
+            return ActivateProbe::NotRunning;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                drop(file);
+                ActivateProbe::NotRunning
+            }
+            Err(TryLockError::WouldBlock) => wait_for_existing_socket(&sock_path, show_tray),
+            Err(TryLockError::Error(_)) => ActivateProbe::NotRunning,
+        }
+    }
+
+    pub fn acquire_single_instance(
+        dir: &Path,
+        show_tray: bool,
+    ) -> Result<SingleInstanceGuard, AcquireError> {
+        acquire_single_instance_with(dir, show_tray, |tray| {
+            anymacfs_ui::backend::request_window_activate(tray);
+            gtk4::glib::MainContext::default().invoke(present_existing_gtk_windows);
+        })
+    }
+
+    fn acquire_single_instance_with<F>(
+        dir: &Path,
+        show_tray: bool,
+        on_activate: F,
+    ) -> Result<SingleInstanceGuard, AcquireError>
+    where
+        F: Fn(bool) + Send + 'static,
+    {
+        std::fs::create_dir_all(dir).map_err(AcquireError::Io)?;
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let sock_path = dir.join(SOCK_FILE_NAME);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(AcquireError::Io)?;
+
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let probe = wait_for_existing_socket(&sock_path, show_tray);
+                return Err(AcquireError::AlreadyRunning(probe));
+            }
+            Err(TryLockError::Error(e)) => return Err(AcquireError::Io(e)),
+        }
+
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).map_err(AcquireError::Io)?;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("anymacfs-single-instance".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        continue;
+                    };
+                    let timeout = Some(Duration::from_millis(500));
+                    let _ = stream.set_read_timeout(timeout);
+                    let _ = stream.set_write_timeout(timeout);
+                    let mut buf = [0u8; 32];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let msg = String::from_utf8_lossy(&buf[..n]);
+                    let wants_tray = msg.trim().starts_with("TRAY");
+                    on_activate(wants_tray);
+                    let _ = stream.write_all(b"OK\n");
+                }
+            })
+            .map_err(AcquireError::Io)?;
+
+        Ok(SingleInstanceGuard {
+            sock_path,
+            stop,
+            worker: Some(worker),
+            _lock_file: lock_file,
+        })
+    }
+
+    fn present_existing_gtk_windows() {
+        use gtk4::prelude::{Cast, GtkWindowExt, WidgetExt};
+        for widget in gtk4::Window::list_toplevels() {
+            if let Ok(win) = widget.downcast::<gtk4::Window>()
+                && win.title().is_some_and(|t| t == "AnyMacFS")
+                && win.is_visible()
+            {
+                win.present();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc;
+
+        #[test]
+        fn single_instance_locks_wakes_and_releases() {
+            let dir = std::env::current_dir()
+                .unwrap()
+                .join(".tmp")
+                .join(format!("single-instance-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (tx, rx) = mpsc::channel::<bool>();
+
+            let guard = acquire_single_instance_with(&dir, false, move |tray| {
+                let _ = tx.send(tray);
+            })
+            .expect("first instance acquires lock");
+
+            assert_eq!(
+                try_activate_existing(&dir, true, false),
+                ActivateProbe::Activated
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), true);
+
+            assert_eq!(
+                try_activate_existing(&dir, false, false),
+                ActivateProbe::Activated
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), false);
+
+            match acquire_single_instance_with(&dir, false, |_| {}) {
+                Err(AcquireError::AlreadyRunning(ActivateProbe::Activated)) => {}
+                Ok(_) => panic!("second instance must not acquire lock"),
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+
+            drop(guard);
+            assert!(!dir.join(SOCK_FILE_NAME).exists());
+
+            let _guard2 = acquire_single_instance_with(&dir, false, |_| {})
+                .expect("acquire succeeds after drop");
+            drop(_guard2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     #[cfg(feature = "native-engine")]
     {
@@ -706,12 +995,39 @@ fn main() -> std::process::ExitCode {
         anymacfs_ui::backend::set_startup_minimized(true);
     }
 
+    let enforce_single_instance = single_instance::should_enforce_single_instance(
+        args.exit_after_ms.is_some(),
+        args.has_explicit_api_url,
+    );
+    let mut _single_instance_guard: Option<single_instance::SingleInstanceGuard> = None;
+
     #[cfg(feature = "native-engine")]
     {
         use anymacfs_ui::backend::NativeBackend as _;
         if args.has_explicit_api_url {
             anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
         } else if let Some(fd_res) = native_glue::parse_ipc_fd_env() {
+            if enforce_single_instance
+                && let Some(dir) = single_instance::resolve_single_instance_dir(None)
+            {
+                match single_instance::acquire_single_instance(&dir, args.tray_minimized) {
+                    Ok(guard) => _single_instance_guard = Some(guard),
+                    Err(single_instance::AcquireError::AlreadyRunning(probe)) => {
+                        match probe {
+                            single_instance::ActivateProbe::Activated => {
+                                eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                            }
+                            _ => {
+                                eprintln!("Info: AnyMacFS 正在启动中，请稍候");
+                            }
+                        }
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    Err(single_instance::AcquireError::Io(e)) => {
+                        eprintln!("Warning: 初始化单实例锁失败，继续启动: {e}");
+                    }
+                }
+            }
             let fd = match fd_res {
                 Ok(fd) => fd,
                 Err(msg) => {
@@ -727,6 +1043,22 @@ fn main() -> std::process::ExitCode {
                 hook_backend.shutdown();
             });
         } else if let Some(session) = anymacfs::desktop::should_split_sudo_desktop_session() {
+            if enforce_single_instance
+                && let Some(dir) =
+                    single_instance::resolve_single_instance_dir(Some(&session.runtime_dir))
+            {
+                match single_instance::try_activate_existing(&dir, args.tray_minimized, false) {
+                    single_instance::ActivateProbe::Activated => {
+                        eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    single_instance::ActivateProbe::Starting => {
+                        eprintln!("Info: AnyMacFS 正在启动中，请稍候");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    single_instance::ActivateProbe::NotRunning => {}
+                }
+            }
             let handle = match anymacfs::NativeEngineHandle::start() {
                 Ok(h) => h,
                 Err(e) => {
@@ -771,7 +1103,7 @@ fn main() -> std::process::ExitCode {
                 }
             };
         } else {
-            if should_auto_elevate_on_startup(
+            let will_elevate = should_auto_elevate_on_startup(
                 effective_uid_from_proc(),
                 args.has_explicit_api_url,
                 false,
@@ -780,7 +1112,43 @@ fn main() -> std::process::ExitCode {
                 anymacfs::is_container_env(),
                 anymacfs::desktop::can_elevate_via_pkexec(),
                 anymacfs::has_desktop_gui_session(),
-            ) {
+            );
+            if enforce_single_instance
+                && let Some(dir) = single_instance::resolve_single_instance_dir(None)
+            {
+                if will_elevate {
+                    match single_instance::try_activate_existing(&dir, args.tray_minimized, true) {
+                        single_instance::ActivateProbe::Activated => {
+                            eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                            return std::process::ExitCode::SUCCESS;
+                        }
+                        single_instance::ActivateProbe::Starting => {
+                            eprintln!("Info: AnyMacFS 正在启动中，请稍候");
+                            return std::process::ExitCode::SUCCESS;
+                        }
+                        single_instance::ActivateProbe::NotRunning => {}
+                    }
+                } else {
+                    match single_instance::acquire_single_instance(&dir, args.tray_minimized) {
+                        Ok(guard) => _single_instance_guard = Some(guard),
+                        Err(single_instance::AcquireError::AlreadyRunning(probe)) => {
+                            match probe {
+                                single_instance::ActivateProbe::Activated => {
+                                    eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                                }
+                                _ => {
+                                    eprintln!("Info: AnyMacFS 正在启动中，请稍候");
+                                }
+                            }
+                            return std::process::ExitCode::SUCCESS;
+                        }
+                        Err(single_instance::AcquireError::Io(e)) => {
+                            eprintln!("Warning: 初始化单实例锁失败，继续启动: {e}");
+                        }
+                    }
+                }
+            }
+            if will_elevate {
                 let forward_args: Vec<String> = std::env::args().skip(1).collect();
                 match anymacfs::desktop::spawn_pkexec_elevated_self_and_wait_ready(
                     &forward_args,
@@ -794,6 +1162,20 @@ fn main() -> std::process::ExitCode {
                     }
                     anymacfs::desktop::ElevateOutcome::Failed(err) => {
                         eprintln!("Warning: 自动申请管理员权限失败，将以普通用户模式继续启动: {err}");
+                    }
+                }
+                if enforce_single_instance
+                    && let Some(dir) = single_instance::resolve_single_instance_dir(None)
+                {
+                    match single_instance::acquire_single_instance(&dir, args.tray_minimized) {
+                        Ok(guard) => _single_instance_guard = Some(guard),
+                        Err(single_instance::AcquireError::AlreadyRunning(_)) => {
+                            eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                            return std::process::ExitCode::SUCCESS;
+                        }
+                        Err(single_instance::AcquireError::Io(e)) => {
+                            eprintln!("Warning: 初始化单实例锁失败，继续启动: {e}");
+                        }
                     }
                 }
             }
@@ -816,6 +1198,27 @@ fn main() -> std::process::ExitCode {
 
     #[cfg(not(feature = "native-engine"))]
     {
+        if enforce_single_instance
+            && let Some(dir) = single_instance::resolve_single_instance_dir(None)
+        {
+            match single_instance::acquire_single_instance(&dir, args.tray_minimized) {
+                Ok(guard) => _single_instance_guard = Some(guard),
+                Err(single_instance::AcquireError::AlreadyRunning(probe)) => {
+                    match probe {
+                        single_instance::ActivateProbe::Activated => {
+                            eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                        }
+                        _ => {
+                            eprintln!("Info: AnyMacFS 正在启动中，请稍候");
+                        }
+                    }
+                    return std::process::ExitCode::SUCCESS;
+                }
+                Err(single_instance::AcquireError::Io(e)) => {
+                    eprintln!("Warning: 初始化单实例锁失败，继续启动: {e}");
+                }
+            }
+        }
         anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
         let guard = maybe_spawn_backend(&args);
         if let Ok(mut slot) = BACKEND_GUARD.lock() {

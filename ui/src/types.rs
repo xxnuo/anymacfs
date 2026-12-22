@@ -122,6 +122,8 @@ pub struct WebSessionSnapshot {
     pub recent_hotplug: Option<String>,
     #[serde(default)]
     pub recent_hotplug_event: Option<HotplugPromptEvent>,
+    #[serde(default)]
+    pub disk_topology_seq: u64,
     pub stage: Option<String>,
     pub stage_detail: Option<String>,
     pub stage_pct: Option<u8>,

@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,8 @@ type QuitHook = Box<dyn Fn() + Send + Sync + 'static>;
 static NATIVE_BACKEND: RwLock<Option<Arc<dyn NativeBackend>>> = RwLock::new(None);
 static STARTUP_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static QUIT_HOOK: Mutex<Option<QuitHook>> = Mutex::new(None);
+static ACTIVATE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVATE_SHOW_TRAY: AtomicBool = AtomicBool::new(false);
 
 pub fn register_native_backend(backend: Arc<dyn NativeBackend>) {
     if let Ok(mut slot) = NATIVE_BACKEND.write() {
@@ -74,6 +76,21 @@ pub fn run_quit_hook() {
     let hook = QUIT_HOOK.lock().ok().and_then(|mut slot| slot.take());
     if let Some(f) = hook {
         f();
+    }
+}
+
+pub fn request_window_activate(show_tray: bool) {
+    ACTIVATE_SHOW_TRAY.store(show_tray, Ordering::SeqCst);
+    ACTIVATE_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn poll_window_activate(last_seen: &mut u64) -> Option<bool> {
+    let cur = ACTIVATE_SEQ.load(Ordering::SeqCst);
+    if cur != *last_seen {
+        *last_seen = cur;
+        Some(ACTIVATE_SHOW_TRAY.load(Ordering::SeqCst))
+    } else {
+        None
     }
 }
 
