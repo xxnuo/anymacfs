@@ -2007,4 +2007,204 @@ mod tests {
         app.wait_for("text:已取消挂载").unwrap();
         assert!(unmount_called.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn terminal_host_target_survives_status_polling_when_mounted() {
+        struct TermPollingMockBackend {
+            open_targets: Arc<std::sync::Mutex<Vec<String>>>,
+            closed_sids: Arc<std::sync::Mutex<Vec<String>>>,
+            status_hits: Arc<std::sync::atomic::AtomicUsize>,
+            status_body: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl NativeBackend for TermPollingMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/terminal/open" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let target = j
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mut list = self.open_targets.lock().unwrap();
+                    list.push(target.clone());
+                    let sid = if target == "container" {
+                        "pty-host-1"
+                    } else {
+                        "pty-guest-1"
+                    };
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "ok": true,
+                            "session_id": sid
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/terminal/poll") {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"data_hex":""}"#.to_vec(),
+                    });
+                }
+                if method == "POST" && path_and_query == "/api/v1/terminal/close" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if let Some(sid) = j.get("session_id").and_then(|v| v.as_str()) {
+                        self.closed_sids.lock().unwrap().push(sid.to_owned());
+                    }
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true}"#.to_vec(),
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    self.status_hits.fetch_add(1, Ordering::SeqCst);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: self.status_body.lock().unwrap().clone(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let make_status = |ops: u64, free: u64| -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "phase": "mounted",
+                "state": "mounted",
+                "runtime_mode": "native",
+                "idle_timeout_secs": 300,
+                "mounts": [{
+                    "mount_id": "m1",
+                    "display_name": "MacDisk",
+                    "target": "/dev/sdb",
+                    "mount_point": "/mnt/m1",
+                    "finder_root": "/MacDisk",
+                    "phase": "mounted",
+                    "stats": { "read_bytes": ops * 1024, "write_bytes": 0, "ops_total": ops },
+                    "volumes": [{
+                        "vol_id": 1,
+                        "name": "Data",
+                        "dev": "disk4s1",
+                        "fs_type": "apfs",
+                        "capacity_bytes": 1000,
+                        "free_bytes": free,
+                        "finder_path": "/MacDisk/Data"
+                    }]
+                }]
+            }))
+            .unwrap()
+        };
+
+        let _guard = NativeBackendGuard;
+        let open_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let closed_sids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let status_body = Arc::new(std::sync::Mutex::new(make_status(1, 500)));
+        register_native_backend(Arc::new(TermPollingMockBackend {
+            open_targets: Arc::clone(&open_targets),
+            closed_sids: Arc::clone(&closed_sids),
+            status_hits: Arc::clone(&status_hits),
+            status_body: Arc::clone(&status_body),
+        }));
+
+        #[component]
+        fn TermPollHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                state: SessionPhase::Mounted,
+                runtime_mode: "native".to_owned(),
+                idle_timeout_secs: 300,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "MacDisk".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/m1".to_owned(),
+                    finder_root: "/MacDisk".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        name: "Data".to_owned(),
+                        dev: "disk4s1".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        capacity_bytes: 1000,
+                        free_bytes: 500,
+                        finder_path: Some("/MacDisk/Data".to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            store.start_polling();
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<TermPollHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:终端").unwrap();
+        app.wait_for("text:宿主机终端").unwrap();
+        app.press("text:宿主机终端").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !open_targets.lock().unwrap().iter().any(|t| t == "container")
+            && std::time::Instant::now() < deadline
+        {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            open_targets.lock().unwrap().iter().any(|t| t == "container"),
+            "expected container terminal open, got {:?}",
+            *open_targets.lock().unwrap()
+        );
+        app.wait_for("text:已连接").unwrap();
+
+        // Trigger multiple status updates changing stats and free_bytes across polling.
+        let opens_before = open_targets.lock().unwrap().len();
+        for i in 2..=4u64 {
+            let prev_hits = status_hits.load(Ordering::SeqCst);
+            *status_body.lock().unwrap() = make_status(i * 10, 500 - i);
+            app.press("text:刷新").unwrap();
+            let hit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while status_hits.load(Ordering::SeqCst) <= prev_hits
+                && std::time::Instant::now() < hit_deadline
+            {
+                let _ = app.settle();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = app.settle();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = app.settle();
+
+        let opens_after = open_targets.lock().unwrap().clone();
+        assert_eq!(
+            opens_after.len(),
+            opens_before,
+            "status polling must not reopen terminal, opens={opens_after:?}"
+        );
+        assert!(
+            !closed_sids.lock().unwrap().iter().any(|s| s == "pty-host-1"),
+            "status polling must not close host PTY, closed={:?}",
+            *closed_sids.lock().unwrap()
+        );
+        app.wait_for("text:已连接").unwrap();
+    }
 }

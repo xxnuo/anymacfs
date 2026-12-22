@@ -218,7 +218,7 @@ impl TermCtl {
 
 pub fn terminal_view(store: AppStore) -> AnyElement {
     let term_ref = component_ref::<Terminal>();
-    let initial_target = if store.mounted_count() > 0 {
+    let initial_target = if untracked(|| store.mounted_count() > 0) {
         TermTarget::Guest
     } else {
         TermTarget::Container

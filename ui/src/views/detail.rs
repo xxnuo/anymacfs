@@ -137,15 +137,19 @@ fn mount_detail(store: AppStore, mount_id: String) -> AnyElement {
                             .flex_col()
                             .child(dynamic({
                                 let mid_tabs = mid_tabs.clone();
-                                move || match store.detail_tab.get() {
-                                    DetailTab::Overview => mount_overview_tab(
-                                        store,
-                                        entry_memo,
-                                        passphrase,
-                                        mid_tabs.clone(),
-                                    ),
-                                    DetailTab::Files => finder::finder_view(store),
-                                    DetailTab::Terminal => terminal_view::terminal_view(store),
+                                move || {
+                                    let tab = store.detail_tab.get();
+                                    let mid_tabs = mid_tabs.clone();
+                                    untracked(move || match tab {
+                                        DetailTab::Overview => mount_overview_tab(
+                                            store,
+                                            entry_memo,
+                                            passphrase,
+                                            mid_tabs,
+                                        ),
+                                        DetailTab::Files => finder::finder_view(store),
+                                        DetailTab::Terminal => terminal_view::terminal_view(store),
+                                    })
                                 }
                             })),
                     )
@@ -179,19 +183,22 @@ fn host_disk_detail(store: AppStore, disk_path: String) -> AnyElement {
                         .min_h_0()
                         .w_full()
                         .flex_col()
-                        .child(dynamic(move || match store.detail_tab.get() {
-                            DetailTab::Overview => host_disk_overview_tab(store, disk_memo),
-                            DetailTab::Files => view()
-                                .size_full()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .p(px(tokens::SPACE_6))
-                                .gap(px(tokens::SPACE_3))
-                                .child(wp::body("此磁盘尚未挂载"))
-                                .child(wp::caption("请先点击右上角“挂载硬盘”，挂载完成后即可浏览文件。"))
-                                .into_element(),
-                            DetailTab::Terminal => terminal_view::terminal_view(store),
+                        .child(dynamic(move || {
+                            let tab = store.detail_tab.get();
+                            untracked(move || match tab {
+                                DetailTab::Overview => host_disk_overview_tab(store, disk_memo),
+                                DetailTab::Files => view()
+                                    .size_full()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .p(px(tokens::SPACE_6))
+                                    .gap(px(tokens::SPACE_3))
+                                    .child(wp::body("此磁盘尚未挂载"))
+                                    .child(wp::caption("请先点击右上角“挂载硬盘”，挂载完成后即可浏览文件。"))
+                                    .into_element(),
+                                DetailTab::Terminal => terminal_view::terminal_view(store),
+                            })
                         })),
                 )
         }))
@@ -328,7 +335,7 @@ fn mount_hero_header(
                             match phase {
                                 SessionPhase::Mounted => {
                                     let show_open = store.is_desktop_native()
-                                        || store.status.with(|s| s.desktop_gui);
+                                        || store.status.with_untracked(|s| s.desktop_gui);
 
                                     view()
                                         .flex_row()
