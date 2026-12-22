@@ -159,6 +159,102 @@ pub async fn post_mount(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let effective_ro = params
+        .read_only
+        .map(|ro| ro || active_snapshot.is_some())
+        .unwrap_or_else(|| state.config.read_only || active_snapshot.is_some());
+    let allow_shared_ro = state.config.allow_shared_ro;
+    let auto_unmount_confirmed = params.auto_unmount_host_conflicts;
+
+    // Pre-flight host partition conflict check before creating any Booting placeholder.
+    // Never silently unmount host partitions without explicit user confirmation.
+    let target_check = target.clone();
+    let conflict_check = tokio::task::spawn_blocking(move || {
+        crate::disk::inspect_host_mount_conflicts(&target_check, effective_ro, allow_shared_ro)
+    })
+    .await;
+    if let Ok(Ok(report)) = conflict_check {
+        if !report.conflicts.is_empty() {
+            if !auto_unmount_confirmed {
+                let msg = if report.can_auto_unmount {
+                    format!(
+                        "检测到目标 {} 的关联分区已在宿主机挂载，需您确认后才能安全卸载并继续挂载",
+                        target
+                    )
+                } else {
+                    report.blocked_reason.clone().unwrap_or_else(|| {
+                        format!(
+                            "检测到目标 {} 的关联分区已在宿主机挂载，当前无法自动卸载",
+                            target
+                        )
+                    })
+                };
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "host_mount_conflict",
+                        "message": msg,
+                        "can_auto_unmount": report.can_auto_unmount,
+                        "blocked_reason": report.blocked_reason,
+                        "host_conflicts": report.conflicts,
+                    })),
+                )
+                    .into_response();
+            }
+
+            let target_unmount = target.clone();
+            let resolve_res = tokio::task::spawn_blocking(move || {
+                crate::disk::resolve_host_mount_conflicts(
+                    &target_unmount,
+                    effective_ro,
+                    allow_shared_ro,
+                )
+            })
+            .await;
+            match resolve_res {
+                Ok(Ok(unmounted)) => {
+                    if !unmounted.is_empty() {
+                        let summary: Vec<String> = unmounted
+                            .iter()
+                            .map(|u| format!("{} ({}, {})", u.source, u.mount_point, u.fstype))
+                            .collect();
+                        let msg =
+                            format!("已按用户确认安全卸载宿主机冲突分区: {}", summary.join(", "));
+                        info!(target = %target, "{msg}");
+                        state.push_log(msg).await;
+                    }
+                }
+                Ok(Err(crate::disk::DiskSafetyError::HostMountBusy {
+                    detail,
+                    busy_processes,
+                    ..
+                })) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "mount_busy",
+                            "message": detail,
+                            "busy_processes": busy_processes,
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(Err(e)) => {
+                    return err_response(StatusCode::CONFLICT, "conflict", e.to_string());
+                }
+                Err(e) => {
+                    return err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("卸载宿主机冲突分区任务异常: {e}"),
+                    );
+                }
+            }
+        }
+    }
+
     let canon_target = canonical_target_key(&target).await;
     let display_name = derive_display_name(&target);
     let mount_id = state.next_mount_id();
@@ -303,6 +399,35 @@ pub async fn post_unlock(
     State(state): State<WebAppState>,
     Json(params): Json<UnlockParams>,
 ) -> Response {
+    if params.skip_locked {
+        info!(mount_id = ?params.mount_id, "收到 Web API 跳过加密卷、仅挂载未加密卷请求");
+        return match state.controller.unlock(params).await {
+            Ok(resp) if resp.unlocked => {
+                state
+                    .push_log("已跳过加密卷，正在仅挂载同盘未加密卷".to_string())
+                    .await;
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "unlocked": true,
+                        "skipped": true,
+                        "device": "",
+                        "message": resp.message.unwrap_or_else(|| "已跳过加密卷，正在挂载未加密卷".to_string()),
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(resp) => err_response(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                resp.message
+                    .unwrap_or_else(|| "无法跳过加密卷".to_string()),
+            ),
+            Err(e) => controller_err_response(e),
+        };
+    }
+
     if params.device.trim().is_empty() || params.passphrase.is_empty() {
         return err_response(
             StatusCode::BAD_REQUEST,
@@ -485,10 +610,18 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
                         SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
                     )
                 {
+                    let is_cancel = matches!(m.phase, SessionPhase::Booting | SessionPhase::Locked);
                     m.phase = SessionPhase::Unmounting;
-                    m.stage = Some("syncing_cache".to_string());
-                    m.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
-                    m.stage_pct = Some(25);
+                    if is_cancel {
+                        m.stage = Some("cancelling".to_string());
+                        m.stage_detail = Some("正在取消挂载并释放设备...".to_string());
+                        m.stage_pct = Some(50);
+                        m.locked_devices.clear();
+                    } else {
+                        m.stage = Some("syncing_cache".to_string());
+                        m.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
+                        m.stage_pct = Some(25);
+                    }
                 }
             }
             snap.recompute_aggregate_from_mounts(&state.config);
@@ -496,10 +629,17 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
             snap.phase,
             SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Mounted
         ) {
+            let is_cancel = matches!(snap.phase, SessionPhase::Booting | SessionPhase::Locked);
             snap.set_phase(SessionPhase::Unmounting);
-            snap.stage = Some("syncing_cache".to_string());
-            snap.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
-            snap.stage_pct = Some(25);
+            if is_cancel {
+                snap.stage = Some("cancelling".to_string());
+                snap.stage_detail = Some("正在取消挂载并释放设备...".to_string());
+                snap.stage_pct = Some(50);
+            } else {
+                snap.stage = Some("syncing_cache".to_string());
+                snap.stage_detail = Some("正在将缓存数据安全刷入物理硬盘...".to_string());
+                snap.stage_pct = Some(25);
+            }
         }
     }
 

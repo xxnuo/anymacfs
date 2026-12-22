@@ -790,6 +790,103 @@ fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
         server_thread: Some(server_thread),
     };
 
+    // (a) Verify canceling while locked exits cleanly to idle without hanging.
+    let (st_c, m_c) = sb.req_json(
+        "POST",
+        "/api/v1/mount",
+        Some(json!({
+            "target": multi_img.to_string_lossy(),
+            "read_only": false,
+            "fast_boot": true
+        })),
+    );
+    assert_eq!(st_c, 202, "mount multi_apfs.img for cancel check: {m_c}");
+    let mid_c = m_c["mount_id"].as_str().unwrap().to_string();
+    let locked_c = sb.wait_mount_phase(&mid_c, "locked", Duration::from_secs(120));
+    assert_eq!(
+        locked_c["locked_devices"].as_array().map(|a| a.len()),
+        Some(1),
+        "expected 1 locked volume before cancel: {locked_c}"
+    );
+    let preview_vols_c = locked_c["volumes"].as_array().expect("preview volumes");
+    assert!(
+        preview_vols_c.iter().any(|v| v["locked"] == true)
+            && preview_vols_c.iter().any(|v| v["locked"] == false),
+        "expected both locked and unlocked volumes listed in locked state: {locked_c}"
+    );
+    let cancel_start = std::time::Instant::now();
+    let (cst, cbody) = sb.req_json(
+        "POST",
+        "/api/v1/unmount",
+        Some(json!({ "mount_id": mid_c, "all": false, "force": false, "stop_vm": true })),
+    );
+    assert_eq!(cst, 200, "cancel locked mount failed: {cbody}");
+    assert_eq!(cbody["message"].as_str(), Some("已取消挂载"));
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(15),
+        "cancel while locked took too long: {:?}",
+        cancel_start.elapsed()
+    );
+    let (_, status_after_cancel) = sb.req_json("GET", "/api/v1/status", None);
+    assert!(
+        status_after_cancel["mounts"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "expected empty mounts after cancel: {status_after_cancel}"
+    );
+
+    // (b) Verify skip_locked mounts only the unencrypted APFS volume with full R/W FUSE access.
+    let (st_s, m_s) = sb.req_json(
+        "POST",
+        "/api/v1/mount",
+        Some(json!({
+            "target": multi_img.to_string_lossy(),
+            "read_only": false,
+            "fast_boot": true
+        })),
+    );
+    assert_eq!(st_s, 202, "mount multi_apfs.img for skip_locked check: {m_s}");
+    let mid_s = m_s["mount_id"].as_str().unwrap().to_string();
+    let _locked_s = sb.wait_mount_phase(&mid_s, "locked", Duration::from_secs(120));
+    let (skst, skbody) = sb.req_json(
+        "POST",
+        "/api/v1/unlock",
+        Some(json!({ "mount_id": mid_s, "skip_locked": true })),
+    );
+    assert_eq!(skst, 200, "skip_locked unlock request failed: {skbody}");
+    assert_eq!(skbody["skipped"].as_bool(), Some(true));
+    let mounted_s = sb.wait_mount_phase(&mid_s, "mounted", Duration::from_secs(60));
+    let vols_s = mounted_s["volumes"].as_array().expect("skip_locked volumes");
+    assert_eq!(
+        vols_s.len(),
+        1,
+        "expected only 1 unencrypted volume mounted with skip_locked: {mounted_s}"
+    );
+    let froot_s = vols_s[0]["finder_path"].as_str().expect("finder_path");
+    let mp_s = PathBuf::from(mounted_s["mount_point"].as_str().unwrap());
+    let sample_s = work_dir.join("skip_locked_sample.txt");
+    let payload_s = "skip-locked-plain-only-".repeat(32);
+    fs::write(&sample_s, payload_s.as_bytes()).unwrap();
+    let expected_sha_s = sha256_bytes(payload_s.as_bytes());
+    let imported_s = sb
+        .client()
+        .import_local_file(&sample_s, froot_s)
+        .expect("import into plain volume under skip_locked");
+    let subpath_s = vols_s[0]["mount_subpath"]
+        .as_str()
+        .unwrap_or("/")
+        .trim_start_matches('/');
+    let fuse_file_s = mp_s.join(subpath_s).join("skip_locked_sample.txt");
+    assert_eq!(sha256_file(&fuse_file_s), expected_sha_s);
+    let _ = imported_s;
+    let (est_s, ebody_s) = sb.req_json(
+        "POST",
+        "/api/v1/unmount",
+        Some(json!({ "all": true, "force": false, "stop_vm": true })),
+    );
+    assert_eq!(est_s, 200, "unmount after skip_locked failed: {ebody_s}");
+
+    // (c) Full unlock with passphrase still mounts BOTH APFS containers.
     let (st, m) = sb.req_json(
         "POST",
         "/api/v1/mount",
@@ -1151,15 +1248,88 @@ fn real_machine_sudo_auto_unmount_host_conflict_e2e() {
             .expect("mount loop partition");
         assert!(mnt_out.status.success(), "mount failed: {}", String::from_utf8_lossy(&mnt_out.stderr));
 
-        // 1. Busy process holding cwd inside host_mnt must fail safely without unmounting.
+        // 1. API pre-flight without confirmation MUST return 409 host_mount_conflict and keep mounted.
+        let cache_dir = root_dir.join("cache");
+        let run_dir = root_dir.join("run");
+        let mnt_dir = root_dir.join("mnt");
+        for d in [&cache_dir, &run_dir, &mnt_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        if let Some(user_cache) = find_user_cache_dir() {
+            let runtime_src = user_cache.join("runtime");
+            if runtime_src.exists() {
+                let _ = std::os::unix::fs::symlink(&runtime_src, cache_dir.join("runtime"));
+            }
+        }
+        let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+            cache_dir: Some(cache_dir),
+            run_dir: Some(run_dir),
+            mount_point: Some(mnt_dir),
+            assets_dir: None,
+            idle_timeout_secs: Some(0),
+        })
+        .expect("start NativeEngineHandle in root host-conflict test");
+
+        let rep_conflict = handle.call_in_process_sync(InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: serde_json::to_vec(&json!({
+                "target": loop_dev,
+                "read_only": false,
+                "fast_boot": false
+            }))
+            .unwrap(),
+        });
+        assert_eq!(
+            rep_conflict.status,
+            409,
+            "expected 409 host_mount_conflict, got {}: {}",
+            rep_conflict.status,
+            String::from_utf8_lossy(&rep_conflict.body)
+        );
+        let conflict_json: Value = serde_json::from_slice(&rep_conflict.body).unwrap();
+        assert_eq!(conflict_json["error"].as_str(), Some("host_mount_conflict"));
+        assert_eq!(conflict_json["can_auto_unmount"].as_bool(), Some(true));
+        assert!(
+            anymacfs::check_host_mount_conflicts(&loop_dev, false, false).is_err(),
+            "mount must remain active when confirmation flag is false"
+        );
+
+        // 2. Busy process holding cwd inside host_mnt must fail safely without unmounting.
         let mut busy = Command::new("sleep")
             .arg("30")
             .current_dir(&host_mnt)
             .spawn()
             .expect("spawn busy sleep");
+        let rep_busy = handle.call_in_process_sync(InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: serde_json::to_vec(&json!({
+                "target": loop_dev,
+                "read_only": false,
+                "fast_boot": false,
+                "auto_unmount_host_conflicts": true
+            }))
+            .unwrap(),
+        });
         let busy_res = anymacfs::resolve_host_mount_conflicts(&loop_dev, false, false);
         let _ = busy.kill();
         let _ = busy.wait();
+        assert_eq!(
+            rep_busy.status,
+            409,
+            "expected 409 mount_busy from API, got {}: {}",
+            rep_busy.status,
+            String::from_utf8_lossy(&rep_busy.body)
+        );
+        let busy_json: Value = serde_json::from_slice(&rep_busy.body).unwrap();
+        assert_eq!(busy_json["error"].as_str(), Some("mount_busy"));
+        assert!(
+            busy_json["busy_processes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["comm"].as_str().is_some_and(|c| c.contains("sleep")))),
+            "expected sleep in API busy_processes: {busy_json}"
+        );
         match busy_res {
             Err(anymacfs::DiskSafetyError::HostMountBusy { busy_processes, .. }) => {
                 assert!(
@@ -1174,15 +1344,53 @@ fn real_machine_sudo_auto_unmount_host_conflict_e2e() {
             "mount must remain active when busy"
         );
 
-        // 2. Once idle, auto-unmount cleanly removes the conflicting host partition mount.
-        let ok_unmounted = anymacfs::resolve_host_mount_conflicts(&loop_dev, false, false)
-            .expect("auto-unmount idle host partition conflict");
-        assert_eq!(ok_unmounted.len(), 1);
-        assert_eq!(ok_unmounted[0].source, part_dev);
+        // 3. Once idle, confirmed auto-unmount cleanly removes the conflicting host partition mount.
+        // Pass an invalid macos_version so the background mount_with_id fails fast in build_mount_cfg
+        // after post_mount completes conflict resolution, without downloading BaseSystem.dmg.
+        let rep_ok = handle.call_in_process_sync(InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: serde_json::to_vec(&json!({
+                "target": loop_dev,
+                "read_only": false,
+                "fast_boot": false,
+                "macos_version": "skip-vm-boot",
+                "auto_unmount_host_conflicts": true
+            }))
+            .unwrap(),
+        });
+        assert_eq!(
+            rep_ok.status,
+            202,
+            "expected 202 after confirmed auto-unmount, got {}: {}",
+            rep_ok.status,
+            String::from_utf8_lossy(&rep_ok.body)
+        );
         assert!(
             anymacfs::check_host_mount_conflicts(&loop_dev, false, false).is_ok(),
-            "conflict check must pass after auto-unmount"
+            "conflict check must pass after confirmed auto-unmount"
         );
+        // Wait briefly for build_mount_cfg to reject the sentinel macos_version cleanly.
+        let ok_json: Value = serde_json::from_slice(&rep_ok.body).unwrap();
+        let mid_ok = ok_json["mount_id"].as_str().unwrap_or_default().to_string();
+        for _ in 0..40 {
+            let st_rep = handle.call_in_process_sync(InProcessRequest {
+                method: "GET".into(),
+                path_and_query: "/api/v1/status".into(),
+                body: Vec::new(),
+            });
+            let st_json: Value = serde_json::from_slice(&st_rep.body).unwrap_or_default();
+            let done = st_json["mounts"].as_array().is_none_or(|arr| {
+                arr.iter()
+                    .find(|m| m["mount_id"].as_str() == Some(mid_ok.as_str()))
+                    .is_none_or(|m| m["phase"].as_str() == Some("error"))
+            });
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        handle.shutdown();
         return;
     }
 

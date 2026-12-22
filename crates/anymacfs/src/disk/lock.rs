@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
@@ -275,6 +276,23 @@ pub struct AutoUnmountedHostMount {
     pub fstype: String,
 }
 
+/// Public summary of a conflicting host/container mount detected on a target disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostMountConflictItem {
+    pub source: String,
+    pub mount_point: String,
+    pub fstype: String,
+    pub read_only: bool,
+}
+
+/// Read-only inspection report for host/container mount conflicts on a target disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostMountConflictReport {
+    pub conflicts: Vec<HostMountConflictItem>,
+    pub can_auto_unmount: bool,
+    pub blocked_reason: Option<String>,
+}
+
 enum UnmountAttempt {
     Ok,
     Busy,
@@ -532,6 +550,103 @@ where
     }
 
     Ok(unmounted)
+}
+
+fn inspect_host_mount_conflicts_with(
+    raw_target: &str,
+    conflicts: &[MountEntry],
+    is_system_disk: bool,
+    euid: u32,
+) -> HostMountConflictReport {
+    let items: Vec<HostMountConflictItem> = conflicts
+        .iter()
+        .map(|e| HostMountConflictItem {
+            source: e.source.clone(),
+            mount_point: e.mount_point.clone(),
+            fstype: e.fstype.clone(),
+            read_only: e.is_ro,
+        })
+        .collect();
+
+    if conflicts.is_empty() {
+        return HostMountConflictReport {
+            conflicts: items,
+            can_auto_unmount: true,
+            blocked_reason: None,
+        };
+    }
+
+    if is_system_disk {
+        let first = &conflicts[0];
+        return HostMountConflictReport {
+            conflicts: items,
+            can_auto_unmount: false,
+            blocked_reason: Some(format!(
+                "目标 {} 为系统内置磁盘，拒绝自动卸载 {} (fstype={})",
+                raw_target, first.mount_point, first.fstype
+            )),
+        };
+    }
+
+    if let Some(sys_entry) = conflicts
+        .iter()
+        .find(|e| is_protected_system_mountpoint(&e.mount_point))
+    {
+        return HostMountConflictReport {
+            conflicts: items,
+            can_auto_unmount: false,
+            blocked_reason: Some(format!(
+                "目标 {} 的关联设备 ({}) 挂载于受保护系统目录 {} (fstype={})，拒绝自动卸载",
+                raw_target, sys_entry.source, sys_entry.mount_point, sys_entry.fstype
+            )),
+        };
+    }
+
+    if euid != 0 {
+        return HostMountConflictReport {
+            conflicts: items,
+            can_auto_unmount: false,
+            blocked_reason: Some(
+                "当前未以管理员权限运行，请点击“提权重启”或先在系统中手动卸载上述分区后再挂载"
+                    .to_string(),
+            ),
+        };
+    }
+
+    HostMountConflictReport {
+        conflicts: items,
+        can_auto_unmount: true,
+        blocked_reason: None,
+    }
+}
+
+/// Inspects conflicting host/container mounts on `target` WITHOUT unmounting anything.
+pub fn inspect_host_mount_conflicts(
+    target: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<HostMountConflictReport, DiskSafetyError> {
+    let (watch, mountinfo, mounts) = load_host_mount_check_inputs(target)?;
+    let conflicts = collect_host_mount_conflicts_with_inputs(
+        target,
+        &watch,
+        &mountinfo,
+        &mounts,
+        read_only,
+        allow_shared_ro,
+    );
+    if conflicts.is_empty() {
+        return Ok(HostMountConflictReport {
+            conflicts: Vec::new(),
+            can_auto_unmount: true,
+            blocked_reason: None,
+        });
+    }
+    let is_sys = is_host_system_disk(target);
+    let euid = unsafe { libc::geteuid() };
+    Ok(inspect_host_mount_conflicts_with(
+        target, &conflicts, is_sys, euid,
+    ))
 }
 
 /// Checks for conflicting host/container mounts on `target` and, when running as root on a
@@ -2138,5 +2253,39 @@ mod tests {
         .unwrap_err();
         assert!(!called);
         assert!(matches!(err, DiskSafetyError::HostMountConflict { .. }));
+    }
+
+    #[test]
+    fn inspect_host_mount_conflicts_reports_eligibility_without_unmounting() {
+        let empty = inspect_host_mount_conflicts_with("/dev/sdb", &[], false, 1000);
+        assert!(empty.conflicts.is_empty());
+        assert!(empty.can_auto_unmount);
+        assert!(empty.blocked_reason.is_none());
+
+        let media = vec![mk_conflict_entry(
+            "/dev/sdb2",
+            "/run/media/xxnuo/UNIXNU_XFER",
+            "exfat",
+            false,
+        )];
+        let root_ok = inspect_host_mount_conflicts_with("/dev/sdb", &media, false, 0);
+        assert_eq!(root_ok.conflicts.len(), 1);
+        assert_eq!(root_ok.conflicts[0].source, "/dev/sdb2");
+        assert!(!root_ok.conflicts[0].read_only);
+        assert!(root_ok.can_auto_unmount);
+        assert!(root_ok.blocked_reason.is_none());
+
+        let non_root = inspect_host_mount_conflicts_with("/dev/sdb", &media, false, 1000);
+        assert!(!non_root.can_auto_unmount);
+        assert!(non_root.blocked_reason.is_some());
+
+        let sys_disk = inspect_host_mount_conflicts_with("/dev/nvme0n1", &media, true, 0);
+        assert!(!sys_disk.can_auto_unmount);
+        assert!(sys_disk.blocked_reason.is_some());
+
+        let home = vec![mk_conflict_entry("/dev/sda1", "/home", "btrfs", false)];
+        let protected = inspect_host_mount_conflicts_with("/dev/sda", &home, false, 0);
+        assert!(!protected.can_auto_unmount);
+        assert!(protected.blocked_reason.is_some());
     }
 }

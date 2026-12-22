@@ -8,8 +8,9 @@ pub mod scan;
 #[allow(unused_imports)]
 pub use lock::{
     acquire_target_lock, check_host_mount_conflicts, cleanup_stale_fuse_mount,
-    detect_mount_busy_processes, is_host_system_disk, resolve_host_mount_conflicts,
-    AutoUnmountedHostMount, BusyProcessInfo, DiskSafetyError, TargetLockGuard,
+    detect_mount_busy_processes, inspect_host_mount_conflicts, is_host_system_disk,
+    resolve_host_mount_conflicts, AutoUnmountedHostMount, BusyProcessInfo, DiskSafetyError,
+    HostMountConflictItem, HostMountConflictReport, TargetLockGuard,
 };
 #[allow(unused_imports)]
 pub use scan::{

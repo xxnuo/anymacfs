@@ -1916,6 +1916,7 @@ mod tests {
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,
+            auto_unmount_host: false,
             daemon: false,
             probe_only: false,
         };
@@ -2165,6 +2166,7 @@ mod tests {
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,
+            auto_unmount_host: false,
             daemon: false,
             probe_only: false,
         };

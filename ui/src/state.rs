@@ -9,8 +9,8 @@ use nsh_wpui::{self as wp, ThemeMode};
 use crate::{
     api::{ApiClient, ApiError},
     types::{
-        BusyProcessInfo, DiskListResult, HostDiskInfo, HotplugPromptEvent, MountRequest,
-        MountedDiskEntry, SessionPhase, UnmountRequest, WebSessionSnapshot,
+        BusyProcessInfo, DiskListResult, HostDiskInfo, HostMountConflictItem, HotplugPromptEvent,
+        MountRequest, MountedDiskEntry, SessionPhase, UnmountRequest, WebSessionSnapshot,
     },
 };
 
@@ -56,6 +56,17 @@ pub struct ToastMessage {
 pub enum BusyAction {
     Unmount,
     Sleep,
+    MountAutoUnmount { target: String, read_only: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostConflictModalState {
+    pub target: String,
+    pub read_only: bool,
+    pub message: String,
+    pub can_auto_unmount: bool,
+    pub blocked_reason: Option<String>,
+    pub host_conflicts: Vec<HostMountConflictItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +117,7 @@ pub fn is_image_target(target: &str) -> bool {
 
 #[derive(Clone, Copy)]
 pub struct AppStore {
+    pub root_owner: Owner,
     pub api: ApiClient,
     pub status: Signal<WebSessionSnapshot>,
     pub disks: Signal<DiskListResult>,
@@ -127,6 +139,7 @@ pub struct AppStore {
     pub toast_seq: Signal<u64>,
     pub finder_path: Signal<SharedString>,
     pub busy_modal: Signal<Option<BusyModalState>>,
+    pub host_conflict_modal: Signal<Option<HostConflictModalState>>,
     pub pending_unplug_notices: Signal<Vec<UnplugNotice>>,
     pub sticky_ro_map: Signal<HashMap<String, bool>>,
     pub dismissed_error_ids: Signal<HashSet<String>>,
@@ -148,6 +161,7 @@ impl AppStore {
     pub fn create() -> Self {
         let api = ApiClient::from_defaults();
         Self {
+            root_owner: Owner::current(),
             api,
             status: signal(WebSessionSnapshot::default()),
             disks: signal(DiskListResult::default()),
@@ -169,6 +183,7 @@ impl AppStore {
             toast_seq: signal(0),
             finder_path: signal(SharedString::from("/")),
             busy_modal: signal(None),
+            host_conflict_modal: signal(None),
             pending_unplug_notices: signal(Vec::new()),
             sticky_ro_map: signal(HashMap::new()),
             dismissed_error_ids: signal(HashSet::new()),
@@ -197,6 +212,12 @@ impl AppStore {
 
     pub fn is_direct_backend(self) -> bool {
         crate::backend::native_backend().is_some()
+    }
+
+    fn spawn_root(self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.root_owner.run(move || {
+            let _ = spawn(future);
+        });
     }
 
     pub fn has_transitional_activity(self) -> bool {
@@ -255,16 +276,18 @@ impl AppStore {
             is_error,
         }));
         let toast = self.toast;
-        set_timeout(
-            Duration::from_millis(if is_error { 5200 } else { 3600 }),
-            move || {
-                let matches =
-                    toast.with_untracked(|t| t.as_ref().is_some_and(|x| x.id == next_id));
-                if matches {
-                    toast.set(None);
-                }
-            },
-        );
+        self.root_owner.run(move || {
+            set_timeout(
+                Duration::from_millis(if is_error { 5200 } else { 3600 }),
+                move || {
+                    let matches =
+                        toast.with_untracked(|t| t.as_ref().is_some_and(|x| x.id == next_id));
+                    if matches {
+                        toast.set(None);
+                    }
+                },
+            );
+        });
     }
 
     pub fn dismiss_toast(self) {
@@ -594,10 +617,35 @@ impl AppStore {
         self.busy_modal.set(None);
     }
 
+    pub fn dismiss_host_conflict_modal(self) {
+        self.host_conflict_modal.set(None);
+    }
+
+    pub fn confirm_auto_unmount_and_mount(self) {
+        let Some(modal) = self.host_conflict_modal.get_untracked() else {
+            return;
+        };
+        if !modal.can_auto_unmount {
+            return;
+        }
+        self.host_conflict_modal.set(None);
+        self.mount_target_inner(modal.target, modal.read_only, true);
+    }
+
+    pub fn retry_mount_busy(self) {
+        let Some(modal) = self.busy_modal.get_untracked() else {
+            return;
+        };
+        if let BusyAction::MountAutoUnmount { target, read_only } = modal.action {
+            self.busy_modal.set(None);
+            self.mount_target_inner(target, read_only, true);
+        }
+    }
+
     pub fn copy_text(self, value: impl Into<String>, label: &'static str) {
         let val = value.into();
         let store = self;
-        spawn(async move {
+        store.spawn_root(async move {
             let _ = set_clipboard_text(val).await;
             store.show_toast(format!("已复制{label}"), false);
         });
@@ -610,7 +658,7 @@ impl AppStore {
         host_fallback: Option<String>,
     ) {
         let store = self;
-        spawn(async move {
+        store.spawn_root(async move {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(backend) = crate::backend::native_backend()
                 && let Some(ref hp) = host_fallback
@@ -648,7 +696,7 @@ impl AppStore {
     pub fn refresh_all(self) {
         let store = self;
         store.refreshing.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             store.poll_once(true).await;
             store.refreshing.set(false);
         });
@@ -656,7 +704,7 @@ impl AppStore {
 
     pub fn start_polling(self) {
         let store = self;
-        spawn(async move {
+        store.spawn_root(async move {
             store.api.init_web_endpoint_from_app_url().await;
             store.poll_once(true).await;
             let mut tick: u32 = 0;
@@ -725,6 +773,15 @@ impl AppStore {
     }
 
     pub fn mount_target(self, target: String, read_only: bool) {
+        self.mount_target_inner(target, read_only, false);
+    }
+
+    fn mount_target_inner(
+        self,
+        target: String,
+        read_only: bool,
+        auto_unmount_host_conflicts: bool,
+    ) {
         let trimmed = target.trim().to_owned();
         if trimmed.is_empty() {
             self.show_toast("请填写磁盘设备路径或镜像文件路径", true);
@@ -733,10 +790,11 @@ impl AppStore {
         self.set_ro_preferred(trimmed.clone(), read_only);
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             let req = MountRequest {
                 target: trimmed.clone(),
                 read_only: Some(read_only),
+                auto_unmount_host_conflicts,
                 ..MountRequest::default()
             };
             match store.api.post_mount(&req).await {
@@ -750,11 +808,48 @@ impl AppStore {
                     if let Some(mid) = resp.mount_id {
                         store.selected_item.set(Some(SelectedItem::Mount(mid)));
                     }
+                    store.host_conflict_modal.set(None);
+                    store.busy_modal.set(None);
                     store.show_image_modal.set(false);
                     store.show_settings.set(false);
                     store.detail_tab.set(DetailTab::Overview);
                     store.show_toast(msg, false);
                     store.poll_once(true).await;
+                }
+                Err(ApiError::HostConflict {
+                    message,
+                    can_auto_unmount,
+                    blocked_reason,
+                    host_conflicts,
+                }) => {
+                    store.show_image_modal.set(false);
+                    store.host_conflict_modal.set(Some(HostConflictModalState {
+                        target: trimmed,
+                        read_only,
+                        message,
+                        can_auto_unmount,
+                        blocked_reason,
+                        host_conflicts,
+                    }));
+                }
+                Err(ApiError::Busy {
+                    message,
+                    busy_processes,
+                    ..
+                }) => {
+                    store.show_image_modal.set(false);
+                    store.busy_modal.set(Some(BusyModalState {
+                        action: BusyAction::MountAutoUnmount {
+                            target: trimmed.clone(),
+                            read_only,
+                        },
+                        mount_id: None,
+                        target: Some(trimmed),
+                        all: false,
+                        display_name: "宿主机冲突分区".to_owned(),
+                        message,
+                        busy_processes,
+                    }));
                 }
                 Err(err) => {
                     store.show_toast(err.to_string(), true);
@@ -781,11 +876,12 @@ impl AppStore {
             s.insert(key.clone());
         });
         let store = self;
-        spawn(async move {
+        store.spawn_root(async move {
             let req = crate::types::UnlockRequest {
                 mount_id,
                 device,
                 passphrase,
+                skip_locked: false,
             };
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
@@ -817,10 +913,82 @@ impl AppStore {
         });
     }
 
+    pub fn skip_locked_volumes(self, mount_id: String) {
+        let key = mount_id.clone();
+        let key_done = key.clone();
+        self.unlock_errors.update(|m| {
+            m.remove(&key);
+        });
+        self.unlock_busy.update(|s| {
+            s.insert(key.clone());
+        });
+        let store = self;
+        store.spawn_root(async move {
+            let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
+            let req = crate::types::UnlockRequest {
+                mount_id: mid_opt,
+                device: String::new(),
+                passphrase: String::new(),
+                skip_locked: true,
+            };
+            match store.api.post_unlock(&req).await {
+                Ok(resp) if resp.unlocked => {
+                    let msg = if resp.message.trim().is_empty() {
+                        "已跳过加密卷，正在挂载未加密卷".to_owned()
+                    } else {
+                        resp.message
+                    };
+                    store.show_toast(msg, false);
+                    store.poll_once(false).await;
+                }
+                Ok(resp) => {
+                    let msg = if resp.message.trim().is_empty() {
+                        "无法跳过加密卷".to_owned()
+                    } else {
+                        resp.message
+                    };
+                    store.unlock_errors.update(|m| {
+                        m.insert(key_done.clone(), msg.clone());
+                    });
+                    store.show_toast(msg, true);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    store.unlock_errors.update(|m| {
+                        m.insert(key_done.clone(), msg.clone());
+                    });
+                    store.show_toast(msg, true);
+                }
+            }
+            store.unlock_busy.update(|s| {
+                s.remove(&key_done);
+            });
+        });
+    }
+
+    pub fn cancel_mount(self, mount_id: String, display_name: String) {
+        let store = self;
+        store.action_busy.set(true);
+        store.spawn_root(async move {
+            let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
+            let req = UnmountRequest {
+                mount_id: mid_opt.clone(),
+                target: None,
+                all: false,
+                force: false,
+                stop_vm: true,
+            };
+            store
+                .handle_unmount_result(req, display_name, mid_opt, None, false, false)
+                .await;
+            store.action_busy.set(false);
+        });
+    }
+
     pub fn unmount_disk(self, mount_id: String, display_name: String, force: bool) {
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
             let req = UnmountRequest {
                 mount_id: mid_opt.clone(),
@@ -830,7 +998,7 @@ impl AppStore {
                 stop_vm: true,
             };
             store
-                .handle_unmount_result(req, display_name, mid_opt, None, false)
+                .handle_unmount_result(req, display_name, mid_opt, None, false, true)
                 .await;
             store.action_busy.set(false);
         });
@@ -839,7 +1007,7 @@ impl AppStore {
     pub fn unmount_all(self, force: bool) {
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             let req = UnmountRequest {
                 mount_id: None,
                 target: None,
@@ -848,7 +1016,7 @@ impl AppStore {
                 stop_vm: true,
             };
             store
-                .handle_unmount_result(req, "全部已挂载硬盘".to_owned(), None, None, true)
+                .handle_unmount_result(req, "全部已挂载硬盘".to_owned(), None, None, true, true)
                 .await;
             store.action_busy.set(false);
         });
@@ -863,7 +1031,7 @@ impl AppStore {
         }
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             let req = UnmountRequest {
                 mount_id: modal.mount_id.clone(),
                 target: modal.target.clone(),
@@ -878,6 +1046,7 @@ impl AppStore {
                     modal.mount_id,
                     modal.target,
                     modal.all,
+                    true,
                 )
                 .await;
             store.action_busy.set(false);
@@ -891,30 +1060,37 @@ impl AppStore {
         mount_id: Option<String>,
         target: Option<String>,
         all: bool,
+        show_unplug_notice: bool,
     ) {
         match self.api.post_unmount(&req).await {
             Ok(resp) => {
                 self.busy_modal.set(None);
                 let msg = if resp.message.trim().is_empty() {
-                    format!("{display_name} 已安全弹出，可安全拔出硬盘")
+                    if show_unplug_notice {
+                        format!("{display_name} 已安全弹出，可安全拔出硬盘")
+                    } else {
+                        "已取消挂载".to_owned()
+                    }
                 } else {
                     resp.message
                 };
-                let notice_id = mount_id.clone().unwrap_or_else(|| {
-                    if all {
-                        "all".to_owned()
-                    } else {
-                        display_name.clone()
-                    }
-                });
-                self.pending_unplug_notices.update(|list| {
-                    list.retain(|n| n.id != notice_id);
-                    list.push(UnplugNotice {
-                        id: notice_id,
-                        display_name: display_name.clone(),
-                        message: msg.clone(),
+                if show_unplug_notice {
+                    let notice_id = mount_id.clone().unwrap_or_else(|| {
+                        if all {
+                            "all".to_owned()
+                        } else {
+                            display_name.clone()
+                        }
                     });
-                });
+                    self.pending_unplug_notices.update(|list| {
+                        list.retain(|n| n.id != notice_id);
+                        list.push(UnplugNotice {
+                            id: notice_id,
+                            display_name: display_name.clone(),
+                            message: msg.clone(),
+                        });
+                    });
+                }
                 self.show_toast(msg, false);
                 self.poll_once(true).await;
             }
@@ -943,7 +1119,7 @@ impl AppStore {
     pub fn wake_from_sleep(self) {
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             match store.api.post_wake().await {
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty() {
@@ -965,7 +1141,7 @@ impl AppStore {
     pub fn sleep_now(self) {
         let store = self;
         store.action_busy.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             match store.api.sleep_now().await {
                 Ok(resp) => {
                     let msg = resp
@@ -1004,7 +1180,7 @@ impl AppStore {
         }
         let store = self;
         store.elevating.set(true);
-        spawn(async move {
+        store.spawn_root(async move {
             match store.api.post_system_elevate().await {
                 Ok(resp) if resp.launched => {
                     let msg = resp
@@ -1056,7 +1232,7 @@ impl AppStore {
         self.show_toast("正在安全同步磁盘并退出...", false);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            spawn(async move {
+            self.spawn_root(async move {
                 crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
                 nsh_core::element::desktop::quit();
             });
@@ -1069,7 +1245,7 @@ impl AppStore {
 
     pub fn save_idle_timeout(self, secs: u64) {
         let store = self;
-        spawn(async move {
+        store.spawn_root(async move {
             match store.api.post_idle_settings(secs).await {
                 Ok(resp) => {
                     store.idle_timeout_override.set(Some(resp.idle_timeout_secs));
@@ -1097,7 +1273,7 @@ impl AppStore {
                 return;
             }
             let store = self;
-            spawn(async move {
+            store.spawn_root(async move {
                 let dialog = nsh_core::file_dialog::OpenDialog::files()
                     .title("选择 macOS 磁盘镜像")
                     .button_label("选择")

@@ -238,9 +238,16 @@ fn mount_hero_header(
     });
 
     let err_key = mount_id_key.clone();
-    let busy_key = mount_id_key;
+    let busy_key = mount_id_key.clone();
+    let skip_key = mount_id_key;
     let is_unlocking = computed(move || store.unlock_busy.with(|s| s.contains(&busy_key)));
     let unlock_err = computed(move || store.unlock_errors.with(|m| m.get(&err_key).cloned()));
+    let has_unlocked_vols = computed(move || {
+        entry_memo.with(|m| {
+            m.as_ref()
+                .is_some_and(|e| e.volumes.iter().any(|v| !v.locked))
+        })
+    });
     let submit_unlock = move || {
         let Some(e) = entry_memo.get_untracked() else {
             return;
@@ -375,12 +382,12 @@ fn mount_hero_header(
                                         )
                                         .into_element()
                                 }
-                                SessionPhase::Booting => wp::button("取消")
+                                SessionPhase::Booting | SessionPhase::Locked => wp::button("取消挂载")
                                     .small()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || {
                                         if let Some(e) = entry_memo.get_untracked() {
-                                            store.unmount_disk(e.mount_id, e.display_name, false);
+                                            store.cancel_mount(e.mount_id, e.display_name);
                                         }
                                     })
                                     .into_element(),
@@ -454,16 +461,27 @@ fn mount_hero_header(
                                     .disabled(move || is_unlocking.get())
                                     .on_press(submit_unlock),
                             )
-                            .child(
-                                wp::button("取消")
-                                    .small()
-                                    .disabled(move || store.action_busy.get() || is_unlocking.get())
-                                    .on_press(move || {
-                                        if let Some(e) = entry_memo.get_untracked() {
-                                            store.unmount_disk(e.mount_id, e.display_name, false);
-                                        }
-                                    }),
-                            ),
+                            .child(when(
+                                move || has_unlocked_vols.get(),
+                                {
+                                    let skip_key = skip_key.clone();
+                                    move || {
+                                        let skip_mid = skip_key.clone();
+                                        wp::button("仅挂载未加密卷")
+                                            .small()
+                                            .disabled(move || {
+                                                store.action_busy.get() || is_unlocking.get()
+                                            })
+                                            .on_press(move || {
+                                                let mid = entry_memo
+                                                    .get_untracked()
+                                                    .map(|e| e.mount_id)
+                                                    .unwrap_or_else(|| skip_mid.clone());
+                                                store.skip_locked_volumes(mid);
+                                            })
+                                    }
+                                },
+                            )),
                     )
                     .child(when(
                         move || unlock_err.with(Option::is_some),
@@ -869,6 +887,40 @@ fn mount_overview_tab(
                                 }
                             )
                         }))
+                        .child(when(
+                            move || {
+                                entry_memo.with(|m| {
+                                    m.as_ref()
+                                        .is_some_and(|e| e.volumes.iter().any(|v| !v.locked))
+                                })
+                            },
+                            move || {
+                                wp::caption(move || {
+                                    let names: Vec<String> = entry_memo
+                                        .with(|m| {
+                                            m.as_ref()
+                                                .map(|e| {
+                                                    e.volumes
+                                                        .iter()
+                                                        .filter(|v| !v.locked)
+                                                        .map(|v| {
+                                                            if v.name.trim().is_empty() {
+                                                                v.dev.clone()
+                                                            } else {
+                                                                v.name.clone()
+                                                            }
+                                                        })
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default()
+                                        });
+                                    format!(
+                                        "同盘检测到未加密卷: {}。输入密码可一并挂载全部卷，或点击上方“仅挂载未加密卷”跳过加密卷。",
+                                        names.join(", ")
+                                    )
+                                })
+                            },
+                        ))
                         .into_element(),
                     Some(SessionPhase::Mounted) => {
                         let active_snap_memo = computed(move || {
@@ -1513,7 +1565,7 @@ fn host_disk_overview_tab(
                             .border_l(px(tokens::ACCENT_BAR))
                             .border_l_color(move || tokens::accent())
                             .child(wp::caption(
-                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；点击“挂载硬盘”时将自动安全卸载冲突分区后再接入。",
+                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
                             ))
                     },
                 ))
@@ -1752,7 +1804,133 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
+    let can_auto = computed(move || {
+        store
+            .host_conflict_modal
+            .with(|m| m.as_ref().is_some_and(|x| x.can_auto_unmount))
+    });
+    let blocked_reason = computed(move || {
+        store
+            .host_conflict_modal
+            .with(|m| m.as_ref().and_then(|x| x.blocked_reason.clone()))
+    });
+
+    wp::dialog()
+        .open(move || Some(store.host_conflict_modal.with(Option::is_some)))
+        .on_open_change(move |open: &bool| {
+            if !*open {
+                store.dismiss_host_conflict_modal();
+            }
+        })
+        .child(
+            wp::dialog_content()
+                .child(
+                    wp::dialog_header()
+                        .child(wp::dialog_title().text("发现宿主机已挂载分区"))
+                        .child(wp::dialog_description().text(move || {
+                            store
+                                .host_conflict_modal
+                                .get()
+                                .map(|m| m.message)
+                                .unwrap_or_else(|| {
+                                    "请确认是否安全卸载以下宿主机冲突分区后继续挂载。".to_owned()
+                                })
+                        })),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(tokens::SPACE_2))
+                        .p(px(tokens::SPACE_2))
+                        .bg(move || tokens::inset())
+                        .border_1()
+                        .border_color(move || tokens::border())
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .justify_between()
+                                .gap(px(tokens::SPACE_3))
+                                .child(wp::caption("设备"))
+                                .child(wp::caption("挂载点"))
+                                .child(wp::caption("格式 / 模式")),
+                        )
+                        .child(each(
+                            move || {
+                                store
+                                    .host_conflict_modal
+                                    .get()
+                                    .map(|m| m.host_conflicts)
+                                    .unwrap_or_default()
+                            },
+                            |c| format!("{}:{}", c.source, c.mount_point),
+                            move |item_sig, _| {
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .justify_between()
+                                    .gap(px(tokens::SPACE_3))
+                                    .border_t_1()
+                                    .border_color(move || tokens::border())
+                                    .pt(px(tokens::SPACE_1))
+                                    .child(
+                                        text(move || item_sig.get().source)
+                                            .font_family(tokens::font_mono())
+                                            .text_size(px(tokens::TYPE_CAPTION)),
+                                    )
+                                    .child(
+                                        text(move || item_sig.get().mount_point)
+                                            .font_family(tokens::font_mono())
+                                            .text_size(px(tokens::TYPE_CAPTION)),
+                                    )
+                                    .child(wp::caption(move || {
+                                        let c = item_sig.get();
+                                        let mode = if c.read_only { "只读" } else { "读写" };
+                                        format!("{} / {mode}", c.fstype)
+                                    }))
+                            },
+                        )),
+                )
+                .child(when(
+                    move || !can_auto.get() && blocked_reason.with(Option::is_some),
+                    move || {
+                        text(move || blocked_reason.get().unwrap_or_default())
+                            .text_size(px(tokens::TYPE_CAPTION))
+                            .text_color(move || tokens::warning())
+                    },
+                ))
+                .child(
+                    wp::dialog_footer()
+                        .child(when(
+                            move || can_auto.get(),
+                            move || {
+                                wp::button("确认卸载并挂载")
+                                    .primary()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || store.confirm_auto_unmount_and_mount())
+                            },
+                        ))
+                        .child(
+                            wp::button("取消")
+                                .on_press(move || store.dismiss_host_conflict_modal()),
+                        ),
+                ),
+        )
+        .into_element()
+}
+
 pub fn busy_process_dialog(store: AppStore) -> AnyElement {
+    let is_mount_conflict_busy = computed(move || {
+        store.busy_modal.with(|m| {
+            matches!(
+                m.as_ref().map(|x| &x.action),
+                Some(crate::state::BusyAction::MountAutoUnmount { .. })
+            )
+        })
+    });
+
     wp::dialog()
         .open(move || Some(store.busy_modal.with(Option::is_some)))
         .on_open_change(move |open: &bool| {
@@ -1764,7 +1942,13 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
             wp::dialog_content()
                 .child(
                     wp::dialog_header()
-                        .child(wp::dialog_title().text("硬盘正被程序占用"))
+                        .child(wp::dialog_title().text(move || {
+                            if is_mount_conflict_busy.get() {
+                                "冲突分区正被程序占用"
+                            } else {
+                                "硬盘正被程序占用"
+                            }
+                        }))
                         .child(wp::dialog_description().text(move || {
                             store
                                 .busy_modal
@@ -1827,16 +2011,33 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                 )
                 .child(
                     wp::dialog_footer()
-                        .child(
-                            wp::button("重试安全弹出")
-                                .primary()
-                                .on_press(move || store.retry_unmount_busy(false)),
-                        )
-                        .child(
-                            wp::button("强制弹出")
-                                .danger()
-                                .on_press(move || store.retry_unmount_busy(true)),
-                        )
+                        .child(when(
+                            move || is_mount_conflict_busy.get(),
+                            move || {
+                                wp::button("重试卸载并挂载")
+                                    .primary()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || store.retry_mount_busy())
+                            },
+                        ))
+                        .child(when(
+                            move || !is_mount_conflict_busy.get(),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .gap(px(tokens::SPACE_2))
+                                    .child(
+                                        wp::button("重试安全弹出")
+                                            .primary()
+                                            .on_press(move || store.retry_unmount_busy(false)),
+                                    )
+                                    .child(
+                                        wp::button("强制弹出")
+                                            .danger()
+                                            .on_press(move || store.retry_unmount_busy(true)),
+                                    )
+                            },
+                        ))
                         .child(
                             wp::button("取消")
                                 .on_press(move || store.dismiss_busy_modal()),

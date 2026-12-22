@@ -13,8 +13,8 @@ pub use config::has_desktop_gui_session;
 pub use config::is_container_env;
 pub use desktop::SudoDesktopSession;
 pub use disk::{
-    check_host_mount_conflicts, resolve_host_mount_conflicts, AutoUnmountedHostMount,
-    DiskSafetyError,
+    check_host_mount_conflicts, inspect_host_mount_conflicts, resolve_host_mount_conflicts,
+    AutoUnmountedHostMount, DiskSafetyError, HostMountConflictItem, HostMountConflictReport,
 };
 pub use web::HotplugPromptEvent;
 
@@ -60,7 +60,8 @@ use config::{
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
-    collect_locked_target_volumes, ctrl_sock_path, mount_target_snapshot, mount_target_volumes,
+    collect_locked_target_volumes, collect_unlocked_target_volumes, ctrl_sock_path,
+    mount_target_snapshot, mount_target_volumes,
     query_guest_agent_info_via_sock, query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
     unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse, CtrlUnmountResponse,
     FuseHandleLike, IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions,
@@ -1080,6 +1081,7 @@ struct ManagedDiskSession {
     auto_created_subdir: AsyncMutex<Option<PathBuf>>,
     unlock_notify: Arc<Notify>,
     cancel_flag: Arc<AtomicBool>,
+    skip_locked_flag: Arc<AtomicBool>,
     cleanup_done: Arc<Notify>,
     cleaned_up: AtomicBool,
     unmount_lock: AsyncMutex<()>,
@@ -1925,9 +1927,9 @@ impl LiveWebController {
             e.error = Some(msg);
         }
 
+        self.sync_snapshot_from_sessions().await;
         session.cleaned_up.store(true, Ordering::SeqCst);
         session.cleanup_done.notify_waiters();
-        self.sync_snapshot_from_sessions().await;
         self.maybe_shutdown_shared_vm_if_empty(true).await;
     }
 
@@ -1953,13 +1955,30 @@ impl LiveWebController {
             return (true, Vec::new());
         }
 
-        if matches!(initial_phase, SessionPhase::Booting | SessionPhase::Locked) {
+        if matches!(initial_phase, SessionPhase::Booting | SessionPhase::Locked)
+            || session.cancel_flag.load(Ordering::SeqCst)
+        {
             session.cancel_flag.store(true, Ordering::SeqCst);
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.phase = SessionPhase::Unmounting;
+                e.stage = Some("cancelling".to_string());
+                e.stage_detail = Some("正在取消挂载并释放设备...".to_string());
+                e.stage_pct = Some(50);
+                e.locked_devices.clear();
+            }
+            self.sync_snapshot_from_sessions().await;
             session.unlock_notify.notify_waiters();
             if !session.cleaned_up.load(Ordering::SeqCst) {
                 let _ = tokio::time::timeout(Duration::from_secs(45), async {
-                    while !session.cleaned_up.load(Ordering::SeqCst) {
-                        session.cleanup_done.notified().await;
+                    loop {
+                        let notified = session.cleanup_done.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if session.cleaned_up.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
                     }
                 })
                 .await;
@@ -2417,6 +2436,7 @@ impl MountController for LiveWebController {
             let explicit_mount_point = explicit_mp_opt
                 .as_ref()
                 .is_some_and(|mp| mp != &self.base_cfg.mount_point);
+            let auto_unmount_host = params.auto_unmount_host_conflicts;
             let mount_cfg = self.build_mount_cfg(params)?;
             let target_str = mount_cfg
                 .target
@@ -2486,6 +2506,7 @@ impl MountController for LiveWebController {
                 auto_created_subdir: AsyncMutex::new(None),
                 unlock_notify: Arc::new(Notify::new()),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                skip_locked_flag: Arc::new(AtomicBool::new(false)),
                 cleanup_done: Arc::new(Notify::new()),
                 cleaned_up: AtomicBool::new(false),
                 unmount_lock: AsyncMutex::new(()),
@@ -2552,11 +2573,20 @@ impl MountController for LiveWebController {
                     effective_ro,
                     allow_shared_ro,
                 )?;
-                let auto_unmounted = crate::disk::resolve_host_mount_conflicts(
-                    &target_lk,
-                    effective_ro,
-                    allow_shared_ro,
-                )?;
+                let auto_unmounted = if auto_unmount_host {
+                    crate::disk::resolve_host_mount_conflicts(
+                        &target_lk,
+                        effective_ro,
+                        allow_shared_ro,
+                    )?
+                } else {
+                    crate::disk::check_host_mount_conflicts(
+                        &target_lk,
+                        effective_ro,
+                        allow_shared_ro,
+                    )?;
+                    Vec::new()
+                };
                 Ok::<_, crate::disk::DiskSafetyError>((guard, auto_unmounted))
             })
             .await
@@ -2714,7 +2744,13 @@ impl MountController for LiveWebController {
                 lifecycle::await_all_apfs_containers_synthesized(&pool, selection, Duration::from_secs(5))
                     .await;
 
+            if session.cancel_flag.load(Ordering::SeqCst) {
+                self.rollback_session(&session, None, true).await;
+                return Ok(());
+            }
+
             // Step 5: Handle FileVault locked encrypted volumes per-disk (never blocks other disks).
+            let mut skip_locked_volumes = false;
             let locked_vols =
                 collect_locked_target_volumes(&selection, mount_cfg.volume.as_deref());
             if !locked_vols.is_empty() {
@@ -2738,8 +2774,13 @@ impl MountController for LiveWebController {
                     {
                         let locked_devs: Vec<String> =
                             locked_vols.iter().map(|v| v.dev_id.clone()).collect();
-                        let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
+                        let unlocked_vols = collect_unlocked_target_volumes(
+                            &selection,
+                            mount_cfg.volume.as_deref(),
+                        );
+                        let mut preview_statuses: Vec<MountedVolumeStatus> = locked_vols
                             .iter()
+                            .chain(unlocked_vols.iter())
                             .map(|v| MountedVolumeStatus {
                                 vol_id: 0,
                                 mount_id: Some(mount_id.clone()),
@@ -2759,10 +2800,11 @@ impl MountController for LiveWebController {
                                 free_bytes: v.free_bytes,
                             })
                             .collect();
+                        preview_statuses.sort_by_key(|v| (!v.locked, v.dev.clone()));
                         let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
                         e.phase = SessionPhase::Locked;
                         e.locked_devices = locked_devs;
-                        e.volumes = locked_statuses;
+                        e.volumes = preview_statuses;
                         e.stage = Some("waiting_unlock".to_string());
                         e.stage_detail =
                             Some("检测到 FileVault 加密保护，请输入密码解锁".to_string());
@@ -2771,14 +2813,33 @@ impl MountController for LiveWebController {
                     self.sync_snapshot_from_sessions().await;
 
                     loop {
+                        let notified = session.unlock_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         if session.cancel_flag.load(Ordering::SeqCst) {
                             self.rollback_session(&session, None, true).await;
                             return Ok(());
                         }
-                        session.unlock_notify.notified().await;
+                        if session.skip_locked_flag.load(Ordering::SeqCst) {
+                            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                            e.phase = SessionPhase::Booting;
+                            e.locked_devices.clear();
+                            e.volumes.clear();
+                            skip_locked_volumes = true;
+                            break;
+                        }
+                        notified.await;
                         if session.cancel_flag.load(Ordering::SeqCst) {
                             self.rollback_session(&session, None, true).await;
                             return Ok(());
+                        }
+                        if session.skip_locked_flag.load(Ordering::SeqCst) {
+                            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                            e.phase = SessionPhase::Booting;
+                            e.locked_devices.clear();
+                            e.volumes.clear();
+                            skip_locked_volumes = true;
+                            break;
                         }
                         let known_disk_id = selection.disk.dev_id.clone();
                         // Use non-destructive list_disks() after unlock so we NEVER trigger
@@ -2814,9 +2875,37 @@ impl MountController for LiveWebController {
                             break;
                         }
                         {
+                            let unlocked_now = collect_unlocked_target_volumes(
+                                &selection,
+                                mount_cfg.volume.as_deref(),
+                            );
+                            let mut preview_statuses: Vec<MountedVolumeStatus> = remaining
+                                .iter()
+                                .chain(unlocked_now.iter())
+                                .map(|v| MountedVolumeStatus {
+                                    vol_id: 0,
+                                    mount_id: Some(mount_id.clone()),
+                                    target: Some(target_str.clone()),
+                                    mount_point: Some(mount_cfg.mount_point.clone()),
+                                    finder_path: None,
+                                    read_only: effective_ro,
+                                    name: v.name.clone(),
+                                    uuid: v.uuid.clone(),
+                                    dev: v.dev_id.clone(),
+                                    fs_type: v.fs_type.clone(),
+                                    role: v.role.clone(),
+                                    encrypted: v.encrypted,
+                                    locked: v.locked,
+                                    mount_subpath: "/".to_string(),
+                                    capacity_bytes: v.capacity_bytes,
+                                    free_bytes: v.free_bytes,
+                                })
+                                .collect();
+                            preview_statuses.sort_by_key(|v| (!v.locked, v.dev.clone()));
                             let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
                             e.locked_devices =
                                 remaining.iter().map(|v| v.dev_id.clone()).collect();
+                            e.volumes = preview_statuses;
                         }
                         self.sync_snapshot_from_sessions().await;
                     }
@@ -2832,11 +2921,44 @@ impl MountController for LiveWebController {
             self.set_session_stage(
                 &session,
                 "mounting_volumes",
-                "正在挂载 macOS 文件系统卷...",
+                if skip_locked_volumes {
+                    "正在挂载未加密的 macOS 文件系统卷..."
+                } else {
+                    "正在挂载 macOS 文件系统卷..."
+                },
                 80,
             )
             .await;
-            let mounted_volumes = if let Some(ref snap_name) = mount_cfg.snapshot {
+            let mounted_volumes = if skip_locked_volumes {
+                let unlocked_devs: Vec<String> =
+                    collect_unlocked_target_volumes(&selection, mount_cfg.volume.as_deref())
+                        .into_iter()
+                        .map(|v| v.dev_id.clone())
+                        .collect();
+                if unlocked_devs.is_empty() {
+                    let msg = "该硬盘没有可直接挂载的未加密卷，请输入密码解锁或取消挂载".to_string();
+                    self.rollback_session(&session, Some(msg.clone()), false)
+                        .await;
+                    return Err(WebControllerError::BadRequest(msg));
+                }
+                let mut acc = Vec::with_capacity(unlocked_devs.len());
+                let mut mount_err = None;
+                for dev_id in unlocked_devs {
+                    let mut vol_cfg = mount_cfg.clone();
+                    vol_cfg.volume = Some(dev_id);
+                    match mount_target_volumes(&pool, &selection.disk.dev_id, &vol_cfg).await {
+                        Ok(vs) => acc.extend(vs),
+                        Err(e) => {
+                            mount_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match mount_err {
+                    Some(e) => Err(e),
+                    None => Ok(acc),
+                }
+            } else if let Some(ref snap_name) = mount_cfg.snapshot {
                 mount_target_snapshot(&pool, &selection, snap_name, &mount_cfg).await
             } else {
                 mount_target_volumes(&pool, &selection.disk.dev_id, &mount_cfg).await
@@ -3051,9 +3173,10 @@ impl MountController for LiveWebController {
                         .find(|s| {
                             let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
                             e.phase == SessionPhase::Locked
-                                && e.locked_devices
-                                    .iter()
-                                    .any(|d| d.eq_ignore_ascii_case(params.device.trim()))
+                                && (params.skip_locked
+                                    || e.locked_devices
+                                        .iter()
+                                        .any(|d| d.eq_ignore_ascii_case(params.device.trim())))
                         })
                         .cloned()
                         .or_else(|| {
@@ -3074,6 +3197,28 @@ impl MountController for LiveWebController {
             } else {
                 None
             };
+
+            if params.skip_locked {
+                let sess = target_session.ok_or_else(|| {
+                    WebControllerError::BadRequest("当前没有等待解锁的磁盘会话".to_string())
+                })?;
+                let has_unlocked = {
+                    let e = sess.entry.read().unwrap_or_else(|e| e.into_inner());
+                    e.phase == SessionPhase::Locked && e.volumes.iter().any(|v| !v.locked)
+                };
+                if !has_unlocked {
+                    return Err(WebControllerError::BadRequest(
+                        "该硬盘没有可直接挂载的未加密卷，请输入密码解锁或取消挂载".to_string(),
+                    ));
+                }
+                sess.skip_locked_flag.store(true, Ordering::SeqCst);
+                sess.unlock_notify.notify_waiters();
+                return Ok(UnlockVolumeResponse {
+                    dev_id: String::new(),
+                    unlocked: true,
+                    message: Some("已跳过加密卷，正在挂载未加密卷".to_string()),
+                });
+            }
 
             let mut secret = params.take_passphrase_zeroizing();
             let req = UnlockVolumeRequest::new(params.device.clone(), secret.as_bytes().to_vec());
@@ -3189,6 +3334,13 @@ impl MountController for LiveWebController {
             }
 
             let count = targets.len();
+            let all_pending_cancel = targets.iter().all(|s| {
+                let phase = s.entry.read().unwrap_or_else(|e| e.into_inner()).phase;
+                matches!(
+                    phase,
+                    SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Error
+                )
+            });
             let mut all_ok = true;
             let mut warnings = Vec::new();
             for sess in targets {
@@ -3201,7 +3353,9 @@ impl MountController for LiveWebController {
 
             self.maybe_shutdown_shared_vm_if_empty(true).await;
 
-            let message = if count == 1 {
+            let message = if all_pending_cancel {
+                "已取消挂载".to_string()
+            } else if count == 1 {
                 "安全弹出完成，可安全拔出硬盘".to_string()
             } else {
                 format!("已安全弹出 {count} 块硬盘")
@@ -3361,6 +3515,7 @@ impl MountController for LiveWebController {
                                     .disk_bus
                                     .clone()
                                     .or_else(|| Some(snap.disk_bus.clone())),
+                                auto_unmount_host_conflicts: false,
                             });
                         }
                     }

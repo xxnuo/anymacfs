@@ -344,6 +344,10 @@ pub struct MountArgs {
     #[arg(long)]
     pub daemon: bool,
 
+    /// Automatically unmount conflicting non-system host partitions without interactive prompt
+    #[arg(long)]
+    pub auto_unmount_host: bool,
+
     /// M1 PoC mode: boot Recovery VM, run OP_AUTH + OP_PING + OP_LIST_DISKS, then OP_SHUTDOWN without starting FUSE
     #[arg(long)]
     pub probe_only: bool,
@@ -520,6 +524,7 @@ pub struct RuntimeConfig {
     pub agent_mtu: u32,
     pub agent_port: u16,
     pub allow_shared_ro: bool,
+    pub auto_unmount_host: bool,
     pub daemon: bool,
     pub probe_only: bool,
 }
@@ -705,6 +710,8 @@ impl RuntimeConfig {
         }
 
         let allow_shared_ro = parse_env_bool("ALLOW_SHARED_RO", false)?;
+        let auto_unmount_host =
+            mount.auto_unmount_host || parse_env_bool("AUTO_UNMOUNT_HOST", false)?;
 
         Ok(Self {
             target,
@@ -737,6 +744,7 @@ impl RuntimeConfig {
             agent_mtu,
             agent_port,
             allow_shared_ro,
+            auto_unmount_host,
             daemon: mount.daemon,
             probe_only: mount.probe_only,
         })

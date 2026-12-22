@@ -7,12 +7,12 @@ use nsh_core::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{
-    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult, FsCopyResponse,
-    FsDeleteResponse, FsListResponse, FsPathOkResponse, FsPreviewResponse, FsUploadResponse,
-    GenericOkResponse, ElevateResponse, IdleSettingsResponse, ListSnapshotsResponse, LogsResponse,
-    MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse, TerminalOpenResponse,
-    TerminalPollResponse, UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse,
-    UsageGuideResponse, WebSessionSnapshot,
+    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult, ElevateResponse,
+    FsCopyResponse, FsDeleteResponse, FsListResponse, FsPathOkResponse, FsPreviewResponse,
+    FsUploadResponse, GenericOkResponse, HostMountConflictItem, IdleSettingsResponse,
+    ListSnapshotsResponse, LogsResponse, MountBusyResponse, MountRequest, MountResponse,
+    MountSnapshotResponse, TerminalOpenResponse, TerminalPollResponse, UnlockRequest,
+    UnlockResponse, UnmountRequest, UnmountResponse, UsageGuideResponse, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -169,6 +169,12 @@ fn hex_val(b: u8) -> Option<u8> {
 
 #[derive(Debug, Clone)]
 pub enum ApiError {
+    HostConflict {
+        message: String,
+        can_auto_unmount: bool,
+        blocked_reason: Option<String>,
+        host_conflicts: Vec<HostMountConflictItem>,
+    },
     Busy {
         message: String,
         mount_id: Option<String>,
@@ -186,6 +192,7 @@ pub enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::HostConflict { message, .. } => f.write_str(message),
             Self::Busy { message, .. } => f.write_str(message),
             Self::Http { message, .. } => f.write_str(message),
             Self::Network(msg) => write!(f, "网络请求失败: {msg}"),
@@ -636,6 +643,14 @@ fn parse_error_response(status: u16, body: &str) -> ApiError {
             .message
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| format!("请求失败 (HTTP {status})"));
+        if status == 409 && code == "host_mount_conflict" {
+            return ApiError::HostConflict {
+                message,
+                can_auto_unmount: parsed.can_auto_unmount,
+                blocked_reason: parsed.blocked_reason,
+                host_conflicts: parsed.host_conflicts,
+            };
+        }
         if status == 409 && code == "mount_busy" {
             return ApiError::Busy {
                 message,

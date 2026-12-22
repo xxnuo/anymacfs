@@ -741,6 +741,44 @@ pub(crate) fn collect_locked_target_volumes<'a>(
     out
 }
 
+pub(crate) fn collect_unlocked_target_volumes<'a>(
+    selection: &'a TargetDiskSelection,
+    volume_filter: Option<&str>,
+) -> Vec<&'a VolumeInfo> {
+    let filter = volume_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+
+    for cont in &selection.containers {
+        for vol in &cont.volumes {
+            if vol.locked {
+                continue;
+            }
+            let include = match filter {
+                Some(f) => volume_matches_filter(vol, f),
+                None => !is_system_apfs_role(&vol.role),
+            };
+            if include {
+                out.push(vol);
+            }
+        }
+    }
+
+    for vol in &selection.hfs_volumes {
+        if vol.locked {
+            continue;
+        }
+        let include = match filter {
+            Some(f) => volume_matches_filter(vol, f),
+            None => true,
+        };
+        if include {
+            out.push(vol);
+        }
+    }
+
+    out
+}
+
 /// Sends `OP_UNLOCK_VOLUME` to `anymacfs-agent` and maps authentication failures
 /// cleanly without ever logging or retaining the passphrase.
 pub async fn unlock_volume_with_secret(
@@ -2285,19 +2323,67 @@ where
         cfg.read_only,
         cfg.allow_shared_ro,
     )?;
-    let unmounted_conflicts = crate::disk::resolve_host_mount_conflicts(
+    let conflict_report = crate::disk::inspect_host_mount_conflicts(
         target_str,
         cfg.read_only,
         cfg.allow_shared_ro,
     )?;
-    for entry in &unmounted_conflicts {
-        info!(
-            target = %target_str,
-            source = %entry.source,
-            mount_point = %entry.mount_point,
-            fstype = %entry.fstype,
-            "已自动安全卸载宿主机冲突分区"
-        );
+    if !conflict_report.conflicts.is_empty() {
+        let should_unmount = if cfg.auto_unmount_host {
+            true
+        } else if conflict_report.can_auto_unmount && is_stdin_tty() {
+            eprintln!("检测到目标磁盘 {} 的关联分区已在宿主机挂载:", target_str);
+            for item in &conflict_report.conflicts {
+                let mode = if item.read_only { "只读" } else { "读写" };
+                eprintln!(
+                    "  - {} -> {} ({}, {})",
+                    item.source, item.mount_point, item.fstype, mode
+                );
+            }
+            eprint!("是否自动安全卸载上述分区并继续挂载？[y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        } else {
+            false
+        };
+
+        if should_unmount {
+            let unmounted_conflicts = crate::disk::resolve_host_mount_conflicts(
+                target_str,
+                cfg.read_only,
+                cfg.allow_shared_ro,
+            )?;
+            for entry in &unmounted_conflicts {
+                info!(
+                    target = %target_str,
+                    source = %entry.source,
+                    mount_point = %entry.mount_point,
+                    fstype = %entry.fstype,
+                    "已按确认安全卸载宿主机冲突分区"
+                );
+            }
+        } else {
+            crate::disk::check_host_mount_conflicts(
+                target_str,
+                cfg.read_only,
+                cfg.allow_shared_ro,
+            )
+            .map_err(|err| {
+                if conflict_report.can_auto_unmount {
+                    crate::disk::DiskSafetyError::HostMountConflict {
+                        target: target_str.clone(),
+                        mount_point: conflict_report.conflicts[0].mount_point.clone(),
+                        detail: format!(
+                            "{err}（如确认安全卸载上述分区，可添加 --auto-unmount-host 参数重试）"
+                        ),
+                    }
+                } else {
+                    err
+                }
+            })?;
+        }
     }
     crate::disk::cleanup_stale_fuse_mount(&cfg.mount_point)?;
 
@@ -3058,6 +3144,7 @@ mod tests {
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,
+            auto_unmount_host: false,
             daemon: false,
             probe_only: false,
         }

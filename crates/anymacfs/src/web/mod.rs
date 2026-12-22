@@ -168,6 +168,8 @@ pub struct MountParams {
     pub macos_version: Option<String>,
     #[serde(default)]
     pub disk_bus: Option<String>,
+    #[serde(default)]
+    pub auto_unmount_host_conflicts: bool,
 }
 
 impl MountParams {
@@ -196,6 +198,10 @@ impl fmt::Debug for MountParams {
             .field("fast_boot", &self.fast_boot)
             .field("macos_version", &self.macos_version)
             .field("disk_bus", &self.disk_bus)
+            .field(
+                "auto_unmount_host_conflicts",
+                &self.auto_unmount_host_conflicts,
+            )
             .finish()
     }
 }
@@ -212,9 +218,12 @@ impl Drop for MountParams {
 pub struct UnlockParams {
     #[serde(default)]
     pub mount_id: Option<String>,
-    #[serde(alias = "dev_id")]
+    #[serde(default, alias = "dev_id")]
     pub device: String,
+    #[serde(default)]
     pub passphrase: String,
+    #[serde(default)]
+    pub skip_locked: bool,
 }
 
 impl UnlockParams {
@@ -233,6 +242,7 @@ impl fmt::Debug for UnlockParams {
             .field("mount_id", &self.mount_id)
             .field("device", &self.device)
             .field("passphrase", &"<redacted>")
+            .field("skip_locked", &self.skip_locked)
             .finish()
     }
 }
@@ -1083,6 +1093,7 @@ impl WebAppState {
                     fast_boot: Some(snap.fast_boot),
                     macos_version: Some(snap.macos_version.clone()),
                     disk_bus: m.disk_bus.clone().or_else(|| Some(snap.disk_bus.clone())),
+                    auto_unmount_host_conflicts: false,
                 });
             }
         }
@@ -1136,6 +1147,7 @@ impl WebAppState {
             fast_boot: Some(snap.fast_boot),
             macos_version: Some(snap.macos_version),
             disk_bus: Some(snap.disk_bus),
+            auto_unmount_host_conflicts: false,
         })
     }
 
@@ -1539,6 +1551,7 @@ pub(crate) fn sanitize_mount_params(params: &MountParams) -> MountParams {
         p.zeroize();
     }
     sanitized.passphrase = None;
+    sanitized.auto_unmount_host_conflicts = false;
     sanitized
 }
 
@@ -2010,6 +2023,7 @@ mod tests {
             agent_mtu: 9000,
             agent_port: 19999,
             allow_shared_ro: false,
+            auto_unmount_host: false,
             daemon: false,
             probe_only: false,
         }
@@ -3138,6 +3152,7 @@ mod tests {
             mount_id: None,
             device: "disk2s1".into(),
             passphrase: "SUPER_SECRET_PASS_999".into(),
+            skip_locked: false,
         };
         assert!(!format!("{up:?}").contains("SUPER_SECRET"));
         assert!(!format!("{:?}", state.auth).contains(&token));

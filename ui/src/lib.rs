@@ -102,6 +102,7 @@ pub fn main_shell(store: AppStore) -> AnyElement {
                 ),
         )
         .child(views::detail::image_mount_modal(store))
+        .child(views::detail::host_conflict_dialog(store))
         .child(views::detail::busy_process_dialog(store))
         .child(toast_banner(store))
         .into_element()
@@ -707,15 +708,36 @@ fn sidebar_mount_row(
         )
         .child(when(
             move || phase.get() == SessionPhase::Mounted,
-            move || {
-                let mid_e = mid_eject.clone();
-                let name_e = name_eject.clone();
-                wp::button("弹出")
-                    .ghost()
-                    .small()
-                    .accessibility_label(format!("安全弹出 {name_e}"))
-                    .disabled(move || store.action_busy.get())
-                    .on_press(move || store.unmount_disk(mid_e.clone(), name_e.clone(), false))
+            {
+                let mid_eject = mid_eject.clone();
+                let name_eject = name_eject.clone();
+                move || {
+                    let mid_e = mid_eject.clone();
+                    let name_e = name_eject.clone();
+                    wp::button("弹出")
+                        .ghost()
+                        .small()
+                        .accessibility_label(format!("安全弹出 {name_e}"))
+                        .disabled(move || store.action_busy.get())
+                        .on_press(move || store.unmount_disk(mid_e.clone(), name_e.clone(), false))
+                }
+            },
+        ))
+        .child(when(
+            move || matches!(phase.get(), SessionPhase::Booting | SessionPhase::Locked),
+            {
+                let mid_c = mid_eject.clone();
+                let name_c = name_eject.clone();
+                move || {
+                    let mid_c = mid_c.clone();
+                    let name_c = name_c.clone();
+                    wp::button("取消")
+                        .ghost()
+                        .small()
+                        .accessibility_label(format!("取消挂载 {name_c}"))
+                        .disabled(move || store.action_busy.get())
+                        .on_press(move || store.cancel_mount(mid_c.clone(), name_c.clone()))
+                }
             },
         ))
         .into_element()
@@ -1674,5 +1696,315 @@ mod tests {
         assert!(views::terminal_view::decode_poll_hex("zz").is_empty());
         assert_eq!(views::terminal_view::TermTarget::Guest.key(), "guest");
         assert_eq!(views::terminal_view::TermTarget::Container.key(), "container");
+    }
+
+    #[test]
+    fn host_mount_conflict_dialog_prompts_and_retries_with_auto_unmount() {
+        struct ConflictMockBackend {
+            mount_flags: Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+        impl NativeBackend for ConflictMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/mount" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let flag = j
+                        .get("auto_unmount_host_conflicts")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let call_idx = {
+                        let mut v = self.mount_flags.lock().unwrap();
+                        v.push(flag);
+                        v.len()
+                    };
+                    if call_idx == 1 {
+                        return Ok(BackendReply {
+                            status: 409,
+                            content_type: "application/json".to_owned(),
+                            body: serde_json::to_vec(&serde_json::json!({
+                                "ok": false,
+                                "error": "host_mount_conflict",
+                                "message": "检测到关联分区已挂载，需确认后安全卸载",
+                                "can_auto_unmount": true,
+                                "blocked_reason": null,
+                                "host_conflicts": [{
+                                    "source": "/dev/sdb2",
+                                    "mount_point": "/run/media/xxnuo/UNIXNU_XFER",
+                                    "fstype": "exfat",
+                                    "read_only": false
+                                }]
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    if call_idx == 2 {
+                        return Ok(BackendReply {
+                            status: 409,
+                            content_type: "application/json".to_owned(),
+                            body: serde_json::to_vec(&serde_json::json!({
+                                "ok": false,
+                                "error": "mount_busy",
+                                "message": "冲突分区正被 thunar 占用",
+                                "busy_processes": [{
+                                    "pid": 8888,
+                                    "comm": "thunar",
+                                    "kind": "cwd"
+                                }]
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    return Ok(BackendReply {
+                        status: 202,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "ok": true,
+                            "mount_id": "m-ok",
+                            "state": "booting",
+                            "message": "ok"
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"phase":"idle","state":"idle","mounts":[]}"#.to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let _guard = NativeBackendGuard;
+        let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        register_native_backend(Arc::new(ConflictMockBackend {
+            mount_flags: Arc::clone(&flags),
+        }));
+
+        #[component]
+        fn ConflictHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdb".to_owned(),
+                    model: "Dual SSD".to_owned(),
+                    size_bytes: 500_000_000_000,
+                    usb_external: true,
+                    has_apple_fs: true,
+                    mounted_on_host: true,
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<ConflictHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:挂载硬盘").unwrap();
+        app.wait_for("text:发现宿主机已挂载分区").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("/run/media/xxnuo/UNIXNU_XFER")),
+            "expected conflict mountpoint on screen, got {:?}",
+            app.screen().texts()
+        );
+        app.wait_for("text:确认卸载并挂载").unwrap();
+        app.press("text:确认卸载并挂载").unwrap();
+        app.wait_for("text:冲突分区正被程序占用").unwrap();
+        app.wait_for("text:重试卸载并挂载").unwrap();
+        assert!(
+            !app.screen().texts().iter().any(|t| t.contains("强制弹出")),
+            "mount conflict busy dialog must not show 强制弹出, screen={:?}",
+            app.screen().texts()
+        );
+        app.press("text:重试卸载并挂载").unwrap();
+        app.wait_for("text:ok").unwrap();
+        assert_eq!(*flags.lock().unwrap(), vec![false, true, true]);
+    }
+
+    #[test]
+    fn locked_mount_supports_cancel_and_skip_to_unencrypted_volumes() {
+        struct LockedMockBackend {
+            unlock_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            unmount_called: Arc<AtomicBool>,
+            phase: Arc<std::sync::Mutex<&'static str>>,
+        }
+        impl NativeBackend for LockedMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/unlock" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    self.unlock_bodies.lock().unwrap().push(j);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "ok": true,
+                            "unlocked": true,
+                            "skipped": true,
+                            "device": "",
+                            "message": "已跳过加密卷，正在挂载未加密卷"
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if method == "POST" && path_and_query == "/api/v1/unmount" {
+                    self.unmount_called.store(true, Ordering::SeqCst);
+                    *self.phase.lock().unwrap() = "idle";
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "ok": true,
+                            "state": "idle",
+                            "message": "已取消挂载",
+                            "warnings": []
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    let p = *self.phase.lock().unwrap();
+                    let body = if p == "idle" {
+                        serde_json::json!({
+                            "phase": "idle",
+                            "state": "idle",
+                            "mounts": []
+                        })
+                    } else {
+                        serde_json::json!({
+                            "phase": "locked",
+                            "state": "locked",
+                            "mounts": [{
+                                "mount_id": "m-lock",
+                                "display_name": "MixedSSD",
+                                "target": "/dev/sdb",
+                                "phase": "locked",
+                                "locked_devices": ["disk5s1"],
+                                "volumes": [
+                                    {
+                                        "name": "VaultVol",
+                                        "dev": "disk5s1",
+                                        "fs_type": "apfs",
+                                        "encrypted": true,
+                                        "locked": true
+                                    },
+                                    {
+                                        "name": "PlainVol",
+                                        "dev": "disk4s1",
+                                        "fs_type": "apfs",
+                                        "encrypted": false,
+                                        "locked": false
+                                    }
+                                ]
+                            }]
+                        })
+                    };
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let _guard = NativeBackendGuard;
+        let unlock_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unmount_called = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(std::sync::Mutex::new("locked"));
+        register_native_backend(Arc::new(LockedMockBackend {
+            unlock_bodies: Arc::clone(&unlock_bodies),
+            unmount_called: Arc::clone(&unmount_called),
+            phase: Arc::clone(&phase),
+        }));
+
+        #[component]
+        fn LockedHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Locked,
+                state: SessionPhase::Locked,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m-lock".to_owned(),
+                    display_name: "MixedSSD".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    phase: SessionPhase::Locked,
+                    locked_devices: vec!["disk5s1".to_owned()],
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            name: "VaultVol".to_owned(),
+                            dev: "disk5s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            encrypted: true,
+                            locked: true,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            name: "PlainVol".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            encrypted: false,
+                            locked: false,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<LockedHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:等待 FileVault 解锁").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("PlainVol")),
+            "expected PlainVol listed on screen, got {:?}",
+            app.screen().texts()
+        );
+        app.wait_for("text:仅挂载未加密卷").unwrap();
+        app.wait_for("text:取消挂载").unwrap();
+
+        app.press("text:仅挂载未加密卷").unwrap();
+        app.wait_for("text:已跳过加密卷，正在挂载未加密卷").unwrap();
+        {
+            let calls = unlock_bodies.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].get("skip_locked").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(calls[0].get("mount_id").and_then(|v| v.as_str()), Some("m-lock"));
+        }
+
+        app.press("text:取消挂载").unwrap();
+        app.wait_for("text:已取消挂载").unwrap();
+        assert!(unmount_called.load(Ordering::SeqCst));
     }
 }

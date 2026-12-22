@@ -458,6 +458,15 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                             passphrase.get_untracked().to_string(),
                                         );
                                     }),
+                            )
+                            .child(
+                                wp::button("取消")
+                                    .small()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || {
+                                        let e = entry_sig.get_untracked();
+                                        store.cancel_mount(e.mount_id, e.display_name);
+                                    }),
                             ),
                     )
                     .child(when(
@@ -478,7 +487,40 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                     ))
                     .into_element()
             }
-            SessionPhase::Booting | SessionPhase::Unmounting => view()
+            SessionPhase::Booting => view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens::SPACE_2))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
+                        .min_w_0()
+                        .flex_1()
+                        .child(wp::spinner().active(true))
+                        .child(wp::caption(move || {
+                            let e = entry_sig.get();
+                            let pct = e.stage_pct.unwrap_or(20);
+                            format!(
+                                "{} ({pct}%)",
+                                e.stage_detail.unwrap_or_else(|| "正在处理...".to_owned())
+                            )
+                        })),
+                )
+                .child(
+                    wp::button("取消")
+                        .small()
+                        .disabled(move || store.action_busy.get())
+                        .on_press(move || {
+                            let e = entry_sig.get_untracked();
+                            store.cancel_mount(e.mount_id, e.display_name);
+                        }),
+                )
+                .into_element(),
+            SessionPhase::Unmounting => view()
                 .flex_row()
                 .items_center()
                 .gap(px(tokens::SPACE_2))

@@ -229,6 +229,15 @@ pub struct DiskListResult {
     pub guest_disks: Option<ListDisksResponse>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostMountConflictItem {
+    pub source: String,
+    pub mount_point: String,
+    pub fstype: String,
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MountRequest {
@@ -257,6 +266,8 @@ pub struct MountRequest {
     pub macos_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_bus: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_unmount_host_conflicts: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +286,8 @@ pub struct UnlockRequest {
     pub mount_id: Option<String>,
     pub device: String,
     pub passphrase: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_locked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +295,7 @@ pub struct UnlockRequest {
 pub struct UnlockResponse {
     pub ok: bool,
     pub unlocked: bool,
+    pub skipped: bool,
     pub device: String,
     pub message: String,
     pub error: Option<String>,
@@ -520,6 +534,9 @@ pub struct ApiErrorBody {
     pub message: Option<String>,
     pub mount_id: Option<String>,
     pub busy_processes: Vec<BusyProcessInfo>,
+    pub can_auto_unmount: bool,
+    pub blocked_reason: Option<String>,
+    pub host_conflicts: Vec<HostMountConflictItem>,
 }
 
 pub fn format_bytes(bytes: u64) -> String {
