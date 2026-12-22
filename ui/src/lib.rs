@@ -7,6 +7,7 @@ pub mod views;
 
 use nsh_core::{
     Size as WindowSize,
+    desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::window as app_window,
     prelude::*,
 };
@@ -29,6 +30,15 @@ pub fn AnymacfsApp() -> impl IntoElement {
                 .id("main")
                 .title("AnyMacFS")
                 .default_size(WindowSize::new(px(1060.0), px(680.0)))
+                .attributes({
+                    let mut bar = TitleBarOptions::default();
+                    bar.style = TitleBarStyle::Hidden;
+                    bar.height = Some(px(48.0));
+                    bar.controls = TitleBarControls::System;
+                    let mut attrs = WindowAttributes::default();
+                    attrs.title_bar = Some(bar);
+                    attrs
+                })
                 .open(move || store.main_window_open.get())
                 .on_open_change(move |e| {
                     store.main_window_open.set(e.open);
@@ -124,17 +134,8 @@ fn top_toolbar(store: AppStore) -> AnyElement {
         }
     });
 
-    view()
-        .w_full()
+    wp::title_bar()
         .h(px(48.0))
-        .px(px(tokens::SPACE_4))
-        .bg(move || tokens::chrome())
-        .border_b_1()
-        .border_color(move || tokens::border())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(tokens::SPACE_3))
         .child(
             view()
                 .flex_row()

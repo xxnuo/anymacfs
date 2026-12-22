@@ -840,6 +840,7 @@ fn main() -> std::process::ExitCode {
             title: "AnyMacFS".to_owned(),
             app_id: "io.anymacfs.ui".to_owned(),
             size: (1060, 680),
+            appearance: nsh_core::platform::Appearance::Dark,
             ..Default::default()
         },
     );
