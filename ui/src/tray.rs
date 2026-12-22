@@ -227,6 +227,7 @@ fn tray_header(store: AppStore) -> AnyElement {
                 .gap(px(tokens::SPACE_1))
                 .child(
                     wp::button("主界面")
+                        .secondary()
                         .small()
                         .on_press(move || {
                             store.tray_popup_open.set(false);
@@ -298,6 +299,7 @@ fn tray_hotplug_card(store: AppStore) -> AnyElement {
                         )
                         .child(
                             wp::button("只读")
+                                .secondary()
                                 .small()
                                 .disabled(move || store.action_busy.get())
                                 .on_press(move || {
@@ -434,6 +436,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                             .child(
                                 view().flex_1().min_w_0().child(
                                     wp::password_box()
+                                        .small()
                                         .placeholder("FileVault 密码")
                                         .value(move || Some(passphrase.get()))
                                         .on_change(move |v: &SharedString| {
@@ -461,6 +464,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                             )
                             .child(
                                 wp::button("取消")
+                                    .secondary()
                                     .small()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || {
@@ -512,6 +516,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                 )
                 .child(
                     wp::button("取消")
+                        .secondary()
                         .small()
                         .disabled(move || store.action_busy.get())
                         .on_press(move || {
@@ -544,6 +549,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                 }))
                 .child(
                     wp::button("重试")
+                        .secondary()
                         .small()
                         .on_press(move || {
                             let e = entry_sig.get_untracked();
@@ -646,6 +652,7 @@ fn tray_footer(
                 .gap(px(tokens::SPACE_1))
                 .child(
                     wp::button("+ 镜像")
+                        .secondary()
                         .small()
                         .on_press(move || {
                             store.tray_popup_open.set(false);
@@ -663,6 +670,7 @@ fn tray_footer(
                             .into_element()
                     } else {
                         wp::button("释放内存")
+                            .secondary()
                             .small()
                             .disabled(move || {
                                 store.action_busy.get()

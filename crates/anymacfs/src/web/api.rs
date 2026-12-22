@@ -23,6 +23,9 @@ async fn canonical_target_key(raw: &str) -> String {
 }
 
 fn derive_display_name(target: &str) -> String {
+    if let Some(model) = crate::resolve_host_block_display_name(target) {
+        return model;
+    }
     let p = Path::new(target.trim());
     p.file_stem()
         .or_else(|| p.file_name())

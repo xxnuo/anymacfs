@@ -150,6 +150,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 )
                 .child(
                     wp::badge(move || store.status_pill_text())
+                        .preserve_case(true)
                         .variant(move || status_variant.get()),
                 ),
         )
@@ -161,11 +162,13 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 .flex_shrink_0()
                 .child(
                     wp::button("挂载镜像")
+                        .secondary()
                         .small()
                         .on_press(move || store.show_image_modal.set(true)),
                 )
                 .child(
                     wp::button("刷新")
+                        .secondary()
                         .small()
                         .disabled(move || store.refreshing.get())
                         .on_press(move || store.refresh_all()),
@@ -203,6 +206,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                         ThemeMode::Dark => "浅色",
                         _ => "深色",
                     })
+                    .secondary()
                     .small()
                     .accessibility_label("切换深色或浅色主题")
                     .on_press(move || store.toggle_theme()),
@@ -273,6 +277,7 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
                         )
                         .child(
                             wp::button("只读挂载")
+                                .secondary()
                                 .small()
                                 .disabled(move || store.action_busy.get())
                                 .on_press(move || {
@@ -332,6 +337,7 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                             .child(
                                 view().w(px(220.0)).child(
                                     wp::password_box()
+                                        .small()
                                         .placeholder("输入 WEB_TOKEN")
                                         .value(move || Some(store.token_input.get()))
                                         .on_change(move |v: &SharedString| {
@@ -347,6 +353,7 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                             )
                             .child(
                                 wp::button("清除")
+                                    .secondary()
                                     .small()
                                     .on_press(move || store.clear_auth_token()),
                             ),
@@ -388,6 +395,7 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                     )
                     .child(
                         wp::button("重试")
+                            .secondary()
                             .small()
                             .on_press(move || store.refresh_all()),
                     )
@@ -475,6 +483,7 @@ fn toast_banner(store: AppStore) -> AnyElement {
                 )
                 .child(
                     wp::button("关闭")
+                        .secondary()
                         .small()
                         .on_press(move || store.dismiss_toast()),
                 )
@@ -548,7 +557,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             .child(
                                 view().pt(px(2.0)).child(
                                     wp::button("+ 选择镜像文件")
-                                        .ghost()
+                                        .secondary()
                                         .small()
                                         .on_press(move || store.pick_local_image()),
                                 ),
@@ -581,7 +590,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                 text(move || {
                                     format!("其他非 Mac 磁盘 ({})", sys_disks.with(Vec::len))
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(tokens::TYPE_CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || tokens::subtle()),
                             )
@@ -612,7 +621,7 @@ fn sidebar_group_header(label: &'static str) -> AnyElement {
         .py(px(4.0))
         .child(
             text(label)
-                .text_size(px(11.0))
+                .text_size(px(tokens::TYPE_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || tokens::subtle()),
         )
@@ -677,6 +686,7 @@ fn sidebar_mount_row(
                 .gap(px(tokens::SPACE_2))
                 .min_w_0()
                 .flex_1()
+                .overflow_hidden()
                 .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
                     match phase.get() {
                         SessionPhase::Mounted => tokens::success(),
@@ -690,7 +700,9 @@ fn sidebar_mount_row(
                 .child(
                     view()
                         .flex_col()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .child(
                             text(move || sig.get().display_name)
                                 .text_size(px(13.0))
@@ -700,46 +712,52 @@ fn sidebar_mount_row(
                         )
                         .child(
                             text(move || subtitle.get())
-                                .text_size(px(11.0))
+                                .text_size(px(tokens::TYPE_CAPTION))
                                 .number_of_lines(1)
                                 .text_color(move || tokens::subtle()),
                         ),
                 ),
         )
-        .child(when(
-            move || phase.get() == SessionPhase::Mounted,
-            {
-                let mid_eject = mid_eject.clone();
-                let name_eject = name_eject.clone();
-                move || {
-                    let mid_e = mid_eject.clone();
-                    let name_e = name_eject.clone();
-                    wp::button("弹出")
-                        .ghost()
-                        .small()
-                        .accessibility_label(format!("安全弹出 {name_e}"))
-                        .disabled(move || store.action_busy.get())
-                        .on_press(move || store.unmount_disk(mid_e.clone(), name_e.clone(), false))
-                }
-            },
-        ))
-        .child(when(
-            move || matches!(phase.get(), SessionPhase::Booting | SessionPhase::Locked),
-            {
-                let mid_c = mid_eject.clone();
-                let name_c = name_eject.clone();
-                move || {
-                    let mid_c = mid_c.clone();
-                    let name_c = name_c.clone();
-                    wp::button("取消")
-                        .ghost()
-                        .small()
-                        .accessibility_label(format!("取消挂载 {name_c}"))
-                        .disabled(move || store.action_busy.get())
-                        .on_press(move || store.cancel_mount(mid_c.clone(), name_c.clone()))
-                }
-            },
-        ))
+        .child(
+            view()
+                .flex_shrink_0()
+                .child(when(
+                    move || phase.get() == SessionPhase::Mounted,
+                    {
+                        let mid_eject = mid_eject.clone();
+                        let name_eject = name_eject.clone();
+                        move || {
+                            let mid_e = mid_eject.clone();
+                            let name_e = name_eject.clone();
+                            wp::button("弹出")
+                                .ghost()
+                                .small()
+                                .accessibility_label(format!("安全弹出 {name_e}"))
+                                .disabled(move || store.action_busy.get())
+                                .on_press(move || {
+                                    store.unmount_disk(mid_e.clone(), name_e.clone(), false)
+                                })
+                        }
+                    },
+                ))
+                .child(when(
+                    move || matches!(phase.get(), SessionPhase::Booting | SessionPhase::Locked),
+                    {
+                        let mid_c = mid_eject.clone();
+                        let name_c = name_eject.clone();
+                        move || {
+                            let mid_c = mid_c.clone();
+                            let name_c = name_c.clone();
+                            wp::button("取消")
+                                .ghost()
+                                .small()
+                                .accessibility_label(format!("取消挂载 {name_c}"))
+                                .disabled(move || store.action_busy.get())
+                                .on_press(move || store.cancel_mount(mid_c.clone(), name_c.clone()))
+                        }
+                    },
+                )),
+        )
         .into_element()
 }
 
@@ -792,6 +810,7 @@ fn sidebar_host_disk_row(
                 .flex_col()
                 .min_w_0()
                 .flex_1()
+                .overflow_hidden()
                 .child(
                     text(move || {
                         let d = sig.get();
@@ -815,7 +834,7 @@ fn sidebar_host_disk_row(
                             views::detail::host_disk_fs_summary(&d)
                         )
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(tokens::TYPE_CAPTION))
                     .number_of_lines(1)
                     .text_color(move || tokens::subtle()),
                 ),
@@ -974,7 +993,7 @@ mod tests {
         app.wait_for("text:立即挂载").unwrap();
         app.wait_for("text:只读挂载").unwrap();
         app.wait_for("text:Macintosh HD").unwrap();
-        app.wait_for("text:apfs 快照").unwrap();
+        app.wait_for("text:APFS 快照").unwrap();
         app.wait_for("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for_gone("text:System NVMe", std::time::Duration::from_millis(50))
             .unwrap();
@@ -992,7 +1011,7 @@ mod tests {
         app.press("text:文件").unwrap();
         app.wait_for("text:当前路径: /TimeMachine/Macintosh HD").unwrap();
         app.press("text:终端").unwrap();
-        app.wait_for("text:macos 恢复环境终端").unwrap();
+        app.wait_for("text:macOS 恢复环境终端").unwrap();
         app.wait_for("text:宿主机终端").unwrap();
         app.press("text:卷与概览").unwrap();
         app.wait_for("text:Macintosh HD").unwrap();
@@ -1434,15 +1453,15 @@ mod tests {
         let mut app = start_headless::<StabilityHarness>(Viewport::new(px(1060.0), px(680.0)));
 
         // Expand APFS snapshots and trigger refreshes changing stats/free_bytes; panel must stay expanded.
-        app.press("text:apfs 快照").unwrap();
-        app.wait_for("text:收起 apfs 快照").unwrap();
+        app.press("text:APFS 快照").unwrap();
+        app.wait_for("text:收起 APFS 快照").unwrap();
         for i in 1..=3u64 {
             *status_body.lock().unwrap() = make_status_json(i * 10, 500 - i);
             app.press("text:刷新 >> nth=0").unwrap();
             app.wait_for(&format!("text:已用 {} B / 1000 B · 可用 {} B", 500 + i, 500 - i))
                 .unwrap();
         }
-        app.wait_for("text:收起 apfs 快照").unwrap();
+        app.wait_for("text:收起 APFS 快照").unwrap();
 
         // Open Finder -> must auto-enter /MacDisk/Data (not "/"), load photo.png once, keep modal alive across polling.
         // Also start background polling so status updates run while the dialog overlay is open!
@@ -1470,7 +1489,7 @@ mod tests {
         assert!(downloaded_image.load(Ordering::SeqCst));
 
         // Switch sidebar mount -> Finder automatically switches to /MacDisk2.
-        app.press("text:MacDisk2").unwrap();
+        app.press("text:MacDisk2 >> nth=0").unwrap();
         app.wait_for("text:当前路径: /MacDisk2").unwrap();
         app.wait_for("text:second.txt").unwrap();
     }
@@ -1633,9 +1652,9 @@ mod tests {
         let mut app = start_headless::<TermHarness>(Viewport::new(px(1060.0), px(680.0)));
         app.press("text:终端").unwrap();
         app.wait_for("text:宿主机终端").unwrap();
-        app.wait_for("text:macos 恢复环境终端").unwrap();
+        app.wait_for("text:macOS 恢复环境终端").unwrap();
         // Switch to guest while no VM is booted -> shows exact error detail & fallback button.
-        app.press("text:macos 恢复环境终端").unwrap();
+        app.press("text:macOS 恢复环境终端").unwrap();
         app.wait_for("text:vm not booted detail").unwrap();
         app.wait_for("text:切换到宿主机终端").unwrap();
         app.press("text:切换到宿主机终端").unwrap();
@@ -2206,5 +2225,82 @@ mod tests {
             *closed_sids.lock().unwrap()
         );
         app.wait_for("text:已连接").unwrap();
+    }
+
+    #[test]
+    fn multi_volume_cards_show_subpaths_fs_badges_and_long_sidebar_name() {
+        #[component]
+        fn MultiVolHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                state: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "NVME USB 3.2 Very Long External Disk Name For Truncation Check"
+                        .to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/MacSSD".to_owned(),
+                    finder_root: "/MacSSD".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "APFS_PLAIN".to_owned(),
+                            dev: "disk5s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            mount_point: Some("/mnt/MacSSD/APFS_PLAIN".to_owned()),
+                            mount_subpath: "/APFS_PLAIN".to_owned(),
+                            finder_path: Some("/MacSSD/APFS_PLAIN".to_owned()),
+                            capacity_bytes: 100_000,
+                            free_bytes: 50_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            name: "UNIXNU_XFER".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            mount_point: Some("/mnt/MacSSD/UNIXNU_XFER".to_owned()),
+                            mount_subpath: "/UNIXNU_XFER".to_owned(),
+                            finder_path: Some("/MacSSD/UNIXNU_XFER".to_owned()),
+                            capacity_bytes: 100_000,
+                            free_bytes: 80_000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<MultiVolHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:APFS_PLAIN").unwrap();
+        app.wait_for("text:UNIXNU_XFER").unwrap();
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|t| *t == "/mnt/MacSSD/APFS_PLAIN"),
+            "missing APFS subpath, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| *t == "/mnt/MacSSD/UNIXNU_XFER"),
+            "missing exFAT subpath, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.eq_ignore_ascii_case("exFAT")),
+            "missing exFAT badge, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("APFS") && t.contains("exFAT")),
+            "missing combined APFS / exFAT summary, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| *t == "弹出"),
+            "missing eject button on long-named sidebar row, got {texts:?}"
+        );
     }
 }

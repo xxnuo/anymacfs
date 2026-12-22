@@ -857,6 +857,13 @@ pub fn finder_view(store: AppStore) -> AnyElement {
         write_gate_with_mounts(&store.active_mounts(), &path.get(), read_only.get())
     });
     let mounts_count = computed(move || store.active_mounts().len());
+    let total_volumes = computed(move || {
+        store
+            .active_mounts()
+            .iter()
+            .map(|m| m.volumes.len().max(1))
+            .sum::<usize>()
+    });
 
     view()
         .w_full()
@@ -865,7 +872,7 @@ pub fn finder_view(store: AppStore) -> AnyElement {
         .flex_col()
         .bg(move || tokens::background())
         .child(when(
-            move || mounts_count.get() > 0,
+            move || mounts_count.get() >= 2 || total_volumes.get() >= 2,
             move || volume_switcher_strip(store, path, mounts_count),
         ))
         .child(main_panel(store, st, path, read_only, write_reason))
@@ -898,6 +905,7 @@ fn volume_switcher_strip(
                     move || mounts_count.get() >= 2,
                     move || {
                         wp::button("全部已挂载盘")
+                            .preserve_case(true)
                             .small()
                             .variant(move || {
                                 if path.get() == "/" {
@@ -941,6 +949,7 @@ fn volume_switcher_strip(
                                     let fp_cmp = vol_sig.get_untracked().1;
                                     let fp_click = fp_cmp.clone();
                                     wp::button(move || vol_sig.get().0)
+                                        .preserve_case(true)
                                         .small()
                                         .variant(move || {
                                             if !fp_cmp.is_empty() && path.get() == fp_cmp {
@@ -1036,68 +1045,80 @@ fn toolbar(
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(tokens::SPACE_2))
                 .child(
-                    wp::button("后退")
-                        .small()
-                        .disabled(move || path.get() == "/" && st.history.with(Vec::is_empty))
-                        .on_press(move || go_back(store, st)),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
+                        .min_w_0()
+                        .child(
+                            wp::button("后退")
+                                .secondary()
+                                .small()
+                                .disabled(move || {
+                                    path.get() == "/" && st.history.with(Vec::is_empty)
+                                })
+                                .on_press(move || go_back(store, st)),
+                        )
+                        .child(
+                            wp::button("上级目录")
+                                .secondary()
+                                .small()
+                                .disabled(move || at_root.get())
+                                .on_press(move || go_up(store)),
+                        )
+                        .child(each(
+                            move || {
+                                breadcrumbs(&path.get())
+                                    .into_iter()
+                                    .enumerate()
+                                    .collect::<Vec<(usize, (String, String))>>()
+                            },
+                            |item: &(usize, (String, String))| item.1.1.clone(),
+                            move |crumb, _| {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(when(move || crumb.get().0 > 0, || wp::caption(">")))
+                                    .child(
+                                        wp::button(move || crumb.get().1.0)
+                                            .preserve_case(true)
+                                            .ghost()
+                                            .small()
+                                            .on_press(move || {
+                                                st.selected.set(None);
+                                                store.finder_path.set(SharedString::from(
+                                                    crumb.get_untracked().1.1,
+                                                ))
+                                            }),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || !at_root.get() && read_only.get(),
+                            || wp::badge("只读").variant(BadgeVariant::Warning),
+                        ))
+                        .child(when(
+                            move || !at_root.get() && !read_only.get(),
+                            || wp::badge("可读写").variant(BadgeVariant::Success),
+                        )),
                 )
-                .child(
-                    wp::button("上级目录")
-                        .small()
-                        .disabled(move || at_root.get())
-                        .on_press(move || go_up(store)),
-                )
-                .child(each(
-                    move || {
-                        breadcrumbs(&path.get())
-                            .into_iter()
-                            .enumerate()
-                            .collect::<Vec<(usize, (String, String))>>()
-                    },
-                    |item: &(usize, (String, String))| item.1.1.clone(),
-                    move |crumb, _| {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .child(when(
-                                move || crumb.get().0 > 0,
-                                || wp::caption(">"),
-                            ))
-                            .child(
-                                wp::button(move || crumb.get().1.0)
-                                    .ghost()
-                                    .small()
-                                    .on_press(move || {
-                                        st.selected.set(None);
-                                        store
-                                            .finder_path
-                                            .set(SharedString::from(crumb.get_untracked().1.1))
-                                    }),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || !at_root.get() && read_only.get(),
-                    || wp::badge("只读").variant(BadgeVariant::Warning),
-                ))
-                .child(when(
-                    move || !at_root.get() && !read_only.get(),
-                    || wp::badge("可读写").variant(BadgeVariant::Success),
-                )),
+                .child(wp::caption(move || format!("当前路径: {}", path.get()))),
         )
-        .child(wp::caption(move || format!("当前路径: {}", path.get())))
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .flex_wrap()
-                .items_end()
+                .items_center()
                 .gap(px(tokens::SPACE_2))
                 .child(
                     view().w(px(220.0)).child(
                         wp::input()
+                            .small()
                             .placeholder("搜索文件名")
                             .value(move || Some(st.search.get()))
                             .on_change(move |v: &SharedString| st.search.set(v.clone())),
@@ -1105,6 +1126,7 @@ fn toolbar(
                 )
                 .child(
                     wp::button(move || if st.grid.get() { "列表视图" } else { "磁贴视图" })
+                        .secondary()
                         .small()
                         .on_press(move || st.grid.update(|g| *g = !*g)),
                 )
@@ -1116,9 +1138,15 @@ fn toolbar(
                     "",
                     move |v| st.show_hidden.set(v),
                 ))
-                .child(wp::button("刷新").small().on_press(move || st.bump()))
+                .child(
+                    wp::button("刷新")
+                        .secondary()
+                        .small()
+                        .on_press(move || st.bump()),
+                )
                 .child(
                     wp::button("新建文件夹")
+                        .secondary()
                         .small()
                         .disabled(move || write_reason.get().is_some() || st.busy.get())
                         .on_press(move || {
@@ -1143,6 +1171,7 @@ fn toolbar(
                 )
                 .child(
                     wp::button("创建副本")
+                        .secondary()
                         .small()
                         .disabled(move || {
                             write_reason.get().is_some()
@@ -1167,6 +1196,7 @@ fn toolbar(
                                 .with(|s| !cross_copy_targets(&s.mounts, &e.path).is_empty())
                         });
                         wp::button("复制到其他硬盘...")
+                            .secondary()
                             .small()
                             .disabled(move || !can_cross_selected.get())
                             .on_press(move || {
@@ -1180,6 +1210,7 @@ fn toolbar(
                     move || store.is_desktop_native() || store.status.with(|s| s.desktop_gui),
                     move || {
                         wp::button("在系统文件管理器中打开")
+                            .secondary()
                             .small()
                             .on_press(move || {
                                 let p = store.finder_path.get_untracked().to_string();
@@ -1285,7 +1316,44 @@ fn content_area(
                 view()
                     .w_full()
                     .flex_col()
-                    .gap(px(tokens::SPACE_1))
+                    .gap(px(0.0))
+                    .child(when(
+                        move || !entries.with(Vec::is_empty),
+                        || {
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(tokens::SPACE_2))
+                                .px(px(tokens::SPACE_2))
+                                .py(px(6.0))
+                                .bg(move || tokens::inset())
+                                .border_b_1()
+                                .border_color(move || tokens::border())
+                                .child(view().w(px(16.0)).flex_shrink_0())
+                                .child(view().flex_1().min_w(px(140.0)).child(wp::caption("名称")))
+                                .child(
+                                    view()
+                                        .w(px(88.0))
+                                        .flex_shrink_0()
+                                        .child(wp::caption("类型 / 大小")),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(120.0))
+                                        .flex_shrink_0()
+                                        .child(wp::caption("修改时间")),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(188.0))
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .justify_end()
+                                        .child(wp::caption("操作")),
+                                )
+                        },
+                    ))
                     .child(each(
                         move || entries.get(),
                         |e: &FinderEntry| e.path.clone(),
@@ -1424,6 +1492,7 @@ fn list_row(
         .child(
             view().flex_1().min_w(px(140.0)).child(
                 wp::button(move || sig.get().name)
+                    .preserve_case(true)
                     .ghost()
                     .small()
                     .on_press(move || open_entry(store, st, sig.get_untracked())),
@@ -1431,7 +1500,7 @@ fn list_row(
         )
         .child(
             view()
-                .w(px(80.0))
+                .w(px(88.0))
                 .flex_shrink_0()
                 .child(wp::caption(move || entry_size_text(&sig.get()))),
         )
@@ -1441,7 +1510,14 @@ fn list_row(
                 .flex_shrink_0()
                 .child(wp::caption(move || format_time(sig.get().modified_ms))),
         )
-        .child(entry_actions(store, st, sig, write_reason))
+        .child(
+            view()
+                .w(px(188.0))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(entry_actions(store, st, sig, write_reason)),
+        )
         .into_element()
 }
 
@@ -1480,6 +1556,7 @@ fn grid_tile(
         .child(entry_icon_el(sig, 28.0))
         .child(
             wp::button(move || sig.get().name)
+                .preserve_case(true)
                 .ghost()
                 .small()
                 .on_press(move || open_entry(store, st, sig.get_untracked())),
@@ -1509,12 +1586,14 @@ fn entry_actions(
                         "下载"
                     }
                 })
+                .secondary()
                 .small()
                 .on_press(move || download_or_export_entry(store, sig.get_untracked()))
             },
         ))
         .child(
             wp::button("重命名")
+                .secondary()
                 .small()
                 .disabled(move || write_reason.get().is_some())
                 .on_press(move || {
@@ -1682,6 +1761,7 @@ fn inline_preview_pane(store: AppStore, st: St) -> AnyElement {
                 )
                 .child(
                     wp::button("创建副本")
+                        .secondary()
                         .small()
                         .disabled(move || {
                             let Some(e) = preview_entry(st) else {
@@ -1745,7 +1825,7 @@ fn name_dialog(store: AppStore, st: St) -> AnyElement {
                                 .disabled(move || st.busy.get())
                                 .on_press(move || submit_name_dialog(store, st)),
                         )
-                        .child(wp::button("取消").on_press(move || st.close())),
+                        .child(wp::button("取消").secondary().on_press(move || st.close())),
                 ),
         )
         .into_element()
@@ -1786,7 +1866,7 @@ fn delete_dialog(store: AppStore, st: St) -> AnyElement {
                                     }
                                 }),
                         )
-                        .child(wp::button("取消").on_press(move || st.close())),
+                        .child(wp::button("取消").secondary().on_press(move || st.close())),
                 ),
         )
         .into_element()
@@ -1883,7 +1963,7 @@ fn copy_to_dialog(store: AppStore, st: St) -> AnyElement {
                             .items_center()
                             .gap(px(tokens::SPACE_2))
                             .child(wp::body("复制完成"))
-                            .child(wp::button("跳转到目标目录").small().on_press(move || {
+                            .child(wp::button("跳转到目标目录").secondary().small().on_press(move || {
                                 if let Some(d) = st.copy_done.get_untracked() {
                                     st.close();
                                     store.finder_path.set(SharedString::from(d));
@@ -1903,7 +1983,7 @@ fn copy_to_dialog(store: AppStore, st: St) -> AnyElement {
                                     }
                                 }),
                         )
-                        .child(wp::button("关闭").on_press(move || st.close())),
+                        .child(wp::button("关闭").secondary().on_press(move || st.close())),
                 ),
         )
         .into_element()

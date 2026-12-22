@@ -77,6 +77,7 @@ fn empty_state(store: AppStore) -> AnyElement {
                         )
                         .child(
                             wp::button("刷新磁盘列表")
+                                .secondary()
                                 .disabled(move || store.refreshing.get())
                                 .on_press(move || store.refresh_all()),
                         )
@@ -84,6 +85,7 @@ fn empty_state(store: AppStore) -> AnyElement {
                             move || auto_slept.get(),
                             move || {
                                 wp::button("唤醒并恢复挂载")
+                                    .secondary()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || store.wake_from_sleep())
                             },
@@ -358,6 +360,7 @@ fn mount_hero_header(
                                             move || show_open,
                                             move || {
                                                 wp::button("系统文件夹")
+                                                    .secondary()
                                                     .small()
                                                     .on_press(move || {
                                                         if let Some(e) = entry_memo.get_untracked() {
@@ -390,6 +393,7 @@ fn mount_hero_header(
                                         .into_element()
                                 }
                                 SessionPhase::Booting | SessionPhase::Locked => wp::button("取消挂载")
+                                    .secondary()
                                     .small()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || {
@@ -418,6 +422,7 @@ fn mount_hero_header(
                                     )
                                     .child(
                                         wp::button("移除")
+                                            .secondary()
                                             .small()
                                             .on_press(move || {
                                                 if let Some(e) = entry_memo.get_untracked() {
@@ -449,6 +454,7 @@ fn mount_hero_header(
                             .child(
                                 view().flex_1().min_w(px(220.0)).max_w(px(360.0)).child(
                                     wp::password_box()
+                                        .small()
                                         .placeholder("输入 FileVault 密码")
                                         .value(move || Some(passphrase.get()))
                                         .on_change(move |v: &SharedString| {
@@ -475,6 +481,7 @@ fn mount_hero_header(
                                     move || {
                                         let skip_mid = skip_key.clone();
                                         wp::button("仅挂载未加密卷")
+                                            .secondary()
                                             .small()
                                             .disabled(move || {
                                                 store.action_busy.get() || is_unlocking.get()
@@ -585,7 +592,7 @@ fn host_disk_hero_header(
                         )
                         .child(when(
                             move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.has_apple_fs)),
-                            || wp::badge("Apple FS").variant(BadgeVariant::Info),
+                            || wp::badge("Apple FS").preserve_case(true).variant(BadgeVariant::Info),
                         ))
                         .child(when(
                             move || hw_ro_memo.get(),
@@ -696,6 +703,7 @@ fn mount_status_badge(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement 
         Some(SessionPhase::Error) => "挂载失败",
         _ => "待命",
     })
+    .preserve_case(true)
     .variant(move || match entry_memo.get().map(|e| e.phase) {
         Some(SessionPhase::Mounted) => BadgeVariant::Success,
         Some(SessionPhase::Booting | SessionPhase::Locked | SessionPhase::Unmounting) => {
@@ -709,62 +717,30 @@ fn mount_status_badge(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement 
 
 fn detail_segmented_tabs(store: AppStore, _is_mounted: bool) -> AnyElement {
     let tabs = [DetailTab::Overview, DetailTab::Files, DetailTab::Terminal];
-    let mut strip = view()
-        .role(AccessibilityRole::Tablist)
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .bg(move || tokens::inset())
-        .border_1()
-        .border_color(move || tokens::border());
-
+    let mut list = wp::tabs_list();
     for tab in tabs {
-        let is_active = computed(move || store.detail_tab.get() == tab);
-        strip = strip.child(
-            view()
-                .role(AccessibilityRole::Tab)
-                .focusable(true)
-                .cursor_pointer()
-                .px(px(14.0))
-                .py(px(5.0))
-                .bg(move || {
-                    if is_active.get() {
-                        tokens::background()
-                    } else {
-                        AdaptiveColor::TRANSPARENT
-                    }
-                })
-                .accessibility_state(move || AccessibilityState {
-                    selected: is_active.get(),
-                    ..AccessibilityState::default()
-                })
-                .on_press(move || store.set_detail_tab(tab))
-                .child(
-                    text(tab.label_zh())
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if is_active.get() {
-                                tokens::foreground()
-                            } else {
-                                tokens::subtle()
-                            }
-                        }),
-                ),
-        );
+        list = list.child(wp::tabs_trigger().value(tab.key()).label(tab.label_zh()));
     }
 
     view()
         .w_full()
         .px(px(tokens::SPACE_6))
-        .py(px(tokens::SPACE_2))
         .bg(move || tokens::background())
-        .border_b_1()
-        .border_color(move || tokens::border())
-        .flex_row()
-        .items_center()
-        .child(strip)
+        .child(
+            wp::tabs()
+                .underline()
+                .small()
+                .value(move || Some(SharedString::from(store.detail_tab.get().key())))
+                .on_change(move |val: &SharedString| {
+                    let next = match val.as_str() {
+                        "files" => DetailTab::Files,
+                        "terminal" => DetailTab::Terminal,
+                        _ => DetailTab::Overview,
+                    };
+                    store.set_detail_tab(next);
+                })
+                .child(list),
+        )
         .into_element()
 }
 
@@ -1059,6 +1035,7 @@ fn mount_overview_tab(
                                                 .gap(px(tokens::SPACE_2))
                                                 .child(
                                                     wp::button("复制路径")
+                                                        .secondary()
                                                         .small()
                                                         .on_press(move || {
                                                             if let Some(e) =
@@ -1226,11 +1203,12 @@ fn mounted_volume_card(
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(wp::badge(move || vol_sig.get().fs_type.to_uppercase()))
+                        .child(wp::badge(move || format_volume_fs_badge(&vol_sig.get().fs_type)).preserve_case(true))
                         .child(
                             wp::badge(move || {
                                 if is_ro_memo.get() { "RO 只读" } else { "RW 读写" }
                             })
+                            .preserve_case(true)
                             .variant(move || {
                                 if is_ro_memo.get() {
                                     BadgeVariant::Warning
@@ -1290,7 +1268,7 @@ fn mounted_volume_card(
                         .flex_row()
                         .items_center()
                         .gap(px(tokens::SPACE_2))
-                        .child(wp::button("复制路径").small().on_press(move || {
+                        .child(wp::button("复制路径").secondary().small().on_press(move || {
                             store.copy_text(display_path_memo.get_untracked(), "挂载路径")
                         }))
                         .child(wp::button("浏览文件").small().primary().on_press(move || {
@@ -1328,6 +1306,7 @@ fn mounted_volume_card(
                                 }
                             })
                             .ghost()
+                            .preserve_case(true)
                             .small()
                             .on_press(move || {
                                 let next = !snaps_open.get_untracked();
@@ -1354,6 +1333,7 @@ fn mounted_volume_card(
                                         .gap(px(tokens::SPACE_2))
                                         .child(
                                             wp::button("刷新")
+                                                .secondary()
                                                 .small()
                                                 .disabled(move || snaps_busy.get())
                                                 .on_press(load_snaps),
@@ -1361,6 +1341,7 @@ fn mounted_volume_card(
                                         .child(
                                             view().flex_1().min_w(px(160.0)).child(
                                                 wp::input()
+                                                    .small()
                                                     .placeholder("新快照名称")
                                                     .value(move || Some(new_snap_name.get()))
                                                     .on_change(move |v: &SharedString| {
@@ -1379,6 +1360,7 @@ fn mounted_volume_card(
                                         )
                                         .child(
                                             wp::button("创建快照")
+                                                .secondary()
                                                 .small()
                                                 .disabled(move || {
                                                     snaps_busy.get()
@@ -1428,6 +1410,7 @@ fn mounted_volume_card(
                                             )
                                             .child(
                                                 wp::button("只读挂载")
+                                                    .secondary()
                                                     .small()
                                                     .disabled(move || snaps_busy.get())
                                                     .on_press(move || {
@@ -1543,6 +1526,7 @@ fn host_disk_overview_tab(
                                     ))
                                     .child(
                                         wp::button("复制 sudo 命令")
+                                            .secondary()
                                             .small()
                                             .on_press(move || {
                                                 store.copy_text("sudo anymacfs", "启动命令")
@@ -1703,7 +1687,7 @@ fn host_disk_overview_tab(
                                             .flex_shrink_0()
                                             .child(when(
                                                 move || part_sig.get().encrypted,
-                                                || wp::badge("FileVault").variant(BadgeVariant::Warning),
+                                                || wp::badge("FileVault").preserve_case(true).variant(BadgeVariant::Warning),
                                             ))
                                             .child(when(
                                                 move || !part_sig.get().encrypted,
@@ -1749,6 +1733,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                     view().flex_1().min_w(px(220.0)).child(
                                         wp::field().label("镜像文件路径").child(
                                             wp::input()
+                                                .small()
                                                 .placeholder("/path/to/macos-disk.dmg")
                                                 .value(move || Some(store.image_path_input.get()))
                                                 .on_change(move |v: &SharedString| {
@@ -1773,6 +1758,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                     move || show_picker,
                                     move || {
                                         wp::button("浏览...")
+                                            .secondary()
                                             .small()
                                             .on_press(move || store.pick_local_image())
                                     },
@@ -1804,6 +1790,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                         )
                         .child(
                             wp::button("取消")
+                                .secondary()
                                 .on_press(move || store.show_image_modal.set(false)),
                         ),
                 ),
@@ -1921,6 +1908,7 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                         ))
                         .child(
                             wp::button("取消")
+                                .secondary()
                                 .on_press(move || store.dismiss_host_conflict_modal()),
                         ),
                 ),
@@ -2047,6 +2035,7 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                         ))
                         .child(
                             wp::button("取消")
+                                .secondary()
                                 .on_press(move || store.dismiss_busy_modal()),
                         ),
                 ),
@@ -2054,10 +2043,22 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+pub fn format_volume_fs_badge(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "apfs" => "APFS".to_owned(),
+        "hfs" | "hfs+" | "hfsplus" => "HFS+".to_owned(),
+        "exfat" => "exFAT".to_owned(),
+        "msdos" | "vfat" | "fat32" | "fat16" | "fat12" => "FAT32".to_owned(),
+        "ntfs" => "NTFS".to_owned(),
+        _ => trimmed.to_uppercase(),
+    }
+}
+
 pub fn mount_fs_summary(e: &MountedDiskEntry) -> String {
     let mut types = Vec::new();
     for v in &e.volumes {
-        let t = v.fs_type.trim().to_uppercase();
+        let t = format_volume_fs_badge(&v.fs_type);
         if !t.is_empty() && !types.contains(&t) {
             types.push(t);
         }

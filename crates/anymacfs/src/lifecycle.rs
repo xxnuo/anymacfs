@@ -567,7 +567,7 @@ pub fn select_target_disk(
         let hfs_volumes: Vec<VolumeInfo> = disk
             .partitions
             .iter()
-            .filter(|p| p.fs_type == "hfs")
+            .filter(|p| matches!(p.fs_type.as_str(), "hfs" | "exfat" | "msdos" | "ntfs"))
             .cloned()
             .collect();
 

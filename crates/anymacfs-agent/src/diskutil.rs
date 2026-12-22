@@ -26,6 +26,9 @@ const IOREG_BIN: &str = "/usr/sbin/ioreg";
 const MOUNT_BIN: &str = "/sbin/mount";
 const MOUNT_APFS_BIN: &str = "/sbin/mount_apfs";
 const MOUNT_HFS_BIN: &str = "/sbin/mount_hfs";
+const MOUNT_EXFAT_BIN: &str = "/sbin/mount_exfat";
+const MOUNT_MSDOS_BIN: &str = "/sbin/mount_msdos";
+const MOUNT_NTFS_BIN: &str = "/sbin/mount_ntfs";
 const UMOUNT_BIN: &str = "/sbin/umount";
 const FSCK_APFS_BIN: &str = "/sbin/fsck_apfs";
 const FSCK_HFS_BIN: &str = "/sbin/fsck_hfs";
@@ -856,7 +859,7 @@ pub fn extract_probe_disk_response(
         .map(|d| {
             d.partitions
                 .iter()
-                .filter(|p| p.fs_type == "hfs")
+                .filter(|p| is_mountable_partition_fs(&p.fs_type))
                 .cloned()
                 .collect()
         })
@@ -1176,7 +1179,9 @@ fn take_fresh_cached_list_for_mount(disk_id: &str) -> Option<ListDisksResponse> 
     };
     let has_target_hfs = cached.response.disks.iter().any(|d| {
         dev_belongs_to_disk(&d.dev_id, disk_id)
-            && d.partitions.iter().any(|p| p.fs_type == "hfs")
+            && d.partitions
+                .iter()
+                .any(|p| is_mountable_partition_fs(&p.fs_type))
     });
     if !has_target_apfs && !has_target_hfs {
         return None;
@@ -1245,6 +1250,7 @@ struct DiskutilInfoSummary {
     volume_name: Option<String>,
     volume_uuid: Option<String>,
     mount_point: Option<String>,
+    filesystem_type: Option<String>,
     encrypted: Option<bool>,
     locked: Option<bool>,
 }
@@ -1261,6 +1267,9 @@ fn parse_diskutil_info_dict(d: &plist::Dictionary) -> DiskutilInfoSummary {
         .or_else(|| dict_bool(d, "RemovableMediaOrExternalDevice"));
     let ejectable = dict_bool(d, "Ejectable").or_else(|| dict_bool(d, "EjectableOnly"));
     let mount_point = dict_str(d, "MountPoint").filter(|s| !s.is_empty());
+    let filesystem_type = dict_str(d, "FilesystemType")
+        .or_else(|| dict_str(d, "FilesystemName"))
+        .filter(|s| !s.is_empty());
     let encrypted = dict_bool(d, "Encrypted").or_else(|| dict_bool(d, "Encryption"));
 
     DiskutilInfoSummary {
@@ -1275,6 +1284,7 @@ fn parse_diskutil_info_dict(d: &plist::Dictionary) -> DiskutilInfoSummary {
         volume_name: dict_str(d, "VolumeName"),
         volume_uuid: dict_str(d, "VolumeUUID"),
         mount_point,
+        filesystem_type,
         encrypted,
         locked: dict_bool(d, "Locked"),
     }
@@ -1579,6 +1589,35 @@ pub fn parse_diskutil_list_dict(dict: &plist::Dictionary) -> ParsedDiskList {
     parsed
 }
 
+fn is_mountable_partition_fs(fs_type: &str) -> bool {
+    matches!(fs_type, "hfs" | "exfat" | "msdos" | "ntfs")
+}
+
+fn is_secondary_non_apple_fs(fs_type: &str) -> bool {
+    matches!(fs_type, "exfat" | "msdos" | "ntfs")
+}
+
+fn normalize_basic_data_fs(fs_type: &str) -> Option<&'static str> {
+    let lower = fs_type.trim().to_ascii_lowercase();
+    if lower == "exfat" || lower.contains("exfat") {
+        Some("exfat")
+    } else if matches!(lower.as_str(), "msdos" | "fat32" | "fat16" | "fat12")
+        || lower.starts_with("ms-dos")
+        || lower.starts_with("dos_fat")
+        || lower.starts_with("fat")
+    {
+        Some("msdos")
+    } else if lower == "ntfs" || lower.contains("ntfs") {
+        Some("ntfs")
+    } else {
+        None
+    }
+}
+
+fn is_reserved_efi_or_boot_vol_name(name: &str) -> bool {
+    matches!(name.trim().to_ascii_uppercase().as_str(), "EFI" | "OPENCORE")
+}
+
 fn classify_partition_fs(content: &str) -> Option<&'static str> {
     if content.eq_ignore_ascii_case("Apple_APFS")
         || content.eq_ignore_ascii_case("EF57347C-0000-11AA-AA11-00306543ECAC")
@@ -1594,6 +1633,16 @@ fn classify_partition_fs(content: &str) -> Option<&'static str> {
         || content.eq_ignore_ascii_case("53746F72-6167-11AA-AA11-00306543ECAC")
     {
         Some("corestorage")
+    } else if content.eq_ignore_ascii_case("Microsoft Basic Data")
+        || content.eq_ignore_ascii_case("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
+        || content.eq_ignore_ascii_case("Windows_NTFS")
+        || content.eq_ignore_ascii_case("DOS_FAT_32")
+        || content.eq_ignore_ascii_case("DOS_FAT_16")
+        || content.eq_ignore_ascii_case("DOS_FAT_12")
+        || content.eq_ignore_ascii_case("Windows_FAT_32")
+        || content.eq_ignore_ascii_case("Windows_FAT_16")
+    {
+        Some("basic_data")
     } else {
         None
     }
@@ -2113,6 +2162,30 @@ impl IoregWalkState {
                             },
                         );
                     }
+                    Some("basic_data") => {
+                        self.upsert_partition(
+                            &pw,
+                            VolumeInfo {
+                                dev_id: bsd_name.clone(),
+                                name: if !entry_name.is_empty() {
+                                    entry_name.clone()
+                                } else {
+                                    bsd_name.clone()
+                                },
+                                uuid,
+                                fs_type: "basic_data".to_string(),
+                                role: "None".to_string(),
+                                encrypted: false,
+                                locked: false,
+                                mount_point: live.map(|l| l.mount_point.clone()),
+                                capacity_bytes: live
+                                    .map(|l| l.capacity_bytes)
+                                    .filter(|&s| s > 0)
+                                    .unwrap_or(size_bytes),
+                                free_bytes: live.map(|l| l.free_bytes).unwrap_or(0),
+                            },
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -2380,8 +2453,8 @@ async fn list_disks_via_ioreg(
         }
     }
 
-    // Only run `diskutil info` for non-system HFS+ partitions (0 spawns for APFS disks; 1 spawn for HFS+).
-    let mut hfs_to_enrich = Vec::new();
+    // Only run `diskutil info` for non-system HFS+ / Microsoft Basic Data partitions.
+    let mut parts_to_enrich = Vec::new();
     for d in &parsed.disks {
         if d.protocol == "Disk Image" {
             continue;
@@ -2399,13 +2472,13 @@ async fn list_disks_via_ioreg(
             continue;
         }
         for p in &d.partitions {
-            if p.fs_type == "hfs" {
-                hfs_to_enrich.push(p.dev_id.clone());
+            if matches!(p.fs_type.as_str(), "hfs" | "basic_data") {
+                parts_to_enrich.push(p.dev_id.clone());
             }
         }
     }
 
-    let (hfs_info, cs_volumes) = if parsed.has_corestorage {
+    let (part_info, cs_volumes) = if parsed.has_corestorage {
         let cs_fut = async {
             match run_diskutil_plist(&["cs", "list", "-plist"]).await {
                 Ok(d) => parse_cs_list_dict(&d),
@@ -2415,9 +2488,9 @@ async fn list_disks_via_ioreg(
                 }
             }
         };
-        tokio::join!(query_disk_info_batch(hfs_to_enrich), cs_fut)
-    } else if !hfs_to_enrich.is_empty() {
-        (query_disk_info_batch(hfs_to_enrich).await, Vec::new())
+        tokio::join!(query_disk_info_batch(parts_to_enrich), cs_fut)
+    } else if !parts_to_enrich.is_empty() {
+        (query_disk_info_batch(parts_to_enrich).await, Vec::new())
     } else {
         (HashMap::new(), Vec::new())
     };
@@ -2431,7 +2504,7 @@ async fn list_disks_via_ioreg(
         }
         for p in &mut d.partitions {
             if p.fs_type == "hfs" {
-                if let Some(info) = hfs_info.get(&p.dev_id) {
+                if let Some(info) = part_info.get(&p.dev_id) {
                     if let Some(ref vn) = info.volume_name {
                         if !vn.is_empty() {
                             p.name = vn.clone();
@@ -2458,8 +2531,45 @@ async fn list_disks_via_ioreg(
                         p.locked = lk;
                     }
                 }
+            } else if p.fs_type == "basic_data" {
+                if let Some(info) = part_info.get(&p.dev_id) {
+                    if let Some(norm_fs) = info
+                        .filesystem_type
+                        .as_deref()
+                        .and_then(normalize_basic_data_fs)
+                    {
+                        let candidate_name = info
+                            .volume_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&p.name);
+                        if !is_reserved_efi_or_boot_vol_name(candidate_name) {
+                            p.fs_type = norm_fs.to_string();
+                            if let Some(ref vn) = info.volume_name {
+                                if !vn.trim().is_empty() {
+                                    p.name = vn.clone();
+                                }
+                            }
+                            if let Some(ref vu) = info.volume_uuid {
+                                if !vu.is_empty() {
+                                    p.uuid = vu.clone();
+                                }
+                            }
+                            if let Some(ref mp) = info.mount_point {
+                                p.mount_point = Some(mp.clone());
+                            }
+                            if let Some(sz) = info.size_bytes.filter(|&s| s > 0) {
+                                p.capacity_bytes = sz;
+                            }
+                            if let Some(fr) = info.free_bytes {
+                                p.free_bytes = fr;
+                            }
+                        }
+                    }
+                }
             }
         }
+        d.partitions.retain(|p| p.fs_type != "basic_data");
         if !cs_volumes.is_empty() && d.partitions.iter().any(|p| p.fs_type == "corestorage") {
             d.partitions.retain(|p| p.fs_type != "corestorage");
             d.partitions.extend(cs_volumes.iter().cloned());
@@ -2527,8 +2637,10 @@ async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDis
         }
         devs_to_query.push(raw.dev_id.clone());
         for part in &raw.partitions {
-            if classify_partition_fs(&part.content) == Some("hfs")
-                && !is_system_mount_point(part.mount_point.as_deref())
+            if matches!(
+                classify_partition_fs(&part.content),
+                Some("hfs" | "basic_data")
+            ) && !is_system_mount_point(part.mount_point.as_deref())
             {
                 devs_to_query.push(part.dev_id.clone());
             }
@@ -2660,6 +2772,52 @@ fn assemble_disks(
                         partitions.push(csv.clone());
                     }
                 }
+            } else if fs_type == "basic_data" {
+                let Some(pinfo) = info_map.get(&part.dev_id) else {
+                    continue;
+                };
+                let Some(norm_fs) = pinfo
+                    .filesystem_type
+                    .as_deref()
+                    .and_then(normalize_basic_data_fs)
+                else {
+                    continue;
+                };
+                let name = pinfo
+                    .volume_name
+                    .clone()
+                    .or_else(|| part.volume_name.clone())
+                    .unwrap_or_else(|| part.dev_id.clone());
+                if is_reserved_efi_or_boot_vol_name(&name) {
+                    continue;
+                }
+                let uuid = pinfo
+                    .volume_uuid
+                    .clone()
+                    .or_else(|| part.volume_uuid.clone())
+                    .unwrap_or_default();
+                let mount_point = pinfo
+                    .mount_point
+                    .clone()
+                    .or_else(|| part.mount_point.clone());
+                let cap = pinfo
+                    .size_bytes
+                    .filter(|&s| s > 0)
+                    .unwrap_or(part.size_bytes);
+                let free = pinfo.free_bytes.unwrap_or(0);
+
+                partitions.push(VolumeInfo {
+                    dev_id: part.dev_id.clone(),
+                    name,
+                    uuid,
+                    fs_type: norm_fs.to_string(),
+                    role: "None".to_string(),
+                    encrypted: false,
+                    locked: false,
+                    mount_point,
+                    capacity_bytes: cap,
+                    free_bytes: free,
+                });
             } else {
                 // Apple_APFS physical container store partition
                 partitions.push(VolumeInfo {
@@ -2947,7 +3105,7 @@ pub async fn mount_volumes(
         }
         for part in &disk.partitions {
             match part.fs_type.as_str() {
-                "hfs" => candidates.push(CandidateVolume {
+                fs if is_mountable_partition_fs(fs) => candidates.push(CandidateVolume {
                     disk_id: disk.dev_id.clone(),
                     container_dev: None,
                     vol: part.clone(),
@@ -3008,8 +3166,17 @@ pub async fn mount_volumes(
         ));
     }
 
-    let mut mounted_out = Vec::with_capacity(selected.len());
+    let total_selected = selected.len();
+    let has_volume_filter = req
+        .volume_filter
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let mut mounted_out = Vec::with_capacity(total_selected);
     for cand in selected {
+        let effective_ro = req.read_only || cand.vol.fs_type == "ntfs";
+        let supports_noowners = matches!(cand.vol.fs_type.as_str(), "apfs" | "hfs");
+        let effective_ignore_perms = req.ignore_permissions && supports_noowners;
         let vol_id = registry.allocate_vol_id();
         let mount_path = PathBuf::from(format!("{MOUNT_BASE_DIR}/vol_{vol_id}"));
 
@@ -3021,15 +3188,15 @@ pub async fn mount_volumes(
         let actual_path = if cand.vol.encrypted {
             if let Some(lm) = live_mounts.get(&cand.vol.dev_id) {
                 let live_mp = PathBuf::from(&lm.mount_point);
-                let updated = if req.ignore_permissions || (req.read_only && !lm.read_only) {
+                let updated = if effective_ignore_perms || (effective_ro && !lm.read_only) {
                     let ok = try_remount_update_options(
                         &cand.vol.dev_id,
                         &live_mp,
-                        req.read_only,
-                        req.ignore_permissions,
+                        effective_ro,
+                        effective_ignore_perms,
                     )
                     .await;
-                    if !ok && req.read_only && !lm.read_only && req.ignore_permissions {
+                    if !ok && effective_ro && !lm.read_only && effective_ignore_perms {
                         // macOS Sequoia rejects `mount -u -o rdonly` on already-mounted encrypted
                         // APFS volumes (EINVAL/66). Still try applying `noowners` in-place while
                         // avoiding umount (which re-locks FileVault); RO stays triple-enforced by
@@ -3046,7 +3213,7 @@ pub async fn mount_volumes(
                 } else {
                     true
                 };
-                if !updated && req.read_only && !lm.read_only {
+                if !updated && effective_ro && !lm.read_only {
                     info!(
                         "adopted pre-mounted encrypted APFS volume {} at {} in-place (guest mount_apfs rejected -u rdonly; RO enforced via QEMU O_RDONLY overlay, agent EROFS, and host FUSE)",
                         cand.vol.dev_id,
@@ -3069,7 +3236,19 @@ pub async fn mount_volumes(
                 .map(|m| m.mount_point.clone())
                 .or_else(|| cand.vol.mount_point.clone());
             if let Some(existing_mp) = pre_mp {
-                ensure_unmounted(&cand.vol.dev_id, &existing_mp, false).await?;
+                if let Err(e) = ensure_unmounted(&cand.vol.dev_id, &existing_mp, false).await {
+                    if total_selected > 1
+                        && !has_volume_filter
+                        && is_secondary_non_apple_fs(&cand.vol.fs_type)
+                    {
+                        warn!(
+                            "skipping secondary {} volume {} ({}): unmount failed: {}",
+                            cand.vol.fs_type, cand.vol.dev_id, cand.vol.name, e
+                        );
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
             None
         };
@@ -3093,15 +3272,30 @@ pub async fn mount_volumes(
                         )
                     })?;
 
-                mount_single_volume(
+                match mount_single_volume(
                     &cand.vol.dev_id,
                     &cand.vol.fs_type,
                     &mount_path,
-                    req.read_only,
-                    req.ignore_permissions,
+                    effective_ro,
+                    effective_ignore_perms,
                     cand.vol.encrypted,
                 )
-                .await?
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e)
+                        if total_selected > 1
+                            && !has_volume_filter
+                            && is_secondary_non_apple_fs(&cand.vol.fs_type) =>
+                    {
+                        warn!(
+                            "skipping secondary {} volume {} ({}): mount failed: {}",
+                            cand.vol.fs_type, cand.vol.dev_id, cand.vol.name, e
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
 
@@ -3133,7 +3327,7 @@ pub async fn mount_volumes(
             fs_type: cand.vol.fs_type.clone(),
             role: cand.vol.role.clone(),
             mount_path: actual_path.clone(),
-            read_only: req.read_only,
+            read_only: effective_ro,
             disk_ejectable,
         });
 
@@ -3148,7 +3342,7 @@ pub async fn mount_volumes(
             capacity_bytes,
             free_bytes,
             block_size,
-            read_only: req.read_only,
+            read_only: effective_ro,
         });
     }
 
@@ -3547,27 +3741,26 @@ async fn mount_single_volume(
     let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
     let mnt_str = mount_path.to_string_lossy().into_owned();
 
+    let (fs, direct_bin, supports_noowners) = match fs_type {
+        "hfs" => ("hfs", MOUNT_HFS_BIN, true),
+        "exfat" => ("exfat", MOUNT_EXFAT_BIN, false),
+        "msdos" => ("msdos", MOUNT_MSDOS_BIN, false),
+        "ntfs" => ("ntfs", MOUNT_NTFS_BIN, false),
+        _ => ("apfs", MOUNT_APFS_BIN, true),
+    };
+    let effective_ro = read_only || fs == "ntfs";
+    let effective_ignore_perms = ignore_permissions && supports_noowners;
+
     let mut opts = Vec::new();
-    if read_only {
+    if effective_ro {
         opts.push("rdonly");
     }
-    if ignore_permissions {
+    if effective_ignore_perms {
         opts.push("noowners");
     }
     let opt_str = opts.join(",");
 
-    let fs = match fs_type {
-        "hfs" => "hfs",
-        _ => "apfs",
-    };
-
-    // Attempt 1 (FAST PATH): `/sbin/mount_apfs` or `/sbin/mount_hfs` directly (~230ms vs
-    // `diskutil mount` ~1.5s, skipping `/sbin/mount` wrapper process).
-    let direct_bin = if fs == "hfs" {
-        MOUNT_HFS_BIN
-    } else {
-        MOUNT_APFS_BIN
-    };
+    // Attempt 1 (FAST PATH): invoke `/sbin/mount_<fs>` directly to avoid `/sbin/mount` / `diskutil` overhead.
     if Path::new(direct_bin).exists() {
         let mut direct_args: Vec<&str> = Vec::new();
         if !opt_str.is_empty() {
@@ -3583,8 +3776,8 @@ async fn mount_single_volume(
             direct_bin,
             &direct_args,
             is_encrypted,
-            read_only,
-            ignore_permissions,
+            effective_ro,
+            effective_ignore_perms,
         )
         .await?
         {
@@ -3633,8 +3826,8 @@ async fn mount_single_volume(
             MOUNT_BIN,
             &mount_args,
             is_encrypted,
-            read_only,
-            ignore_permissions,
+            effective_ro,
+            effective_ignore_perms,
         )
         .await?
         {
@@ -3670,10 +3863,10 @@ async fn mount_single_volume(
 
     // Attempt 3: Fallback to `/usr/sbin/diskutil mount [readOnly] [-mountOptions noowners] -mountPoint <path> <dev>`
     let mut du_args: Vec<&str> = vec!["mount"];
-    if read_only {
+    if effective_ro {
         du_args.push("readOnly");
     }
-    if ignore_permissions {
+    if effective_ignore_perms {
         du_args.push("-mountOptions");
         du_args.push("noowners");
     }
@@ -3687,8 +3880,8 @@ async fn mount_single_volume(
         DISKUTIL_BIN,
         &du_args,
         is_encrypted,
-        read_only,
-        ignore_permissions,
+        effective_ro,
+        effective_ignore_perms,
     )
     .await?
     {
@@ -3728,7 +3921,7 @@ async fn mount_single_volume(
     // Attempt 4: Minimal `diskutil mount [readOnly] <dev>` (in case -mountOptions or -mountPoint
     // is unsupported in an older Recovery environment) and inspect resulting MountPoint.
     let mut min_args: Vec<&str> = vec!["mount"];
-    if read_only {
+    if effective_ro {
         min_args.push("readOnly");
     }
     min_args.push(dev_id);
@@ -3739,8 +3932,8 @@ async fn mount_single_volume(
         DISKUTIL_BIN,
         &min_args,
         is_encrypted,
-        read_only,
-        ignore_permissions,
+        effective_ro,
+        effective_ignore_perms,
     )
     .await?
     {
@@ -5985,5 +6178,93 @@ mod tests {
             ..one_container
         };
         assert!(probe_disk_response_is_ready(&both_ready));
+    }
+
+    #[test]
+    fn classify_and_extract_secondary_non_apple_partitions() {
+        assert_eq!(classify_partition_fs("EFI"), None);
+        assert_eq!(
+            classify_partition_fs("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
+            None
+        );
+        assert_eq!(
+            classify_partition_fs("Microsoft Basic Data"),
+            Some("basic_data")
+        );
+        assert_eq!(
+            classify_partition_fs("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"),
+            Some("basic_data")
+        );
+        assert_eq!(classify_partition_fs("DOS_FAT_32"), Some("basic_data"));
+        assert_eq!(classify_partition_fs("Windows_NTFS"), Some("basic_data"));
+
+        assert_eq!(normalize_basic_data_fs("ExFAT"), Some("exfat"));
+        assert_eq!(normalize_basic_data_fs("msdos"), Some("msdos"));
+        assert_eq!(normalize_basic_data_fs("MS-DOS FAT32"), Some("msdos"));
+        assert_eq!(normalize_basic_data_fs("MS-DOS (FAT32)"), Some("msdos"));
+        assert_eq!(normalize_basic_data_fs("FAT32"), Some("msdos"));
+        assert_eq!(normalize_basic_data_fs("NTFS"), Some("ntfs"));
+        assert_eq!(normalize_basic_data_fs("Windows NT File System (NTFS)"), Some("ntfs"));
+        assert_eq!(normalize_basic_data_fs("ext4"), None);
+        assert_eq!(normalize_basic_data_fs("btrfs"), None);
+        assert!(is_reserved_efi_or_boot_vol_name("EFI"));
+        assert!(is_reserved_efi_or_boot_vol_name("OpenCore"));
+        assert!(!is_reserved_efi_or_boot_vol_name("UNIXNU_XFER"));
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "FilesystemType".into(),
+            plist::Value::String("exfat".into()),
+        );
+        dict.insert(
+            "VolumeName".into(),
+            plist::Value::String("UNIXNU_XFER".into()),
+        );
+        let summary = parse_diskutil_info_dict(&dict);
+        assert_eq!(summary.filesystem_type.as_deref(), Some("exfat"));
+        assert_eq!(summary.volume_name.as_deref(), Some("UNIXNU_XFER"));
+
+        let list = ListDisksResponse {
+            disks: vec![DiskInfo {
+                dev_id: "disk4".into(),
+                media_name: "USB SSD".into(),
+                size_bytes: 500_000_000_000,
+                sector_size: 512,
+                protocol: "USB".into(),
+                removable: true,
+                internal: false,
+                ejectable: true,
+                partitions: vec![
+                    VolumeInfo {
+                        dev_id: "disk4s1".into(),
+                        name: "EFI".into(),
+                        uuid: "".into(),
+                        fs_type: "msdos".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 200_000_000,
+                        free_bytes: 0,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk4s2".into(),
+                        name: "UNIXNU_XFER".into(),
+                        uuid: "EXFAT-1".into(),
+                        fs_type: "exfat".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 100_000_000_000,
+                        free_bytes: 50_000_000_000,
+                    },
+                ],
+            }],
+            containers: vec![],
+        };
+        let probed = extract_probe_disk_response(&list, "disk4", true);
+        assert_eq!(probed.hfs_volumes.len(), 2);
+        assert_eq!(probed.hfs_volumes[1].fs_type, "exfat");
     }
 }

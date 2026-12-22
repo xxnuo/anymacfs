@@ -351,6 +351,7 @@ pub fn terminal_view(store: AppStore) -> AnyElement {
                                     };
                                     let ctl_press = ctl.clone();
                                     wp::button(switch_label)
+                                        .secondary()
                                         .small()
                                         .on_press(move || {
                                             ctl_press.switch_target(TermTarget::Container);
@@ -422,6 +423,7 @@ fn target_button(ctl: TermCtl, target: TermTarget) -> AnyElement {
         let mode = ctl_lbl.store.status.with(|s| s.runtime_mode.clone());
         target.label_zh(&mode)
     })
+    .preserve_case(true)
     .small()
     .variant(move || {
         if ctl_var.target.get() == target {
@@ -479,10 +481,11 @@ fn toolbar(ctl: TermCtl) -> AnyElement {
                 )
                 .child(
                     wp::button("断开")
+                        .secondary()
                         .small()
                         .on_press(move || ctl_disc.disconnect(TermStatus::Disconnected)),
                 )
-                .child(wp::button("清屏").small().on_press(move || {
+                .child(wp::button("清屏").secondary().small().on_press(move || {
                     if let Some(api) = ctl_clr.term_ref.api::<TerminalApi>() {
                         api.reset();
                     }
@@ -504,6 +507,8 @@ fn quick_bar(ctl: TermCtl) -> AnyElement {
         let ctl_press = ctl.clone();
         row = row.child(
             wp::button(cmd)
+                .preserve_case(true)
+                .secondary()
                 .small()
                 .disabled(move || ctl_dis.session_id.with(|s| s.is_none()))
                 .on_press(move || ctl_press.send_input(command_bytes(cmd))),

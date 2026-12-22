@@ -1134,8 +1134,43 @@ fn sanitize_mount_slug(raw: &str) -> String {
     }
 }
 
+fn is_synthetic_vm_media_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("ANYMACFS-") || upper.contains("QEMU") || upper.contains("VIRTIO")
+}
+
+pub(crate) fn resolve_host_block_display_name(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = fs::canonicalize(trimmed).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_block_device() {
+        return None;
+    }
+    let dev_name = canon.file_name()?.to_str()?;
+    let sys_dev = Path::new("/sys/block").join(dev_name).join("device");
+    let vendor = fs::read_to_string(sys_dev.join("vendor"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let model = fs::read_to_string(sys_dev.join("model"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if vendor.is_none() && model.is_none() {
+        return None;
+    }
+    let formatted = format_disk_vendor_model(vendor.as_deref(), model.as_deref(), dev_name);
+    let trimmed_fmt = formatted.trim();
+    (!trimmed_fmt.is_empty()).then(|| trimmed_fmt.to_string())
+}
+
 fn derive_mount_slug(
     target_str: &str,
+    host_display_name: Option<&str>,
     selection: &TargetDiskSelection,
     mounted_volumes: &[anymacfs_proto::control::MountedVolume],
 ) -> String {
@@ -1150,8 +1185,17 @@ fn derive_mount_slug(
             }
         }
     }
-    if !selection.disk.media_name.trim().is_empty() {
+    if let Some(host_name) = host_display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return sanitize_mount_slug(host_name);
+    }
+    if !selection.disk.media_name.trim().is_empty()
+        && !is_synthetic_vm_media_name(&selection.disk.media_name)
+    {
         return sanitize_mount_slug(&selection.disk.media_name);
+    }
+    let target_fallback = derive_target_display_name(target_str);
+    if !target_fallback.trim().is_empty() {
+        return sanitize_mount_slug(&target_fallback);
     }
     sanitize_mount_slug(&selection.disk.dev_id)
 }
@@ -1189,7 +1233,7 @@ pub(crate) fn selection_for_disk_id(
     let hfs_volumes = disk
         .partitions
         .iter()
-        .filter(|p| p.fs_type == "hfs")
+        .filter(|p| matches!(p.fs_type.as_str(), "hfs" | "exfat" | "msdos" | "ntfs"))
         .cloned()
         .collect();
     Some(TargetDiskSelection {
@@ -1736,7 +1780,13 @@ impl LiveWebController {
         selection: &TargetDiskSelection,
         mounted_volumes: &[anymacfs_proto::control::MountedVolume],
     ) -> Result<(PathBuf, String, String, Option<PathBuf>), WebControllerError> {
-        let base_slug = derive_mount_slug(target_str, selection, mounted_volumes);
+        let host_display_name = resolve_host_block_display_name(target_str);
+        let base_slug = derive_mount_slug(
+            target_str,
+            host_display_name.as_deref(),
+            selection,
+            mounted_volumes,
+        );
         let used_roots: HashSet<String> = self
             .sessions
             .read()
@@ -2492,7 +2542,8 @@ impl MountController for LiveWebController {
             }
 
             // Defense-in-depth duplicate target check inside controller.
-            let initial_display = derive_target_display_name(&target_str);
+            let initial_display = resolve_host_block_display_name(&target_str)
+                .unwrap_or_else(|| derive_target_display_name(&target_str));
             let runtime_mode = self.runtime_mode_label();
             let session = Arc::new(ManagedDiskSession {
                 mount_id: mount_id.clone(),
@@ -3044,13 +3095,19 @@ impl MountController for LiveWebController {
                     } else {
                         format!("{finder_root}/{}", subpath.trim_start_matches('/'))
                     };
+                    let vol_mount_point = if mounted_volumes.len() == 1 || subpath == "/" {
+                        host_mp.clone()
+                    } else {
+                        host_mp.join(subpath.trim_start_matches('/'))
+                    };
+                    let vol_ro = effective_ro || v.fs_type.eq_ignore_ascii_case("ntfs");
                     MountedVolumeStatus {
                         vol_id: v.vol_id,
                         mount_id: Some(mount_id.clone()),
                         target: Some(target_str.clone()),
-                        mount_point: Some(host_mp.clone()),
+                        mount_point: Some(vol_mount_point),
                         finder_path: Some(finder_path),
-                        read_only: effective_ro,
+                        read_only: vol_ro,
                         name: v.name.clone(),
                         uuid: v.uuid.clone(),
                         dev: v.dev_id.clone(),
@@ -4345,6 +4402,66 @@ mod tests {
             "Generic Disk"
         );
         assert_eq!(format_disk_vendor_model(None, None, "nvme0n1"), "nvme0n1");
+    }
+
+    #[test]
+    fn derive_mount_slug_prefers_host_model_and_hides_synthetic_slot_name() {
+        let sel = TargetDiskSelection {
+            disk: anymacfs_proto::control::DiskInfo {
+                dev_id: "disk4".into(),
+                media_name: "Apple Inc. ANYMACFS-S00 Media".into(),
+                size_bytes: 200_000_000_000,
+                sector_size: 512,
+                protocol: "PCI".into(),
+                removable: false,
+                internal: false,
+                ejectable: false,
+                partitions: vec![],
+            },
+            containers: vec![],
+            hfs_volumes: vec![],
+        };
+        let multi = vec![
+            anymacfs_proto::control::MountedVolume {
+                vol_id: 1,
+                name: "APFS_PLAIN".into(),
+                uuid: "1".into(),
+                fs_type: "apfs".into(),
+                role: "None".into(),
+                dev_id: "disk5s1".into(),
+                guest_mount_path: "/Volumes/anymacfs_mnt/vol_1".into(),
+                capacity_bytes: 100,
+                free_bytes: 50,
+                block_size: 4096,
+                read_only: false,
+            },
+            anymacfs_proto::control::MountedVolume {
+                vol_id: 2,
+                name: "UNIXNU_XFER".into(),
+                uuid: "2".into(),
+                fs_type: "exfat".into(),
+                role: "None".into(),
+                dev_id: "disk4s2".into(),
+                guest_mount_path: "/Volumes/anymacfs_mnt/vol_2".into(),
+                capacity_bytes: 100,
+                free_bytes: 50,
+                block_size: 4096,
+                read_only: false,
+            },
+        ];
+        assert_eq!(
+            derive_mount_slug("/dev/sdb", Some("NVME USB 3.2"), &sel, &multi),
+            "NVME USB 3.2"
+        );
+        assert_eq!(derive_mount_slug("/dev/sdb", None, &sel, &multi), "sdb");
+        assert_eq!(
+            derive_mount_slug("/tmp/MyMac.img", Some("Ignored"), &sel, &multi),
+            "MyMac"
+        );
+        assert_eq!(
+            derive_mount_slug("/dev/sdb", Some("NVME USB 3.2"), &sel, &multi[..1]),
+            "APFS_PLAIN"
+        );
     }
 
     #[test]

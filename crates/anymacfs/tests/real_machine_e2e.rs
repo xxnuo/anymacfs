@@ -1437,3 +1437,240 @@ fn real_machine_sudo_auto_unmount_host_conflict_e2e() {
     let status = child.wait().expect("wait sudo auto-unmount test");
     assert!(status.success(), "sudo auto-unmount E2E failed: {status}");
 }
+
+#[test]
+fn real_machine_mixed_apfs_and_exfat_e2e() {
+    let repo_root = find_repo_root();
+    let bench_dir = repo_root.join(".tmp").join("bench-disks");
+    let plain_src = bench_dir.join("bench_plain.img");
+    let Some(user_cache) = find_user_cache_dir() else {
+        eprintln!("skipping mixed_apfs_and_exfat E2E: ~/.cache/anymacfs/boot.img missing");
+        return;
+    };
+    if !Path::new("/dev/kvm").exists()
+        || !Path::new("/dev/fuse").exists()
+        || !plain_src.is_file()
+    {
+        eprintln!("skipping mixed_apfs_and_exfat E2E: prerequisites missing");
+        return;
+    }
+
+    let (apfs_start_src, apfs_size) = parse_apfs_gpt_slice(&plain_src);
+    let sandbox_root = repo_root
+        .join(".tmp")
+        .join(format!("autotest-mixed-exfat-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sandbox_root);
+    let cache_dir = sandbox_root.join("cache");
+    let run_dir = sandbox_root.join("run");
+    let mnt_dir = sandbox_root.join("mnt");
+    let work_dir = sandbox_root.join("work");
+    for d in [&cache_dir, &run_dir, &mnt_dir, &work_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    for entry in ["boot.img", "boot.sig", "identity.json", "sequoia"] {
+        let src = user_cache.join(entry);
+        if src.exists() {
+            let status = Command::new("cp")
+                .args([
+                    "-a",
+                    "--reflink=auto",
+                    src.to_str().unwrap(),
+                    cache_dir.join(entry).to_str().unwrap(),
+                ])
+                .status()
+                .expect("cp -a --reflink=auto cache entry");
+            assert!(status.success(), "copy failed for {}", src.display());
+        }
+    }
+
+    let efi_part_img = work_dir.join("efi_part.img");
+    let efi_sectors: u64 = 40 * 2048; // 40 MiB FAT32 EFI
+    let f = fs::File::create(&efi_part_img).unwrap();
+    f.set_len(efi_sectors * 512).unwrap();
+    drop(f);
+    let efi_out = Command::new("mkfs.vfat")
+        .args(["-F", "32", "-n", "EFI", efi_part_img.to_str().unwrap()])
+        .output()
+        .expect("mkfs.vfat EFI");
+    assert!(
+        efi_out.status.success(),
+        "mkfs.vfat EFI failed: {}",
+        String::from_utf8_lossy(&efi_out.stderr)
+    );
+
+    let exfat_part_img = work_dir.join("exfat_part.img");
+    let exfat_sectors: u64 = 32 * 2048; // 32 MiB exFAT
+    let f = fs::File::create(&exfat_part_img).unwrap();
+    f.set_len(exfat_sectors * 512).unwrap();
+    drop(f);
+    let exfat_out = Command::new("mkfs.exfat")
+        .args(["-L", "EXFAT_XFER", exfat_part_img.to_str().unwrap()])
+        .output()
+        .expect("mkfs.exfat EXFAT_XFER");
+    assert!(
+        exfat_out.status.success(),
+        "mkfs.exfat failed: {}",
+        String::from_utf8_lossy(&exfat_out.stderr)
+    );
+
+    let mixed_img = work_dir.join("mixed_apfs_exfat.img");
+    let align_up_8 = |s: u64| (s + 7) & !7;
+    let dst_efi_start = 2048u64;
+    let dst_exfat_start = align_up_8(dst_efi_start + efi_sectors + 2048);
+    let dst_apfs_start = align_up_8(dst_exfat_start + exfat_sectors + 2048);
+    let total_sectors = align_up_8(dst_apfs_start + apfs_size + 2048);
+    let f = fs::File::create(&mixed_img).unwrap();
+    f.set_len(total_sectors * 512).unwrap();
+    drop(f);
+
+    let sfdisk_spec = format!(
+        "label: gpt\n\
+         first-lba: 34\n\
+         unit: sectors\n\
+         start={dst_efi_start}, size={efi_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI System Partition\"\n\
+         start={dst_exfat_start}, size={exfat_sectors}, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=\"EXFAT_XFER\"\n\
+         start={dst_apfs_start}, size={apfs_size}, type=7C3457EF-0000-11AA-AA11-00306543ECAC, name=\"PlainAPFS\"\n"
+    );
+    let mut sf_child = Command::new("sfdisk")
+        .args(["--no-reread", mixed_img.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sfdisk");
+    {
+        use std::io::Write;
+        sf_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(sfdisk_spec.as_bytes())
+            .unwrap();
+    }
+    let sf_out = sf_child.wait_with_output().expect("wait sfdisk");
+    assert!(
+        sf_out.status.success(),
+        "sfdisk failed: {}",
+        String::from_utf8_lossy(&sf_out.stderr)
+    );
+
+    clone_file_range_cow(
+        &efi_part_img,
+        0,
+        efi_sectors * 512,
+        &mixed_img,
+        dst_efi_start * 512,
+    );
+    clone_file_range_cow(
+        &exfat_part_img,
+        0,
+        exfat_sectors * 512,
+        &mixed_img,
+        dst_exfat_start * 512,
+    );
+    clone_file_range_cow(
+        &plain_src,
+        apfs_start_src * 512,
+        apfs_size * 512,
+        &mixed_img,
+        dst_apfs_start * 512,
+    );
+
+    let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+        cache_dir: Some(cache_dir),
+        run_dir: Some(run_dir),
+        mount_point: Some(mnt_dir),
+        assets_dir: None,
+        idle_timeout_secs: Some(0),
+    })
+    .expect("start isolated engine for mixed APFS+exFAT test");
+
+    let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+    let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let sb = E2eSandbox {
+        root: sandbox_root,
+        client: Some(client),
+        server_thread: Some(server_thread),
+    };
+
+    let (st, m) = sb.req_json(
+        "POST",
+        "/api/v1/mount",
+        Some(json!({
+            "target": mixed_img.to_string_lossy(),
+            "read_only": false,
+            "fast_boot": true
+        })),
+    );
+    assert_eq!(st, 202, "mount mixed_apfs_exfat.img: {m}");
+    let mid = m["mount_id"].as_str().unwrap().to_string();
+
+    let mounted = sb.wait_mount_phase(&mid, "mounted", Duration::from_secs(240));
+    let display_name = mounted["display_name"].as_str().unwrap_or("");
+    assert!(
+        !display_name.contains("ANYMACFS-S"),
+        "display_name must not expose synthetic slot name: {mounted}"
+    );
+
+    let vols = mounted["volumes"].as_array().expect("volumes array");
+    assert_eq!(
+        vols.len(),
+        2,
+        "expected exactly 2 mounted volumes (APFS + exFAT, skipping EFI), got: {mounted}"
+    );
+    assert!(
+        vols.iter().any(|v| v["fs_type"] == "apfs"),
+        "expected an APFS volume in {vols:?}"
+    );
+    assert!(
+        vols.iter().any(|v| v["fs_type"] == "exfat"),
+        "expected an exFAT volume in {vols:?}"
+    );
+    assert!(
+        vols.iter()
+            .all(|v| !v["name"].as_str().unwrap_or("").eq_ignore_ascii_case("EFI")),
+        "EFI partition must not be mounted: {vols:?}"
+    );
+
+    let mp0 = vols[0]["mount_point"].as_str().unwrap_or("");
+    let mp1 = vols[1]["mount_point"].as_str().unwrap_or("");
+    assert_ne!(mp0, mp1, "multi-volume cards must expose distinct subpaths: {vols:?}");
+
+    for (idx, vol) in vols.iter().enumerate() {
+        let froot = vol["finder_path"].as_str().expect("finder_path");
+        let vol_mp = PathBuf::from(vol["mount_point"].as_str().expect("vol mount_point"));
+        let fs_tag = vol["fs_type"].as_str().unwrap_or("fs");
+        let fname = format!("mixed_{fs_tag}_{idx}.txt");
+        let sample = work_dir.join(&fname);
+        let payload = format!("mixed-payload-{fs_tag}-{idx}-").repeat(32);
+        fs::write(&sample, payload.as_bytes()).unwrap();
+        let expected_sha = sha256_bytes(payload.as_bytes());
+
+        let imported = sb
+            .client()
+            .import_local_file(&sample, froot)
+            .unwrap_or_else(|e| panic!("import into {fs_tag} ({froot}) failed: {e}"));
+        let exported = work_dir.join(format!("export_{fname}"));
+        sb.client()
+            .export_local_file(&imported, &exported)
+            .unwrap_or_else(|e| panic!("export from {fs_tag} failed: {e}"));
+        assert_eq!(sha256_file(&exported), expected_sha);
+
+        let fuse_file = vol_mp.join(&fname);
+        assert_eq!(
+            sha256_file(&fuse_file),
+            expected_sha,
+            "FUSE path sha256 mismatch at {}",
+            fuse_file.display()
+        );
+    }
+
+    let (est, ebody) = sb.req_json(
+        "POST",
+        "/api/v1/unmount",
+        Some(json!({ "all": true, "force": false, "stop_vm": true })),
+    );
+    assert_eq!(est, 200, "unmount mixed_apfs_exfat.img: {ebody}");
+}

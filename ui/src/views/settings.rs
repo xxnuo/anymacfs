@@ -61,6 +61,7 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                 )
                 .child(
                     wp::button("返回")
+                        .secondary()
                         .small()
                         .on_press(move || store.close_settings()),
                 ),
@@ -174,6 +175,7 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
             )
             .child(
                 wp::button("立即释放内存")
+                    .secondary()
                     .small()
                     .disabled(move || {
                         store.action_busy.get()
@@ -254,6 +256,7 @@ fn logs_section(store: AppStore) -> AnyElement {
                 .child(
                     view().flex_1().min_w(px(200.0)).child(
                         wp::input()
+                            .small()
                             .placeholder("关键字过滤")
                             .value(move || Some(filter.get()))
                             .on_change(move |v: &SharedString| filter.set(v.clone())),
@@ -261,12 +264,14 @@ fn logs_section(store: AppStore) -> AnyElement {
                 )
                 .child(
                     wp::button("刷新日志")
+                        .secondary()
                         .small()
                         .disabled(move || loading.get())
                         .on_press(refresh),
                 )
                 .child(
                     wp::button("复制日志")
+                        .secondary()
                         .small()
                         .on_press(move || {
                             store.copy_text(filtered.get_untracked().join("\n"), "日志")
@@ -276,16 +281,18 @@ fn logs_section(store: AppStore) -> AnyElement {
         .child(
             scroll()
                 .w_full()
-                .h(px(240.0))
+                .h(px(232.0))
+                .scrollbar(true)
                 .bg(move || tokens::background())
                 .border_1()
                 .border_color(move || tokens::border())
-                .p(px(tokens::SPACE_3))
+                .py(px(8.0))
+                .px(px(tokens::SPACE_3))
                 .child(
                     view()
                         .w_full()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(0.0))
                         .child(when(
                             move || filtered.with(Vec::is_empty),
                             || wp::caption("暂无日志"),
@@ -303,6 +310,7 @@ fn logs_section(store: AppStore) -> AnyElement {
                                 text(move || sig.get().1)
                                     .font_family(tokens::font_mono())
                                     .text_size(px(12.0))
+                                    .line_height(px(18.0))
                                     .text_color(move || tokens::foreground())
                             },
                         )),
@@ -326,16 +334,38 @@ fn cli_api_section(store: AppStore) -> AnyElement {
             .border_1()
             .border_color(move || tokens::border())
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(
-                text("anymacfs --help        查看全部命令行参数")
-                    .font_family(tokens::font_mono())
-                    .text_size(px(12.0)),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(tokens::SPACE_4))
+                    .child(
+                        view().w(px(220.0)).flex_shrink_0().child(
+                            text("anymacfs --help")
+                                .font_family(tokens::font_mono())
+                                .text_size(px(12.0)),
+                        ),
+                    )
+                    .child(wp::caption("查看全部命令行参数")),
             )
             .child(
-                text("anymacfs web --port 8080   启动独立 Web 控制台与 REST API")
-                    .font_family(tokens::font_mono())
-                    .text_size(px(12.0)),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(tokens::SPACE_4))
+                    .child(
+                        view().w(px(220.0)).flex_shrink_0().child(
+                            text("anymacfs web --port 8080")
+                                .font_family(tokens::font_mono())
+                                .text_size(px(12.0)),
+                        ),
+                    )
+                    .child(wp::caption("启动独立 Web 控制台与 REST API")),
             )
             .child(
                 text("GET /api/v1/status · GET /openapi.json · GET /llms.txt")
@@ -357,6 +387,7 @@ fn cli_api_section(store: AppStore) -> AnyElement {
                 .child(
                     view().flex_1().min_w(px(220.0)).child(
                         wp::password_box()
+                            .small()
                             .placeholder("输入 WEB_TOKEN 访问令牌")
                             .value(move || Some(store.token_input.get()))
                             .on_change(move |v: &SharedString| store.token_input.set(v.clone())),
