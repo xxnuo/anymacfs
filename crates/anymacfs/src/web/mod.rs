@@ -1583,7 +1583,10 @@ pub(crate) fn is_hotplug_prompt_eligible(
     disk: &HostDiskInfo,
     mounted_targets: &BTreeSet<String>,
 ) -> bool {
-    if disk.is_system_disk || disk.mounted_on_host {
+    if disk.is_system_disk {
+        return false;
+    }
+    if disk.mounted_on_host && !disk.has_apple_fs {
         return false;
     }
     if mounted_targets.contains(&disk.path) {
@@ -3592,8 +3595,11 @@ mod tests {
         let sys_disk = make_disk("/dev/sda", true, false, true, true, true);
         assert!(!is_hotplug_prompt_eligible(&sys_disk, &mounted));
 
-        let host_mounted = make_disk("/dev/sdd", false, true, true, true, true);
-        assert!(!is_hotplug_prompt_eligible(&host_mounted, &mounted));
+        let host_mounted_apple = make_disk("/dev/sdd", false, true, true, true, true);
+        assert!(is_hotplug_prompt_eligible(&host_mounted_apple, &mounted));
+
+        let host_mounted_non_apple = make_disk("/dev/sdh", false, true, true, true, false);
+        assert!(!is_hotplug_prompt_eligible(&host_mounted_non_apple, &mounted));
 
         let already_mounted = make_disk("/dev/sdc", false, false, true, true, true);
         assert!(!is_hotplug_prompt_eligible(&already_mounted, &mounted));

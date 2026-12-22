@@ -12,6 +12,10 @@ mod web;
 pub use config::has_desktop_gui_session;
 pub use config::is_container_env;
 pub use desktop::SudoDesktopSession;
+pub use disk::{
+    check_host_mount_conflicts, resolve_host_mount_conflicts, AutoUnmountedHostMount,
+    DiskSafetyError,
+};
 pub use web::HotplugPromptEvent;
 
 use std::collections::{BTreeMap, HashSet};
@@ -53,7 +57,7 @@ use config::{
     probe_kvm_rw, BenchArgs, CacheAction, Cli, Command, DiskBus,
     InternalZstdArgs, MountArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
 };
-use disk::{check_host_mount_conflicts, format_disk_table, list_disks, DiscoveredDisk};
+use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
     collect_locked_target_volumes, ctrl_sock_path, mount_target_snapshot, mount_target_volumes,
@@ -2548,18 +2552,30 @@ impl MountController for LiveWebController {
                     effective_ro,
                     allow_shared_ro,
                 )?;
-                crate::disk::check_host_mount_conflicts(
+                let auto_unmounted = crate::disk::resolve_host_mount_conflicts(
                     &target_lk,
                     effective_ro,
                     allow_shared_ro,
                 )?;
-                Ok::<_, crate::disk::DiskSafetyError>(guard)
+                Ok::<_, crate::disk::DiskSafetyError>((guard, auto_unmounted))
             })
             .await
             .map_err(|e| WebControllerError::Internal(format!("安全锁检查任务异常: {e}")));
 
-            let lock_guard = match lock_res {
-                Ok(Ok(g)) => g,
+            let (lock_guard, auto_unmounted) = match lock_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(crate::disk::DiskSafetyError::HostMountBusy {
+                    detail,
+                    busy_processes,
+                    ..
+                })) => {
+                    self.rollback_session(&session, Some(detail.clone()), false)
+                        .await;
+                    return Err(WebControllerError::MountBusy {
+                        message: detail,
+                        busy_processes,
+                    });
+                }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
                     self.rollback_session(&session, Some(msg.clone()), false)
@@ -2572,6 +2588,17 @@ impl MountController for LiveWebController {
                     return Err(e);
                 }
             };
+            if !auto_unmounted.is_empty() {
+                let summary: Vec<String> = auto_unmounted
+                    .iter()
+                    .map(|u| format!("{} ({}, {})", u.source, u.mount_point, u.fstype))
+                    .collect();
+                let msg = format!("已自动安全卸载宿主机冲突分区: {}", summary.join(", "));
+                info!(mount_id = %mount_id, target = %target_str, "{msg}");
+                if let Some(state) = self.web_state.get() {
+                    state.push_log(msg).await;
+                }
+            }
             *session.target_lock.lock().await = Some(lock_guard);
 
             if session.cancel_flag.load(Ordering::SeqCst) {

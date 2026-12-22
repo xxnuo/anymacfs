@@ -1065,3 +1065,167 @@ fn real_machine_sudo_split_process_ipc_e2e() {
         }
     }
 }
+
+#[test]
+fn real_machine_sudo_auto_unmount_host_conflict_e2e() {
+    const ROLE_ENV: &str = "ANYMACFS_AUTO_UMOUNT_TEST_ROLE";
+
+    if std::env::var(ROLE_ENV).ok().as_deref() == Some("root") {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
+        let repo_root = find_repo_root();
+        let root_dir = repo_root
+            .join(".tmp")
+            .join(format!("autotest-host-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        let host_mnt = root_dir.join("host_mnt");
+        fs::create_dir_all(&host_mnt).unwrap();
+        let img = root_dir.join("conflict.img");
+        let f = fs::File::create(&img).unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap();
+        drop(f);
+
+        struct LoopCleanup {
+            root_dir: PathBuf,
+            host_mnt: PathBuf,
+            loop_dev: Option<String>,
+        }
+        impl Drop for LoopCleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("umount").arg(&self.host_mnt).status();
+                if let Some(ref ld) = self.loop_dev {
+                    let _ = Command::new("losetup").args(["-d", ld]).status();
+                }
+                let _ = fs::remove_dir_all(&self.root_dir);
+            }
+        }
+        let mut guard = LoopCleanup {
+            root_dir: root_dir.clone(),
+            host_mnt: host_mnt.clone(),
+            loop_dev: None,
+        };
+
+        let mut sf = Command::new("sfdisk")
+            .args(["--no-reread", img.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sfdisk");
+        {
+            use std::io::Write;
+            sf.stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"label: gpt\nunit: sectors\nstart=2048, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=\"XFER\"\n")
+                .unwrap();
+        }
+        let sf_out = sf.wait_with_output().expect("wait sfdisk");
+        assert!(sf_out.status.success(), "sfdisk failed: {}", String::from_utf8_lossy(&sf_out.stderr));
+
+        let lo_out = Command::new("losetup")
+            .args(["-fP", "--show", img.to_str().unwrap()])
+            .output()
+            .expect("losetup -fP --show");
+        assert!(lo_out.status.success(), "losetup failed: {}", String::from_utf8_lossy(&lo_out.stderr));
+        let loop_dev = String::from_utf8_lossy(&lo_out.stdout).trim().to_string();
+        let part_dev = format!("{loop_dev}p1");
+        guard.loop_dev = Some(loop_dev.clone());
+
+        for _ in 0..20 {
+            if Path::new(&part_dev).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(Path::new(&part_dev).exists(), "partition node missing: {part_dev}");
+
+        let mkfs_out = Command::new("mkfs.vfat")
+            .args(["-n", "TESTXFER", &part_dev])
+            .output()
+            .expect("mkfs.vfat");
+        assert!(mkfs_out.status.success(), "mkfs.vfat failed: {}", String::from_utf8_lossy(&mkfs_out.stderr));
+
+        let mnt_out = Command::new("mount")
+            .args([&part_dev, host_mnt.to_str().unwrap()])
+            .output()
+            .expect("mount loop partition");
+        assert!(mnt_out.status.success(), "mount failed: {}", String::from_utf8_lossy(&mnt_out.stderr));
+
+        // 1. Busy process holding cwd inside host_mnt must fail safely without unmounting.
+        let mut busy = Command::new("sleep")
+            .arg("30")
+            .current_dir(&host_mnt)
+            .spawn()
+            .expect("spawn busy sleep");
+        let busy_res = anymacfs::resolve_host_mount_conflicts(&loop_dev, false, false);
+        let _ = busy.kill();
+        let _ = busy.wait();
+        match busy_res {
+            Err(anymacfs::DiskSafetyError::HostMountBusy { busy_processes, .. }) => {
+                assert!(
+                    busy_processes.iter().any(|p| p.comm.contains("sleep")),
+                    "expected sleep in busy_processes, got {busy_processes:?}"
+                );
+            }
+            other => panic!("expected HostMountBusy, got {other:?}"),
+        }
+        assert!(
+            anymacfs::check_host_mount_conflicts(&loop_dev, false, false).is_err(),
+            "mount must remain active when busy"
+        );
+
+        // 2. Once idle, auto-unmount cleanly removes the conflicting host partition mount.
+        let ok_unmounted = anymacfs::resolve_host_mount_conflicts(&loop_dev, false, false)
+            .expect("auto-unmount idle host partition conflict");
+        assert_eq!(ok_unmounted.len(), 1);
+        assert_eq!(ok_unmounted[0].source, part_dev);
+        assert!(
+            anymacfs::check_host_mount_conflicts(&loop_dev, false, false).is_ok(),
+            "conflict check must pass after auto-unmount"
+        );
+        return;
+    }
+
+    let passwordless = Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let sudo_pass = std::env::var("ANYMACFS_TEST_SUDO_PASS").ok();
+    if !passwordless && sudo_pass.is_none() {
+        eprintln!(
+            "skipping real_machine_sudo_auto_unmount_host_conflict_e2e: neither passwordless sudo nor ANYMACFS_TEST_SUDO_PASS available"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut cmd = Command::new("sudo");
+    if !passwordless {
+        cmd.arg("-S");
+    }
+    cmd.args([
+        "env",
+        &format!("{ROLE_ENV}=root"),
+        exe.to_str().unwrap(),
+        "--exact",
+        "real_machine_sudo_auto_unmount_host_conflict_e2e",
+        "--nocapture",
+    ]);
+    if !passwordless {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("spawn sudo auto-unmount test");
+    if let Some(pass) = sudo_pass {
+        if !passwordless {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(format!("{pass}\n").as_bytes())
+                .unwrap();
+            drop(child.stdin.take());
+        }
+    }
+    let status = child.wait().expect("wait sudo auto-unmount test");
+    assert!(status.success(), "sudo auto-unmount E2E failed: {status}");
+}

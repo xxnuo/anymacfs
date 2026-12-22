@@ -2285,7 +2285,20 @@ where
         cfg.read_only,
         cfg.allow_shared_ro,
     )?;
-    crate::disk::check_host_mount_conflicts(target_str, cfg.read_only, cfg.allow_shared_ro)?;
+    let unmounted_conflicts = crate::disk::resolve_host_mount_conflicts(
+        target_str,
+        cfg.read_only,
+        cfg.allow_shared_ro,
+    )?;
+    for entry in &unmounted_conflicts {
+        info!(
+            target = %target_str,
+            source = %entry.source,
+            mount_point = %entry.mount_point,
+            fstype = %entry.fstype,
+            "已自动安全卸载宿主机冲突分区"
+        );
+    }
     crate::disk::cleanup_stale_fuse_mount(&cfg.mount_point)?;
 
     let expected_size = probe_expected_raw_target_size(&target_path);

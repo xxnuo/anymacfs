@@ -37,6 +37,15 @@ pub enum DiskSafetyError {
         detail: String,
     },
 
+    #[error("宿主机关联分区正被程序占用: {detail}")]
+    HostMountBusy {
+        target: String,
+        device: String,
+        mount_point: String,
+        detail: String,
+        busy_processes: Vec<BusyProcessInfo>,
+    },
+
     #[error("挂载点 {mount_point} 已被活动文件系统占用 (fstype={fstype}, source={mount_source})，拒绝覆写")]
     MountPointBusy {
         mount_point: PathBuf,
@@ -257,17 +266,322 @@ struct TargetWatchSet {
     file_dev_ino: Option<(u64, u64)>,
 }
 
-/// Checks `/proc/self/mountinfo`, `/proc/mounts`, and `/sys/block/loop*/loop/backing_file`
-/// to reject mounting if `target`, any child partition, or any loop device backed by
-/// `target` is already mounted on the host or container.
-///
-/// Only permits an existing read-only mount when `read_only && allow_shared_ro`
-/// AND the existing mount itself is `ro`.
-pub fn check_host_mount_conflicts(
+/// Record describing a non-system host partition mount cleanly unmounted before attaching
+/// a target disk to macOS Recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUnmountedHostMount {
+    pub source: String,
+    pub mount_point: String,
+    pub fstype: String,
+}
+
+enum UnmountAttempt {
+    Ok,
+    Busy,
+    Failed(String),
+}
+
+fn is_protected_system_mountpoint(mp: &str) -> bool {
+    let norm = normalize_str_path(mp);
+    matches!(
+        norm.as_str(),
+        "/" | "/boot"
+            | "/boot/efi"
+            | "/efi"
+            | "/home"
+            | "/usr"
+            | "/var"
+            | "/nix"
+            | "/opt"
+            | "/tmp"
+            | "/etc"
+            | "/srv"
+            | "/root"
+            | "/swap"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/run"
+    )
+}
+
+fn format_host_conflict_error(
+    raw_target: &str,
+    entry: &MountEntry,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> DiskSafetyError {
+    let mode_str = if entry.is_ro { "只读 (ro)" } else { "读写 (rw)" };
+    let detail = if read_only && allow_shared_ro && !entry.is_ro {
+        format!(
+            "设备 {} ({}) 当前已在 {} 以 {} 模式挂载，即使启用 ALLOW_SHARED_RO 也不允许与宿主机读写挂载并发访问",
+            entry.source, raw_target, entry.mount_point, mode_str
+        )
+    } else {
+        format!(
+            "目标 {} 的关联设备 ({}) 已在宿主机/容器 {} 处挂载 ({}, fstype={})；请先卸载后再使用 anymacfs",
+            raw_target, entry.source, entry.mount_point, mode_str, entry.fstype
+        )
+    };
+    DiskSafetyError::HostMountConflict {
+        target: raw_target.to_string(),
+        mount_point: entry.mount_point.clone(),
+        detail,
+    }
+}
+
+fn format_busy_procs_label(procs: &[BusyProcessInfo]) -> String {
+    procs
+        .iter()
+        .map(|p| format!("{} (PID {})", p.comm, p.pid))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn try_clean_unmount_host_mount(source: &str, mount_point: &str) -> UnmountAttempt {
+    let mut last_err = String::new();
+    let is_desktop_media =
+        mount_point.starts_with("/run/media/") || mount_point.starts_with("/media/");
+    if is_desktop_media && source.starts_with("/dev/") {
+        match Command::new("udisksctl")
+            .args(["unmount", "--no-user-interaction", "-b", source])
+            .output()
+        {
+            Ok(out) if out.status.success() => return UnmountAttempt::Ok,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let combined = format!("{stderr} {stdout}");
+                if combined.to_ascii_lowercase().contains("busy") {
+                    return UnmountAttempt::Busy;
+                }
+                if !combined.trim().is_empty() {
+                    last_err = combined.trim().to_string();
+                }
+            }
+            Err(e) => {
+                debug!(source, error = %e, "udisksctl 不可用，回退系统 umount2");
+            }
+        }
+    }
+
+    if let Some(c_mp) = path_to_cstring(Path::new(mount_point)) {
+        let rc = unsafe { libc::umount2(c_mp.as_ptr(), 0) };
+        if rc == 0 {
+            return UnmountAttempt::Ok;
+        }
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EBUSY {
+            return UnmountAttempt::Busy;
+        }
+        if errno == libc::EINVAL || errno == libc::ENOENT {
+            return UnmountAttempt::Ok;
+        }
+        last_err = err.to_string();
+    }
+
+    match Command::new("umount").arg(mount_point).output() {
+        Ok(out) if out.status.success() => UnmountAttempt::Ok,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.to_ascii_lowercase().contains("busy") {
+                return UnmountAttempt::Busy;
+            }
+            if !stderr.is_empty() {
+                last_err = stderr;
+            }
+            UnmountAttempt::Failed(if last_err.is_empty() {
+                format!("umount 退出码: {:?}", out.status.code())
+            } else {
+                last_err
+            })
+        }
+        Err(e) => UnmountAttempt::Failed(if last_err.is_empty() {
+            e.to_string()
+        } else {
+            last_err
+        }),
+    }
+}
+
+fn resolve_host_mount_conflicts_with<B, U>(
+    raw_target: &str,
+    conflicts: Vec<MountEntry>,
+    is_system_disk: bool,
+    euid: u32,
+    read_only: bool,
+    allow_shared_ro: bool,
+    mut detect_busy: B,
+    mut unmount_entry: U,
+) -> Result<Vec<AutoUnmountedHostMount>, DiskSafetyError>
+where
+    B: FnMut(&Path) -> Vec<BusyProcessInfo>,
+    U: FnMut(&str, &str) -> UnmountAttempt,
+{
+    if conflicts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if is_system_disk {
+        let first = &conflicts[0];
+        return Err(DiskSafetyError::HostMountConflict {
+            target: raw_target.to_string(),
+            mount_point: first.mount_point.clone(),
+            detail: format!(
+                "目标 {} 为系统内置磁盘，拒绝自动卸载 {} (fstype={})",
+                raw_target, first.mount_point, first.fstype
+            ),
+        });
+    }
+
+    if let Some(sys_entry) = conflicts
+        .iter()
+        .find(|e| is_protected_system_mountpoint(&e.mount_point))
+    {
+        return Err(DiskSafetyError::HostMountConflict {
+            target: raw_target.to_string(),
+            mount_point: sys_entry.mount_point.clone(),
+            detail: format!(
+                "目标 {} 的关联设备 ({}) 挂载于受保护系统目录 {} (fstype={})，拒绝自动卸载",
+                raw_target, sys_entry.source, sys_entry.mount_point, sys_entry.fstype
+            ),
+        });
+    }
+
+    if euid != 0 {
+        return Err(format_host_conflict_error(
+            raw_target,
+            &conflicts[0],
+            read_only,
+            allow_shared_ro,
+        ));
+    }
+
+    let mut unmounted = Vec::with_capacity(conflicts.len());
+    for entry in conflicts {
+        let mp_path = Path::new(&entry.mount_point);
+        let busy_procs = detect_busy(mp_path);
+        if !busy_procs.is_empty() {
+            let detail = format!(
+                "目标 {} 的关联设备 ({}) 挂载在 {}，正被以下程序占用，已暂停自动卸载: {}",
+                raw_target,
+                entry.source,
+                entry.mount_point,
+                format_busy_procs_label(&busy_procs)
+            );
+            return Err(DiskSafetyError::HostMountBusy {
+                target: raw_target.to_string(),
+                device: entry.source,
+                mount_point: entry.mount_point,
+                detail,
+                busy_processes: busy_procs,
+            });
+        }
+
+        match unmount_entry(&entry.source, &entry.mount_point) {
+            UnmountAttempt::Ok => {
+                info!(
+                    target = %raw_target,
+                    source = %entry.source,
+                    mount_point = %entry.mount_point,
+                    fstype = %entry.fstype,
+                    "已自动安全卸载宿主机冲突分区"
+                );
+                unmounted.push(AutoUnmountedHostMount {
+                    source: entry.source,
+                    mount_point: entry.mount_point,
+                    fstype: entry.fstype,
+                });
+            }
+            UnmountAttempt::Busy => {
+                let busy_after = detect_busy(mp_path);
+                let detail = if busy_after.is_empty() {
+                    format!(
+                        "目标 {} 的关联设备 ({}) 挂载在 {}，内核报告设备忙 (EBUSY)，请先关闭占用该分区的程序或文件管理器窗口",
+                        raw_target, entry.source, entry.mount_point
+                    )
+                } else {
+                    format!(
+                        "目标 {} 的关联设备 ({}) 挂载在 {}，正被以下程序占用，已暂停自动卸载: {}",
+                        raw_target,
+                        entry.source,
+                        entry.mount_point,
+                        format_busy_procs_label(&busy_after)
+                    )
+                };
+                return Err(DiskSafetyError::HostMountBusy {
+                    target: raw_target.to_string(),
+                    device: entry.source,
+                    mount_point: entry.mount_point,
+                    detail,
+                    busy_processes: busy_after,
+                });
+            }
+            UnmountAttempt::Failed(reason) => {
+                return Err(DiskSafetyError::HostMountConflict {
+                    target: raw_target.to_string(),
+                    mount_point: entry.mount_point.clone(),
+                    detail: format!(
+                        "自动卸载宿主机冲突分区 {} ({}) 失败: {}",
+                        entry.source, entry.mount_point, reason
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(unmounted)
+}
+
+/// Checks for conflicting host/container mounts on `target` and, when running as root on a
+/// non-system disk with no busy processes, cleanly unmounts them before handing the disk to QEMU.
+/// Never performs lazy/force detaches and never touches protected system mountpoints.
+pub fn resolve_host_mount_conflicts(
     target: &str,
     read_only: bool,
     allow_shared_ro: bool,
-) -> Result<(), DiskSafetyError> {
+) -> Result<Vec<AutoUnmountedHostMount>, DiskSafetyError> {
+    let (watch, mountinfo, mounts) = load_host_mount_check_inputs(target)?;
+    let conflicts = collect_host_mount_conflicts_with_inputs(
+        target,
+        &watch,
+        &mountinfo,
+        &mounts,
+        read_only,
+        allow_shared_ro,
+    );
+    if conflicts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_sys = is_host_system_disk(target);
+    let euid = unsafe { libc::geteuid() };
+    let unmounted = resolve_host_mount_conflicts_with(
+        target,
+        conflicts,
+        is_sys,
+        euid,
+        read_only,
+        allow_shared_ro,
+        detect_mount_busy_processes,
+        try_clean_unmount_host_mount,
+    )?;
+
+    // Re-verify `/proc/self/mountinfo` cleared cleanly (allow brief settle for udisks2).
+    for attempt in 0..4 {
+        match check_host_mount_conflicts(target, read_only, allow_shared_ro) {
+            Ok(()) => return Ok(unmounted),
+            Err(err) if attempt == 3 => return Err(err),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    Ok(unmounted)
+}
+
+fn load_host_mount_check_inputs(
+    target: &str,
+) -> Result<(TargetWatchSet, String, String), DiskSafetyError> {
     let resolved = fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
     let meta = fs::metadata(&resolved).map_err(|source| DiskSafetyError::TargetAccess {
         path: target.to_string(),
@@ -298,7 +612,21 @@ pub fn check_host_mount_conflicts(
         file_dev_ino,
         Path::new("/sys/block"),
     );
+    Ok((watch, mountinfo, mounts))
+}
 
+/// Checks `/proc/self/mountinfo`, `/proc/mounts`, and `/sys/block/loop*/loop/backing_file`
+/// to reject mounting if `target`, any child partition, or any loop device backed by
+/// `target` is already mounted on the host or container.
+///
+/// Only permits an existing read-only mount when `read_only && allow_shared_ro`
+/// AND the existing mount itself is `ro`.
+pub fn check_host_mount_conflicts(
+    target: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<(), DiskSafetyError> {
+    let (watch, mountinfo, mounts) = load_host_mount_check_inputs(target)?;
     check_host_mount_conflicts_with_inputs(
         target,
         &watch,
@@ -586,17 +914,19 @@ fn parse_proc_mounts_entries(content: &str) -> Vec<MountEntry> {
     entries
 }
 
-fn check_host_mount_conflicts_with_inputs(
+fn collect_host_mount_conflicts_with_inputs(
     raw_target: &str,
     watch: &TargetWatchSet,
     mountinfo_content: &str,
     mounts_content: &str,
     read_only: bool,
     allow_shared_ro: bool,
-) -> Result<(), DiskSafetyError> {
+) -> Vec<MountEntry> {
     let mut all_entries = parse_mountinfo_entries(mountinfo_content);
     all_entries.extend(parse_proc_mounts_entries(mounts_content));
 
+    let mut conflicts = Vec::new();
+    let mut seen_mps = HashSet::new();
     for entry in all_entries {
         let maj_min_match = entry
             .maj_min
@@ -617,26 +947,40 @@ fn check_host_mount_conflicts_with_inputs(
             continue;
         }
 
-        let mode_str = if entry.is_ro { "只读 (ro)" } else { "读写 (rw)" };
-        let detail = if read_only && allow_shared_ro && !entry.is_ro {
-            format!(
-                "设备 {} ({}) 当前已在 {} 以 {} 模式挂载，即使启用 ALLOW_SHARED_RO 也不允许与宿主机读写挂载并发访问",
-                entry.source, raw_target, entry.mount_point, mode_str
-            )
-        } else {
-            format!(
-                "目标 {} 的关联设备 ({}) 已在宿主机/容器 {} 处挂载 ({}, fstype={})；请先卸载后再使用 anymacfs",
-                raw_target, entry.source, entry.mount_point, mode_str, entry.fstype
-            )
-        };
-
-        return Err(DiskSafetyError::HostMountConflict {
-            target: raw_target.to_string(),
-            mount_point: entry.mount_point,
-            detail,
-        });
+        let norm_mp = normalize_str_path(&entry.mount_point);
+        if seen_mps.insert(norm_mp) {
+            conflicts.push(entry);
+        }
     }
 
+    conflicts.sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
+    conflicts
+}
+
+fn check_host_mount_conflicts_with_inputs(
+    raw_target: &str,
+    watch: &TargetWatchSet,
+    mountinfo_content: &str,
+    mounts_content: &str,
+    read_only: bool,
+    allow_shared_ro: bool,
+) -> Result<(), DiskSafetyError> {
+    let conflicts = collect_host_mount_conflicts_with_inputs(
+        raw_target,
+        watch,
+        mountinfo_content,
+        mounts_content,
+        read_only,
+        allow_shared_ro,
+    );
+    if let Some(entry) = conflicts.first() {
+        return Err(format_host_conflict_error(
+            raw_target,
+            entry,
+            read_only,
+            allow_shared_ro,
+        ));
+    }
     Ok(())
 }
 
@@ -1639,5 +1983,160 @@ mod tests {
             ]
         );
         assert!(stale_checks >= 2);
+    }
+
+    fn mk_conflict_entry(source: &str, mp: &str, fstype: &str, is_ro: bool) -> MountEntry {
+        MountEntry {
+            maj_min: None,
+            root: "/".to_string(),
+            mount_point: mp.to_string(),
+            fstype: fstype.to_string(),
+            source: source.to_string(),
+            is_ro,
+            subvol: None,
+        }
+    }
+
+    #[test]
+    fn resolve_host_mount_conflicts_unmounts_exfat_media_as_root() {
+        let mut calls = Vec::new();
+        let conflicts = vec![mk_conflict_entry(
+            "/dev/sdb2",
+            "/run/media/xxnuo/UNIXNU_XFER",
+            "exfat",
+            false,
+        )];
+        let res = resolve_host_mount_conflicts_with(
+            "/dev/sdb",
+            conflicts,
+            false,
+            0,
+            false,
+            false,
+            |_| Vec::new(),
+            |src, mp| {
+                calls.push((src.to_string(), mp.to_string()));
+                UnmountAttempt::Ok
+            },
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].source, "/dev/sdb2");
+        assert_eq!(res[0].mount_point, "/run/media/xxnuo/UNIXNU_XFER");
+        assert_eq!(
+            calls,
+            vec![(
+                "/dev/sdb2".to_string(),
+                "/run/media/xxnuo/UNIXNU_XFER".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn resolve_host_mount_conflicts_refuses_system_mountpoints_even_as_root() {
+        let mut called = false;
+        let err = resolve_host_mount_conflicts_with(
+            "/dev/sda",
+            vec![mk_conflict_entry("/dev/sda1", "/home", "btrfs", false)],
+            false,
+            0,
+            false,
+            false,
+            |_| Vec::new(),
+            |_, _| {
+                called = true;
+                UnmountAttempt::Ok
+            },
+        )
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(err, DiskSafetyError::HostMountConflict { .. }));
+
+        let mut called2 = false;
+        let err2 = resolve_host_mount_conflicts_with(
+            "/dev/nvme0n1",
+            vec![mk_conflict_entry(
+                "/dev/nvme0n1p1",
+                "/run/media/xxnuo/test",
+                "vfat",
+                false,
+            )],
+            true,
+            0,
+            false,
+            false,
+            |_| Vec::new(),
+            |_, _| {
+                called2 = true;
+                UnmountAttempt::Ok
+            },
+        )
+        .unwrap_err();
+        assert!(!called2);
+        assert!(matches!(err2, DiskSafetyError::HostMountConflict { .. }));
+    }
+
+    #[test]
+    fn resolve_host_mount_conflicts_returns_busy_without_unmounting_when_occupied() {
+        let mut called = false;
+        let err = resolve_host_mount_conflicts_with(
+            "/dev/sdb",
+            vec![mk_conflict_entry(
+                "/dev/sdb2",
+                "/run/media/xxnuo/UNIXNU_XFER",
+                "exfat",
+                false,
+            )],
+            false,
+            0,
+            false,
+            false,
+            |_| {
+                vec![BusyProcessInfo {
+                    pid: 4242,
+                    comm: "thunar".to_string(),
+                    kind: "cwd".to_string(),
+                }]
+            },
+            |_, _| {
+                called = true;
+                UnmountAttempt::Ok
+            },
+        )
+        .unwrap_err();
+        assert!(!called);
+        match err {
+            DiskSafetyError::HostMountBusy { busy_processes, .. } => {
+                assert_eq!(busy_processes.len(), 1);
+                assert_eq!(busy_processes[0].pid, 4242);
+            }
+            other => panic!("expected HostMountBusy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_host_mount_conflicts_refuses_when_non_root() {
+        let mut called = false;
+        let err = resolve_host_mount_conflicts_with(
+            "/dev/sdb",
+            vec![mk_conflict_entry(
+                "/dev/sdb2",
+                "/run/media/xxnuo/UNIXNU_XFER",
+                "exfat",
+                false,
+            )],
+            false,
+            1000,
+            false,
+            false,
+            |_| Vec::new(),
+            |_, _| {
+                called = true;
+                UnmountAttempt::Ok
+            },
+        )
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(err, DiskSafetyError::HostMountConflict { .. }));
     }
 }

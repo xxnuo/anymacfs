@@ -1495,6 +1495,31 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || {
                         disk_memo.with(|d| {
+                            d.as_ref().is_some_and(|x| {
+                                x.has_apple_fs
+                                    && x.mounted_on_host
+                                    && !x.is_system_disk
+                                    && !x.access_denied
+                            })
+                        })
+                    },
+                    move || {
+                        view()
+                            .w_full()
+                            .p(px(tokens::SPACE_3))
+                            .bg(move || tokens::surface())
+                            .border_1()
+                            .border_color(move || tokens::border())
+                            .border_l(px(tokens::ACCENT_BAR))
+                            .border_l_color(move || tokens::accent())
+                            .child(wp::caption(
+                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；点击“挂载硬盘”时将自动安全卸载冲突分区后再接入。",
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || {
+                        disk_memo.with(|d| {
                             d.as_ref()
                                 .is_some_and(|x| !crate::state::is_apple_candidate_disk(x))
                         })
