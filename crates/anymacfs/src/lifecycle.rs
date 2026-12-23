@@ -57,6 +57,9 @@ pub enum LifecycleError {
     #[error("CoreStorage 卷在当前 macOS Recovery 环境中不受支持；请在 macOS 上转换为 APFS 或直接挂载")]
     CoreStorageUnsupported,
 
+    #[error("{0}")]
+    Unsupported(String),
+
     #[error("需要加密卷密码: 请设置 KEY_FILE、PASSPHRASE 或使用 -it 交互输入")]
     PassphraseRequired { dev_id: String },
 
@@ -1082,8 +1085,37 @@ pub async fn unlock_locked_volumes(
 // 3. Volume Mount inside macOS Recovery (`mount_target_volumes`)
 // ============================================================================
 
+fn map_mount_rpc_error(err: RpcError) -> LifecycleError {
+    match &err {
+        RpcError::RemoteErrno { errno, message, .. } if *errno == libc::ENOTSUP => {
+            if let Some(msg) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if msg.to_ascii_lowercase().contains("corestorage") {
+                    LifecycleError::CoreStorageUnsupported
+                } else {
+                    LifecycleError::Unsupported(msg.to_string())
+                }
+            } else {
+                LifecycleError::Rpc(err)
+            }
+        }
+        _ => LifecycleError::Rpc(err),
+    }
+}
+
+pub(crate) fn effective_cli_read_only(
+    cfg_read_only: bool,
+    has_snapshot: bool,
+    format_force_ro: bool,
+    mounted_volumes: &[MountedVolume],
+) -> bool {
+    cfg_read_only
+        || has_snapshot
+        || format_force_ro
+        || (!mounted_volumes.is_empty() && mounted_volumes.iter().all(|v| v.read_only))
+}
+
 /// Calls `OP_MOUNT_VOLUMES` on `AgentPool` and validates that at least one volume
-/// was mounted (returning clear errors on `VOLUME=` mismatch or CoreStorage).
+/// was mounted (returning clear errors on `VOLUME=` mismatch or unsupported filesystems).
 pub async fn mount_target_volumes(
     pool: &AgentPool,
     disk_id: &str,
@@ -1097,9 +1129,6 @@ pub async fn mount_target_volumes(
     };
 
     let resp = pool.mount_volumes(&req).await.map_err(|e| match e {
-        RpcError::RemoteErrno { errno, .. } if errno == libc::ENOTSUP => {
-            LifecycleError::CoreStorageUnsupported
-        }
         RpcError::RemoteErrno { errno, .. }
             if errno == libc::ENOENT && cfg.volume.is_some() =>
         {
@@ -1108,7 +1137,7 @@ pub async fn mount_target_volumes(
                 filter: cfg.volume.clone().unwrap_or_default(),
             }
         }
-        other => LifecycleError::Rpc(other),
+        other => map_mount_rpc_error(other),
     })?;
 
     if resp.volumes.is_empty() {
@@ -1175,12 +1204,10 @@ pub async fn mount_target_snapshot(
         ignore_permissions: cfg.ignore_permissions,
     };
 
-    let resp = pool.mount_snapshot(&req).await.map_err(|e| match e {
-        RpcError::RemoteErrno { errno, .. } if errno == libc::ENOTSUP => {
-            LifecycleError::CoreStorageUnsupported
-        }
-        other => LifecycleError::Rpc(other),
-    })?;
+    let resp = pool
+        .mount_snapshot(&req)
+        .await
+        .map_err(map_mount_rpc_error)?;
 
     if resp.volumes.is_empty() {
         return Err(LifecycleError::NoMountedVolumes {
@@ -1490,6 +1517,11 @@ impl ShutdownCoordinator {
     pub fn set_disk_bus(&self, bus: impl Into<String>) {
         let mut guard = self.status.write().expect("status lock poisoned");
         guard.disk_bus = bus.into();
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.read_only = read_only;
     }
 
     pub fn set_mounted_volumes(&self, volumes: Vec<MountedVolumeStatus>) {
@@ -2335,6 +2367,7 @@ where
             .unwrap_or_else(|| format!("不支持的镜像格式: {}", target_path.display()));
         return Err(LifecycleError::UnsupportedDiskFormat(reason));
     }
+    let format_force_ro = detected_fmt.force_read_only;
 
     // M3 Safety Gates BEFORE starting QEMU or touching ctrl.sock:
     // 1) Cross-container advisory flock in `$CACHE_DIR/.locks/`
@@ -2413,6 +2446,9 @@ where
     let expected_size = probe_expected_raw_target_size(&target_path);
 
     let coordinator = ShutdownCoordinator::new(cfg);
+    if format_force_ro {
+        coordinator.set_read_only(true);
+    }
     if let Some(ref obs) = opts.observer {
         obs.on_coordinator(Arc::clone(&coordinator));
         obs.on_status_changed(coordinator.snapshot_status());
@@ -2749,7 +2785,7 @@ where
                 target: cfg.target.clone(),
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: None,
-                read_only: cfg.read_only || cfg.snapshot.is_some(),
+                read_only: cfg.read_only || cfg.snapshot.is_some() || format_force_ro,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -2932,10 +2968,15 @@ where
         crate::config::DiskBus::VirtioBlk | crate::config::DiskBus::Nvme
     );
 
+    let effective_ro = effective_cli_read_only(
+        cfg.read_only,
+        cfg.snapshot.is_some(),
+        format_force_ro,
+        &mounted_volumes,
+    );
     let mut effective_fuse_cfg = cfg.clone();
-    if cfg.snapshot.is_some() {
-        effective_fuse_cfg.read_only = true;
-    }
+    effective_fuse_cfg.read_only = effective_ro;
+    coordinator.set_read_only(effective_ro);
 
     let fuse_ctx = MountFuseContext {
         cfg: effective_fuse_cfg,
@@ -2987,7 +3028,9 @@ where
                 target: cfg.target.clone(),
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: Some(subpath.clone()),
-                read_only: cfg.read_only || cfg.snapshot.is_some(),
+                read_only: effective_ro
+                    || v.read_only
+                    || crate::is_read_only_volume_fs(&v.fs_type),
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -4353,5 +4396,76 @@ mod tests {
         assert!(should_refresh_disks_after_unlock(true, true, false));
         assert!(should_refresh_disks_after_unlock(true, false, true));
         assert!(should_refresh_disks_after_unlock(true, true, true));
+    }
+
+    fn make_mounted_volume(vol_id: u32, fs_type: &str, read_only: bool) -> MountedVolume {
+        MountedVolume {
+            vol_id,
+            name: format!("vol{vol_id}"),
+            uuid: format!("UUID-{vol_id}"),
+            fs_type: fs_type.to_string(),
+            role: "None".to_string(),
+            dev_id: format!("disk2s{vol_id}"),
+            guest_mount_path: format!("/Volumes/vol{vol_id}"),
+            capacity_bytes: 1024,
+            free_bytes: 512,
+            block_size: 4096,
+            read_only,
+        }
+    }
+
+    #[test]
+    fn effective_cli_read_only_inherits_format_and_volume_flags() {
+        let rw = make_mounted_volume(1, "apfs", false);
+        let ro = make_mounted_volume(2, "cd9660", true);
+
+        assert!(!effective_cli_read_only(false, false, false, &[]));
+        assert!(!effective_cli_read_only(false, false, false, std::slice::from_ref(&rw)));
+        assert!(effective_cli_read_only(true, false, false, std::slice::from_ref(&rw)));
+        assert!(effective_cli_read_only(false, true, false, std::slice::from_ref(&rw)));
+        assert!(effective_cli_read_only(false, false, true, std::slice::from_ref(&rw)));
+        assert!(effective_cli_read_only(false, false, false, std::slice::from_ref(&ro)));
+        assert!(!effective_cli_read_only(false, false, false, &[ro.clone(), rw.clone()]));
+        assert!(effective_cli_read_only(
+            false,
+            false,
+            false,
+            &[ro, make_mounted_volume(3, "udf", true)],
+        ));
+    }
+
+    #[test]
+    fn map_mount_rpc_error_distinguishes_corestorage_from_other_enotsup() {
+        let cs_err = map_mount_rpc_error(RpcError::RemoteErrno {
+            opcode: anymacfs_proto::Opcode::MountVolumes,
+            errno: libc::ENOTSUP,
+            message: Some("检测到 CoreStorage 卷，无法挂载".to_string()),
+        });
+        assert!(matches!(cs_err, LifecycleError::CoreStorageUnsupported));
+
+        let ntfs_msg = "当前 macOS Recovery 环境缺少 mount_ntfs，暂不支持挂载 NTFS 分区";
+        let ntfs_err = map_mount_rpc_error(RpcError::RemoteErrno {
+            opcode: anymacfs_proto::Opcode::MountVolumes,
+            errno: libc::ENOTSUP,
+            message: Some(ntfs_msg.to_string()),
+        });
+        assert!(matches!(ntfs_err, LifecycleError::Unsupported(ref m) if m == ntfs_msg));
+        assert_eq!(ntfs_err.to_string(), ntfs_msg);
+        assert!(!ntfs_err.to_string().contains("CoreStorage"));
+
+        let empty_enotsup = map_mount_rpc_error(RpcError::RemoteErrno {
+            opcode: anymacfs_proto::Opcode::MountSnapshot,
+            errno: libc::ENOTSUP,
+            message: None,
+        });
+        assert!(matches!(empty_enotsup, LifecycleError::Rpc(_)));
+        assert!(!empty_enotsup.to_string().contains("CoreStorage"));
+
+        let other_errno = map_mount_rpc_error(RpcError::RemoteErrno {
+            opcode: anymacfs_proto::Opcode::MountVolumes,
+            errno: libc::EIO,
+            message: Some("CoreStorage I/O error".to_string()),
+        });
+        assert!(matches!(other_errno, LifecycleError::Rpc(_)));
     }
 }
