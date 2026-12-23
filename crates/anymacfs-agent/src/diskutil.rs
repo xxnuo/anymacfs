@@ -2434,22 +2434,379 @@ fn is_bare_whole_disk_candidate(
     true
 }
 
+#[cfg(target_os = "macos")]
+const SUPERBLOCK_PROBE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperblockProbe {
+    pub fs_type: &'static str,
+    pub volume_label: Option<String>,
+}
+
+fn is_disk_or_slice_dev_id(dev_id: &str) -> bool {
+    let Some(rest) = dev_id.strip_prefix("disk") else {
+        return false;
+    };
+    let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 0 {
+        return false;
+    }
+    let tail = &rest[digits_end..];
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(slice) = tail.strip_prefix('s') else {
+        return false;
+    };
+    !slice.is_empty() && slice.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_mbr_partition_sector(buf: &[u8]) -> bool {
+    if buf.len() < 512 || buf[510] != 0x55 || buf[511] != 0xAA {
+        return false;
+    }
+    let mut has_active_partition = false;
+    let mut has_protective_gpt = false;
+    for i in 0..4 {
+        let off = 446 + i * 16;
+        let status = buf[off];
+        if status != 0x00 && status != 0x80 {
+            return false;
+        }
+        let part_type = buf[off + 4];
+        let lba_start = u32::from_le_bytes([
+            buf[off + 8],
+            buf[off + 9],
+            buf[off + 10],
+            buf[off + 11],
+        ]);
+        let sector_count = u32::from_le_bytes([
+            buf[off + 12],
+            buf[off + 13],
+            buf[off + 14],
+            buf[off + 15],
+        ]);
+        if part_type == 0xEE {
+            has_protective_gpt = true;
+        } else if part_type != 0 {
+            if lba_start > 0 && sector_count > 0 {
+                has_active_partition = true;
+            } else {
+                return false;
+            }
+        } else if lba_start != 0 || sector_count != 0 {
+            return false;
+        }
+    }
+    has_protective_gpt || has_active_partition
+}
+
+fn is_valid_fat_bpb(buf: &[u8]) -> bool {
+    if buf.len() < 512 {
+        return false;
+    }
+    let bytes_per_sector = u16::from_le_bytes([buf[11], buf[12]]);
+    if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
+        return false;
+    }
+    let sectors_per_cluster = buf[13];
+    if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
+        return false;
+    }
+    let reserved_sectors = u16::from_le_bytes([buf[14], buf[15]]);
+    if reserved_sectors == 0 {
+        return false;
+    }
+    let num_fats = buf[16];
+    if !(1..=2).contains(&num_fats) {
+        return false;
+    }
+    buf[21] >= 0xF0
+}
+
+/// Probes raw superblock header bytes (up to 64 KiB) to identify the filesystem type
+/// without relying on potentially stale `diskutil info` metadata after `virtio-blk-swap`.
+pub fn probe_superblock_fs(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 512 && buf[510] == 0x55 && buf[511] == 0xAA {
+        let oem = &buf[3..11];
+        if oem == b"EXFAT   " {
+            return Some("exfat");
+        }
+        if oem == b"NTFS    " {
+            return Some("ntfs");
+        }
+        if !is_mbr_partition_sector(buf) {
+            let has_fat_label = &buf[82..90] == b"FAT32   "
+                || &buf[54..62] == b"FAT16   "
+                || &buf[54..62] == b"FAT12   ";
+            if has_fat_label || is_valid_fat_bpb(buf) {
+                return Some("msdos");
+            }
+        }
+    }
+
+    if buf.len() >= 1028 {
+        let sig = &buf[1024..1026];
+        let version = u16::from_be_bytes([buf[1026], buf[1027]]);
+        if matches!((sig, version), (b"H+" | b"HX", 4 | 5)) {
+            return Some("hfs");
+        }
+    }
+
+    // Prioritize UDF over ISO9660 on hybrid discs (supports both BEA01 at 0x8000 and after CD001).
+    let max_desc = buf.len().min(0x10000);
+    if max_desc >= 0x8806 {
+        let mut bea_off = None;
+        let mut off = 0x8000;
+        while off + 6 <= max_desc {
+            if &buf[off + 1..off + 6] == b"BEA01" {
+                bea_off = Some(off);
+                break;
+            }
+            off += 2048;
+        }
+        if let Some(start) = bea_off {
+            let mut nsr_off = start + 2048;
+            while nsr_off + 6 <= max_desc {
+                let id = &buf[nsr_off + 1..nsr_off + 6];
+                if id == b"NSR02" || id == b"NSR03" {
+                    return Some("udf");
+                }
+                nsr_off += 2048;
+            }
+        }
+    }
+
+    for off in [0x8000usize, 0x8800, 0x9000] {
+        if off + 6 <= buf.len() && &buf[off + 1..off + 6] == b"CD001" {
+            return Some("cd9660");
+        }
+    }
+
+    None
+}
+
+/// Extracts the ASCII volume label from an ISO9660 Primary Volume Descriptor (`0x8028..0x8048`).
+pub fn probe_iso9660_volume_label(buf: &[u8]) -> Option<String> {
+    for off in [0x8000usize, 0x8800, 0x9000] {
+        if off + 0x48 <= buf.len() && buf[off] == 0x01 && &buf[off + 1..off + 6] == b"CD001" {
+            let raw = &buf[off + 0x28..off + 0x48];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let label = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+            if !label.is_empty() {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_raw_device_header(dev_id: &str) -> Option<Vec<u8>> {
+    let norm = normalize_dev_id(dev_id);
+    if !is_disk_or_slice_dev_id(&norm) {
+        return None;
+    }
+    let rpath = format!("/dev/r{norm}");
+    let c_path = std::ffi::CString::new(rpath.as_str()).ok()?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        debug!(
+            "superblock probe open({}) failed: {}",
+            rpath,
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+
+    let mut result = None;
+    for chunk_size in [SUPERBLOCK_PROBE_BYTES, 4096usize, 2048usize] {
+        let _ = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        let mut buf = Vec::with_capacity(SUPERBLOCK_PROBE_BYTES);
+        let mut scratch = vec![0u8; chunk_size];
+        let mut failed = false;
+        while buf.len() < SUPERBLOCK_PROBE_BYTES {
+            let to_read = chunk_size.min(SUPERBLOCK_PROBE_BYTES - buf.len());
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    scratch.as_mut_ptr().cast::<libc::c_void>(),
+                    to_read,
+                )
+            };
+            if n > 0 {
+                buf.extend_from_slice(&scratch[..n as usize]);
+                if (n as usize) < to_read {
+                    break;
+                }
+            } else if n == 0 {
+                break;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if buf.is_empty() {
+                    debug!(
+                        "superblock probe read({}, chunk={}) failed: {}",
+                        rpath, chunk_size, err
+                    );
+                    failed = true;
+                }
+                break;
+            }
+        }
+        if !buf.is_empty() {
+            result = Some(buf);
+            break;
+        }
+        if !failed {
+            break;
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn probe_superblock_for_dev(dev_id: &str) -> Option<SuperblockProbe> {
+    let buf = read_raw_device_header(dev_id)?;
+    let fs_type = probe_superblock_fs(&buf)?;
+    let volume_label = if fs_type == "cd9660" {
+        probe_iso9660_volume_label(&buf)
+    } else {
+        None
+    };
+    Some(SuperblockProbe {
+        fs_type,
+        volume_label,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_superblock_for_dev(_dev_id: &str) -> Option<SuperblockProbe> {
+    None
+}
+
+async fn query_superblock_batch(dev_ids: Vec<String>) -> HashMap<String, SuperblockProbe> {
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = dev_ids
+        .into_iter()
+        .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+        .collect();
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        for dev_id in unique {
+            if let Some(sb) = probe_superblock_for_dev(&dev_id) {
+                debug!(
+                    "superblock probe {} -> fs_type={} label={:?}",
+                    dev_id, sb.fs_type, sb.volume_label
+                );
+                out.insert(dev_id, sb);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn resolve_basic_data_fs(
+    info: Option<&DiskutilInfoSummary>,
+    superblock: Option<&SuperblockProbe>,
+) -> Option<&'static str> {
+    if let Some(sb) = superblock {
+        if normalize_basic_data_fs(sb.fs_type).is_some() {
+            return Some(sb.fs_type);
+        }
+    }
+    info.and_then(|i| i.filesystem_type.as_deref())
+        .and_then(normalize_basic_data_fs)
+}
+
+fn resolve_bare_disk_fs(
+    info: Option<&DiskutilInfoSummary>,
+    superblock: Option<&SuperblockProbe>,
+) -> Option<&'static str> {
+    if let Some(sb) = superblock {
+        if normalize_bare_disk_fs(sb.fs_type).is_some() {
+            return Some(sb.fs_type);
+        }
+    }
+    info.and_then(|i| i.filesystem_type.as_deref())
+        .and_then(normalize_bare_disk_fs)
+}
+
+fn apply_basic_data_probe(
+    p: &mut VolumeInfo,
+    info: Option<&DiskutilInfoSummary>,
+    superblock: Option<&SuperblockProbe>,
+) -> bool {
+    let Some(norm_fs) = resolve_basic_data_fs(info, superblock) else {
+        return false;
+    };
+    let candidate_name = info
+        .and_then(|i| i.volume_name.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&p.name);
+    if is_reserved_efi_or_boot_vol_name(candidate_name) {
+        return false;
+    }
+    p.fs_type = norm_fs.to_string();
+    if let Some(info) = info {
+        if let Some(ref vn) = info.volume_name {
+            if !vn.trim().is_empty() {
+                p.name = vn.clone();
+            }
+        }
+        if let Some(ref vu) = info.volume_uuid {
+            if !vu.is_empty() {
+                p.uuid = vu.clone();
+            }
+        }
+        if let Some(ref mp) = info.mount_point {
+            p.mount_point = Some(mp.clone());
+        }
+        if let Some(sz) = info.size_bytes.filter(|&s| s > 0) {
+            p.capacity_bytes = sz;
+        }
+        if let Some(fr) = info.free_bytes {
+            p.free_bytes = fr;
+        }
+    }
+    if (p.name.trim().is_empty() || p.name == p.dev_id)
+        && superblock.and_then(|s| s.volume_label.as_ref()).is_some()
+    {
+        if let Some(label) = superblock.and_then(|s| s.volume_label.as_ref()) {
+            p.name = label.clone();
+        }
+    }
+    true
+}
+
 fn build_bare_whole_disk_volume(
     dev_id: &str,
     media_name: &str,
     size_bytes: u64,
-    info: &DiskutilInfoSummary,
+    info: Option<&DiskutilInfoSummary>,
+    superblock: Option<&SuperblockProbe>,
     live_mounts: &HashMap<String, LiveMountInfo>,
 ) -> Option<VolumeInfo> {
-    let norm_fs = info
-        .filesystem_type
-        .as_deref()
-        .and_then(normalize_bare_disk_fs)?;
+    let norm_fs = resolve_bare_disk_fs(info, superblock)?;
     let live = live_mounts.get(dev_id);
     let name = info
-        .volume_name
-        .as_deref()
+        .and_then(|i| i.volume_name.as_deref())
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            superblock
+                .and_then(|s| s.volume_label.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        })
         .map(str::to_string)
         .unwrap_or_else(|| {
             if !media_name.trim().is_empty() {
@@ -2458,18 +2815,19 @@ fn build_bare_whole_disk_volume(
                 dev_id.to_string()
             }
         });
-    let uuid = info.volume_uuid.clone().unwrap_or_default();
+    let uuid = info
+        .and_then(|i| i.volume_uuid.clone())
+        .unwrap_or_default();
     let mount_point = info
-        .mount_point
-        .clone()
+        .and_then(|i| i.mount_point.clone())
         .or_else(|| live.map(|l| l.mount_point.clone()));
     let capacity_bytes = info
-        .size_bytes
+        .and_then(|i| i.size_bytes)
         .filter(|&s| s > 0)
         .or_else(|| live.map(|l| l.capacity_bytes).filter(|&s| s > 0))
         .unwrap_or(size_bytes);
     let free_bytes = info
-        .free_bytes
+        .and_then(|i| i.free_bytes)
         .or_else(|| live.map(|l| l.free_bytes))
         .unwrap_or(0);
     Some(VolumeInfo {
@@ -2478,8 +2836,8 @@ fn build_bare_whole_disk_volume(
         uuid,
         fs_type: norm_fs.to_string(),
         role: "None".to_string(),
-        encrypted: info.encrypted.unwrap_or(false),
-        locked: info.locked.unwrap_or(false),
+        encrypted: info.and_then(|i| i.encrypted).unwrap_or(false),
+        locked: info.and_then(|i| i.locked).unwrap_or(false),
         mount_point,
         capacity_bytes,
         free_bytes,
@@ -2613,8 +2971,11 @@ async fn list_disks_via_ioreg(
     }
 
     // Only run `diskutil info` for non-system HFS+ / ISO9660 / UDF / Microsoft Basic Data partitions
-    // and unpartitioned bare whole disks (`Content == ""`) whose real type lives in `FilesystemType`.
+    // and unpartitioned bare whole disks (`Content == ""`). For bare whole disks and `basic_data`
+    // partitions, also probe raw `/dev/rdisk*` superblock magic in parallel so stale
+    // `diskarbitrationd` metadata after `virtio-blk-swap` never misclassifies or hides volumes.
     let mut parts_to_enrich = Vec::new();
+    let mut devs_to_probe_sb = Vec::new();
     for d in &parsed.disks {
         if d.protocol == "Disk Image" {
             continue;
@@ -2626,6 +2987,7 @@ async fn list_disks_via_ioreg(
         }
         if is_bare_whole_disk_candidate(d, &containers, &live_mounts) {
             parts_to_enrich.push(d.dev_id.clone());
+            devs_to_probe_sb.push(d.dev_id.clone());
             continue;
         }
         let disk_is_system = d
@@ -2638,11 +3000,14 @@ async fn list_disks_via_ioreg(
         for p in &d.partitions {
             if matches!(p.fs_type.as_str(), "hfs" | "basic_data" | "cd9660" | "udf") {
                 parts_to_enrich.push(p.dev_id.clone());
+                if p.fs_type == "basic_data" {
+                    devs_to_probe_sb.push(p.dev_id.clone());
+                }
             }
         }
     }
 
-    let (part_info, cs_volumes) = if parsed.has_corestorage {
+    let (part_info, superblock_probes, cs_volumes) = if parsed.has_corestorage {
         let cs_fut = async {
             match run_diskutil_plist(&["cs", "list", "-plist"]).await {
                 Ok(d) => parse_cs_list_dict(&d),
@@ -2652,11 +3017,19 @@ async fn list_disks_via_ioreg(
                 }
             }
         };
-        tokio::join!(query_disk_info_batch(parts_to_enrich), cs_fut)
-    } else if !parts_to_enrich.is_empty() {
-        (query_disk_info_batch(parts_to_enrich).await, Vec::new())
+        tokio::join!(
+            query_disk_info_batch(parts_to_enrich),
+            query_superblock_batch(devs_to_probe_sb),
+            cs_fut
+        )
+    } else if !parts_to_enrich.is_empty() || !devs_to_probe_sb.is_empty() {
+        let (pi, sb) = tokio::join!(
+            query_disk_info_batch(parts_to_enrich),
+            query_superblock_batch(devs_to_probe_sb)
+        );
+        (pi, sb, Vec::new())
     } else {
-        (HashMap::new(), Vec::new())
+        (HashMap::new(), HashMap::new(), Vec::new())
     };
 
     let mut disks = Vec::with_capacity(parsed.disks.len());
@@ -2698,55 +3071,24 @@ async fn list_disks_via_ioreg(
                     }
                 }
             } else if p.fs_type == "basic_data" {
-                if let Some(info) = part_info.get(&p.dev_id) {
-                    if let Some(norm_fs) = info
-                        .filesystem_type
-                        .as_deref()
-                        .and_then(normalize_basic_data_fs)
-                    {
-                        let candidate_name = info
-                            .volume_name
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&p.name);
-                        if !is_reserved_efi_or_boot_vol_name(candidate_name) {
-                            p.fs_type = norm_fs.to_string();
-                            if let Some(ref vn) = info.volume_name {
-                                if !vn.trim().is_empty() {
-                                    p.name = vn.clone();
-                                }
-                            }
-                            if let Some(ref vu) = info.volume_uuid {
-                                if !vu.is_empty() {
-                                    p.uuid = vu.clone();
-                                }
-                            }
-                            if let Some(ref mp) = info.mount_point {
-                                p.mount_point = Some(mp.clone());
-                            }
-                            if let Some(sz) = info.size_bytes.filter(|&s| s > 0) {
-                                p.capacity_bytes = sz;
-                            }
-                            if let Some(fr) = info.free_bytes {
-                                p.free_bytes = fr;
-                            }
-                        }
-                    }
-                }
+                let info = part_info.get(&p.dev_id);
+                let sb = superblock_probes.get(&p.dev_id);
+                let _ = apply_basic_data_probe(p, info, sb);
             }
         }
         d.partitions.retain(|p| p.fs_type != "basic_data");
         if is_bare_whole_disk_candidate(&d, &containers, &live_mounts) {
-            if let Some(info) = part_info.get(&d.dev_id) {
-                if let Some(vol) = build_bare_whole_disk_volume(
-                    &d.dev_id,
-                    &d.media_name,
-                    d.size_bytes,
-                    info,
-                    &live_mounts,
-                ) {
-                    d.partitions.push(vol);
-                }
+            let info = part_info.get(&d.dev_id);
+            let sb = superblock_probes.get(&d.dev_id);
+            if let Some(vol) = build_bare_whole_disk_volume(
+                &d.dev_id,
+                &d.media_name,
+                d.size_bytes,
+                info,
+                sb,
+                &live_mounts,
+            ) {
+                d.partitions.push(vol);
             }
         }
         if !cs_volumes.is_empty() && d.partitions.iter().any(|p| p.fs_type == "corestorage") {
@@ -2798,6 +3140,7 @@ async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDis
         .collect();
 
     let mut devs_to_query = Vec::new();
+    let mut devs_to_probe_sb = Vec::new();
     for raw in &parsed_list.raw_disks {
         if raw.is_apfs_container_synth && container_devs.contains(raw.dev_id.as_str()) {
             continue;
@@ -2815,18 +3158,32 @@ async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDis
             continue;
         }
         devs_to_query.push(raw.dev_id.clone());
+        let disk_is_system = raw
+            .partitions
+            .iter()
+            .any(|p| is_system_mount_point(p.mount_point.as_deref()));
+        if raw.partitions.is_empty()
+            && raw.content.trim().is_empty()
+            && !raw.is_apfs_container_synth
+            && !disk_is_system
+        {
+            devs_to_probe_sb.push(raw.dev_id.clone());
+        }
         for part in &raw.partitions {
-            if matches!(
-                classify_partition_fs(&part.content),
-                Some("hfs" | "basic_data" | "cd9660" | "udf")
-            ) && !is_system_mount_point(part.mount_point.as_deref())
+            if let Some(kind @ ("hfs" | "basic_data" | "cd9660" | "udf")) =
+                classify_partition_fs(&part.content)
             {
-                devs_to_query.push(part.dev_id.clone());
+                if !is_system_mount_point(part.mount_point.as_deref()) {
+                    devs_to_query.push(part.dev_id.clone());
+                    if kind == "basic_data" && !disk_is_system {
+                        devs_to_probe_sb.push(part.dev_id.clone());
+                    }
+                }
             }
         }
     }
 
-    let (info_map, cs_volumes) = if parsed_list.has_corestorage {
+    let (info_map, superblock_probes, cs_volumes) = if parsed_list.has_corestorage {
         let cs_fut = async {
             match run_diskutil_plist(&["cs", "list", "-plist"]).await {
                 Ok(d) => parse_cs_list_dict(&d),
@@ -2836,27 +3193,55 @@ async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDis
                 }
             }
         };
-        tokio::join!(query_disk_info_batch(devs_to_query), cs_fut)
+        tokio::join!(
+            query_disk_info_batch(devs_to_query),
+            query_superblock_batch(devs_to_probe_sb),
+            cs_fut
+        )
     } else {
-        (query_disk_info_batch(devs_to_query).await, Vec::new())
+        let (im, sb) = tokio::join!(
+            query_disk_info_batch(devs_to_query),
+            query_superblock_batch(devs_to_probe_sb)
+        );
+        (im, sb, Vec::new())
     };
 
-    let disks = assemble_disks(
+    let disks = assemble_disks_with_superblocks(
         &parsed_list,
         &container_devs,
         &cs_volumes,
         &info_map,
+        &superblock_probes,
         target_disk_id,
     );
 
     Ok(ListDisksResponse { disks, containers })
 }
 
+#[cfg(test)]
 fn assemble_disks(
     parsed_list: &ParsedDiskList,
     container_devs: &HashSet<&str>,
     cs_volumes: &[VolumeInfo],
     info_map: &HashMap<String, DiskutilInfoSummary>,
+    target_disk_id: Option<&str>,
+) -> Vec<DiskInfo> {
+    assemble_disks_with_superblocks(
+        parsed_list,
+        container_devs,
+        cs_volumes,
+        info_map,
+        &HashMap::new(),
+        target_disk_id,
+    )
+}
+
+fn assemble_disks_with_superblocks(
+    parsed_list: &ParsedDiskList,
+    container_devs: &HashSet<&str>,
+    cs_volumes: &[VolumeInfo],
+    info_map: &HashMap<String, DiskutilInfoSummary>,
+    superblock_map: &HashMap<String, SuperblockProbe>,
     target_disk_id: Option<&str>,
 ) -> Vec<DiskInfo> {
     let mut disks = Vec::new();
@@ -2960,38 +3345,32 @@ fn assemble_disks(
                     }
                 }
             } else if fs_type == "basic_data" {
-                let Some(pinfo) = info_map.get(&part.dev_id) else {
-                    continue;
-                };
-                let Some(norm_fs) = pinfo
-                    .filesystem_type
-                    .as_deref()
-                    .and_then(normalize_basic_data_fs)
-                else {
+                let pinfo = info_map.get(&part.dev_id);
+                let sb = superblock_map.get(&part.dev_id);
+                let Some(norm_fs) = resolve_basic_data_fs(pinfo, sb) else {
                     continue;
                 };
                 let name = pinfo
-                    .volume_name
-                    .clone()
-                    .or_else(|| part.volume_name.clone())
+                    .and_then(|i| i.volume_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| part.volume_name.clone().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| sb.and_then(|s| s.volume_label.clone()))
                     .unwrap_or_else(|| part.dev_id.clone());
                 if is_reserved_efi_or_boot_vol_name(&name) {
                     continue;
                 }
                 let uuid = pinfo
-                    .volume_uuid
-                    .clone()
+                    .and_then(|i| i.volume_uuid.clone())
                     .or_else(|| part.volume_uuid.clone())
                     .unwrap_or_default();
                 let mount_point = pinfo
-                    .mount_point
-                    .clone()
+                    .and_then(|i| i.mount_point.clone())
                     .or_else(|| part.mount_point.clone());
                 let cap = pinfo
-                    .size_bytes
+                    .and_then(|i| i.size_bytes)
                     .filter(|&s| s > 0)
                     .unwrap_or(part.size_bytes);
-                let free = pinfo.free_bytes.unwrap_or(0);
+                let free = pinfo.and_then(|i| i.free_bytes).unwrap_or(0);
 
                 partitions.push(VolumeInfo {
                     dev_id: part.dev_id.clone(),
@@ -3064,16 +3443,16 @@ fn assemble_disks(
                         .or(raw.mount_point.as_deref()),
                 )
             {
-                if let Some(info) = info {
-                    if let Some(vol) = build_bare_whole_disk_volume(
-                        &raw.dev_id,
-                        &media_name,
-                        size_bytes,
-                        info,
-                        &HashMap::new(),
-                    ) {
-                        partitions.push(vol);
-                    }
+                let sb = superblock_map.get(&raw.dev_id);
+                if let Some(vol) = build_bare_whole_disk_volume(
+                    &raw.dev_id,
+                    &media_name,
+                    size_bytes,
+                    info,
+                    sb,
+                    &HashMap::new(),
+                ) {
+                    partitions.push(vol);
                 }
             }
         }
@@ -6775,7 +7154,8 @@ mod tests {
                 "disk2",
                 "ANYMACFS-TGT Media",
                 41_943_040,
-                &info,
+                Some(&info),
+                None,
                 &user_mounts,
             )
             .expect("bare whole disk should be recognized");
@@ -6967,5 +7347,322 @@ mod tests {
         let probed = extract_probe_disk_response(&list, "disk26", true);
         assert_eq!(probed.hfs_volumes.len(), 4);
         assert!(probe_disk_response_is_ready(&probed));
+    }
+
+    #[test]
+    fn superblock_probe_detects_all_filesystems_and_skips_mbr() {
+        assert!(is_disk_or_slice_dev_id("disk1"));
+        assert!(is_disk_or_slice_dev_id("disk12"));
+        assert!(is_disk_or_slice_dev_id("disk1s1"));
+        assert!(is_disk_or_slice_dev_id("disk12s3"));
+        assert!(!is_disk_or_slice_dev_id("disk1s1s1"));
+        assert!(!is_disk_or_slice_dev_id("sda"));
+        assert!(!is_disk_or_slice_dev_id("nvme0n1"));
+        assert!(!is_disk_or_slice_dev_id("../disk1"));
+        assert!(!is_disk_or_slice_dev_id(""));
+
+        // Short / zeroed buffers return None.
+        assert_eq!(probe_superblock_fs(&[]), None);
+        assert_eq!(probe_superblock_fs(&vec![0u8; 511]), None);
+        assert_eq!(probe_superblock_fs(&vec![0u8; 64 * 1024]), None);
+
+        // exFAT
+        let mut exfat = vec![0u8; 512];
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        exfat[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&exfat), Some("exfat"));
+
+        // NTFS
+        let mut ntfs = vec![0u8; 512];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&ntfs), Some("ntfs"));
+
+        // FAT32 (label)
+        let mut fat32 = vec![0u8; 512];
+        fat32[82..90].copy_from_slice(b"FAT32   ");
+        fat32[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&fat32), Some("msdos"));
+
+        // FAT16 (label)
+        let mut fat16 = vec![0u8; 512];
+        fat16[54..62].copy_from_slice(b"FAT16   ");
+        fat16[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&fat16), Some("msdos"));
+
+        // FAT12 (label)
+        let mut fat12 = vec![0u8; 512];
+        fat12[54..62].copy_from_slice(b"FAT12   ");
+        fat12[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&fat12), Some("msdos"));
+
+        // FAT via valid BPB without label string
+        let mut fat_bpb = vec![0u8; 512];
+        fat_bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat_bpb[13] = 8; // power of 2
+        fat_bpb[14..16].copy_from_slice(&32u16.to_le_bytes());
+        fat_bpb[16] = 2; // num_fats
+        fat_bpb[21] = 0xF8; // media descriptor
+        fat_bpb[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&fat_bpb), Some("msdos"));
+
+        // Protective GPT MBR (0xEE) must NOT be misclassified as msdos (even with BPB-like bytes).
+        let mut prot_mbr = fat_bpb.clone();
+        prot_mbr[446] = 0x00;
+        prot_mbr[450] = 0xEE;
+        prot_mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+        prot_mbr[458..462].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(probe_superblock_fs(&prot_mbr), None);
+
+        // Minimal protective MBR (only 0xEE and 0x55AA).
+        let mut prot_mbr_min = vec![0u8; 512];
+        prot_mbr_min[450] = 0xEE;
+        prot_mbr_min[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(probe_superblock_fs(&prot_mbr_min), None);
+
+        // Ordinary partitioned MBR must NOT be misclassified as msdos.
+        let mut std_mbr = fat32.clone();
+        std_mbr[446] = 0x80;
+        std_mbr[450] = 0x0C; // FAT32 LBA partition entry
+        std_mbr[454..458].copy_from_slice(&2048u32.to_le_bytes());
+        std_mbr[458..462].copy_from_slice(&65536u32.to_le_bytes());
+        assert_eq!(probe_superblock_fs(&std_mbr), None);
+
+        // HFS+ (version 4) and HFSX (version 5)
+        let mut hfs_plus = vec![0u8; 2048];
+        hfs_plus[1024..1026].copy_from_slice(b"H+");
+        hfs_plus[1026..1028].copy_from_slice(&4u16.to_be_bytes());
+        assert_eq!(probe_superblock_fs(&hfs_plus), Some("hfs"));
+
+        let mut hfsx = vec![0u8; 2048];
+        hfsx[1024..1026].copy_from_slice(b"HX");
+        hfsx[1026..1028].copy_from_slice(&5u16.to_be_bytes());
+        assert_eq!(probe_superblock_fs(&hfsx), Some("hfs"));
+
+        // Invalid HFS version rejected.
+        let mut bad_hfs = vec![0u8; 2048];
+        bad_hfs[1024..1026].copy_from_slice(b"H+");
+        bad_hfs[1026..1028].copy_from_slice(&9u16.to_be_bytes());
+        assert_eq!(probe_superblock_fs(&bad_hfs), None);
+
+        // ISO9660 at 0x8000 with PVD volume label
+        let mut iso = vec![0u8; 64 * 1024];
+        iso[0x8000] = 0x01;
+        iso[0x8001..0x8006].copy_from_slice(b"CD001");
+        let label_bytes = b"TESTISO                         ";
+        iso[0x8028..0x8048].copy_from_slice(label_bytes);
+        assert_eq!(probe_superblock_fs(&iso), Some("cd9660"));
+        assert_eq!(probe_iso9660_volume_label(&iso).as_deref(), Some("TESTISO"));
+
+        // ISO9660 at 0x8800 and 0x9000
+        let mut iso_8800 = vec![0u8; 64 * 1024];
+        iso_8800[0x8801..0x8806].copy_from_slice(b"CD001");
+        assert_eq!(probe_superblock_fs(&iso_8800), Some("cd9660"));
+        let mut iso_9000 = vec![0u8; 64 * 1024];
+        iso_9000[0x9001..0x9006].copy_from_slice(b"CD001");
+        assert_eq!(probe_superblock_fs(&iso_9000), Some("cd9660"));
+
+        // Pure UDF (BEA01 at 0x8000 + NSR02/NSR03)
+        let mut udf = vec![0u8; 64 * 1024];
+        udf[0x8001..0x8006].copy_from_slice(b"BEA01");
+        udf[0x8801..0x8806].copy_from_slice(b"NSR02");
+        assert_eq!(probe_superblock_fs(&udf), Some("udf"));
+
+        let mut udf3 = vec![0u8; 64 * 1024];
+        udf3[0x8001..0x8006].copy_from_slice(b"BEA01");
+        udf3[0xA001..0xA006].copy_from_slice(b"NSR03");
+        assert_eq!(probe_superblock_fs(&udf3), Some("udf"));
+
+        // BEA01 alone without NSR02/NSR03 is NOT UDF.
+        let mut bea_only = vec![0u8; 64 * 1024];
+        bea_only[0x8001..0x8006].copy_from_slice(b"BEA01");
+        assert_eq!(probe_superblock_fs(&bea_only), None);
+
+        // Hybrid ISO9660 + UDF prioritizes UDF (both BEA01 at 0x8000 and BEA01 after CD001).
+        let mut hybrid1 = iso.clone();
+        hybrid1[0x9001..0x9006].copy_from_slice(b"BEA01");
+        hybrid1[0x9801..0x9806].copy_from_slice(b"NSR02");
+        assert_eq!(probe_superblock_fs(&hybrid1), Some("udf"));
+
+        let mut hybrid2 = udf.clone();
+        hybrid2[0x9001..0x9006].copy_from_slice(b"CD001");
+        assert_eq!(probe_superblock_fs(&hybrid2), Some("udf"));
+    }
+
+    #[test]
+    fn superblock_overrides_empty_and_stale_diskutil_info() {
+        let empty_info = DiskutilInfoSummary::default();
+        let stale_msdos_info = DiskutilInfoSummary {
+            filesystem_type: Some("msdos".into()),
+            volume_name: Some("TESTVOL".into()),
+            volume_uuid: Some("11111111-1111-1111-1111-111111111111".into()),
+            ..Default::default()
+        };
+
+        // Bare whole disk: empty diskutil info (and None info) still resolves from superblock.
+        for (fs, label) in [
+            ("exfat", None),
+            ("ntfs", None),
+            ("msdos", None),
+            ("cd9660", Some("TESTISO")),
+            ("udf", None),
+            ("hfs", None),
+        ] {
+            let sb = SuperblockProbe {
+                fs_type: fs,
+                volume_label: label.map(str::to_string),
+            };
+            let vol_empty = build_bare_whole_disk_volume(
+                "disk1",
+                "ANYMACFS-S00",
+                70_368_744_177_664,
+                Some(&empty_info),
+                Some(&sb),
+                &HashMap::new(),
+            )
+            .expect("superblock hit should produce VolumeInfo despite empty diskutil info");
+            assert_eq!(vol_empty.fs_type, fs);
+            if let Some(lbl) = label {
+                assert_eq!(vol_empty.name, lbl);
+            } else {
+                assert_eq!(vol_empty.name, "ANYMACFS-S00");
+            }
+
+            let vol_none = build_bare_whole_disk_volume(
+                "disk1",
+                "ANYMACFS-S00",
+                70_368_744_177_664,
+                None,
+                Some(&sb),
+                &HashMap::new(),
+            )
+            .expect("superblock hit should produce VolumeInfo even when diskutil info is None");
+            assert_eq!(vol_none.fs_type, fs);
+
+            // Superblock also overrides stale "msdos" while keeping diskutil metadata.
+            let vol_override = build_bare_whole_disk_volume(
+                "disk1",
+                "ANYMACFS-S00",
+                70_368_744_177_664,
+                Some(&stale_msdos_info),
+                Some(&sb),
+                &HashMap::new(),
+            )
+            .unwrap();
+            assert_eq!(vol_override.fs_type, fs);
+            assert_eq!(vol_override.name, "TESTVOL");
+            assert_eq!(vol_override.uuid, "11111111-1111-1111-1111-111111111111");
+        }
+
+        // basic_data partition: superblock overrides stale "msdos" -> "exfat" / "ntfs".
+        for expected in ["exfat", "ntfs"] {
+            let sb = SuperblockProbe {
+                fs_type: expected,
+                volume_label: None,
+            };
+            let mut part = VolumeInfo {
+                dev_id: "disk1s1".into(),
+                name: "disk1s1".into(),
+                uuid: "11111111-1111-1111-1111-111111111111".into(),
+                fs_type: "basic_data".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: None,
+                capacity_bytes: 16 * 1024 * 1024,
+                free_bytes: 0,
+            };
+            assert!(apply_basic_data_probe(&mut part, Some(&stale_msdos_info), Some(&sb)));
+            assert_eq!(part.fs_type, expected);
+            assert_eq!(part.name, "TESTVOL");
+
+            // Works even when diskutil info is None.
+            let mut part_no_info = VolumeInfo {
+                dev_id: "disk1s1".into(),
+                name: "disk1s1".into(),
+                uuid: "".into(),
+                fs_type: "basic_data".into(),
+                role: "None".into(),
+                encrypted: false,
+                locked: false,
+                mount_point: None,
+                capacity_bytes: 16 * 1024 * 1024,
+                free_bytes: 0,
+            };
+            assert!(apply_basic_data_probe(&mut part_no_info, None, Some(&sb)));
+            assert_eq!(part_no_info.fs_type, expected);
+        }
+
+        // assemble_disks_with_superblocks end-to-end override check (bare + basic_data).
+        let list_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>AllDisksAndPartitions</key>
+    <array>
+        <dict>
+            <key>Content</key>
+            <string>GUID_partition_scheme</string>
+            <key>DeviceIdentifier</key>
+            <string>disk1</string>
+            <key>Size</key>
+            <integer>18874368</integer>
+            <key>Partitions</key>
+            <array>
+                <dict>
+                    <key>Content</key>
+                    <string>Microsoft Basic Data</string>
+                    <key>DeviceIdentifier</key>
+                    <string>disk1s1</string>
+                    <key>Size</key>
+                    <integer>16777216</integer>
+                </dict>
+            </array>
+        </dict>
+        <dict>
+            <key>Content</key>
+            <string></string>
+            <key>DeviceIdentifier</key>
+            <string>disk2</string>
+            <key>Size</key>
+            <integer>70368744177664</integer>
+        </dict>
+    </array>
+</dict>
+</plist>"#;
+        let parsed_list = parse_diskutil_list_dict(&parse_plist_dict(list_xml).unwrap());
+        let mut info_map = HashMap::new();
+        info_map.insert("disk1s1".to_string(), stale_msdos_info);
+        info_map.insert("disk2".to_string(), empty_info);
+
+        let mut sb_map = HashMap::new();
+        sb_map.insert(
+            "disk1s1".to_string(),
+            SuperblockProbe {
+                fs_type: "ntfs",
+                volume_label: None,
+            },
+        );
+        sb_map.insert(
+            "disk2".to_string(),
+            SuperblockProbe {
+                fs_type: "cd9660",
+                volume_label: Some("BAREISO".into()),
+            },
+        );
+
+        let disks = assemble_disks_with_superblocks(
+            &parsed_list,
+            &HashSet::new(),
+            &[],
+            &info_map,
+            &sb_map,
+            None,
+        );
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].partitions.len(), 1);
+        assert_eq!(disks[0].partitions[0].fs_type, "ntfs");
+        assert_eq!(disks[1].partitions.len(), 1);
+        assert_eq!(disks[1].partitions[0].fs_type, "cd9660");
+        assert_eq!(disks[1].partitions[0].name, "BAREISO");
     }
 }
