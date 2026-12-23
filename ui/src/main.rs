@@ -660,7 +660,35 @@ fn install_linux_popup_css_reset() {
                     min-width: 0;
                     min-height: 0;
                 }
-                popover.nsh-popup > arrow { min-width: 0; min-height: 0; }",
+                popover.nsh-popup > arrow { min-width: 0; min-height: 0; }
+                windowcontrols.nsh-on-dark, windowcontrols.nsh-on-light {
+                    border-spacing: 4px;
+                }
+                windowcontrols.nsh-on-dark button, windowcontrols.nsh-on-light button,
+                windowcontrols.nsh-on-dark button:backdrop, windowcontrols.nsh-on-light button:backdrop {
+                    background: none;
+                    background-color: transparent;
+                    background-image: none;
+                    border: none;
+                    box-shadow: none;
+                    outline: none;
+                    min-width: 28px;
+                    min-height: 28px;
+                    padding: 0;
+                    border-radius: 0;
+                }
+                windowcontrols.nsh-on-dark button { color: rgba(255, 255, 255, 0.85); }
+                windowcontrols.nsh-on-dark button:backdrop { color: rgba(255, 255, 255, 0.45); }
+                windowcontrols.nsh-on-dark button:hover { background-color: rgba(255, 255, 255, 0.14); color: #ffffff; }
+                windowcontrols.nsh-on-dark button:active { background-color: rgba(255, 255, 255, 0.22); color: #ffffff; }
+                windowcontrols.nsh-on-dark button.close:hover { background-color: #f04438; color: #ffffff; }
+                windowcontrols.nsh-on-dark button.close:active { background-color: #d92d20; color: #ffffff; }
+                windowcontrols.nsh-on-light button { color: rgba(0, 0, 0, 0.85); }
+                windowcontrols.nsh-on-light button:backdrop { color: rgba(0, 0, 0, 0.45); }
+                windowcontrols.nsh-on-light button:hover { background-color: rgba(0, 0, 0, 0.08); color: #000000; }
+                windowcontrols.nsh-on-light button:active { background-color: rgba(0, 0, 0, 0.14); color: #000000; }
+                windowcontrols.nsh-on-light button.close:hover { background-color: #e51400; color: #ffffff; }
+                windowcontrols.nsh-on-light button.close:active { background-color: #c50f00; color: #ffffff; }",
             );
             gtk4::style_context_add_provider_for_display(
                 &display,
