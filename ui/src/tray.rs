@@ -12,6 +12,7 @@ use nsh_core::{
 use nsh_wpui::{self as wp, BadgeVariant, IconName, tokens};
 
 use crate::{
+    i18n::{self, Lang},
     state::{AppStore, volume_key},
     types::{
         HostDiskInfo, HotplugPromptEvent, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
@@ -25,17 +26,26 @@ pub const TRAY_POPUP_WIDTH: f32 = 380.0;
 pub const TRAY_POPUP_HEIGHT: f32 = 480.0;
 
 pub fn tray_tooltip(store: AppStore) -> String {
+    let lang = store.lang.get();
     if store.has_transitional_activity() {
-        return "AnyMacFS - 正在处理磁盘操作".to_owned();
+        return lang
+            .pick("AnyMacFS - 正在处理磁盘操作", "AnyMacFS - Working on drives")
+            .to_owned();
     }
     let mounted = store.mounted_count();
     if mounted > 0 {
-        return format!("AnyMacFS - 已挂载 {mounted} 块磁盘");
+        return i18n::tray_tooltip_mounted(lang, mounted);
     }
     if store.status.with(|s| s.auto_slept) {
-        return "AnyMacFS - 已休眠 · 内存已释放".to_owned();
+        return lang
+            .pick(
+                "AnyMacFS - 已休眠 · 内存已释放",
+                "AnyMacFS - Sleeping · RAM freed",
+            )
+            .to_owned();
     }
-    "AnyMacFS - 常驻待命".to_owned()
+    lang.pick("AnyMacFS - 常驻待命", "AnyMacFS - Standby")
+        .to_owned()
 }
 
 pub fn install_desktop_tray(store: AppStore) {
@@ -44,6 +54,7 @@ pub fn install_desktop_tray(store: AppStore) {
     }
     set_quit_mode(QuitMode::Explicit);
     effect(move || {
+        let lang = store.lang.get();
         let tooltip = tray_tooltip(store);
         let mounted = store.mounted_count();
         let busy = store.has_transitional_activity();
@@ -59,23 +70,27 @@ pub fn install_desktop_tray(store: AppStore) {
                     store.tray_popup_open.update(|v| *v = !*v);
                 })
                 .menu([
-                    MenuItem::new("打开快捷操作小窗").on_select(move || {
-                        crate::backend::notify_tray_interaction();
-                        store.tray_popup_open.set(true);
-                    }),
-                    MenuItem::new("打开主界面").on_select(move || {
-                        store.tray_popup_open.set(false);
-                        store.main_window_open.set(true);
-                    }),
+                    MenuItem::new(lang.pick("打开快捷操作小窗", "Open Quick Panel")).on_select(
+                        move || {
+                            crate::backend::notify_tray_interaction();
+                            store.tray_popup_open.set(true);
+                        },
+                    ),
+                    MenuItem::new(lang.pick("打开主界面", "Open Main Window")).on_select(
+                        move || {
+                            store.tray_popup_open.set(false);
+                            store.main_window_open.set(true);
+                        },
+                    ),
                     MenuItem::separator(),
-                    MenuItem::new("立即释放内存")
+                    MenuItem::new(lang.pick("立即释放内存", "Free Memory Now"))
                         .disabled(!can_sleep)
                         .on_select(move || {
                             store.tray_popup_open.set(false);
                             store.main_window_open.set(true);
                             store.request_sleep_now();
                         }),
-                    MenuItem::new("全部安全弹出")
+                    MenuItem::new(lang.pick("全部安全弹出", "Eject All Drives"))
                         .disabled(mounted == 0 || busy)
                         .on_select(move || {
                             store.tray_popup_open.set(false);
@@ -83,7 +98,7 @@ pub fn install_desktop_tray(store: AppStore) {
                             store.request_unmount_all();
                         }),
                     MenuItem::separator(),
-                    MenuItem::new("退出 AnyMacFS").on_select(move || {
+                    MenuItem::new(lang.pick("退出 AnyMacFS", "Quit AnyMacFS")).on_select(move || {
                         store.request_safe_quit();
                     }),
                 ]),
@@ -98,6 +113,7 @@ pub fn notify_desktop(id: &str, title: &str, body: &str) {
 
 pub fn notify_hotplug(
     ev: &HotplugPromptEvent,
+    lang: Lang,
     main_open: bool,
     tray_popup_open: Signal<bool>,
 ) {
@@ -108,13 +124,17 @@ pub fn notify_hotplug(
     };
     let size = format_disk_size_decimal(ev.size_bytes);
     let fs = if ev.fs_summary.trim().is_empty() {
-        if ev.has_apple_fs { "Apple FS" } else { "外置磁盘" }
+        if ev.has_apple_fs {
+            "Apple FS"
+        } else {
+            lang.pick("外置磁盘", "External Disk")
+        }
     } else {
         ev.fs_summary.as_str()
     };
     notify_desktop(
         &format!("anymacfs-hotplug-{}", ev.seq),
-        "检测到新插入磁盘",
+        lang.pick("检测到新插入磁盘", "New Drive Detected"),
         &format!("{model} ({size} · {fs})"),
     );
     if !main_open {
@@ -126,7 +146,12 @@ pub fn tray_popup_window(store: AppStore) -> AnyElement {
     app_window()
         .id("tray-popup")
         .kind(WindowKind::Popup)
-        .title(TRAY_POPUP_TITLE)
+        .title(move || {
+            store
+                .lang
+                .get()
+                .pick(TRAY_POPUP_TITLE, "AnyMacFS Quick Panel")
+        })
         .default_size(WindowSize::new(px(TRAY_POPUP_WIDTH), px(TRAY_POPUP_HEIGHT)))
         .open(move || store.tray_popup_open.get())
         .on_open_change(move |e| {
@@ -168,7 +193,7 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
                         .map(|n| n.tone)
                         .unwrap_or(wp::ErrorBarTone::Info)
                 })
-                .close_label("关闭")
+                .close_label(move || store.lang.get().pick("关闭", "Close"))
                 .on_close(move || store.dismiss_tray_notice())
             },
         ))
@@ -186,10 +211,20 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
                         .gap(px(tokens::SPACE_2))
                         .child(when(
                             move || active_mounts.with(Vec::is_empty) && ext_disks.with(Vec::is_empty),
-                            || {
-                                wp::empty_state("未检测到外置磁盘")
-                                    .icon(IconName::Disk)
-                                    .description("插入 Mac 移动硬盘或挂载磁盘镜像。")
+                            move || {
+                                wp::empty_state(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("未检测到外置磁盘", "No external drives detected")
+                                })
+                                .icon(IconName::Disk)
+                                .description(move || {
+                                    Some(SharedString::from(store.lang.get().pick(
+                                        "插入 Mac 移动硬盘或挂载磁盘镜像。",
+                                        "Connect a Mac drive or mount a disk image.",
+                                    )))
+                                })
                             },
                         ))
                         .child(each(
@@ -261,7 +296,7 @@ fn tray_header(store: AppStore) -> AnyElement {
                 .items_center()
                 .gap(px(tokens::SPACE_1))
                 .child(
-                    wp::button("主界面")
+                    wp::button(move || store.lang.get().pick("主界面", "Main"))
                         .secondary()
                         .small()
                         .on_press(move || {
@@ -270,10 +305,12 @@ fn tray_header(store: AppStore) -> AnyElement {
                         }),
                 )
                 .child(
-                    wp::icon_button(IconName::Close, "关闭快捷小窗")
-                        .ghost()
-                        .small()
-                        .on_press(move || store.tray_popup_open.set(false)),
+                    wp::icon_button(IconName::Close, move || {
+                        store.lang.get().pick("关闭快捷小窗", "Close quick panel")
+                    })
+                    .ghost()
+                    .small()
+                    .on_press(move || store.tray_popup_open.set(false)),
                 ),
         )
         .into_element()
@@ -292,15 +329,17 @@ fn tray_hotplug_card(store: AppStore) -> AnyElement {
                     wp::alert()
                         .info()
                         .child(wp::alert_title(move || {
+                            let lang = store.lang.get();
                             if let Some(ev) = ev_sig.get() {
                                 let model = if ev.model.trim().is_empty() {
                                     ev.device
                                 } else {
                                     ev.model
                                 };
-                                format!(
-                                    "新插入: {model} ({})",
-                                    format_disk_size_decimal(ev.size_bytes)
+                                i18n::tray_hotplug_title(
+                                    lang,
+                                    &model,
+                                    &format_disk_size_decimal(ev.size_bytes),
                                 )
                             } else {
                                 String::new()
@@ -309,19 +348,21 @@ fn tray_hotplug_card(store: AppStore) -> AnyElement {
                         .child(
                             wp::alert_action()
                                 .child(
-                                    wp::button("立即挂载")
-                                        .primary()
-                                        .small()
-                                        .disabled(move || store.action_busy.get())
-                                        .on_press(move || {
-                                            if let Some(ev) = ev_sig.get_untracked() {
-                                                store.dismiss_hotplug(ev.seq);
-                                                store.mount_target(ev.device, false);
-                                            }
-                                        }),
+                                    wp::button(move || {
+                                        store.lang.get().pick("立即挂载", "Mount")
+                                    })
+                                    .primary()
+                                    .small()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || {
+                                        if let Some(ev) = ev_sig.get_untracked() {
+                                            store.dismiss_hotplug(ev.seq);
+                                            store.mount_target(ev.device, false);
+                                        }
+                                    }),
                                 )
                                 .child(
-                                    wp::button("只读")
+                                    wp::button(move || store.lang.get().pick("只读", "RO"))
                                         .secondary()
                                         .small()
                                         .disabled(move || store.action_busy.get())
@@ -333,7 +374,7 @@ fn tray_hotplug_card(store: AppStore) -> AnyElement {
                                         }),
                                 )
                                 .child(
-                                    wp::button("忽略")
+                                    wp::button(move || store.lang.get().pick("忽略", "Dismiss"))
                                         .ghost()
                                         .small()
                                         .on_press(move || {
@@ -394,16 +435,24 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                 .number_of_lines(1),
                         )
                         .child(
-                            wp::badge(move || match phase.get() {
-                                SessionPhase::Mounted => {
-                                    if entry_sig.get().read_only { "只读" } else { "可读写" }
+                            wp::badge(move || {
+                                let lang = store.lang.get();
+                                match phase.get() {
+                                    SessionPhase::Mounted => {
+                                        if entry_sig.get().read_only {
+                                            lang.pick("只读", "Read-Only")
+                                        } else {
+                                            lang.pick("可读写", "RW")
+                                        }
+                                    }
+                                    SessionPhase::Locked => lang.pick("已加密", "Encrypted"),
+                                    SessionPhase::Booting => lang.pick("连接中", "Connecting"),
+                                    SessionPhase::Unmounting => lang.pick("弹出中", "Ejecting"),
+                                    SessionPhase::Error => lang.pick("失败", "Failed"),
+                                    _ => lang.pick("待命", "Standby"),
                                 }
-                                SessionPhase::Locked => "已加密",
-                                SessionPhase::Booting => "连接中",
-                                SessionPhase::Unmounting => "弹出中",
-                                SessionPhase::Error => "失败",
-                                _ => "待命",
                             })
+                            .preserve_case(true)
                             .variant(move || match phase.get() {
                                 SessionPhase::Mounted => BadgeVariant::Success,
                                 SessionPhase::Locked
@@ -412,7 +461,37 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                 SessionPhase::Error => BadgeVariant::Danger,
                                 _ => BadgeVariant::Default,
                             }),
-                        ),
+                        )
+                        .child(when(
+                            move || {
+                                let lang = store.lang.get();
+                                crate::types::engine_badge_label(
+                                    entry_sig.get().engine.as_deref(),
+                                    lang,
+                                )
+                                .is_some()
+                            },
+                            move || {
+                                wp::badge(move || {
+                                    let lang = store.lang.get();
+                                    crate::types::engine_badge_label(
+                                        entry_sig.get().engine.as_deref(),
+                                        lang,
+                                    )
+                                    .unwrap_or_default()
+                                })
+                                .preserve_case(true)
+                                .variant(move || {
+                                    if crate::types::is_native_engine(
+                                        entry_sig.get().engine.as_deref(),
+                                    ) {
+                                        BadgeVariant::Info
+                                    } else {
+                                        BadgeVariant::Default
+                                    }
+                                })
+                            },
+                        )),
                 )
                 .child(when(
                     move || phase.get() == SessionPhase::Mounted,
@@ -424,29 +503,29 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                     .items_center()
                                     .gap(px(tokens::SPACE_1))
                                     .child(
-                                        wp::button("确认")
-                                            .small()
-                                            .danger()
-                                            .disabled(move || store.action_busy.get())
-                                            .on_press(move || {
-                                                confirm_eject.set(false);
-                                                let e = entry_sig.get_untracked();
-                                                store.unmount_disk(
-                                                    e.mount_id,
-                                                    e.display_name,
-                                                    false,
-                                                );
-                                            }),
+                                        wp::button(move || {
+                                            store.lang.get().pick("确认", "Confirm")
+                                        })
+                                        .small()
+                                        .danger()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            confirm_eject.set(false);
+                                            let e = entry_sig.get_untracked();
+                                            store.unmount_disk(e.mount_id, e.display_name, false);
+                                        }),
                                     )
                                     .child(
-                                        wp::button("取消")
-                                            .small()
-                                            .ghost()
-                                            .on_press(move || confirm_eject.set(false)),
+                                        wp::button(move || {
+                                            store.lang.get().pick("取消", "Cancel")
+                                        })
+                                        .small()
+                                        .ghost()
+                                        .on_press(move || confirm_eject.set(false)),
                                     )
                                     .into_element()
                             } else {
-                                wp::button("弹出")
+                                wp::button(move || store.lang.get().pick("弹出", "Eject"))
                                     .small()
                                     .danger()
                                     .disabled(move || store.action_busy.get())
@@ -544,21 +623,23 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                                     ),
                                             )
                                             .child(
-                                                wp::button("打开")
-                                                    .small()
-                                                    .primary()
-                                                    .on_press(move || {
-                                                        let e = entry_sig.get_untracked();
-                                                        let v = vol_sig.get_untracked();
-                                                        let path = crate::views::detail::resolve_volume_display_path(&v, &e.mount_point);
-                                                        let mid_opt = (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
-                                                        store.tray_popup_open.set(false);
-                                                        store.open_host_folder(
-                                                            v.finder_path.filter(|s| !s.trim().is_empty()),
-                                                            mid_opt,
-                                                            Some(path),
-                                                        );
-                                                    }),
+                                                wp::button(move || {
+                                                    store.lang.get().pick("打开", "Open")
+                                                })
+                                                .small()
+                                                .primary()
+                                                .on_press(move || {
+                                                    let e = entry_sig.get_untracked();
+                                                    let v = vol_sig.get_untracked();
+                                                    let path = crate::views::detail::resolve_volume_display_path(&v, &e.mount_point);
+                                                    let mid_opt = (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
+                                                    store.tray_popup_open.set(false);
+                                                    store.open_host_folder(
+                                                        v.finder_path.filter(|s| !s.trim().is_empty()),
+                                                        mid_opt,
+                                                        Some(path),
+                                                    );
+                                                }),
                                             )
                                     },
                                 ))
@@ -568,16 +649,18 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                         move || vols_memo.with(Vec::is_empty),
                         move || {
                             view().w_full().flex_row().child(
-                                wp::button("打开文件夹")
-                                    .small()
-                                    .primary()
-                                    .on_press(move || {
-                                        let e = entry_sig.get_untracked();
-                                        let mid_opt =
-                                            (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
-                                        store.tray_popup_open.set(false);
-                                        store.open_host_folder(None, mid_opt, Some(e.mount_point));
-                                    }),
+                                wp::button(move || {
+                                    store.lang.get().pick("打开文件夹", "Open Folder")
+                                })
+                                .small()
+                                .primary()
+                                .on_press(move || {
+                                    let e = entry_sig.get_untracked();
+                                    let mid_opt =
+                                        (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
+                                    store.tray_popup_open.set(false);
+                                    store.open_host_folder(None, mid_opt, Some(e.mount_point));
+                                }),
                             )
                         },
                     ))
@@ -602,7 +685,14 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                 view().flex_1().min_w_0().child(
                                     wp::password_box()
                                         .small()
-                                        .placeholder("输入磁盘密码")
+                                        .placeholder(move || {
+                                            Some(SharedString::from(
+                                                store
+                                                    .lang
+                                                    .get()
+                                                    .pick("输入磁盘密码", "Disk password"),
+                                            ))
+                                        })
                                         .value(move || Some(passphrase.get()))
                                         .on_change(move |v: &SharedString| {
                                             passphrase.set(v.clone())
@@ -610,7 +700,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                 ),
                             )
                             .child(
-                                wp::button("解锁")
+                                wp::button(move || store.lang.get().pick("解锁", "Unlock"))
                                     .primary()
                                     .small()
                                     .on_press(move || {
@@ -633,25 +723,29 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                         .flex_row()
                                         .gap(px(tokens::SPACE_1))
                                         .child(
-                                            wp::button("确认")
-                                                .danger()
-                                                .small()
-                                                .disabled(move || store.action_busy.get())
-                                                .on_press(move || {
-                                                    confirm_cancel.set(false);
-                                                    let e = entry_sig.get_untracked();
-                                                    store.cancel_mount(e.mount_id, e.display_name);
-                                                }),
+                                            wp::button(move || {
+                                                store.lang.get().pick("确认", "Confirm")
+                                            })
+                                            .danger()
+                                            .small()
+                                            .disabled(move || store.action_busy.get())
+                                            .on_press(move || {
+                                                confirm_cancel.set(false);
+                                                let e = entry_sig.get_untracked();
+                                                store.cancel_mount(e.mount_id, e.display_name);
+                                            }),
                                         )
                                         .child(
-                                            wp::button("返回")
-                                                .ghost()
-                                                .small()
-                                                .on_press(move || confirm_cancel.set(false)),
+                                            wp::button(move || {
+                                                store.lang.get().pick("返回", "Back")
+                                            })
+                                            .ghost()
+                                            .small()
+                                            .on_press(move || confirm_cancel.set(false)),
                                         )
                                         .into_element()
                                 } else {
-                                    wp::button("取消")
+                                    wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                         .secondary()
                                         .small()
                                         .disabled(move || store.action_busy.get())
@@ -664,14 +758,16 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                         move || has_unlocked.get(),
                         move || {
                             view().w_full().flex_row().child(
-                                wp::button("跳过加密分区")
-                                    .secondary()
-                                    .small()
-                                    .disabled(move || store.action_busy.get())
-                                    .on_press(move || {
-                                        let e = entry_sig.get_untracked();
-                                        store.skip_locked_volumes(e.mount_id);
-                                    }),
+                                wp::button(move || {
+                                    store.lang.get().pick("跳过加密分区", "Skip encrypted")
+                                })
+                                .secondary()
+                                .small()
+                                .disabled(move || store.action_busy.get())
+                                .on_press(move || {
+                                    let e = entry_sig.get_untracked();
+                                    store.skip_locked_volumes(e.mount_id);
+                                }),
                             )
                         },
                     ))
@@ -708,12 +804,17 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                         .flex_1()
                         .child(wp::spinner().active(true))
                         .child(wp::caption(move || {
+                            let lang = store.lang.get();
                             let e = entry_sig.get();
                             let pct = e.stage_pct.unwrap_or(20);
-                            format!(
-                                "{} ({pct}%)",
-                                e.stage_detail.unwrap_or_else(|| "正在连接...".to_owned())
-                            )
+                            let detail = e
+                                .stage_detail
+                                .as_deref()
+                                .map(|s| i18n::localize_backend_text(lang, s))
+                                .unwrap_or_else(|| {
+                                    lang.pick("正在连接...", "Connecting...").to_owned()
+                                });
+                            format!("{detail} ({pct}%)")
                         })),
                 )
                 .child(dynamic(move || {
@@ -722,7 +823,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                             .flex_row()
                             .gap(px(tokens::SPACE_1))
                             .child(
-                                wp::button("确认")
+                                wp::button(move || store.lang.get().pick("确认", "Confirm"))
                                     .danger()
                                     .small()
                                     .disabled(move || store.action_busy.get())
@@ -733,14 +834,14 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                     }),
                             )
                             .child(
-                                wp::button("返回")
+                                wp::button(move || store.lang.get().pick("返回", "Back"))
                                     .ghost()
                                     .small()
                                     .on_press(move || confirm_cancel.set(false)),
                             )
                             .into_element()
                     } else {
-                        wp::button("取消")
+                        wp::button(move || store.lang.get().pick("取消", "Cancel"))
                             .secondary()
                             .small()
                             .disabled(move || store.action_busy.get())
@@ -755,9 +856,17 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                 .gap(px(tokens::SPACE_2))
                 .child(wp::spinner().active(true))
                 .child(wp::caption(move || {
+                    let lang = store.lang.get();
                     let e = entry_sig.get();
                     let pct = e.stage_pct.unwrap_or(20);
-                    format!("{} ({pct}%)", e.stage_detail.unwrap_or_else(|| "正在处理...".to_owned()))
+                    let detail = e
+                        .stage_detail
+                        .as_deref()
+                        .map(|s| i18n::localize_backend_text(lang, s))
+                        .unwrap_or_else(|| {
+                            lang.pick("正在处理...", "Processing...").to_owned()
+                        });
+                    format!("{detail} ({pct}%)")
                 }))
                 .into_element(),
             SessionPhase::Error => view()
@@ -766,13 +875,16 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                 .justify_between()
                 .gap(px(tokens::SPACE_2))
                 .child(wp::caption(move || {
+                    let lang = store.lang.get();
                     entry_sig
                         .get()
                         .error
-                        .unwrap_or_else(|| "挂载失败".to_owned())
+                        .as_deref()
+                        .map(|s| i18n::localize_backend_text(lang, s))
+                        .unwrap_or_else(|| lang.pick("挂载失败", "Mount failed").to_owned())
                 }))
                 .child(
-                    wp::button("重试")
+                    wp::button(move || store.lang.get().pick("重试", "Retry"))
                         .secondary()
                         .small()
                         .on_press(move || {
@@ -833,7 +945,10 @@ fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> An
                                 .child(
                                     text(move || {
                                         let d = disk_sig.get();
-                                        let fs = crate::views::detail::host_disk_fs_summary(&d);
+                                        let fs = crate::views::detail::host_disk_fs_summary_lang(
+                                            &d,
+                                            store.lang.get(),
+                                        );
                                         format!("{} · {fs}", format_disk_size_decimal(d.size_bytes))
                                     })
                                     .text_size(px(11.0))
@@ -843,7 +958,7 @@ fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> An
                         ),
                 )
                 .child(
-                    wp::button("挂载")
+                    wp::button(move || store.lang.get().pick("挂载", "Mount"))
                         .primary()
                         .small()
                         .disabled(move || store.action_busy.get())
@@ -881,7 +996,7 @@ fn tray_footer(
                 .items_center()
                 .gap(px(tokens::SPACE_1))
                 .child(
-                    wp::button("+ 镜像")
+                    wp::button(move || store.lang.get().pick("+ 镜像", "+ Image"))
                         .secondary()
                         .small()
                         .on_press(move || {
@@ -892,7 +1007,7 @@ fn tray_footer(
                 )
                 .child(dynamic(move || {
                     if auto_slept.get() {
-                        wp::button("唤醒")
+                        wp::button(move || store.lang.get().pick("唤醒", "Wake"))
                             .small()
                             .primary()
                             .disabled(move || store.action_busy.get())
@@ -903,23 +1018,25 @@ fn tray_footer(
                             .flex_row()
                             .gap(px(tokens::SPACE_1))
                             .child(
-                                wp::button("确认释放")
-                                    .primary()
-                                    .small()
-                                    .on_press(move || {
-                                        confirm_sleep.set(false);
-                                        store.sleep_now();
-                                    }),
+                                wp::button(move || {
+                                    store.lang.get().pick("确认释放", "Free Now")
+                                })
+                                .primary()
+                                .small()
+                                .on_press(move || {
+                                    confirm_sleep.set(false);
+                                    store.sleep_now();
+                                }),
                             )
                             .child(
-                                wp::button("取消")
+                                wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                     .ghost()
                                     .small()
                                     .on_press(move || confirm_sleep.set(false)),
                             )
                             .into_element()
                     } else {
-                        wp::button("释放内存")
+                        wp::button(move || store.lang.get().pick("释放内存", "Free RAM"))
                             .secondary()
                             .small()
                             .disabled(move || {
@@ -943,23 +1060,27 @@ fn tray_footer(
                                     .flex_row()
                                     .gap(px(tokens::SPACE_1))
                                     .child(
-                                        wp::button("确认全弹出")
-                                            .danger()
-                                            .small()
-                                            .on_press(move || {
-                                                confirm_eject_all.set(false);
-                                                store.unmount_all(false);
-                                            }),
+                                        wp::button(move || {
+                                            store.lang.get().pick("确认全弹出", "Eject All")
+                                        })
+                                        .danger()
+                                        .small()
+                                        .on_press(move || {
+                                            confirm_eject_all.set(false);
+                                            store.unmount_all(false);
+                                        }),
                                     )
                                     .child(
-                                        wp::button("取消")
-                                            .ghost()
-                                            .small()
-                                            .on_press(move || confirm_eject_all.set(false)),
+                                        wp::button(move || {
+                                            store.lang.get().pick("取消", "Cancel")
+                                        })
+                                        .ghost()
+                                        .small()
+                                        .on_press(move || confirm_eject_all.set(false)),
                                     )
                                     .into_element()
                             } else {
-                                wp::button("全部弹出")
+                                wp::button(move || store.lang.get().pick("全部弹出", "Eject All"))
                                     .small()
                                     .danger()
                                     .disabled(move || store.action_busy.get())
@@ -974,7 +1095,7 @@ fn tray_footer(
                 )),
         )
         .child(
-            wp::button("退出")
+            wp::button(move || store.lang.get().pick("退出", "Quit"))
                 .ghost()
                 .small()
                 .disabled(move || store.quitting.get())

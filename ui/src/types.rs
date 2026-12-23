@@ -15,21 +15,122 @@ pub enum SessionPhase {
 }
 
 impl SessionPhase {
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::Idle => "空闲",
-            Self::Booting => "正在启动",
-            Self::Locked => "等待解锁",
-            Self::Mounted => "已挂载",
-            Self::Unmounting => "正在弹出",
-            Self::Error => "异常",
-            Self::Unknown => "未知",
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::Zh, Self::Idle) => "空闲",
+            (crate::i18n::Lang::Zh, Self::Booting) => "正在启动",
+            (crate::i18n::Lang::Zh, Self::Locked) => "等待解锁",
+            (crate::i18n::Lang::Zh, Self::Mounted) => "已挂载",
+            (crate::i18n::Lang::Zh, Self::Unmounting) => "正在弹出",
+            (crate::i18n::Lang::Zh, Self::Error) => "异常",
+            (crate::i18n::Lang::Zh, Self::Unknown) => "未知",
+            (crate::i18n::Lang::En, Self::Idle) => "Idle",
+            (crate::i18n::Lang::En, Self::Booting) => "Starting",
+            (crate::i18n::Lang::En, Self::Locked) => "Locked",
+            (crate::i18n::Lang::En, Self::Mounted) => "Mounted",
+            (crate::i18n::Lang::En, Self::Unmounting) => "Ejecting",
+            (crate::i18n::Lang::En, Self::Error) => "Error",
+            (crate::i18n::Lang::En, Self::Unknown) => "Unknown",
         }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        self.label(crate::i18n::Lang::Zh)
     }
 
     pub fn is_transitional(self) -> bool {
         matches!(self, Self::Booting | Self::Locked | Self::Unmounting)
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineMode {
+    #[default]
+    Auto,
+    Native,
+    Vm,
+}
+
+impl EngineMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Native, Self::Vm];
+
+    pub const fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Vm => "vm",
+        }
+    }
+
+    pub fn from_api_str(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("native") => Self::Native,
+            Some("vm") => Self::Vm,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::Zh, Self::Auto) => "自动",
+            (crate::i18n::Lang::Zh, Self::Native) => "原生只读",
+            (crate::i18n::Lang::Zh, Self::Vm) => "macOS 虚拟机",
+            (crate::i18n::Lang::En, Self::Auto) => "Auto",
+            (crate::i18n::Lang::En, Self::Native) => "Native RO",
+            (crate::i18n::Lang::En, Self::Vm) => "macOS VM",
+        }
+    }
+
+    pub const fn short_label(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::Zh, Self::Auto) => "自动",
+            (crate::i18n::Lang::Zh, Self::Native) => "原生只读",
+            (crate::i18n::Lang::Zh, Self::Vm) => "虚拟机",
+            (crate::i18n::Lang::En, Self::Auto) => "Auto",
+            (crate::i18n::Lang::En, Self::Native) => "Native RO",
+            (crate::i18n::Lang::En, Self::Vm) => "VM",
+        }
+    }
+
+    pub const fn description(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::Zh, Self::Auto) => {
+                "只读挂载时优先尝试免虚拟机原生引擎，不支持时自动回退到 macOS 虚拟机。"
+            }
+            (crate::i18n::Lang::Zh, Self::Native) => {
+                "免启动虚拟机、仅只读挂载（内存占用极低，不支持的格式直接报错）。"
+            }
+            (crate::i18n::Lang::Zh, Self::Vm) => {
+                "始终使用 macOS 虚拟机挂载（支持读写与全部兼容格式）。"
+            }
+            (crate::i18n::Lang::En, Self::Auto) => {
+                "Tries the VM-less native engine for read-only mounts and falls back to the macOS VM if unsupported."
+            }
+            (crate::i18n::Lang::En, Self::Native) => {
+                "No VM startup, read-only only (minimal memory; unsupported formats return an error)."
+            }
+            (crate::i18n::Lang::En, Self::Vm) => {
+                "Always use the macOS VM (supports read-write and full format compatibility)."
+            }
+        }
+    }
+}
+
+pub fn engine_badge_label(
+    engine: Option<&str>,
+    lang: crate::i18n::Lang,
+) -> Option<&'static str> {
+    match engine.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("native") => Some(lang.pick("原生只读", "Native RO")),
+        Some("vm") => Some("macOS VM"),
+        Some("mixed") => Some(lang.pick("混合引擎", "Mixed")),
+        _ => None,
+    }
+}
+
+pub fn is_native_engine(engine: Option<&str>) -> bool {
+    engine.is_some_and(|s| s.trim().eq_ignore_ascii_case("native"))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +180,8 @@ pub struct MountedDiskEntry {
     pub mount_id: String,
     pub slot_serial: Option<String>,
     pub disk_bus: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
     pub phase: SessionPhase,
     pub target: String,
     pub display_name: String,
@@ -124,6 +227,10 @@ pub struct WebSessionSnapshot {
     pub pgid: u32,
     pub macos_version: String,
     pub disk_bus: String,
+    #[serde(default)]
+    pub default_engine: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
     pub network_mode: String,
     pub mtu: u32,
     pub fast_boot: bool,
@@ -290,6 +397,8 @@ pub struct MountRequest {
     pub macos_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_bus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_unmount_host_conflicts: bool,
 }

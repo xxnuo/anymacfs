@@ -188,15 +188,33 @@ pub enum ApiError {
     Parse(String),
 }
 
+impl ApiError {
+    pub fn display_localized(&self, lang: crate::i18n::Lang) -> String {
+        match self {
+            Self::HostConflict { message, .. }
+            | Self::Busy { message, .. }
+            | Self::Http { message, .. } => crate::i18n::localize_backend_text(lang, message),
+            Self::Network(msg) => {
+                if lang.is_zh() {
+                    format!("网络请求失败: {msg}")
+                } else {
+                    format!("Network error: {msg}")
+                }
+            }
+            Self::Parse(msg) => {
+                if lang.is_zh() {
+                    format!("响应解析失败: {msg}")
+                } else {
+                    format!("Response parse error: {msg}")
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::HostConflict { message, .. } => f.write_str(message),
-            Self::Busy { message, .. } => f.write_str(message),
-            Self::Http { message, .. } => f.write_str(message),
-            Self::Network(msg) => write!(f, "网络请求失败: {msg}"),
-            Self::Parse(msg) => write!(f, "响应解析失败: {msg}"),
-        }
+        f.write_str(&self.display_localized(crate::i18n::Lang::Zh))
     }
 }
 

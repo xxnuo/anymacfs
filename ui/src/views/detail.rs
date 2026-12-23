@@ -2,10 +2,12 @@ use nsh_core::prelude::*;
 use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, IconName, tokens};
 
 use crate::{
+    i18n,
     state::{AppStore, SelectedItem, is_image_target, volume_key},
     types::{
-        ApfsSnapshotInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry, MountedVolumeStatus,
-        SessionPhase, format_bytes, format_disk_size_decimal,
+        ApfsSnapshotInfo, EngineMode, HostDiskInfo, HostPartitionInfo, MountedDiskEntry,
+        MountedVolumeStatus, SessionPhase, engine_badge_label, format_bytes,
+        format_disk_size_decimal, is_native_engine,
     },
 };
 
@@ -83,18 +85,32 @@ fn empty_state(store: AppStore) -> AnyElement {
                     .child(
                         wp::empty_header()
                             .child(wp::empty_media().icon(IconName::Disk))
-                            .child(wp::empty_title("插入 Mac 移动硬盘，或选择磁盘镜像文件"))
-                            .child(wp::empty_description("默认开启闲置 5 分钟自动释放虚拟机内存")),
+                            .child(wp::empty_title(move || {
+                                store.lang.get().pick(
+                                    "插入 Mac 移动硬盘，或选择磁盘镜像文件",
+                                    "Connect a Mac drive or choose a disk image",
+                                )
+                            }))
+                            .child(wp::empty_description(move || {
+                                store.lang.get().pick(
+                                    "默认开启闲置 5 分钟自动释放虚拟机内存",
+                                    "Idle VM memory is automatically released after 5 minutes by default",
+                                )
+                            })),
                     )
                     .child(
                         wp::empty_content()
                             .child(
-                                wp::button("选择镜像文件")
+                                wp::button(move || {
+                                    store.lang.get().pick("选择镜像文件", "Choose Disk Image")
+                                })
                                     .primary()
                                     .on_press(move || store.pick_local_image()),
                             )
                             .child(
-                                wp::button("刷新磁盘列表")
+                                wp::button(move || {
+                                    store.lang.get().pick("刷新磁盘列表", "Refresh Drives")
+                                })
                                     .secondary()
                                     .disabled(move || store.refreshing.get())
                                     .on_press(move || store.refresh_all()),
@@ -102,7 +118,12 @@ fn empty_state(store: AppStore) -> AnyElement {
                             .child(when(
                                 move || auto_slept.get(),
                                 move || {
-                                    wp::button("唤醒并恢复挂载")
+                                    wp::button(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("唤醒并恢复挂载", "Wake & Restore")
+                                    })
                                         .secondary()
                                         .disabled(move || store.action_busy.get())
                                         .on_press(move || store.wake_from_sleep())
@@ -200,6 +221,7 @@ fn mount_hero_header(
 ) -> AnyElement {
     let auto_slept = computed(move || store.status.with(|s| s.auto_slept));
     let subtitle_memo = computed(move || {
+        let lang = store.lang.get();
         entry_memo
             .with(|opt| {
                 opt.as_ref().map(|snapshot| {
@@ -213,9 +235,9 @@ fn mount_hero_header(
                         parts.push(format_disk_size_decimal(total_size));
                     }
                     if !snapshot.volumes.is_empty() {
-                        parts.push(format!("{} 个分区", snapshot.volumes.len()));
+                        parts.push(i18n::partition_count(lang, snapshot.volumes.len()));
                     } else if is_image_target(&snapshot.target) {
-                        parts.push("磁盘镜像".to_owned());
+                        parts.push(lang.pick("磁盘镜像", "Disk Image").to_owned());
                     }
                     if !snapshot.target.trim().is_empty() {
                         parts.push(snapshot.target.clone());
@@ -292,7 +314,41 @@ fn mount_hero_header(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || tokens::foreground()),
                                 )
-                                .child(mount_status_badge(entry_memo)),
+                                .child(mount_status_badge(store, entry_memo))
+                                .child(when(
+                                    move || {
+                                        let lang = store.lang.get();
+                                        entry_memo.with(|m| {
+                                            m.as_ref().is_some_and(|e| {
+                                                engine_badge_label(e.engine.as_deref(), lang)
+                                                    .is_some()
+                                            })
+                                        })
+                                    },
+                                    move || {
+                                        wp::badge(move || {
+                                            let lang = store.lang.get();
+                                            entry_memo
+                                                .with(|m| {
+                                                    m.as_ref().and_then(|e| {
+                                                        engine_badge_label(e.engine.as_deref(), lang)
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .preserve_case(true)
+                                        .variant(move || {
+                                            if entry_memo.with(|m| {
+                                                m.as_ref()
+                                                    .is_some_and(|e| is_native_engine(e.engine.as_deref()))
+                                            }) {
+                                                BadgeVariant::Info
+                                            } else {
+                                                BadgeVariant::Default
+                                            }
+                                        })
+                                    },
+                                )),
                         )
                         .child(
                             text(move || subtitle_memo.get())
@@ -313,14 +369,18 @@ fn mount_hero_header(
                                 return view().into_element();
                             };
                             if sleeping {
-                                return wp::button("唤醒并恢复挂载")
+                                return wp::button(move || {
+                                    store.lang.get().pick("唤醒并恢复挂载", "Wake & Restore")
+                                })
                                     .primary()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || store.wake_from_sleep())
                                     .into_element();
                             }
                             match phase {
-                                SessionPhase::Mounted => wp::button("安全弹出")
+                                SessionPhase::Mounted => wp::button(move || {
+                                    store.lang.get().pick("安全弹出", "Safely Eject")
+                                })
                                     .danger()
                                     .small()
                                     .disabled(move || store.action_busy.get())
@@ -330,7 +390,9 @@ fn mount_hero_header(
                                         }
                                     })
                                     .into_element(),
-                                SessionPhase::Booting | SessionPhase::Locked => wp::button("取消连接")
+                                SessionPhase::Booting | SessionPhase::Locked => wp::button(move || {
+                                    store.lang.get().pick("取消连接", "Cancel Connection")
+                                })
                                     .secondary()
                                     .small()
                                     .disabled(move || store.action_busy.get())
@@ -344,7 +406,9 @@ fn mount_hero_header(
                                     .flex_row()
                                     .gap(px(tokens::SPACE_2))
                                     .child(
-                                        wp::button("重试挂载")
+                                        wp::button(move || {
+                                            store.lang.get().pick("重试挂载", "Retry Mount")
+                                        })
                                             .primary()
                                             .small()
                                             .disabled(move || store.action_busy.get())
@@ -359,7 +423,9 @@ fn mount_hero_header(
                                             }),
                                     )
                                     .child(
-                                        wp::button("移除")
+                                        wp::button(move || {
+                                            store.lang.get().pick("移除", "Dismiss")
+                                        })
                                             .secondary()
                                             .small()
                                             .on_press(move || {
@@ -393,7 +459,12 @@ fn mount_hero_header(
                                 view().flex_1().min_w(px(220.0)).max_w(px(360.0)).child(
                                     wp::password_box()
                                         .small()
-                                        .placeholder("请输入你在 Mac 上设置的磁盘密码")
+                                        .placeholder(move || {
+                                            Some(SharedString::from(store.lang.get().pick(
+                                                "请输入你在 Mac 上设置的磁盘密码",
+                                                "Enter the password set on your Mac",
+                                            )))
+                                        })
                                         .value(move || Some(passphrase.get()))
                                         .on_change(move |v: &SharedString| {
                                             passphrase.set(v.clone())
@@ -406,7 +477,9 @@ fn mount_hero_header(
                                 ),
                             )
                             .child(
-                                wp::button("解锁硬盘")
+                                wp::button(move || {
+                                    store.lang.get().pick("解锁硬盘", "Unlock Drive")
+                                })
                                     .primary()
                                     .small()
                                     .disabled(move || is_unlocking.get())
@@ -418,7 +491,9 @@ fn mount_hero_header(
                                     let skip_key = skip_key.clone();
                                     move || {
                                         let skip_mid = skip_key.clone();
-                                        wp::button("跳过加密分区")
+                                        wp::button(move || {
+                                            store.lang.get().pick("跳过加密分区", "Skip Encrypted")
+                                        })
                                             .secondary()
                                             .small()
                                             .disabled(move || {
@@ -438,7 +513,12 @@ fn mount_hero_header(
                     .child(when(
                         move || unlock_err.with(Option::is_some),
                         move || {
-                            text(move || unlock_err.get().unwrap_or_default())
+                            text(move || {
+                                unlock_err
+                                    .get()
+                                    .map(|s| i18n::localize_backend_text(store.lang.get(), &s))
+                                    .unwrap_or_default()
+                            })
                                 .text_size(px(tokens::TYPE_CAPTION))
                                 .text_color(move || tokens::danger())
                         },
@@ -466,18 +546,19 @@ fn host_disk_hero_header(
             .unwrap_or_default()
     });
     let subtitle_memo = computed(move || {
+        let lang = store.lang.get();
         disk_memo
             .with(|opt| {
                 opt.as_ref().map(|snapshot| {
-                    let fs_label = host_disk_fs_summary(snapshot);
+                    let fs_label = host_disk_fs_summary_lang(snapshot, lang);
                     let iface = if snapshot.usb_external {
-                        "USB 外置"
+                        lang.pick("USB 外置", "USB External")
                     } else if snapshot.removable {
-                        "可移动"
+                        lang.pick("可移动", "Removable")
                     } else if snapshot.is_system_disk {
-                        "系统内置"
+                        lang.pick("系统内置", "Internal System")
                     } else {
-                        "内置"
+                        lang.pick("内置", "Internal")
                     };
                     let mut parts = vec![
                         fs_label,
@@ -491,7 +572,7 @@ fn host_disk_hero_header(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        parts.push(detail.to_owned());
+                        parts.push(i18n::localize_backend_text(lang, detail));
                     }
                     parts.join(" · ")
                 })
@@ -580,23 +661,53 @@ fn host_disk_hero_header(
                         ))
                         .child(when(
                             move || has_unsupported_memo.get(),
-                            || wp::badge("暂不支持").variant(BadgeVariant::Danger),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("暂不支持", "Unsupported")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Danger)
+                            },
                         ))
                         .child(when(
                             move || hw_ro_memo.get(),
-                            || wp::badge("硬件只读").variant(BadgeVariant::Warning),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("硬件只读", "Hardware RO")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Warning)
+                            },
                         ))
                         .child(when(
                             move || format_ro_memo.get() && !hw_ro_memo.get(),
-                            || wp::badge("格式只读").variant(BadgeVariant::Warning),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("格式只读", "Format RO")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Warning)
+                            },
                         ))
                         .child(when(
                             move || access_denied_memo.get(),
-                            || wp::badge("需要管理员权限").variant(BadgeVariant::Warning),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("需要管理员权限", "Admin Required")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Warning)
+                            },
                         ))
                         .child(when(
                             move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.is_system_disk)),
-                            || wp::badge("系统盘").variant(BadgeVariant::Danger),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("系统盘", "System Disk")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Danger)
+                            },
                         ))
                         .child(when(
                             move || {
@@ -606,7 +717,13 @@ fn host_disk_hero_header(
                                     })
                                 })
                             },
-                            || wp::badge("宿主已挂载").variant(BadgeVariant::Warning),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("宿主已挂载", "Host Mounted")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Warning)
+                            },
                         ))
                         .child(when(
                             move || {
@@ -617,7 +734,13 @@ fn host_disk_hero_header(
                                         })
                                     })
                             },
-                            || wp::badge("非 Mac 格式").variant(BadgeVariant::Default),
+                            move || {
+                                wp::badge(move || {
+                                    store.lang.get().pick("非 Mac 格式", "Non-Mac")
+                                })
+                                .preserve_case(true)
+                                .variant(BadgeVariant::Default)
+                            },
                         )),
                 )
                 .child(
@@ -636,28 +759,35 @@ fn host_disk_hero_header(
                 .child(when(
                     move || auto_slept.get(),
                     move || {
-                        wp::button("唤醒并恢复挂载")
+                        wp::button(move || {
+                            store.lang.get().pick("唤醒并恢复挂载", "Wake & Restore")
+                        })
                             .primary()
                             .small()
                             .disabled(move || store.action_busy.get())
                             .on_press(move || store.wake_from_sleep())
                     },
                 ))
+                .child(crate::views::engine_mode_selector(store, true))
                 .child(dynamic(move || {
-                    let toggle_disabled = effective_ro_memo.get() || has_unsupported_memo.get();
+                    let native_ro = store.effective_engine_mode() == EngineMode::Native;
+                    let toggle_disabled =
+                        effective_ro_memo.get() || has_unsupported_memo.get() || native_ro;
                     crate::views::compact_toggle(
-                        "只读保护",
+                        move || store.lang.get().pick("只读保护", "Read-Only"),
                         move || {
                             let Some(d) = disk_memo.get() else {
                                 return false;
                             };
-                            store.is_ro_preferred(&d.path, d.read_only || d.format_read_only)
+                            store.effective_engine_mode() == EngineMode::Native
+                                || store.is_ro_preferred(&d.path, d.read_only || d.format_read_only)
                         },
                         toggle_disabled,
                         "RO",
                         "RW",
                         move |v| {
                             if let Some(d) = disk_memo.get_untracked()
+                                && store.effective_engine_mode() != EngineMode::Native
                                 && !d.read_only
                                 && !d.format_read_only
                                 && d.unsupported_reason
@@ -670,7 +800,7 @@ fn host_disk_hero_header(
                     )
                 }))
                 .child(
-                    wp::button("挂载硬盘")
+                    wp::button(move || store.lang.get().pick("挂载硬盘", "Mount Drive"))
                         .primary()
                         .small()
                         .disabled(move || {
@@ -710,20 +840,26 @@ fn host_disk_hero_header(
         .into_element()
 }
 
-fn mount_status_badge(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement {
-    wp::badge(move || match entry_memo.get().map(|e| e.phase) {
-        Some(SessionPhase::Mounted) => {
-            if entry_memo.with(|m| m.as_ref().is_some_and(|e| e.read_only)) {
-                "已挂载 · 只读"
-            } else {
-                "已挂载 · 可读写"
+fn mount_status_badge(
+    store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
+) -> AnyElement {
+    wp::badge(move || {
+        let lang = store.lang.get();
+        match entry_memo.get().map(|e| e.phase) {
+            Some(SessionPhase::Mounted) => {
+                if entry_memo.with(|m| m.as_ref().is_some_and(|e| e.read_only)) {
+                    lang.pick("已挂载 · 只读", "Mounted · Read-Only")
+                } else {
+                    lang.pick("已挂载 · 可读写", "Mounted · RW")
+                }
             }
+            Some(SessionPhase::Booting) => lang.pick("正在连接", "Connecting"),
+            Some(SessionPhase::Locked) => lang.pick("需要输入密码", "Password Required"),
+            Some(SessionPhase::Unmounting) => lang.pick("正在弹出", "Ejecting"),
+            Some(SessionPhase::Error) => lang.pick("连接失败", "Failed"),
+            _ => lang.pick("待命", "Standby"),
         }
-        Some(SessionPhase::Booting) => "正在连接",
-        Some(SessionPhase::Locked) => "需要输入密码",
-        Some(SessionPhase::Unmounting) => "正在弹出",
-        Some(SessionPhase::Error) => "连接失败",
-        _ => "待命",
     })
     .preserve_case(true)
     .variant(move || match entry_memo.get().map(|e| e.phase) {
@@ -773,16 +909,28 @@ fn mount_overview_tab(
                                 .unwrap_or(20.0)
                         });
                         let detail_memo = computed(move || {
+                            let lang = store.lang.get();
                             entry_memo
                                 .with(|m| {
                                     m.as_ref().map(|e| {
-                                        e.stage_detail.clone().unwrap_or_else(|| {
-                                            if e.phase == SessionPhase::Unmounting {
-                                                "正在同步缓存并安全弹出...".to_owned()
-                                            } else {
-                                                "正在准备虚拟机并挂载文件系统...".to_owned()
-                                            }
-                                        })
+                                        e.stage_detail
+                                            .as_deref()
+                                            .map(|d| i18n::localize_backend_text(lang, d))
+                                            .unwrap_or_else(|| {
+                                                if e.phase == SessionPhase::Unmounting {
+                                                    lang.pick(
+                                                        "正在同步缓存并安全弹出...",
+                                                        "Syncing cache and safely ejecting...",
+                                                    )
+                                                    .to_owned()
+                                                } else {
+                                                    lang.pick(
+                                                        "正在准备虚拟机并挂载文件系统...",
+                                                        "Preparing VM and mounting filesystems...",
+                                                    )
+                                                    .to_owned()
+                                                }
+                                            })
                                     })
                                 })
                                 .unwrap_or_default()
@@ -822,19 +970,36 @@ fn mount_overview_tab(
                     }
                     Some(SessionPhase::Error) => wp::alert()
                         .danger()
-                        .child(wp::alert_title("挂载失败"))
+                        .child(wp::alert_title(move || {
+                            store.lang.get().pick("挂载失败", "Mount Failed")
+                        }))
                         .child(wp::alert_description(move || {
+                            let lang = store.lang.get();
                             entry_memo
-                                .with(|m| m.as_ref().and_then(|e| e.error.clone()))
-                                .unwrap_or_else(|| "未知错误".to_owned())
+                                .with(|m| {
+                                    m.as_ref()
+                                        .and_then(|e| e.error.as_deref())
+                                        .map(|err| i18n::localize_backend_text(lang, err))
+                                })
+                                .unwrap_or_else(|| {
+                                    lang.pick("未知错误", "Unknown error").to_owned()
+                                })
                         }))
                         .into_element(),
                     Some(SessionPhase::Locked) => wp::alert()
                         .warning()
-                        .child(wp::alert_title("硬盘已加密，请输入密码"))
-                        .child(wp::alert_description(
-                            "这块 Mac 硬盘开启了密码保护，输入你在 Mac 上设置的密码即可查看和读写里面的文件。",
-                        ))
+                        .child(wp::alert_title(move || {
+                            store.lang.get().pick(
+                                "硬盘已加密，请输入密码",
+                                "Drive Encrypted — Enter Password",
+                            )
+                        }))
+                        .child(wp::alert_description(move || {
+                            store.lang.get().pick(
+                                "这块 Mac 硬盘开启了密码保护，输入你在 Mac 上设置的密码即可查看和读写里面的文件。",
+                                "This Mac drive is password-protected. Enter the password set on your Mac to view and access its files.",
+                            )
+                        }))
                         .child(when(
                             move || {
                                 entry_memo.with(|m| {
@@ -844,6 +1009,7 @@ fn mount_overview_tab(
                             },
                             move || {
                                 wp::alert_description(move || {
+                                    let lang = store.lang.get();
                                     let names: Vec<String> = entry_memo
                                         .with(|m| {
                                             m.as_ref()
@@ -862,10 +1028,8 @@ fn mount_overview_tab(
                                                 })
                                                 .unwrap_or_default()
                                         });
-                                    format!(
-                                        "检测到这块硬盘还有未加密的分区: {}。如果不记得密码，可以点击“跳过加密分区”，直接打开未加密的分区。",
-                                        names.join("、")
-                                    )
+                                    let sep = lang.pick("、", ", ");
+                                    i18n::unencrypted_volumes_hint(lang, &names.join(sep))
                                 })
                             },
                         ))
@@ -890,14 +1054,32 @@ fn mount_overview_tab(
                                     wp::alert()
                                         .warning()
                                         .child(wp::alert_title(move || {
-                                            format!(
-                                                "当前处于快照只读模式: {}",
-                                                active_snap_memo.get().unwrap_or_default()
+                                            i18n::snapshot_mode_title(
+                                                store.lang.get(),
+                                                &active_snap_memo.get().unwrap_or_default(),
                                             )
                                         }))
                                         .child(
                                             wp::alert_action().child(
-                                                wp::button("切回实时可读写卷")
+                                                wp::button(move || {
+                                                    let lang = store.lang.get();
+                                                    let native = entry_memo.with(|m| {
+                                                        m.as_ref().is_some_and(|e| {
+                                                            is_native_engine(e.engine.as_deref())
+                                                        })
+                                                    });
+                                                    if native {
+                                                        lang.pick(
+                                                            "切回实时只读卷",
+                                                            "Return to live volume (RO)",
+                                                        )
+                                                    } else {
+                                                        lang.pick(
+                                                            "切回实时可读写卷",
+                                                            "Return to live volume (RW)",
+                                                        )
+                                                    }
+                                                })
                                                     .small()
                                                     .primary()
                                                     .on_press(move || {
@@ -918,14 +1100,40 @@ fn mount_overview_tab(
                                                                 .await
                                                             {
                                                                 Ok(_) => {
-                                                                    store.show_success(
-                                                                        "正在切回实时可读写卷",
-                                                                    );
+                                                                    let lang =
+                                                                        store.lang.get_untracked();
+                                                                    let native = entry_memo
+                                                                        .with_untracked(|m| {
+                                                                            m.as_ref().is_some_and(
+                                                                                |e| {
+                                                                                    is_native_engine(
+                                                                                        e.engine
+                                                                                            .as_deref(),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        });
+                                                                    let msg = if native {
+                                                                        lang.pick(
+                                                                            "正在切回实时只读卷",
+                                                                            "Switching back to live read-only volume",
+                                                                        )
+                                                                    } else {
+                                                                        lang.pick(
+                                                                            "正在切回实时可读写卷",
+                                                                            "Switching back to live volume",
+                                                                        )
+                                                                    };
+                                                                    store.show_success(msg);
                                                                     store.refresh_all();
                                                                 }
                                                                 Err(err) => {
                                                                     store.show_error(
-                                                                        err.to_string(),
+                                                                        err.display_localized(
+                                                                            store
+                                                                                .lang
+                                                                                .get_untracked(),
+                                                                        ),
                                                                     );
                                                                 }
                                                             }
@@ -942,9 +1150,9 @@ fn mount_overview_tab(
                                         .w_full()
                                         .flex_col()
                                         .gap(px(tokens::SPACE_3))
-                                        .child(disk_capacity_summary_card(entry_memo))
+                                        .child(disk_capacity_summary_card(store, entry_memo))
                                         .child(compact_volume_list_card(store, entry_memo))
-                                        .child(disk_info_grid_card(entry_memo))
+                                        .child(disk_info_grid_card(store, entry_memo))
                                 },
                             ))
                             .child(when(
@@ -966,7 +1174,12 @@ fn mount_overview_tab(
                                                     view()
                                                         .flex_col()
                                                         .gap(px(2.0))
-                                                        .child(wp::caption("挂载路径"))
+                                                        .child(wp::caption(move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("挂载路径", "Mount Path")
+                                                        }))
                                                         .child(wp::code(move || {
                                                             entry_memo
                                                                 .with(|m| {
@@ -982,16 +1195,28 @@ fn mount_overview_tab(
                                                         .flex_row()
                                                         .gap(px(tokens::SPACE_2))
                                                         .child(
-                                                            wp::button("复制路径")
+                                                            wp::button(move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("复制路径", "Copy Path")
+                                                            })
                                                                 .secondary()
                                                                 .small()
                                                                 .on_press(move || {
                                                                     if let Some(e) =
                                                                         entry_memo.get_untracked()
                                                                     {
+                                                                        let label = store
+                                                                            .lang
+                                                                            .get_untracked()
+                                                                            .pick(
+                                                                                "挂载路径",
+                                                                                "mount path",
+                                                                            );
                                                                         store.copy_text(
                                                                             e.mount_point,
-                                                                            "挂载路径",
+                                                                            label,
                                                                         );
                                                                     }
                                                                 }),
@@ -1004,7 +1229,12 @@ fn mount_overview_tab(
                                                                     )
                                                             },
                                                             move || {
-                                                                wp::button("打开文件夹")
+                                                                wp::button(move || {
+                                                                    store.lang.get().pick(
+                                                                        "打开文件夹",
+                                                                        "Open Folder",
+                                                                    )
+                                                                })
                                                                     .small()
                                                                     .primary()
                                                                     .on_press(move || {
@@ -1037,7 +1267,10 @@ fn mount_overview_tab(
         .into_element()
 }
 
-fn disk_capacity_summary_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement {
+fn disk_capacity_summary_card(
+    store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
+) -> AnyElement {
     let totals = computed(move || {
         entry_memo
             .with(|m| {
@@ -1074,22 +1307,23 @@ fn disk_capacity_summary_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> Any
                         .justify_between()
                         .gap(px(tokens::SPACE_2))
                         .child(
-                            text("存储空间")
+                            text(move || store.lang.get().pick("存储空间", "Storage"))
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                 .child(
                     text(move || {
+                        let lang = store.lang.get();
                         let (total, used, free) = totals.get();
                         if total > 0 {
-                            format!(
-                                "已用 {} / {} · 可用 {}",
-                                format_bytes(used),
-                                format_bytes(total),
-                                format_bytes(free)
+                            i18n::storage_summary_text(
+                                lang,
+                                &format_bytes(used),
+                                &format_bytes(total),
+                                &format_bytes(free),
                             )
                         } else {
-                            "容量未知".to_owned()
+                            lang.pick("容量未知", "Capacity unknown").to_owned()
                         }
                     })
                     .text_size(px(tokens::TYPE_CAPTION))
@@ -1192,22 +1426,53 @@ fn compact_volume_list_card(
     let show_open = store.is_desktop_native() || store.status.with_untracked(|s| s.desktop_gui);
 
     wp::table()
-        .accessibility_label("已挂载分区列表")
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                store
+                    .lang
+                    .get()
+                    .pick("已挂载分区列表", "Mounted volumes"),
+            ))
+        })
         .child(
             wp::table_header().child(
                 wp::table_row()
-                    .child(wp::table_head().title("分区"))
-                    .child(wp::table_head().title("格式").width(Some(86.0)))
+                    .child(wp::table_head().title(move || {
+                        Some(SharedString::from(
+                            store.lang.get().pick("分区", "Volume"),
+                        ))
+                    }))
                     .child(
                         wp::table_head()
-                            .title("已用 / 容量")
+                            .title(move || {
+                                Some(SharedString::from(
+                                    store.lang.get().pick("格式", "Format"),
+                                ))
+                            })
+                            .width(Some(86.0)),
+                    )
+                    .child(
+                        wp::table_head()
+                            .title(move || {
+                                Some(SharedString::from(
+                                    store.lang.get().pick("已用 / 容量", "Used / Total"),
+                                ))
+                            })
                             .width(Some(164.0))
                             .numeric(true)
                             .pr(px(tokens::SPACE_4)),
                     )
                     .child(when(
                         move || show_open,
-                        || wp::table_head().title("操作").width(Some(80.0)),
+                        move || {
+                            wp::table_head()
+                                .title(move || {
+                                    Some(SharedString::from(
+                                        store.lang.get().pick("操作", "Action"),
+                                    ))
+                                })
+                                .width(Some(80.0))
+                        },
                     )),
             ),
         )
@@ -1271,11 +1536,23 @@ fn compact_volume_list_card(
                                 )
                                 .child(when(
                                     move || row_sig.get().1.encrypted,
-                                    || wp::badge("已加密").variant(BadgeVariant::Warning),
+                                    move || {
+                                        wp::badge(move || {
+                                            store.lang.get().pick("已加密", "Encrypted")
+                                        })
+                                        .preserve_case(true)
+                                        .variant(BadgeVariant::Warning)
+                                    },
                                 ))
                                 .child(when(
                                     move || is_ro,
-                                    || wp::badge("只读").variant(BadgeVariant::Warning),
+                                    move || {
+                                        wp::badge(move || {
+                                            store.lang.get().pick("只读", "Read-Only")
+                                        })
+                                        .preserve_case(true)
+                                        .variant(BadgeVariant::Warning)
+                                    },
                                 )),
                         ),
                     )
@@ -1292,7 +1569,10 @@ fn compact_volume_list_card(
                         move || {
                             let v_o = v_open.clone();
                             wp::table_cell().width(Some(80.0)).child(
-                                wp::button("打开").primary().small().on_press(move || {
+                                wp::button(move || store.lang.get().pick("打开", "Open"))
+                                    .primary()
+                                    .small()
+                                    .on_press(move || {
                                     if let Some(e) = entry_memo.get_untracked() {
                                         let path =
                                             resolve_volume_display_path(&v_o, &e.mount_point);
@@ -1315,13 +1595,17 @@ fn compact_volume_list_card(
         .into_element()
 }
 
-fn info_grid_cell(label: &'static str, value: impl Fn() -> String + 'static) -> AnyElement {
+fn info_grid_cell(
+    label: impl IntoReactive<SharedString>,
+    value: impl Fn() -> String + 'static,
+) -> AnyElement {
+    let label: Prop<SharedString> = label.into_reactive().into();
     view()
         .w(relative(0.5))
         .min_w(px(160.0))
         .flex_col()
         .gap(px(2.0))
-        .child(wp::caption(label))
+        .child(wp::caption(move || label.get()))
         .child(
             text(value)
                 .text_size(px(tokens::TYPE_CAPTION))
@@ -1332,7 +1616,10 @@ fn info_grid_cell(label: &'static str, value: impl Fn() -> String + 'static) -> 
         .into_element()
 }
 
-fn disk_info_grid_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement {
+fn disk_info_grid_card(
+    store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
+) -> AnyElement {
     wp::surface()
         .level(wp::SurfaceLevel::Surface)
         .bordered(true)
@@ -1343,34 +1630,77 @@ fn disk_info_grid_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement
                 .flex_row()
                 .flex_wrap()
                 .gap(px(tokens::SPACE_3))
-                .child(info_grid_cell("挂载位置", move || {
-                    entry_memo
-                        .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
-                        .unwrap_or_default()
-                }))
-                .child(info_grid_cell("设备路径", move || {
-                    entry_memo
-                        .with(|m| m.as_ref().map(|e| e.target.clone()))
-                        .unwrap_or_default()
-                }))
-                .child(info_grid_cell("分区数量", move || {
-                    entry_memo
-                        .with(|m| m.as_ref().map(|e| format!("{} 个", e.volumes.len())))
-                        .unwrap_or_default()
-                }))
-                .child(info_grid_cell("读写权限", move || {
-                    entry_memo
-                        .with(|m| {
-                            m.as_ref().map(|e| {
-                                if e.read_only {
-                                    "只读".to_owned()
-                                } else {
-                                    "可读写".to_owned()
-                                }
+                .child(info_grid_cell(
+                    move || store.lang.get().pick("挂载位置", "Mount Point"),
+                    move || {
+                        entry_memo
+                            .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
+                            .unwrap_or_default()
+                    },
+                ))
+                .child(info_grid_cell(
+                    move || store.lang.get().pick("设备路径", "Device"),
+                    move || {
+                        entry_memo
+                            .with(|m| m.as_ref().map(|e| e.target.clone()))
+                            .unwrap_or_default()
+                    },
+                ))
+                .child(info_grid_cell(
+                    move || store.lang.get().pick("分区数量", "Volumes"),
+                    move || {
+                        let lang = store.lang.get();
+                        entry_memo
+                            .with(|m| {
+                                m.as_ref()
+                                    .map(|e| i18n::partition_count_value(lang, e.volumes.len()))
+                            })
+                            .unwrap_or_default()
+                    },
+                ))
+                .child(info_grid_cell(
+                    move || store.lang.get().pick("读写权限", "Access"),
+                    move || {
+                        let lang = store.lang.get();
+                        entry_memo
+                            .with(|m| {
+                                m.as_ref().map(|e| {
+                                    if e.read_only {
+                                        lang.pick("只读", "Read-Only").to_owned()
+                                    } else {
+                                        lang.pick("可读写", "Read-Write").to_owned()
+                                    }
+                                })
+                            })
+                            .unwrap_or_default()
+                    },
+                ))
+                .child(when(
+                    move || {
+                        let lang = store.lang.get();
+                        entry_memo.with(|m| {
+                            m.as_ref().is_some_and(|e| {
+                                engine_badge_label(e.engine.as_deref(), lang).is_some()
                             })
                         })
-                        .unwrap_or_default()
-                })),
+                    },
+                    move || {
+                        info_grid_cell(
+                            move || store.lang.get().pick("挂载引擎", "Engine"),
+                            move || {
+                                let lang = store.lang.get();
+                                entry_memo
+                                    .with(|m| {
+                                        m.as_ref().and_then(|e| {
+                                            engine_badge_label(e.engine.as_deref(), lang)
+                                        })
+                                    })
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            },
+                        )
+                    },
+                )),
         )
         .into_element()
 }
@@ -1468,12 +1798,14 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                         )
                                         .child(
                                             wp::badge(move || {
+                                                let lang = store.lang.get();
                                                 if is_ro_memo.get() {
-                                                    "只读"
+                                                    lang.pick("只读", "Read-Only")
                                                 } else {
-                                                    "可读写"
+                                                    lang.pick("可读写", "RW")
                                                 }
                                             })
+                                            .preserve_case(true)
                                             .variant(move || {
                                                 if is_ro_memo.get() {
                                                     BadgeVariant::Warning
@@ -1484,7 +1816,51 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                         )
                                         .child(when(
                                             move || vol_sig.get().encrypted,
-                                            || wp::badge("已加密").variant(BadgeVariant::Warning),
+                                            move || {
+                                                wp::badge(move || {
+                                                    store.lang.get().pick("已加密", "Encrypted")
+                                                })
+                                                .preserve_case(true)
+                                                .variant(BadgeVariant::Warning)
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                let lang = store.lang.get();
+                                                entry_memo.with(|m| {
+                                                    m.as_ref().is_some_and(|e| {
+                                                        engine_badge_label(e.engine.as_deref(), lang)
+                                                            .is_some()
+                                                    })
+                                                })
+                                            },
+                                            move || {
+                                                wp::badge(move || {
+                                                    let lang = store.lang.get();
+                                                    entry_memo
+                                                        .with(|m| {
+                                                            m.as_ref().and_then(|e| {
+                                                                engine_badge_label(
+                                                                    e.engine.as_deref(),
+                                                                    lang,
+                                                                )
+                                                            })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .preserve_case(true)
+                                                .variant(move || {
+                                                    if entry_memo.with(|m| {
+                                                        m.as_ref().is_some_and(|e| {
+                                                            is_native_engine(e.engine.as_deref())
+                                                        })
+                                                    }) {
+                                                        BadgeVariant::Info
+                                                    } else {
+                                                        BadgeVariant::Default
+                                                    }
+                                                })
+                                            },
                                         )),
                                 )
                                 .child(
@@ -1513,7 +1889,9 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                 .child(when(
                                     move || show_open,
                                     move || {
-                                        wp::button("打开文件夹").primary().small().on_press(
+                                        wp::button(move || {
+                                            store.lang.get().pick("打开文件夹", "Open Folder")
+                                        }).primary().small().on_press(
                                             move || {
                                                 let path = display_path_memo.get_untracked();
                                                 let mid_opt = entry_memo
@@ -1532,12 +1910,20 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                     },
                                 ))
                                 .child(
-                                    wp::button("复制路径").secondary().small().on_press(move || {
-                                        store.copy_text(display_path_memo.get_untracked(), "挂载路径")
+                                    wp::button(move || {
+                                        store.lang.get().pick("复制路径", "Copy Path")
+                                    }).secondary().small().on_press(move || {
+                                        let label = store
+                                            .lang
+                                            .get_untracked()
+                                            .pick("挂载路径", "mount path");
+                                        store.copy_text(display_path_memo.get_untracked(), label)
                                     }),
                                 )
                                 .child(
-                                    wp::button("安全弹出")
+                                    wp::button(move || {
+                                        store.lang.get().pick("安全弹出", "Safely Eject")
+                                    })
                                         .danger()
                                         .small()
                                         .disabled(move || store.action_busy.get())
@@ -1579,20 +1965,25 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                                     .gap(px(tokens::SPACE_2))
                                                     .child(
                                                         text(move || {
+                                                            let lang = store.lang.get();
                                                             let v = vol_sig.get();
                                                             if v.capacity_bytes > 0 {
-                                                                format!(
-                                                                    "已用 {} / {}",
-                                                                    format_bytes(
+                                                                i18n::volume_used_of_total(
+                                                                    lang,
+                                                                    &format_bytes(
                                                                         v.capacity_bytes
                                                                             .saturating_sub(
                                                                                 v.free_bytes
-                                                                            )
+                                                                            ),
                                                                     ),
-                                                                    format_bytes(v.capacity_bytes)
+                                                                    &format_bytes(v.capacity_bytes),
                                                                 )
                                                             } else {
-                                                                "容量未知".to_owned()
+                                                                lang.pick(
+                                                                    "容量未知",
+                                                                    "Capacity unknown",
+                                                                )
+                                                                .to_owned()
                                                             }
                                                         })
                                                         .text_size(px(16.0))
@@ -1600,11 +1991,12 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                                     )
                                                     .child(
                                                         text(move || {
+                                                            let lang = store.lang.get();
                                                             let v = vol_sig.get();
                                                             if v.capacity_bytes > 0 {
-                                                                format!(
-                                                                    "可用 {}",
-                                                                    format_bytes(v.free_bytes)
+                                                                i18n::volume_free_text(
+                                                                    lang,
+                                                                    &format_bytes(v.free_bytes),
                                                                 )
                                                             } else {
                                                                 String::new()
@@ -1647,33 +2039,75 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                                     .flex_row()
                                                     .flex_wrap()
                                                     .gap(px(tokens::SPACE_3))
-                                                    .child(info_grid_cell("文件系统", move || {
-                                                        format_volume_fs_badge(
-                                                            &vol_sig.get().fs_type,
-                                                        )
-                                                    }))
-                                                    .child(info_grid_cell("读写权限", move || {
-                                                        if is_ro_memo.get() {
-                                                            "只读".to_owned()
-                                                        } else {
-                                                            "可读写".to_owned()
-                                                        }
-                                                    }))
-                                                    .child(info_grid_cell("加密保护", move || {
-                                                        if vol_sig.get().encrypted {
-                                                            "已开启密码保护".to_owned()
-                                                        } else {
-                                                            "未加密".to_owned()
-                                                        }
-                                                    }))
-                                                    .child(info_grid_cell("所在硬盘", move || {
-                                                        entry_memo
-                                                            .with(|m| {
-                                                                m.as_ref()
-                                                                    .map(|e| e.display_name.clone())
-                                                            })
-                                                            .unwrap_or_default()
-                                                    })),
+                                                    .child(info_grid_cell(
+                                                        move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("文件系统", "Filesystem")
+                                                        },
+                                                        move || {
+                                                            format_volume_fs_badge(
+                                                                &vol_sig.get().fs_type,
+                                                            )
+                                                        },
+                                                    ))
+                                                    .child(info_grid_cell(
+                                                        move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("读写权限", "Access")
+                                                        },
+                                                        move || {
+                                                            let lang = store.lang.get();
+                                                            if is_ro_memo.get() {
+                                                                lang.pick("只读", "Read-Only")
+                                                                    .to_owned()
+                                                            } else {
+                                                                lang.pick("可读写", "Read-Write")
+                                                                    .to_owned()
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(info_grid_cell(
+                                                        move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("加密保护", "Encryption")
+                                                        },
+                                                        move || {
+                                                            let lang = store.lang.get();
+                                                            if vol_sig.get().encrypted {
+                                                                lang.pick(
+                                                                    "已开启密码保护",
+                                                                    "Password Protected",
+                                                                )
+                                                                .to_owned()
+                                                            } else {
+                                                                lang.pick("未加密", "Unencrypted")
+                                                                    .to_owned()
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(info_grid_cell(
+                                                        move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("所在硬盘", "Drive")
+                                                        },
+                                                        move || {
+                                                            entry_memo
+                                                                .with(|m| {
+                                                                    m.as_ref().map(|e| {
+                                                                        e.display_name.clone()
+                                                                    })
+                                                                })
+                                                                .unwrap_or_default()
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             )
@@ -1713,7 +2147,7 @@ fn apfs_snapshots_panel(
                         snaps_loaded.set(true);
                     }
                 }
-                Err(err) => store.show_error(err.to_string()),
+                Err(err) => store.show_error(err.display_localized(store.lang.get_untracked())),
             }
             if snaps_busy.try_get().is_some() {
                 snaps_busy.set(false);
@@ -1726,14 +2160,22 @@ fn apfs_snapshots_panel(
         let raw = new_snap_name.get_untracked().to_string();
         let name = raw.trim().to_owned();
         if name.is_empty() || name.contains('/') {
-            store.show_error("快照名称无效");
+            store.show_error(
+                store
+                    .lang
+                    .get_untracked()
+                    .pick("快照名称无效", "Invalid snapshot name"),
+            );
             return;
         }
         snaps_busy.set(true);
         spawn(async move {
             match store.api.post_snapshots_create(Some(&dev), &name).await {
                 Ok(resp) => {
-                    store.show_success(format!("已创建快照 {}", resp.snapshot_name));
+                    store.show_success(i18n::snapshot_created_toast(
+                        store.lang.get_untracked(),
+                        &resp.snapshot_name,
+                    ));
                     new_snap_name.set(SharedString::default());
                     if let Ok(list) = store.api.get_snapshots(Some(&dev)).await {
                         snaps.set(list.snapshots);
@@ -1741,7 +2183,7 @@ fn apfs_snapshots_panel(
                     }
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(store.lang.get_untracked()));
                 }
             }
             snaps_busy.set(false);
@@ -1765,10 +2207,11 @@ fn apfs_snapshots_panel(
                             }
                         })
                         .child(wp::collapsible_trigger().label(move || {
+                            let lang = store.lang.get();
                             Some(SharedString::from(if snaps_open.get() {
-                                "收起 APFS 快照"
+                                lang.pick("收起 APFS 快照", "Hide APFS Snapshots")
                             } else {
-                                "APFS 快照"
+                                lang.pick("APFS 快照", "APFS Snapshots")
                             }))
                         }))
                         .child(
@@ -1785,7 +2228,9 @@ fn apfs_snapshots_panel(
                                             .items_center()
                                             .gap(px(tokens::SPACE_2))
                                             .child(
-                                                wp::button("刷新")
+                                                wp::button(move || {
+                                                    store.lang.get().pick("刷新", "Refresh")
+                                                })
                                                     .secondary()
                                                     .small()
                                                     .disabled(move || snaps_busy.get())
@@ -1795,7 +2240,14 @@ fn apfs_snapshots_panel(
                                                 view().flex_1().min_w(px(160.0)).child(
                                                     wp::input()
                                                         .small()
-                                                        .placeholder("新快照名称")
+                                                        .placeholder(move || {
+                                                            Some(SharedString::from(
+                                                                store.lang.get().pick(
+                                                                    "新快照名称",
+                                                                    "New snapshot name",
+                                                                ),
+                                                            ))
+                                                        })
                                                         .value(move || Some(new_snap_name.get()))
                                                         .on_change(move |v: &SharedString| {
                                                             new_snap_name.set(v.clone())
@@ -1813,7 +2265,12 @@ fn apfs_snapshots_panel(
                                                 ),
                                             )
                                             .child(
-                                                wp::button("创建快照")
+                                                wp::button(move || {
+                                                    store
+                                                        .lang
+                                                        .get()
+                                                        .pick("创建快照", "Create Snapshot")
+                                                })
                                                     .secondary()
                                                     .small()
                                                     .disabled(move || {
@@ -1827,7 +2284,14 @@ fn apfs_snapshots_panel(
                                     )
                                     .child(when(
                                         move || snaps_loaded.get() && snaps.with(Vec::is_empty),
-                                        || wp::caption("该分区暂无本地快照。"),
+                                        move || {
+                                            wp::caption(move || {
+                                                store.lang.get().pick(
+                                                    "该分区暂无本地快照。",
+                                                    "No local snapshots on this volume.",
+                                                )
+                                            })
+                                        },
                                     ))
                                     .child(each(
                                         move || snaps.get(),
@@ -1865,7 +2329,12 @@ fn apfs_snapshots_panel(
                                                                 })),
                                                         )
                                                         .child(
-                                                            wp::button("只读挂载")
+                                                            wp::button(move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("只读挂载", "Mount RO")
+                                                            })
                                                                 .secondary()
                                                                 .small()
                                                                 .disabled(move || snaps_busy.get())
@@ -1887,14 +2356,19 @@ fn apfs_snapshots_panel(
                                                                             .await
                                                                         {
                                                                             Ok(_) => {
-                                                                                store.show_success(format!(
-                                                                                    "已以快照 {name} 只读挂载"
-                                                                                ));
+                                                                                store.show_success(
+                                                                                    i18n::snapshot_mounted_toast(
+                                                                                        store.lang.get_untracked(),
+                                                                                        &name,
+                                                                                    ),
+                                                                                );
                                                                                 store.refresh_all();
                                                                             }
                                                                             Err(err) => {
                                                                                 store.show_error(
-                                                                                    err.to_string(),
+                                                                                    err.display_localized(
+                                                                                        store.lang.get_untracked(),
+                                                                                    ),
                                                                                 );
                                                                             }
                                                                         }
@@ -1936,6 +2410,7 @@ fn host_disk_overview_tab(
         })
     });
     let readonly_lock_memo = computed(move || {
+        let lang = store.lang.get();
         disk_memo.with(|d| {
             let Some(x) = d.as_ref() else {
                 return None;
@@ -1951,16 +2426,17 @@ fn host_disk_overview_tab(
                     .format_detail
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(detail) = detail {
-                    Some(format!(
-                        "该格式仅支持只读挂载（{detail}），已锁定为只读保护模式。"
-                    ))
-                } else {
-                    Some("该格式仅支持只读挂载，已锁定为只读保护模式。".to_owned())
-                }
+                    .filter(|s| !s.is_empty())
+                    .map(|s| i18n::localize_backend_text(lang, s));
+                Some(i18n::format_readonly_desc(lang, detail.as_deref()))
             } else if x.read_only {
-                Some("该设备为硬件只读，仅支持只读挂载，已锁定为只读保护模式。".to_owned())
+                Some(
+                    lang.pick(
+                        "该设备为硬件只读，仅支持只读挂载，已锁定为只读保护模式。",
+                        "This device is hardware read-only. Read-only protection is locked on.",
+                    )
+                    .to_owned(),
+                )
             } else {
                 None
             }
@@ -1978,13 +2454,33 @@ fn host_disk_overview_tab(
                 .p(px(tokens::SPACE_6))
                 .gap(px(tokens::SPACE_4))
                 .child(when(
+                    move || store.effective_engine_mode() == EngineMode::Native,
+                    move || {
+                        wp::alert().info().child(wp::alert_description(move || {
+                            store.lang.get().pick(
+                                "已选择原生只读引擎：免启动虚拟机，仅支持只读挂载。",
+                                "Native RO engine selected: no VM startup, read-only mount only.",
+                            )
+                        }))
+                    },
+                ))
+                .child(when(
                     move || unsupported_reason_memo.with(Option::is_some),
                     move || {
                         wp::alert()
                             .danger()
-                            .child(wp::alert_title("暂不支持挂载此格式"))
+                            .child(wp::alert_title(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("暂不支持挂载此格式", "Unsupported Disk Format")
+                            }))
                             .child(wp::alert_description(move || {
-                                unsupported_reason_memo.get().unwrap_or_default()
+                                let lang = store.lang.get();
+                                unsupported_reason_memo
+                                    .get()
+                                    .map(|r| i18n::localize_backend_text(lang, &r))
+                                    .unwrap_or_default()
                             }))
                     },
                 ))
@@ -2004,19 +2500,23 @@ fn host_disk_overview_tab(
                         wp::alert()
                             .warning()
                             .child(wp::alert_description(move || {
+                                let lang = store.lang.get();
                                 let p = disk_memo
                                     .with(|d| d.as_ref().map(|x| x.path.clone()))
                                     .unwrap_or_default();
-                                format!(
-                                    "当前以普通用户运行，无权直接读写物理块设备 {p}（已通过系统设备信息识别分区）。挂载物理移动硬盘需要管理员权限。"
-                                )
+                                i18n::access_denied_desc(lang, &p)
                             }))
                             .child(
                                 wp::alert_action()
                                     .child(when(
                                         move || can_elevate_memo.get(),
                                         move || {
-                                            wp::button("提权重启")
+                                            wp::button(move || {
+                                                store
+                                                    .lang
+                                                    .get()
+                                                    .pick("提权重启", "Restart as Admin")
+                                            })
                                                 .primary()
                                                 .small()
                                                 .disabled(move || store.elevating.get())
@@ -2024,11 +2524,20 @@ fn host_disk_overview_tab(
                                         },
                                     ))
                                     .child(
-                                        wp::button("复制 sudo 命令")
+                                        wp::button(move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("复制 sudo 命令", "Copy sudo Command")
+                                        })
                                             .secondary()
                                             .small()
                                             .on_press(move || {
-                                                store.copy_text("sudo anymacfs", "启动命令")
+                                                let label = store
+                                                    .lang
+                                                    .get_untracked()
+                                                    .pick("启动命令", "launch command");
+                                                store.copy_text("sudo anymacfs", label)
                                             }),
                                     ),
                             )
@@ -2046,9 +2555,12 @@ fn host_disk_overview_tab(
                         })
                     },
                     move || {
-                        wp::alert().info().child(wp::alert_description(
-                            "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
-                        ))
+                        wp::alert().info().child(wp::alert_description(move || {
+                            store.lang.get().pick(
+                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
+                                "Other non-Mac partitions on this drive are currently mounted by Linux. You will be asked to safely unmount them before connecting.",
+                            )
+                        }))
                     },
                 ))
                 .child(when(
@@ -2066,47 +2578,84 @@ fn host_disk_overview_tab(
                         wp::alert()
                             .danger()
                             .child(wp::alert_description(move || {
+                                let lang = store.lang.get();
                                 disk_memo.with(|opt| match opt.as_ref() {
-                                    Some(x) if x.is_system_disk => {
-                                        "此磁盘为系统内置磁盘，默认已锁定以防误操作。".to_owned()
-                                    }
-                                    Some(x) if x.mounted_on_host => {
-                                        "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Linux 系统挂载，默认已锁定以防误操作。".to_owned()
-                                    }
-                                    _ => "此磁盘未检测到 Apple (APFS/HFS+) 分区，默认已锁定以防误操作。".to_owned(),
+                                    Some(x) if x.is_system_disk => lang
+                                        .pick(
+                                            "此磁盘为系统内置磁盘，默认已锁定以防误操作。",
+                                            "This is an internal system disk and is locked by default for safety.",
+                                        )
+                                        .to_owned(),
+                                    Some(x) if x.mounted_on_host => lang
+                                        .pick(
+                                            "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Linux 系统挂载，默认已锁定以防误操作。",
+                                            "This disk has no Apple (APFS/HFS+) partitions and is mounted by Linux. It is locked by default for safety.",
+                                        )
+                                        .to_owned(),
+                                    _ => lang
+                                        .pick(
+                                            "此磁盘未检测到 Apple (APFS/HFS+) 分区，默认已锁定以防误操作。",
+                                            "No Apple (APFS/HFS+) partitions detected on this disk. It is locked by default for safety.",
+                                        )
+                                        .to_owned(),
                                 })
                             }))
                             .child(wp::alert_action().child(crate::views::compact_toggle(
-                                "解除保护锁",
+                                move || store.lang.get().pick("解除保护锁", "Unlock Protection"),
                                 move || store.system_disks_unlocked.get(),
                                 false,
-                                "已解锁",
-                                "已锁定",
+                                move || store.lang.get().pick("已解锁", "Unlocked"),
+                                move || store.lang.get().pick("已锁定", "Locked"),
                                 move |v| store.system_disks_unlocked.set(v),
                             )))
                     },
                 ))
                 .child(
                     wp::table()
-                        .accessibility_label("磁盘分区表")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(
+                                store.lang.get().pick("磁盘分区表", "Disk partitions"),
+                            ))
+                        })
                         .child(
                             wp::table_header().child(
                                 wp::table_row()
-                                    .child(wp::table_head().title("分区名称"))
+                                    .child(wp::table_head().title(move || {
+                                        Some(SharedString::from(
+                                            store.lang.get().pick("分区名称", "Partition"),
+                                        ))
+                                    }))
                                     .child(
                                         wp::table_head()
-                                            .title("文件系统")
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store
+                                                        .lang
+                                                        .get()
+                                                        .pick("文件系统", "Filesystem"),
+                                                ))
+                                            })
                                             .width(Some(100.0)),
                                     )
                                     .child(
                                         wp::table_head()
-                                            .title("容量")
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store.lang.get().pick("容量", "Size"),
+                                                ))
+                                            })
                                             .width(Some(124.0))
                                             .numeric(true)
                                             .pr(px(tokens::SPACE_4)),
                                     )
                                     .child(
-                                        wp::table_head().title("加密").width(Some(96.0)),
+                                        wp::table_head()
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store.lang.get().pick("加密", "Encrypted"),
+                                                ))
+                                            })
+                                            .width(Some(96.0)),
                                     ),
                             ),
                         )
@@ -2114,10 +2663,13 @@ fn host_disk_overview_tab(
                             wp::table_body()
                                 .child(when(
                                     move || partitions_memo.with(Vec::is_empty),
-                                    || {
-                                        view()
-                                            .p(px(tokens::SPACE_4))
-                                            .child(wp::caption("未读取到分区表信息。"))
+                                    move || {
+                                        view().p(px(tokens::SPACE_4)).child(wp::caption(move || {
+                                            store.lang.get().pick(
+                                                "未读取到分区表信息。",
+                                                "No partition table information available.",
+                                            )
+                                        }))
                                     },
                                 ))
                                 .child(each(
@@ -2128,10 +2680,15 @@ fn host_disk_overview_tab(
                                     move |part_sig, _| {
                                         wp::table_row()
                                             .child(wp::table_cell().text(move || {
+                                                let lang = store.lang.get();
                                                 let p = part_sig.get();
                                                 Some(SharedString::from(
                                                     if p.name.trim().is_empty() {
-                                                        format!("分区 {}", p.index)
+                                                        if lang.is_zh() {
+                                                            format!("分区 {}", p.index)
+                                                        } else {
+                                                            format!("Partition {}", p.index)
+                                                        }
                                                     } else {
                                                         p.name
                                                     },
@@ -2141,16 +2698,17 @@ fn host_disk_overview_tab(
                                                 wp::table_cell()
                                                     .width(Some(100.0))
                                                     .text(move || {
+                                                        let lang = store.lang.get();
                                                         let p = part_sig.get();
-                                                        Some(SharedString::from(
-                                                            if p.fs_type.trim().is_empty() {
-                                                                "未知".to_owned()
-                                                            } else {
-                                                                format_volume_fs_badge(
-                                                                    &p.fs_type,
-                                                                )
-                                                            },
-                                                        ))
+                                                        let fs = p.fs_type.trim();
+                                                        Some(SharedString::from(if fs.is_empty() {
+                                                            lang.pick("未知", "Unknown").to_owned()
+                                                        } else if fs == "未探测" {
+                                                            lang.pick("未探测", "Unprobed")
+                                                                .to_owned()
+                                                        } else {
+                                                            format_volume_fs_badge(fs)
+                                                        }))
                                                     }),
                                             )
                                             .child(
@@ -2171,10 +2729,15 @@ fn host_disk_overview_tab(
                                                     .width(Some(96.0))
                                                     .child(when(
                                                         move || part_sig.get().encrypted,
-                                                        || {
-                                                            wp::badge("已加密").variant(
-                                                                BadgeVariant::Warning,
-                                                            )
+                                                        move || {
+                                                            wp::badge(move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("已加密", "Encrypted")
+                                                            })
+                                                            .preserve_case(true)
+                                                            .variant(BadgeVariant::Warning)
                                                         },
                                                     ))
                                                     .child(when(
@@ -2201,11 +2764,15 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
             wp::dialog_content()
                 .child(
                     wp::dialog_header()
-                        .child(wp::dialog_title().text("挂载磁盘镜像"))
-                        .child(
-                            wp::dialog_description()
-                                .text("支持 .img / .raw / .qcow2 / .dmg / .vmdk / .vhdx / .vhd / .iso / .cdr（兼容 .bin / .dd）。DMG（zlib/bzip2/未压缩）与 ISO/CDR 自动只读挂载；加密/LZFSE/LZMA DMG 与 VDI 暂不支持。"),
-                        ),
+                        .child(wp::dialog_title().text(move || {
+                            store.lang.get().pick("挂载磁盘镜像", "Mount Disk Image")
+                        }))
+                        .child(wp::dialog_description().text(move || {
+                            store.lang.get().pick(
+                                "支持 .img / .raw / .qcow2 / .dmg / .vmdk / .vhdx / .vhd / .iso / .cdr（兼容 .bin / .dd）。DMG（zlib/bzip2/未压缩）与 ISO/CDR 自动只读挂载；加密/LZFSE/LZMA DMG 与 VDI 暂不支持。",
+                                "Supports .img / .raw / .qcow2 / .dmg / .vmdk / .vhdx / .vhd / .iso / .cdr (also .bin / .dd). DMG (zlib/bzip2/raw) and ISO/CDR mount read-only; encrypted/LZFSE/LZMA DMG and VDI are not yet supported.",
+                            )
+                        })),
                 )
                 .child(
                     view()
@@ -2220,7 +2787,16 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                 .gap(px(tokens::SPACE_2))
                                 .child(
                                     view().flex_1().min_w(px(220.0)).child(
-                                        wp::field().label("镜像文件路径").child(
+                                        wp::field()
+                                            .label(move || {
+                                                Some(SharedString::from(
+                                                    store
+                                                        .lang
+                                                        .get()
+                                                        .pick("镜像文件路径", "Image File Path"),
+                                                ))
+                                            })
+                                            .child(
                                             wp::input()
                                                 .small()
                                                 .placeholder("/path/to/macos-disk.dmg")
@@ -2246,26 +2822,60 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                 .child(when(
                                     move || show_picker,
                                     move || {
-                                        wp::button("浏览...")
+                                        wp::button(move || {
+                                            store.lang.get().pick("浏览...", "Browse...")
+                                        })
                                             .secondary()
                                             .small()
                                             .on_press(move || store.pick_local_image())
                                     },
                                 )),
                         )
-                        .child(crate::views::compact_toggle(
-                            "只读保护",
-                            move || store.image_ro.get(),
-                            false,
-                            "RO 只读",
-                            "RW 可读写",
-                            move |v| store.image_ro.set(v),
+                        .child(
+                            wp::field()
+                                .label(move || {
+                                    Some(SharedString::from(
+                                        store.lang.get().pick("挂载引擎", "Mount Engine"),
+                                    ))
+                                })
+                                .child(crate::views::engine_mode_selector(store, false)),
+                        )
+                        .child(dynamic(move || {
+                            let native_ro = store.effective_engine_mode() == EngineMode::Native;
+                            crate::views::compact_toggle(
+                                move || store.lang.get().pick("只读保护", "Read-Only"),
+                                move || {
+                                    store.effective_engine_mode() == EngineMode::Native
+                                        || store.image_ro.get()
+                                },
+                                native_ro,
+                                move || store.lang.get().pick("RO 只读", "RO Read-Only"),
+                                move || store.lang.get().pick("RW 可读写", "RW Read-Write"),
+                                move |v| {
+                                    if store.effective_engine_mode() != EngineMode::Native {
+                                        store.image_ro.set(v);
+                                    }
+                                },
+                            )
+                        }))
+                        .child(when(
+                            move || store.effective_engine_mode() == EngineMode::Native,
+                            move || {
+                                wp::alert().info().child(wp::alert_description(move || {
+                                    store.lang.get().pick(
+                                        "原生只读引擎：免启动虚拟机、仅只读挂载。",
+                                        "Native RO engine: no VM startup, read-only mount only.",
+                                    )
+                                }))
+                            },
                         )),
                 )
                 .child(
                     wp::dialog_footer()
                         .child(
-                            wp::button("挂载镜像")
+                            wp::button(move || {
+                                store.lang.get().pick("挂载镜像", "Mount Image")
+                            })
                                 .variant(ButtonVariant::Primary)
                                 .disabled(move || {
                                     store.action_busy.get()
@@ -2278,7 +2888,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                 }),
                         )
                         .child(
-                            wp::button("取消")
+                            wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                 .secondary()
                                 .on_press(move || store.show_image_modal.set(false)),
                         ),
@@ -2310,28 +2920,62 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
             wp::dialog_content()
                 .child(
                     wp::dialog_header()
-                        .child(wp::dialog_title().text("发现宿主机已挂载分区"))
+                        .child(wp::dialog_title().text(move || {
+                            store.lang.get().pick(
+                                "发现宿主机已挂载分区",
+                                "Host-Mounted Partitions Detected",
+                            )
+                        }))
                         .child(wp::dialog_description().text(move || {
+                            let lang = store.lang.get();
                             store
                                 .host_conflict_modal
                                 .get()
-                                .map(|m| m.message)
+                                .map(|m| i18n::localize_backend_text(lang, &m.message))
                                 .unwrap_or_else(|| {
-                                    "请确认是否安全卸载以下宿主机冲突分区后继续挂载。".to_owned()
+                                    lang.pick(
+                                        "请确认是否安全卸载以下宿主机冲突分区后继续挂载。",
+                                        "Confirm safely unmounting these host-mounted partitions before continuing.",
+                                    )
+                                    .to_owned()
                                 })
                         })),
                 )
                 .child(
                     wp::table()
-                        .accessibility_label("宿主机冲突分区列表")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(store.lang.get().pick(
+                                "宿主机冲突分区列表",
+                                "Host-mounted conflict partitions",
+                            )))
+                        })
                         .child(
                             wp::table_header().child(
                                 wp::table_row()
-                                    .child(wp::table_head().title("设备").width(Some(100.0)))
-                                    .child(wp::table_head().title("挂载点"))
                                     .child(
                                         wp::table_head()
-                                            .title("格式 / 模式")
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store.lang.get().pick("设备", "Device"),
+                                                ))
+                                            })
+                                            .width(Some(100.0)),
+                                    )
+                                    .child(wp::table_head().title(move || {
+                                        Some(SharedString::from(
+                                            store.lang.get().pick("挂载点", "Mount Point"),
+                                        ))
+                                    }))
+                                    .child(
+                                        wp::table_head()
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store
+                                                        .lang
+                                                        .get()
+                                                        .pick("格式 / 模式", "Format / Mode"),
+                                                ))
+                                            })
                                             .width(Some(108.0)),
                                     ),
                             ),
@@ -2358,8 +3002,13 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                                     )
                                     .child(
                                         wp::table_cell().width(Some(108.0)).text(move || {
+                                            let lang = store.lang.get();
                                             let c = item_sig.get();
-                                            let mode = if c.read_only { "只读" } else { "读写" };
+                                            let mode = if c.read_only {
+                                                lang.pick("只读", "RO")
+                                            } else {
+                                                lang.pick("读写", "RW")
+                                            };
                                             Some(SharedString::from(format!("{} / {mode}", c.fstype)))
                                         }),
                                     )
@@ -2369,7 +3018,13 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                 .child(when(
                     move || !can_auto.get() && blocked_reason.with(Option::is_some),
                     move || {
-                        text(move || blocked_reason.get().unwrap_or_default())
+                        text(move || {
+                            let lang = store.lang.get();
+                            blocked_reason
+                                .get()
+                                .map(|r| i18n::localize_backend_text(lang, &r))
+                                .unwrap_or_default()
+                        })
                             .text_size(px(tokens::TYPE_CAPTION))
                             .text_color(move || tokens::warning())
                     },
@@ -2379,14 +3034,19 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                         .child(when(
                             move || can_auto.get(),
                             move || {
-                                wp::button("确认卸载并挂载")
+                                wp::button(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("确认卸载并挂载", "Unmount & Mount")
+                                })
                                     .primary()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || store.confirm_auto_unmount_and_mount())
                             },
                         ))
                         .child(
-                            wp::button("取消")
+                            wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                 .secondary()
                                 .on_press(move || store.dismiss_host_conflict_modal()),
                         ),
@@ -2417,23 +3077,41 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                 .child(
                     wp::dialog_header()
                         .child(wp::dialog_title().text(move || {
+                            let lang = store.lang.get();
                             if is_mount_conflict_busy.get() {
-                                "冲突分区正被程序占用"
+                                lang.pick(
+                                    "冲突分区正被程序占用",
+                                    "Conflicting Partition Is In Use",
+                                )
                             } else {
-                                "硬盘正被程序占用"
+                                lang.pick("硬盘正被程序占用", "Drive Is In Use")
                             }
                         }))
                         .child(wp::dialog_description().text(move || {
+                            let lang = store.lang.get();
                             store
                                 .busy_modal
                                 .get()
-                                .map(|m| m.message)
-                                .unwrap_or_else(|| "请先关闭占用程序后再重试安全弹出。".to_owned())
+                                .map(|m| i18n::localize_backend_text(lang, &m.message))
+                                .unwrap_or_else(|| {
+                                    lang.pick(
+                                        "请先关闭占用程序后再重试安全弹出。",
+                                        "Close the applications using this drive, then retry safe eject.",
+                                    )
+                                    .to_owned()
+                                })
                         })),
                 )
                 .child(
                     wp::table()
-                        .accessibility_label("占用进程列表")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("占用进程列表", "Processes using drive"),
+                            ))
+                        })
                         .child(
                             wp::table_header().child(
                                 wp::table_row()
@@ -2443,8 +3121,20 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                                             .width(Some(84.0))
                                             .numeric(true),
                                     )
-                                    .child(wp::table_head().title("进程名"))
-                                    .child(wp::table_head().title("用户").width(Some(100.0))),
+                                    .child(wp::table_head().title(move || {
+                                        Some(SharedString::from(
+                                            store.lang.get().pick("进程名", "Process"),
+                                        ))
+                                    }))
+                                    .child(
+                                        wp::table_head()
+                                            .title(move || {
+                                                Some(SharedString::from(
+                                                    store.lang.get().pick("用户", "User"),
+                                                ))
+                                            })
+                                            .width(Some(100.0)),
+                                    ),
                             ),
                         )
                         .child(wp::table_body().child(each(
@@ -2485,7 +3175,12 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                         .child(when(
                             move || is_mount_conflict_busy.get(),
                             move || {
-                                wp::button("重试卸载并挂载")
+                                wp::button(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("重试卸载并挂载", "Retry Unmount & Mount")
+                                })
                                     .primary()
                                     .disabled(move || store.action_busy.get())
                                     .on_press(move || store.retry_mount_busy())
@@ -2498,12 +3193,19 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                                     .flex_row()
                                     .gap(px(tokens::SPACE_2))
                                     .child(
-                                        wp::button("重试安全弹出")
+                                        wp::button(move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("重试安全弹出", "Retry Safe Eject")
+                                        })
                                             .primary()
                                             .on_press(move || store.retry_unmount_busy(false)),
                                     )
                                     .child(
-                                        wp::button("强制弹出")
+                                        wp::button(move || {
+                                            store.lang.get().pick("强制弹出", "Force Eject")
+                                        })
                                             .danger()
                                             .on_press(move || {
                                                 if let Some(m) = store.busy_modal.get_untracked() {
@@ -2519,7 +3221,7 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                             },
                         ))
                         .child(
-                            wp::button("取消")
+                            wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                 .secondary()
                                 .on_press(move || store.dismiss_busy_modal()),
                         ),
@@ -2570,7 +3272,9 @@ pub fn confirm_action_dialog(store: AppStore) -> AnyElement {
                                         .confirm_modal
                                         .get()
                                         .map(|m| m.confirm_label)
-                                        .unwrap_or_else(|| "确认".to_owned())
+                                        .unwrap_or_else(|| {
+                                            store.lang.get().pick("确认", "Confirm").to_owned()
+                                        })
                                 })
                                 .variant(move || {
                                     Some(if is_danger.get() {
@@ -2584,7 +3288,7 @@ pub fn confirm_action_dialog(store: AppStore) -> AnyElement {
                         )
                         .child(
                             wp::alert_dialog_cancel()
-                                .label("取消")
+                                .label(move || store.lang.get().pick("取消", "Cancel"))
                                 .on_press(move || store.dismiss_confirm_modal()),
                         ),
                 ),
@@ -2623,7 +3327,7 @@ pub fn mount_fs_summary(e: &MountedDiskEntry) -> String {
     }
 }
 
-pub fn host_disk_fs_summary(d: &HostDiskInfo) -> String {
+pub fn host_disk_fs_summary_lang(d: &HostDiskInfo, lang: crate::i18n::Lang) -> String {
     let mut apple = Vec::new();
     let mut other = Vec::new();
     for p in &d.partitions {
@@ -2656,11 +3360,15 @@ pub fn host_disk_fs_summary(d: &HostDiskInfo) -> String {
         } else if d.has_apple_fs {
             "Apple FS".to_owned()
         } else if d.partitions.iter().any(|p| p.fs_type.trim() == "未探测") {
-            "未探测".to_owned()
+            lang.pick("未探测", "Unprobed").to_owned()
         } else {
-            "未格式化".to_owned()
+            lang.pick("未格式化", "Unformatted").to_owned()
         }
     } else {
         apple.join(" / ")
     }
+}
+
+pub fn host_disk_fs_summary(d: &HostDiskInfo) -> String {
+    host_disk_fs_summary_lang(d, crate::i18n::Lang::Zh)
 }

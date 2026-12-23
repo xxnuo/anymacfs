@@ -8,10 +8,11 @@ use nsh_wpui::{self as wp, ThemeMode};
 
 use crate::{
     api::{ApiClient, ApiError},
+    i18n::{self, Lang},
     types::{
-        BusyProcessInfo, DiskListResult, HostDiskInfo, HostMountConflictItem, HotplugPromptEvent,
-        MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
-        UnmountRequest, WebSessionSnapshot,
+        BusyProcessInfo, DiskListResult, EngineMode, HostDiskInfo, HostMountConflictItem,
+        HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus,
+        ResourceUsageSnapshot, SessionPhase, UnmountRequest, WebSessionSnapshot,
     },
 };
 
@@ -23,12 +24,19 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::System => "主题: 跟随系统",
-            Self::Light => "主题: 浅色",
-            Self::Dark => "主题: 深色",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::Zh, Self::System) => "主题: 跟随系统",
+            (Lang::Zh, Self::Light) => "主题: 浅色",
+            (Lang::Zh, Self::Dark) => "主题: 深色",
+            (Lang::En, Self::System) => "Theme: System",
+            (Lang::En, Self::Light) => "Theme: Light",
+            (Lang::En, Self::Dark) => "Theme: Dark",
         }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        self.label(Lang::Zh)
     }
 
     pub fn next(self) -> Self {
@@ -187,6 +195,7 @@ pub struct AppStore {
     pub last_notified_hotplug_seq: Signal<u64>,
     pub theme_pref: Signal<ThemePreference>,
     pub theme_mode: Signal<ThemeMode>,
+    pub lang: Signal<Lang>,
     pub confirm_modal: Signal<Option<ConfirmModalState>>,
     pub busy_modal: Signal<Option<BusyModalState>>,
     pub host_conflict_modal: Signal<Option<HostConflictModalState>>,
@@ -207,6 +216,7 @@ pub struct AppStore {
     pub refreshing: Signal<bool>,
     pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
+    pub engine_mode_override: Signal<Option<EngineMode>>,
 }
 
 impl AppStore {
@@ -236,6 +246,7 @@ impl AppStore {
             } else {
                 ThemeMode::Light
             }),
+            lang: signal(Lang::detect_initial()),
             confirm_modal: signal(None),
             busy_modal: signal(None),
             host_conflict_modal: signal(None),
@@ -256,7 +267,20 @@ impl AppStore {
             refreshing: signal(false),
             quitting: signal(false),
             idle_timeout_override: signal(None),
+            engine_mode_override: signal(None),
         }
+    }
+
+    pub fn effective_engine_mode(self) -> EngineMode {
+        if let Some(mode) = self.engine_mode_override.get() {
+            return mode;
+        }
+        self.status
+            .with(|s| EngineMode::from_api_str(s.default_engine.as_deref()))
+    }
+
+    pub fn set_engine_mode(self, mode: EngineMode) {
+        self.engine_mode_override.set(Some(mode));
     }
 
     pub fn is_web(self) -> bool {
@@ -304,23 +328,32 @@ impl AppStore {
     }
 
     pub fn status_pill_text(self) -> String {
+        let lang = self.lang.get();
         if self.auth_unauthorized.get() {
-            return "需要认证".to_owned();
+            return lang.pick("需要认证", "Auth required").to_owned();
         }
         if self.has_transitional_activity() {
-            return "处理中...".to_owned();
+            return lang.pick("处理中...", "Working...").to_owned();
         }
         let count = self.mounted_count();
         if count > 0 {
-            return format!("已挂载 {count} 盘");
+            return i18n::mounted_count_pill(lang, count);
         }
         if self.status.with(|s| s.auto_slept) {
-            return "已休眠 · 内存已释放".to_owned();
+            return lang
+                .pick("已休眠 · 内存已释放", "Sleeping · RAM freed")
+                .to_owned();
         }
         if !self.connected.get() && self.conn_error.with(Option::is_some) {
-            return "后端离线".to_owned();
+            return lang.pick("后端离线", "Offline").to_owned();
         }
-        "待命 · 内存已释放".to_owned()
+        lang.pick("待命 · 内存已释放", "Standby · RAM freed")
+            .to_owned()
+    }
+
+    pub fn toggle_lang(self) {
+        let next = self.lang.get_untracked().toggle();
+        self.lang.set(next);
     }
 
     fn push_notice(
@@ -563,7 +596,11 @@ impl AppStore {
     pub fn submit_auth_token(self) {
         let tok = self.token_input.get_untracked().trim().to_owned();
         if tok.is_empty() {
-            self.show_error("请输入 WEB_TOKEN 访问令牌");
+            self.show_error(
+                self.lang
+                    .get_untracked()
+                    .pick("请输入 WEB_TOKEN 访问令牌", "Please enter WEB_TOKEN"),
+            );
             return;
         }
         self.api.token.set(Some(SharedString::from(tok)));
@@ -589,7 +626,12 @@ impl AppStore {
                 .or_else(|| std::path::Path::new(target.trim()).file_name())
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "已挂载磁盘".to_owned());
+                .unwrap_or_else(|| {
+                    self.lang
+                        .get_untracked()
+                        .pick("已挂载磁盘", "Mounted Drive")
+                        .to_owned()
+                });
             let locked_devices = snap
                 .volumes
                 .iter()
@@ -600,6 +642,7 @@ impl AppStore {
                 mount_id: String::new(),
                 slot_serial: None,
                 disk_bus: Some(snap.disk_bus.clone()),
+                engine: snap.engine.clone(),
                 phase: snap.phase,
                 target,
                 display_name,
@@ -643,12 +686,13 @@ impl AppStore {
     }
 
     pub fn request_unmount_disk(self, mount_id: String, display_name: String) {
+        let lang = self.lang.get_untracked();
         self.confirm_modal.set(Some(ConfirmModalState {
-            title: "确认安全弹出硬盘？".to_owned(),
-            message: format!(
-                "即将安全断开“{display_name}”。请先确保没有正在复制或未保存的文件。"
-            ),
-            confirm_label: "确认弹出".to_owned(),
+            title: lang
+                .pick("确认安全弹出硬盘？", "Safely eject drive?")
+                .to_owned(),
+            message: i18n::eject_confirm_message(lang, &display_name),
+            confirm_label: lang.pick("确认弹出", "Eject").to_owned(),
             danger: true,
             action: ConfirmAction::UnmountDisk {
                 mount_id,
@@ -658,20 +702,31 @@ impl AppStore {
     }
 
     pub fn request_unmount_all(self) {
+        let lang = self.lang.get_untracked();
         self.confirm_modal.set(Some(ConfirmModalState {
-            title: "确认弹出全部硬盘？".to_owned(),
-            message: "即将安全断开所有已连接的硬盘和镜像。请先确保所有文件已保存。".to_owned(),
-            confirm_label: "全部弹出".to_owned(),
+            title: lang
+                .pick("确认弹出全部硬盘？", "Eject all drives?")
+                .to_owned(),
+            message: lang
+                .pick(
+                    "即将安全断开所有已连接的硬盘和镜像。请先确保所有文件已保存。",
+                    "Safely disconnect all mounted drives and disk images? Make sure all files are saved.",
+                )
+                .to_owned(),
+            confirm_label: lang.pick("全部弹出", "Eject All").to_owned(),
             danger: true,
             action: ConfirmAction::UnmountAll,
         }));
     }
 
     pub fn request_cancel_mount(self, mount_id: String, display_name: String) {
+        let lang = self.lang.get_untracked();
         self.confirm_modal.set(Some(ConfirmModalState {
-            title: "确认取消连接？".to_owned(),
-            message: format!("将停止连接“{display_name}”，不会修改硬盘中的任何数据。"),
-            confirm_label: "确认取消".to_owned(),
+            title: lang
+                .pick("确认取消连接？", "Cancel connection?")
+                .to_owned(),
+            message: i18n::cancel_confirm_message(lang, &display_name),
+            confirm_label: lang.pick("确认取消", "Cancel Connection").to_owned(),
             danger: false,
             action: ConfirmAction::CancelMount {
                 mount_id,
@@ -687,13 +742,12 @@ impl AppStore {
         all: bool,
         display_name: String,
     ) {
+        let lang = self.lang.get_untracked();
         self.busy_modal.set(None);
         self.confirm_modal.set(Some(ConfirmModalState {
-            title: "确认强制弹出？".to_owned(),
-            message: format!(
-                "仍有程序正在使用“{display_name}”。强制弹出可能导致未保存的文件损坏或丢失，确定继续吗？"
-            ),
-            confirm_label: "仍然强制弹出".to_owned(),
+            title: lang.pick("确认强制弹出？", "Force eject?").to_owned(),
+            message: i18n::force_unmount_confirm_message(lang, &display_name),
+            confirm_label: lang.pick("仍然强制弹出", "Force Eject Anyway").to_owned(),
             danger: true,
             action: ConfirmAction::ForceUnmount {
                 mount_id,
@@ -711,25 +765,23 @@ impl AppStore {
         read_only: bool,
         is_system_disk: bool,
     ) {
+        let lang = self.lang.get_untracked();
         let (title, message) = if is_system_disk {
             (
-                "确认挂载系统硬盘？".to_owned(),
-                format!(
-                    "“{display_name}”是电脑的系统内置硬盘，直接挂载存在极高风险。如果只是查看文件，强烈建议保持“只读保护”。确定继续吗？"
-                ),
+                lang.pick("确认挂载系统硬盘？", "Mount system disk?")
+                    .to_owned(),
+                i18n::mount_system_disk_confirm_message(lang, &display_name),
             )
         } else {
             (
-                "高风险操作确认".to_owned(),
-                format!(
-                    "“{display_name}”不是常规 Mac 外置硬盘，可能正由系统使用。强行接管可能影响系统或数据，建议保持“只读保护”。确定继续吗？"
-                ),
+                lang.pick("高风险操作确认", "High-risk action").to_owned(),
+                i18n::mount_other_disk_confirm_message(lang, &display_name),
             )
         };
         self.confirm_modal.set(Some(ConfirmModalState {
             title,
             message,
-            confirm_label: "确认挂载".to_owned(),
+            confirm_label: lang.pick("确认挂载", "Mount Anyway").to_owned(),
             danger: true,
             action: ConfirmAction::MountProtectedDisk {
                 target,
@@ -745,10 +797,18 @@ impl AppStore {
             self.sleep_now();
             return;
         }
+        let lang = self.lang.get_untracked();
         self.confirm_modal.set(Some(ConfirmModalState {
-            title: "确认休眠并释放内存？".to_owned(),
-            message: "这将先安全断开当前已打开的硬盘并释放后台占用的内存；之后可随时一键唤醒恢复。".to_owned(),
-            confirm_label: "确认释放内存".to_owned(),
+            title: lang
+                .pick("确认休眠并释放内存？", "Sleep and free memory?")
+                .to_owned(),
+            message: lang
+                .pick(
+                    "这将先安全断开当前已打开的硬盘并释放后台占用的内存；之后可随时一键唤醒恢复。",
+                    "This safely disconnects mounted drives and frees background VM memory. You can wake and restore anytime.",
+                )
+                .to_owned(),
+            confirm_label: lang.pick("确认释放内存", "Free Memory").to_owned(),
             danger: false,
             action: ConfirmAction::SleepNow,
         }));
@@ -828,7 +888,8 @@ impl AppStore {
         let store = self;
         store.spawn_root(async move {
             let _ = set_clipboard_text(val).await;
-            store.show_success(format!("已复制{label}"));
+            let lang = store.lang.get_untracked();
+            store.show_success(i18n::copied_toast(lang, label));
         });
     }
 
@@ -840,13 +901,16 @@ impl AppStore {
     ) {
         let store = self;
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(backend) = crate::backend::native_backend()
                 && let Some(ref hp) = host_fallback
                 && std::path::Path::new(hp).is_absolute()
                 && let Ok(()) = backend.open_path(hp)
             {
-                store.show_success("已在系统文件管理器中打开");
+                store.show_success(
+                    lang.pick("已在系统文件管理器中打开", "Opened in file manager"),
+                );
                 return;
             }
             match store
@@ -855,7 +919,9 @@ impl AppStore {
                 .await
             {
                 Ok(_) => {
-                    store.show_success("已在系统文件管理器中打开");
+                    store.show_success(
+                        lang.pick("已在系统文件管理器中打开", "Opened in file manager"),
+                    );
                 }
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -864,11 +930,13 @@ impl AppStore {
                         && std::path::Path::new(hp).is_absolute()
                         && open_path(hp).await.is_ok()
                     {
-                        store.show_success("已在系统文件管理器中打开");
+                        store.show_success(
+                            lang.pick("已在系统文件管理器中打开", "Opened in file manager"),
+                        );
                         return;
                     }
                     let _ = host_fallback;
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
         });
@@ -943,6 +1011,7 @@ impl AppStore {
                 self.dismissed_error_ids
                     .update(|set| set.retain(|id| active_ids.contains(id)));
 
+                let lang = self.lang.get_untracked();
                 if let Some(ref ev) = snap.recent_hotplug_event {
                     let prev_seq = self.last_notified_hotplug_seq.get_untracked();
                     if ev.seq > prev_seq && ev.seq > self.dismissed_hotplug_seq.get_untracked() {
@@ -952,6 +1021,7 @@ impl AppStore {
                         {
                             crate::tray::notify_hotplug(
                                 ev,
+                                lang,
                                 self.main_window_open.get_untracked(),
                                 self.tray_popup_open,
                             );
@@ -974,15 +1044,15 @@ impl AppStore {
                             (SessionPhase::Booting, SessionPhase::Mounted) => {
                                 crate::tray::notify_desktop(
                                     &format!("anymacfs-mounted-{}", m.mount_id),
-                                    "硬盘已连接",
-                                    &format!("{} 已挂载，可打开文件", m.display_name),
+                                    lang.pick("硬盘已连接", "Drive Connected"),
+                                    &i18n::notify_mounted_body(lang, &m.display_name),
                                 );
                             }
                             (SessionPhase::Booting, SessionPhase::Locked) => {
                                 crate::tray::notify_desktop(
                                     &format!("anymacfs-locked-{}", m.mount_id),
-                                    "需要输入磁盘密码",
-                                    &format!("{} 已加密，点击托盘输入密码", m.display_name),
+                                    lang.pick("需要输入磁盘密码", "Password Required"),
+                                    &i18n::notify_locked_body(lang, &m.display_name),
                                 );
                             }
                             (SessionPhase::Booting | SessionPhase::Locked, SessionPhase::Error) => {
@@ -990,10 +1060,13 @@ impl AppStore {
                                     .error
                                     .as_deref()
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("未知错误");
+                                    .map(|s| i18n::localize_backend_text(lang, s))
+                                    .unwrap_or_else(|| {
+                                        lang.pick("未知错误", "Unknown error").to_owned()
+                                    });
                                 crate::tray::notify_desktop(
                                     &format!("anymacfs-error-{}", m.mount_id),
-                                    "硬盘连接失败",
+                                    lang.pick("硬盘连接失败", "Connection Failed"),
                                     &format!("{}: {err_text}", m.display_name),
                                 );
                             }
@@ -1029,7 +1102,9 @@ impl AppStore {
             Err(err) => {
                 self.connected.set(false);
                 self.auth_unauthorized.set(false);
-                self.conn_error.set(Some(SharedString::from(err.to_string())));
+                let lang = self.lang.get_untracked();
+                self.conn_error
+                    .set(Some(SharedString::from(err.display_localized(lang))));
                 return;
             }
         }
@@ -1050,16 +1125,23 @@ impl AppStore {
     ) {
         let trimmed = target.trim().to_owned();
         if trimmed.is_empty() {
-            self.show_error("请填写磁盘设备路径或镜像文件路径");
+            self.show_error(self.lang.get_untracked().pick(
+                "请填写磁盘设备路径或镜像文件路径",
+                "Please enter a device or disk image path",
+            ));
             return;
         }
         self.set_ro_preferred(trimmed.clone(), read_only);
+        let engine_mode = self.effective_engine_mode();
+        let effective_ro = read_only || engine_mode == EngineMode::Native;
         let store = self;
         store.action_busy.set(true);
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             let req = MountRequest {
                 target: trimmed.clone(),
-                read_only: Some(read_only),
+                read_only: Some(effective_ro),
+                engine: Some(engine_mode.as_api_str().to_owned()),
                 auto_unmount_host_conflicts,
                 ..MountRequest::default()
             };
@@ -1069,9 +1151,10 @@ impl AppStore {
                         || resp.message.contains("/api/")
                         || resp.message.contains("轮询")
                     {
-                        "正在连接硬盘，请稍候...".to_owned()
+                        lang.pick("正在连接硬盘，请稍候...", "Connecting drive, please wait...")
+                            .to_owned()
                     } else {
-                        resp.message
+                        i18n::localize_backend_text(lang, &resp.message)
                     };
                     if let Some(mid) = resp.mount_id {
                         store.selected_item.set(Some(SelectedItem::Mount(mid)));
@@ -1093,9 +1176,10 @@ impl AppStore {
                     store.host_conflict_modal.set(Some(HostConflictModalState {
                         target: trimmed,
                         read_only,
-                        message,
+                        message: i18n::localize_backend_text(lang, &message),
                         can_auto_unmount,
-                        blocked_reason,
+                        blocked_reason: blocked_reason
+                            .map(|s| i18n::localize_backend_text(lang, &s)),
                         host_conflicts,
                     }));
                 }
@@ -1113,13 +1197,15 @@ impl AppStore {
                         mount_id: None,
                         target: Some(trimmed),
                         all: false,
-                        display_name: "宿主机冲突分区".to_owned(),
-                        message,
+                        display_name: lang
+                            .pick("宿主机冲突分区", "Host Conflict Partitions")
+                            .to_owned(),
+                        message: i18n::localize_backend_text(lang, &message),
                         busy_processes,
                     }));
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
             store.action_busy.set(false);
@@ -1127,10 +1213,15 @@ impl AppStore {
     }
 
     pub fn unlock_disk(self, mount_id: Option<String>, device: String, passphrase: String) {
+        let lang = self.lang.get_untracked();
         if passphrase.is_empty() {
             let key = mount_id.clone().unwrap_or_else(|| device.clone());
             self.unlock_errors.update(|m| {
-                m.insert(key, "请输入磁盘密码".to_owned());
+                m.insert(
+                    key,
+                    lang.pick("请输入磁盘密码", "Please enter the disk password")
+                        .to_owned(),
+                );
             });
             return;
         }
@@ -1144,6 +1235,7 @@ impl AppStore {
         });
         let store = self;
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             let req = crate::types::UnlockRequest {
                 mount_id,
                 device,
@@ -1152,14 +1244,18 @@ impl AppStore {
             };
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
-                    store.show_success("密码正确，正在打开硬盘...");
+                    store.show_success(lang.pick(
+                        "密码正确，正在打开硬盘...",
+                        "Password accepted, opening drive...",
+                    ));
                     store.poll_once(false).await;
                 }
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty() {
-                        "密码不正确，请重试".to_owned()
+                        lang.pick("密码不正确，请重试", "Incorrect password, please try again")
+                            .to_owned()
                     } else {
-                        resp.message
+                        i18n::localize_backend_text(lang, &resp.message)
                     };
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
@@ -1167,7 +1263,7 @@ impl AppStore {
                     store.show_error(msg);
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = err.display_localized(lang);
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
@@ -1191,6 +1287,7 @@ impl AppStore {
         });
         let store = self;
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
             let req = crate::types::UnlockRequest {
                 mount_id: mid_opt,
@@ -1201,18 +1298,23 @@ impl AppStore {
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
                     let msg = if resp.message.trim().is_empty() {
-                        "已跳过加密分区，正在打开未加密分区".to_owned()
+                        lang.pick(
+                            "已跳过加密分区，正在打开未加密分区",
+                            "Skipped encrypted volume; opening unencrypted volumes",
+                        )
+                        .to_owned()
                     } else {
-                        resp.message
+                        i18n::localize_backend_text(lang, &resp.message)
                     };
                     store.show_success(msg);
                     store.poll_once(false).await;
                 }
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty() {
-                        "暂时无法跳过加密分区".to_owned()
+                        lang.pick("暂时无法跳过加密分区", "Cannot skip encrypted volume right now")
+                            .to_owned()
                     } else {
-                        resp.message
+                        i18n::localize_backend_text(lang, &resp.message)
                     };
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
@@ -1220,7 +1322,7 @@ impl AppStore {
                     store.show_error(msg);
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = err.display_localized(lang);
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
@@ -1283,7 +1385,18 @@ impl AppStore {
                 stop_vm: true,
             };
             store
-                .handle_unmount_result(req, "全部已挂载硬盘".to_owned(), None, None, true, true)
+                .handle_unmount_result(
+                    req,
+                    store
+                        .lang
+                        .get_untracked()
+                        .pick("全部已挂载硬盘", "All mounted drives")
+                        .to_owned(),
+                    None,
+                    None,
+                    true,
+                    true,
+                )
                 .await;
             store.action_busy.set(false);
         });
@@ -1329,17 +1442,18 @@ impl AppStore {
         all: bool,
         show_unplug_notice: bool,
     ) {
+        let lang = self.lang.get_untracked();
         match self.api.post_unmount(&req).await {
             Ok(resp) => {
                 self.busy_modal.set(None);
                 let msg = if resp.message.trim().is_empty() {
                     if show_unplug_notice {
-                        format!("{display_name} 已安全弹出，可安全拔出硬盘")
+                        i18n::eject_done_toast(lang, &display_name)
                     } else {
-                        "已取消连接".to_owned()
+                        lang.pick("已取消连接", "Connection cancelled").to_owned()
                     }
                 } else {
-                    resp.message
+                    i18n::localize_backend_text(lang, &resp.message)
                 };
                 if show_unplug_notice {
                     self.show_success_with_timeout(msg.clone(), Duration::from_secs(8));
@@ -1356,7 +1470,7 @@ impl AppStore {
                         });
                         crate::tray::notify_desktop(
                             &format!("anymacfs-eject-{notice_id}"),
-                            "可安全拔出硬盘",
+                            lang.pick("可安全拔出硬盘", "Safe to Unplug"),
                             &msg,
                         );
                     }
@@ -1376,12 +1490,12 @@ impl AppStore {
                     target,
                     all,
                     display_name,
-                    message,
+                    message: i18n::localize_backend_text(lang, &message),
                     busy_processes,
                 }));
             }
             Err(err) => {
-                self.show_error(err.to_string());
+                self.show_error(err.display_localized(lang));
                 self.poll_once(false).await;
             }
         }
@@ -1391,21 +1505,26 @@ impl AppStore {
         let store = self;
         store.action_busy.set(true);
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             match store.api.post_wake().await {
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty()
                         || resp.message.contains("/api/")
                         || resp.message.contains("轮询")
                     {
-                        "正在唤醒并重新连接硬盘，请稍候...".to_owned()
+                        lang.pick(
+                            "正在唤醒并重新连接硬盘，请稍候...",
+                            "Waking and reconnecting drives, please wait...",
+                        )
+                        .to_owned()
                     } else {
-                        resp.message
+                        i18n::localize_backend_text(lang, &resp.message)
                     };
                     store.show_info(msg);
                     store.poll_once(true).await;
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
             store.action_busy.set(false);
@@ -1416,12 +1535,20 @@ impl AppStore {
         let store = self;
         store.action_busy.set(true);
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             match store.api.sleep_now().await {
                 Ok(resp) => {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "已释放虚拟机内存，进入待命休眠状态".to_owned());
+                        .map(|m| i18n::localize_backend_text(lang, &m))
+                        .unwrap_or_else(|| {
+                            lang.pick(
+                                "已释放虚拟机内存，进入待命休眠状态",
+                                "VM memory freed; entering standby sleep",
+                            )
+                            .to_owned()
+                        });
                     store.show_success(msg);
                     store.poll_once(true).await;
                 }
@@ -1435,13 +1562,15 @@ impl AppStore {
                         mount_id,
                         target: None,
                         all: true,
-                        display_name: "全部已挂载硬盘".to_owned(),
-                        message,
+                        display_name: lang
+                            .pick("全部已挂载硬盘", "All mounted drives")
+                            .to_owned(),
+                        message: i18n::localize_backend_text(lang, &message),
                         busy_processes,
                     }));
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
             store.action_busy.set(false);
@@ -1455,12 +1584,20 @@ impl AppStore {
         let store = self;
         store.elevating.set(true);
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             match store.api.post_system_elevate().await {
                 Ok(resp) if resp.launched => {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "已启动管理员权限实例，正在切换窗口".to_owned());
+                        .map(|m| i18n::localize_backend_text(lang, &m))
+                        .unwrap_or_else(|| {
+                            lang.pick(
+                                "已启动管理员权限实例，正在切换窗口",
+                                "Elevated instance started; switching windows",
+                            )
+                            .to_owned()
+                        });
                     store.show_info(msg);
                     #[cfg(not(target_arch = "wasm32"))]
                     if store.is_desktop_native() {
@@ -1472,7 +1609,14 @@ impl AppStore {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "当前已具备管理员权限".to_owned());
+                        .map(|m| i18n::localize_backend_text(lang, &m))
+                        .unwrap_or_else(|| {
+                            lang.pick(
+                                "当前已具备管理员权限",
+                                "Already running with administrator privileges",
+                            )
+                            .to_owned()
+                        });
                     store.show_success(msg);
                     store.poll_once(true).await;
                 }
@@ -1480,18 +1624,29 @@ impl AppStore {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "已取消管理员授权".to_owned());
+                        .map(|m| i18n::localize_backend_text(lang, &m))
+                        .unwrap_or_else(|| {
+                            lang.pick("已取消管理员授权", "Administrator prompt cancelled")
+                                .to_owned()
+                        });
                     store.show_warning(msg);
                 }
                 Ok(resp) => {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| "管理员权限实例未启动".to_owned());
+                        .map(|m| i18n::localize_backend_text(lang, &m))
+                        .unwrap_or_else(|| {
+                            lang.pick(
+                                "管理员权限实例未启动",
+                                "Elevated instance did not start",
+                            )
+                            .to_owned()
+                        });
                     store.show_error(msg);
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
             store.elevating.set(false);
@@ -1503,7 +1658,10 @@ impl AppStore {
             return;
         }
         self.quitting.set(true);
-        self.show_info("正在安全同步磁盘并退出...");
+        self.show_info(self.lang.get_untracked().pick(
+            "正在安全同步磁盘并退出...",
+            "Syncing drives safely and quitting...",
+        ));
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.spawn_root(async move {
@@ -1520,17 +1678,17 @@ impl AppStore {
     pub fn save_idle_timeout(self, secs: u64) {
         let store = self;
         store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
             match store.api.post_idle_settings(secs).await {
                 Ok(resp) => {
                     store.idle_timeout_override.set(Some(resp.idle_timeout_secs));
-                    store.show_success(format!(
-                        "自动释放设置已更新: {}",
-                        crate::views::settings::idle_label(resp.idle_timeout_secs)
-                    ));
+                    let label =
+                        crate::views::settings::idle_label_lang(resp.idle_timeout_secs, lang);
+                    store.show_success(i18n::idle_updated_toast(lang, &label));
                     store.poll_once(false).await;
                 }
                 Err(err) => {
-                    store.show_error(err.to_string());
+                    store.show_error(err.display_localized(lang));
                 }
             }
         });
@@ -1545,11 +1703,12 @@ impl AppStore {
             }
             let store = self;
             store.spawn_root(async move {
+                let lang = store.lang.get_untracked();
                 let dialog = nsh_core::file_dialog::OpenDialog::files()
-                    .title("选择 macOS 磁盘镜像")
-                    .button_label("选择")
+                    .title(lang.pick("选择 macOS 磁盘镜像", "Select macOS Disk Image"))
+                    .button_label(lang.pick("选择", "Select"))
                     .filter(nsh_core::file_dialog::FileFilter::new(
-                        "磁盘镜像",
+                        lang.pick("磁盘镜像", "Disk Images"),
                         [
                             "img", "raw", "qcow2", "dmg", "vmdk", "vhdx", "vhd", "iso", "cdr",
                             "bin", "dd",
@@ -1568,7 +1727,7 @@ impl AppStore {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        store.show_error(format!("无法打开文件选择器: {err}"));
+                        store.show_error(i18n::file_picker_error(lang, &err.to_string()));
                         store.show_image_modal.set(true);
                     }
                 }

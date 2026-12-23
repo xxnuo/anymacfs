@@ -1,5 +1,6 @@
 pub mod api;
 pub mod backend;
+pub mod i18n;
 pub mod state;
 pub mod tray;
 pub mod types;
@@ -12,6 +13,7 @@ use nsh_core::{
 };
 use nsh_wpui::{self as wp, BadgeVariant, IconName, ThemeMode, WpAccent, tokens};
 
+pub use i18n::Lang;
 pub use state::{AppStore, SelectedItem, ThemePreference};
 use types::{
     HostDiskInfo, MountedDiskEntry, SessionPhase, format_bytes, format_disk_size_decimal,
@@ -55,11 +57,19 @@ fn install_theme_sync(store: AppStore) {
     });
 }
 
+fn install_locale_sync(store: AppStore) {
+    effect(move || {
+        let lang = store.lang.get();
+        let _ = wp::set_app_locale(Some(lang.bcp47()));
+    });
+}
+
 #[component]
 pub fn AnymacfsApp() -> impl IntoElement {
     init_system_theme();
     let store = AppStore::create();
     install_theme_sync(store);
+    install_locale_sync(store);
     tray::install_desktop_tray(store);
     store.start_polling();
     if store.is_desktop_native() {
@@ -216,7 +226,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 .gap(px(tokens::SPACE_2))
                 .flex_shrink_0()
                 .child(
-                    wp::button("刷新")
+                    wp::button(move || store.lang.get().pick("刷新", "Refresh"))
                         .secondary()
                         .small()
                         .disabled(move || store.refreshing.get())
@@ -225,7 +235,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 .child(when(
                     move || mounted_count.get() >= 2,
                     move || {
-                        wp::button("全部弹出")
+                        wp::button(move || store.lang.get().pick("全部弹出", "Eject All"))
                             .danger()
                             .small()
                             .disabled(move || store.action_busy.get())
@@ -233,7 +243,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                     },
                 ))
                 .child(
-                    wp::button("设置与日志")
+                    wp::button(move || store.lang.get().pick("设置与日志", "Settings & Logs"))
                         .small()
                         .variant(move || {
                             if store.show_settings.get() {
@@ -251,11 +261,25 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                         }),
                 )
                 .child(
-                    wp::button(move || store.theme_pref.get().label_zh())
+                    wp::button(move || store.theme_pref.get().label(store.lang.get()))
                         .secondary()
                         .small()
-                        .accessibility_label("切换主题模式（跟随系统、浅色、深色）")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(store.lang.get().pick(
+                                "切换主题模式（跟随系统、浅色、深色）",
+                                "Switch theme mode (System, Light, Dark)",
+                            )))
+                        })
                         .on_press(move || store.toggle_theme()),
+                )
+                .child(
+                    wp::button(move || store.lang.get().switcher_label())
+                        .secondary()
+                        .small()
+                        .accessibility_label(move || {
+                            Some(SharedString::from(store.lang.get().switcher_a11y()))
+                        })
+                        .on_press(move || store.toggle_lang()),
                 ),
         )
         .into_element()
@@ -274,6 +298,7 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
                     wp::alert()
                         .info()
                         .child(wp::alert_title(move || {
+                            let lang = store.lang.get();
                             let Some(ev) = ev_sig.get() else {
                                 return String::new();
                             };
@@ -283,43 +308,53 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
                                 ev.model
                             };
                             let fs = if ev.fs_summary.trim().is_empty() {
-                                if ev.has_apple_fs { "Apple FS" } else { "外置磁盘" }
+                                if ev.has_apple_fs {
+                                    "Apple FS"
+                                } else {
+                                    lang.pick("外置磁盘", "External Disk")
+                                }
                             } else {
                                 ev.fs_summary.as_str()
                             };
-                            format!(
-                                "检测到新插入移动硬盘: {model} ({} · {fs})",
-                                format_disk_size_decimal(ev.size_bytes)
+                            i18n::hotplug_banner_title(
+                                lang,
+                                &model,
+                                &format_disk_size_decimal(ev.size_bytes),
+                                fs,
                             )
                         }))
                         .child(
                             wp::alert_action()
                                 .child(
-                                    wp::button("立即挂载")
-                                        .primary()
-                                        .small()
-                                        .disabled(move || store.action_busy.get())
-                                        .on_press(move || {
-                                            if let Some(ev) = ev_sig.get_untracked() {
-                                                store.dismiss_hotplug(ev.seq);
-                                                store.mount_target(ev.device, false);
-                                            }
-                                        }),
+                                    wp::button(move || {
+                                        store.lang.get().pick("立即挂载", "Mount Now")
+                                    })
+                                    .primary()
+                                    .small()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || {
+                                        if let Some(ev) = ev_sig.get_untracked() {
+                                            store.dismiss_hotplug(ev.seq);
+                                            store.mount_target(ev.device, false);
+                                        }
+                                    }),
                                 )
                                 .child(
-                                    wp::button("只读挂载")
-                                        .secondary()
-                                        .small()
-                                        .disabled(move || store.action_busy.get())
-                                        .on_press(move || {
-                                            if let Some(ev) = ev_sig.get_untracked() {
-                                                store.dismiss_hotplug(ev.seq);
-                                                store.mount_target(ev.device, true);
-                                            }
-                                        }),
+                                    wp::button(move || {
+                                        store.lang.get().pick("只读挂载", "Mount RO")
+                                    })
+                                    .secondary()
+                                    .small()
+                                    .disabled(move || store.action_busy.get())
+                                    .on_press(move || {
+                                        if let Some(ev) = ev_sig.get_untracked() {
+                                            store.dismiss_hotplug(ev.seq);
+                                            store.mount_target(ev.device, true);
+                                        }
+                                    }),
                                 )
                                 .child(
-                                    wp::button("忽略")
+                                    wp::button(move || store.lang.get().pick("忽略", "Dismiss"))
                                         .ghost()
                                         .small()
                                         .on_press(move || {
@@ -349,14 +384,24 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                     .child(
                         wp::alert()
                             .warning()
-                            .child(wp::alert_title("需要 WEB_TOKEN 访问令牌认证"))
+                            .child(wp::alert_title(move || {
+                                store.lang.get().pick(
+                                    "需要 WEB_TOKEN 访问令牌认证",
+                                    "WEB_TOKEN authentication required",
+                                )
+                            }))
                             .child(
                                 wp::alert_action()
                                     .child(
                                         view().w(px(220.0)).child(
                                             wp::password_box()
                                                 .small()
-                                                .placeholder("输入 WEB_TOKEN")
+                                                .placeholder(move || {
+                                                    Some(SharedString::from(store.lang.get().pick(
+                                                        "输入 WEB_TOKEN",
+                                                        "Enter WEB_TOKEN",
+                                                    )))
+                                                })
                                                 .value(move || Some(store.token_input.get()))
                                                 .on_change(move |v: &SharedString| {
                                                     store.token_input.set(v.clone())
@@ -364,13 +409,18 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                                         ),
                                     )
                                     .child(
-                                        wp::button("验证并连接")
-                                            .primary()
-                                            .small()
-                                            .on_press(move || store.submit_auth_token()),
+                                        wp::button(move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("验证并连接", "Verify & Connect")
+                                        })
+                                        .primary()
+                                        .small()
+                                        .on_press(move || store.submit_auth_token()),
                                     )
                                     .child(
-                                        wp::button("清除")
+                                        wp::button(move || store.lang.get().pick("清除", "Clear"))
                                             .secondary()
                                             .small()
                                             .on_press(move || store.clear_auth_token()),
@@ -393,17 +443,26 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                     .child(
                         wp::alert()
                             .danger()
-                            .child(wp::alert_title("后端离线"))
+                            .child(wp::alert_title(move || {
+                                store.lang.get().pick("后端离线", "Backend offline")
+                            }))
                             .child(wp::alert_description(move || {
+                                let lang = store.lang.get();
                                 store
                                     .conn_error
                                     .get()
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| "无法连接到 AnyMacFS 后端".to_owned())
+                                    .map(|s| i18n::localize_backend_text(lang, s.as_ref()))
+                                    .unwrap_or_else(|| {
+                                        lang.pick(
+                                            "无法连接到 AnyMacFS 后端",
+                                            "Unable to reach AnyMacFS backend",
+                                        )
+                                        .to_owned()
+                                    })
                             }))
                             .child(
                                 wp::alert_action().child(
-                                    wp::button("重试")
+                                    wp::button(move || store.lang.get().pick("重试", "Retry"))
                                         .secondary()
                                         .small()
                                         .on_press(move || store.refresh_all()),
@@ -442,17 +501,26 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             .w_full()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(sidebar_group_header("外置与 Mac 磁盘"))
+                            .child(sidebar_group_header(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("外置与 Mac 磁盘", "External & Mac Disks")
+                            }))
                             .child(when(
                                 move || {
                                     mounted_devs.with(Vec::is_empty)
                                         && ext_disks.with(Vec::is_empty)
                                 },
-                                || {
-                                    view()
-                                        .px(px(tokens::SPACE_2))
-                                        .py(px(6.0))
-                                        .child(wp::caption("暂无外置 Mac 磁盘"))
+                                move || {
+                                    view().px(px(tokens::SPACE_2)).py(px(6.0)).child(wp::caption(
+                                        move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("暂无外置 Mac 磁盘", "No external Mac disks")
+                                        },
+                                    ))
                                 },
                             ))
                             .child(each(
@@ -486,12 +554,10 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                         .on_press(move || store.images_expanded.update(|v| *v = !*v))
                         .child(
                             text(move || {
-                                let count = mounted_imgs.with(Vec::len);
-                                if count > 0 {
-                                    format!("磁盘镜像 ({count})")
-                                } else {
-                                    "磁盘镜像".to_owned()
-                                }
+                                i18n::images_section_title(
+                                    store.lang.get(),
+                                    mounted_imgs.with(Vec::len),
+                                )
                             })
                             .text_size(px(tokens::TYPE_CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -522,16 +588,21 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             ))
                             .child(
                                 view().pt(px(2.0)).items_start().child(
-                                    wp::button("+ 挂载镜像文件")
-                                        .secondary()
-                                        .small()
-                                        .on_press(move || {
-                                            if store.is_desktop_native() {
-                                                store.pick_local_image();
-                                            } else {
-                                                store.show_image_modal.set(true);
-                                            }
-                                        }),
+                                    wp::button(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("+ 挂载镜像文件", "+ Mount Image")
+                                    })
+                                    .secondary()
+                                    .small()
+                                    .on_press(move || {
+                                        if store.is_desktop_native() {
+                                            store.pick_local_image();
+                                        } else {
+                                            store.show_image_modal.set(true);
+                                        }
+                                    }),
                                 ),
                             )
                     },
@@ -563,7 +634,10 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                     })
                                     .child(
                                         text(move || {
-                                            format!("其他非 Mac 磁盘 ({})", sys_disks.with(Vec::len))
+                                            i18n::non_mac_section_title(
+                                                store.lang.get(),
+                                                sys_disks.with(Vec::len),
+                                            )
                                         })
                                         .text_size(px(tokens::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -644,19 +718,31 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
                 .items_center()
                 .justify_between()
                 .child(
-                    text("资源占用")
+                    text(move || store.lang.get().pick("资源占用", "Resources"))
                         .text_size(px(tokens::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || tokens::subtle()),
                 )
                 .child(
                     text(move || {
+                        let lang = store.lang.get();
                         if !connected.get() {
-                            "离线"
+                            lang.pick("离线", "Offline")
                         } else if res.get().vm_running {
-                            "VM 运行中"
+                            lang.pick("VM 运行中", "VM Active")
                         } else {
-                            "待机"
+                            let has_native = store.status.with(|s| {
+                                types::is_native_engine(s.engine.as_deref())
+                                    || s.mounts.iter().any(|m| {
+                                        m.phase == SessionPhase::Mounted
+                                            && types::is_native_engine(m.engine.as_deref())
+                                    })
+                            });
+                            if has_native {
+                                lang.pick("原生只读", "Native RO")
+                            } else {
+                                lang.pick("待机", "Standby")
+                            }
                         }
                     })
                     .text_size(px(11.0))
@@ -666,7 +752,18 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
                         } else if res.get().vm_running {
                             tokens::success()
                         } else {
-                            tokens::subtle()
+                            let has_native = store.status.with(|s| {
+                                types::is_native_engine(s.engine.as_deref())
+                                    || s.mounts.iter().any(|m| {
+                                        m.phase == SessionPhase::Mounted
+                                            && types::is_native_engine(m.engine.as_deref())
+                                    })
+                            });
+                            if has_native {
+                                tokens::accent()
+                            } else {
+                                tokens::subtle()
+                            }
                         }
                     }),
                 ),
@@ -716,7 +813,7 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(wp::caption("内存"))
+                        .child(wp::caption(move || store.lang.get().pick("内存", "RAM")))
                         .child(
                             text(move || {
                                 if !connected.get() {
@@ -781,12 +878,13 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
         .into_element()
 }
 
-fn sidebar_group_header(label: &'static str) -> AnyElement {
+fn sidebar_group_header(label: impl IntoReactive<SharedString>) -> AnyElement {
+    let label: Prop<SharedString> = label.into_reactive().into();
     view()
         .px(px(tokens::SPACE_2))
         .py(px(4.0))
         .child(
-            text(label)
+            text(move || label.get())
                 .text_size(px(tokens::TYPE_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || tokens::subtle()),
@@ -819,17 +917,18 @@ fn sidebar_mount_tree(
         }
     });
     let subtitle = computed(move || {
+        let lang = store.lang.get();
         let e = sig.get();
         let total: u64 = e.volumes.iter().map(|v| v.capacity_bytes).sum();
-        if e.phase == SessionPhase::Mounted && !e.volumes.is_empty() {
+        let mut base = if e.phase == SessionPhase::Mounted && !e.volumes.is_empty() {
             if total > 0 {
                 format!(
-                    "{} · {} 个分区",
+                    "{} · {}",
                     format_disk_size_decimal(total),
-                    e.volumes.len()
+                    i18n::partition_count(lang, e.volumes.len())
                 )
             } else {
-                format!("{} 个分区", e.volumes.len())
+                i18n::partition_count(lang, e.volumes.len())
             }
         } else {
             let fs = views::detail::mount_fs_summary(&e);
@@ -838,7 +937,12 @@ fn sidebar_mount_tree(
             } else {
                 fs
             }
+        };
+        if let Some(eng) = types::engine_badge_label(e.engine.as_deref(), lang) {
+            base.push_str(" · ");
+            base.push_str(eng);
         }
+        base
     });
 
     view()
@@ -921,10 +1025,17 @@ fn sidebar_mount_tree(
                                 move || {
                                     let mid_e = mid_eject.clone();
                                     let name_e = name_eject.clone();
-                                    wp::button("弹出")
+                                    let name_e_a11y = name_e.clone();
+                                    wp::button(move || store.lang.get().pick("弹出", "Eject"))
                                         .ghost()
                                         .small()
-                                        .accessibility_label(format!("安全弹出 {name_e}"))
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(if store.lang.get().is_zh() {
+                                                format!("安全弹出 {name_e_a11y}")
+                                            } else {
+                                                format!("Safely eject {name_e_a11y}")
+                                            }))
+                                        })
                                         .disabled(move || store.action_busy.get())
                                         .on_press(move || {
                                             store.request_unmount_disk(mid_e.clone(), name_e.clone())
@@ -942,10 +1053,17 @@ fn sidebar_mount_tree(
                                 move || {
                                     let mid_c = mid_c.clone();
                                     let name_c = name_c.clone();
-                                    wp::button("取消")
+                                    let name_c_a11y = name_c.clone();
+                                    wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                         .ghost()
                                         .small()
-                                        .accessibility_label(format!("取消连接 {name_c}"))
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(if store.lang.get().is_zh() {
+                                                format!("取消连接 {name_c_a11y}")
+                                            } else {
+                                                format!("Cancel connection {name_c_a11y}")
+                                            }))
+                                        })
                                         .disabled(move || store.action_busy.get())
                                         .on_press(move || {
                                             store.request_cancel_mount(mid_c.clone(), name_c.clone())
@@ -1127,7 +1245,7 @@ fn sidebar_host_disk_row(
                         format!(
                             "{} · {}",
                             format_disk_size_decimal(d.size_bytes),
-                            views::detail::host_disk_fs_summary(&d)
+                            views::detail::host_disk_fs_summary_lang(&d, store.lang.get())
                         )
                     })
                     .text_size(px(tokens::TYPE_CAPTION))
@@ -1160,7 +1278,10 @@ mod tests {
         }
     }
 
-    fn start_headless<C: Component>(viewport: Viewport<nsh_core::Points>) -> Headless
+    fn start_headless_with_locale<C: Component>(
+        viewport: Viewport<nsh_core::Points>,
+        locale_tag: &str,
+    ) -> Headless
     where
         C::Props: Default,
     {
@@ -1170,9 +1291,19 @@ mod tests {
             ..EngineConfig::new(nsh_testing::windowed_root::<C>())
         };
         config.environment.os = Os::Linux;
+        let loc = nsh_core::platform::Locale::parse(locale_tag).unwrap();
+        config.environment.locale = loc;
+        config.environment.locale_settings.languages = nsh_core::platform::Languages::one(loc);
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
         app
+    }
+
+    fn start_headless<C: Component>(viewport: Viewport<nsh_core::Points>) -> Headless
+    where
+        C::Props: Default,
+    {
+        start_headless_with_locale::<C>(viewport, "zh-CN")
     }
 
     fn start_app() -> Headless {
@@ -1220,11 +1351,14 @@ mod tests {
         let mut app = start_app();
         app.press("text:设置与日志").unwrap();
         app.wait_for("text:常驻与内存释放").unwrap();
+        app.wait_for("text:无活动超时时间").unwrap();
+        app.wait_for("text:不自动释放").unwrap();
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
         app.wait_for("text:1 分钟").unwrap();
         app.wait_for("text:5 分钟 (默认)").unwrap();
         app.wait_for("text:15 分钟").unwrap();
         app.wait_for("text:30 分钟").unwrap();
-        app.wait_for("text:不自动释放").unwrap();
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
         app.wait_for("text:立即释放内存").unwrap();
         app.wait_for("text:热插拔提示").unwrap();
         app.wait_for("text:运行日志").unwrap();
@@ -2699,6 +2833,9 @@ mod tests {
             ..EngineConfig::new(nsh_testing::windowed_root::<AnymacfsApp>())
         };
         web_config.environment.os = Os::Web;
+        let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        web_config.environment.locale = zh;
+        web_config.environment.locale_settings.languages = nsh_core::platform::Languages::one(zh);
         let mut web_app = Headless::start(web_config).unwrap();
         web_app.first_render().unwrap();
         web_app.press("text:磁盘镜像").unwrap();
@@ -2767,6 +2904,9 @@ mod tests {
             ..EngineConfig::new(nsh_testing::windowed_root::<ThemeHarness>())
         };
         config.environment.os = Os::Linux;
+        let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        config.environment.locale = zh;
+        config.environment.locale_settings.languages = nsh_core::platform::Languages::one(zh);
         config.environment.color_scheme = nsh_core::platform::ColorScheme::Light;
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
@@ -3190,13 +3330,16 @@ mod tests {
         let mut app =
             start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)));
         app.press("text:设置与日志").unwrap();
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
         app.wait_for("text:15 分钟").unwrap();
         app.press("text:15 分钟").unwrap();
         app.wait_for("text:自动释放设置已更新: 15 分钟").unwrap();
         assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
 
-        // Re-pressing active item emits empty selection; handler must ignore it.
-        app.press("text:15 分钟").unwrap();
+        // Re-selecting the active item must not trigger a duplicate update.
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
+        app.wait_for("role:option[15 分钟]").unwrap();
+        app.press("role:option[15 分钟]").unwrap();
         let _ = app.settle();
         assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
     }
@@ -3275,5 +3418,512 @@ mod tests {
             "clicking wp::table row must open volume detail, got {:?}",
             app.screen().texts()
         );
+    }
+
+    #[test]
+    fn language_switcher_toggles_zh_and_en_across_views_and_settings() {
+        wp::dismiss_all_toasts();
+        let mut app = start_app();
+        app.wait_for("text:语言: 中文").unwrap();
+        app.wait_for("text:外置与 Mac 磁盘").unwrap();
+        app.wait_for("text:插入 Mac 移动硬盘，或选择磁盘镜像文件").unwrap();
+
+        // Switch to English via top-right toolbar button.
+        app.press("text:语言: 中文").unwrap();
+        app.wait_for("text:Lang: EN").unwrap();
+        app.wait_for("text:External & Mac Disks").unwrap();
+        app.wait_for("text:Disk Images").unwrap();
+        app.wait_for("text:Connect a Mac drive or choose a disk image").unwrap();
+        app.wait_for("text:Resources").unwrap();
+        app.wait_for("text:RAM").unwrap();
+        app.wait_for("text:Theme: System").unwrap();
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "expected no Chinese text after switching to English, got {:?}",
+            app.screen().texts()
+        );
+
+        // Settings view reflects English including idle timeout list_picker presets.
+        app.press("text:Settings & Logs").unwrap();
+        app.wait_for("text:Idle Memory Release").unwrap();
+        app.wait_for("text:Idle timeout").unwrap();
+        app.wait_for("text:Never").unwrap();
+        app.press("role:combobox[Auto-release memory timeout]").unwrap();
+        app.wait_for("text:5 min (Default)").unwrap();
+        app.wait_for("text:15 min").unwrap();
+        app.press("role:combobox[Auto-release memory timeout]").unwrap();
+        app.wait_for("text:Hotplug & Notifications").unwrap();
+        app.wait_for("text:Runtime Logs").unwrap();
+
+        // Switch back to Chinese.
+        app.press("text:Lang: EN").unwrap();
+        app.wait_for("text:语言: 中文").unwrap();
+        app.wait_for("text:常驻与内存释放").unwrap();
+        app.wait_for("text:不自动释放").unwrap();
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
+        app.wait_for("text:5 分钟 (默认)").unwrap();
+        app.press("role:combobox[自动释放内存超时时间]").unwrap();
+        app.wait_for("text:运行日志").unwrap();
+    }
+
+    #[test]
+    fn english_system_locale_renders_detail_and_tray_in_english() {
+        wp::dismiss_all_toasts();
+        #[component]
+        fn EnMountedHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_theme_sync(store);
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                idle_timeout_secs: 300,
+                recent_hotplug_event: Some(HotplugPromptEvent {
+                    seq: 1,
+                    device: "/dev/sdb".to_owned(),
+                    model: "Samsung T7".to_owned(),
+                    size_bytes: 1_000_000_000_000,
+                    has_apple_fs: true,
+                    fs_summary: "APFS".to_owned(),
+                    detected_at_ms: 1_700_000_000_000,
+                }),
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "TimeMachine".to_owned(),
+                    target: "/dev/sda".to_owned(),
+                    mount_point: "/mnt/anymacfs/m1".to_owned(),
+                    finder_root: "/TimeMachine".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "Macintosh HD".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            capacity_bytes: 500_000_000_000,
+                            free_bytes: 200_000_000_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            name: "Backup".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            capacity_bytes: 500_000_000_000,
+                            free_bytes: 300_000_000_000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless_with_locale::<EnMountedHarness>(
+            Viewport::new(px(1060.0), px(680.0)),
+            "en-US",
+        );
+        app.wait_for("text:Lang: EN").unwrap();
+        app.wait_for("text:1 mounted").unwrap();
+        app.wait_for("text:New drive detected: Samsung T7 (1.00 TB · APFS)")
+            .unwrap();
+        app.wait_for("text:Storage").unwrap();
+        app.wait_for("text:VOLUME").unwrap();
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "expected no Chinese text in en-US detail view, got {:?}",
+            app.screen().texts()
+        );
+
+        app.press("text:Macintosh HD >> nth=0").unwrap();
+        app.wait_for("text:APFS Snapshots").unwrap();
+
+        #[component]
+        fn EnTrayHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                auto_slept: true,
+                recent_hotplug_event: Some(HotplugPromptEvent {
+                    seq: 2,
+                    device: "/dev/sdc".to_owned(),
+                    model: "SanDisk".to_owned(),
+                    size_bytes: 2_000_000_000_000,
+                    has_apple_fs: true,
+                    fs_summary: "HFS+".to_owned(),
+                    detected_at_ms: 1_700_000_000_000,
+                }),
+                ..Default::default()
+            });
+            tray::tray_popup_content(store)
+        }
+
+        let mut tray_app = start_headless_with_locale::<EnTrayHarness>(
+            Viewport::new(px(380.0), px(480.0)),
+            "en-US",
+        );
+        tray_app.wait_for("text:Sleeping · RAM freed").unwrap();
+        tray_app.wait_for("text:Plugged in: SanDisk (2.00 TB)").unwrap();
+        tray_app.wait_for("text:No external drives detected").unwrap();
+        assert!(
+            !tray_app
+                .screen()
+                .texts()
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "expected no Chinese text in en-US tray popup, got {:?}",
+            tray_app.screen().texts()
+        );
+
+        #[component]
+        fn EnHostDiskHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_theme_sync(store);
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdb".to_owned(),
+                    model: "MacExt".to_owned(),
+                    size_bytes: 1_000_000_000_000,
+                    usb_external: true,
+                    has_apple_fs: true,
+                    partitions: vec![
+                        types::HostPartitionInfo {
+                            index: 1,
+                            name: "Data".to_owned(),
+                            fs_type: "APFS".to_owned(),
+                            size_bytes: 600_000_000_000,
+                            encrypted: true,
+                            start_lba: 40,
+                            ..Default::default()
+                        },
+                        types::HostPartitionInfo {
+                            index: 2,
+                            name: String::new(),
+                            fs_type: "exfat".to_owned(),
+                            size_bytes: 400_000_000_000,
+                            start_lba: 1000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut host_app = start_headless_with_locale::<EnHostDiskHarness>(
+            Viewport::new(px(1060.0), px(680.0)),
+            "en-US",
+        );
+        host_app.wait_for("text:Mount Drive").unwrap();
+        host_app.wait_for("text:PARTITION").unwrap();
+        host_app.wait_for("text:Partition 2").unwrap();
+        host_app.wait_for("text:Encrypted").unwrap();
+        assert!(
+            !host_app
+                .screen()
+                .texts()
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "expected no Chinese text in en-US host disk view, got {:?}",
+            host_app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn engine_mode_serde_compat_and_helpers() {
+        use types::{EngineMode, MountRequest, MountedDiskEntry, WebSessionSnapshot, engine_badge_label};
+
+        // Backward compat when backend omits engine fields.
+        let legacy_snap: WebSessionSnapshot =
+            serde_json::from_str(r#"{"phase":"idle"}"#).unwrap();
+        assert_eq!(legacy_snap.default_engine, None);
+        assert_eq!(legacy_snap.engine, None);
+
+        let legacy_entry: MountedDiskEntry =
+            serde_json::from_str(r#"{"mount_id":"m1","phase":"mounted"}"#).unwrap();
+        assert_eq!(legacy_entry.engine, None);
+        assert_eq!(engine_badge_label(legacy_entry.engine.as_deref(), Lang::Zh), None);
+        assert_eq!(engine_badge_label(legacy_entry.engine.as_deref(), Lang::En), None);
+
+        // Native / VM / Mixed parsing and labels.
+        assert_eq!(EngineMode::from_api_str(None), EngineMode::Auto);
+        assert_eq!(EngineMode::from_api_str(Some("auto")), EngineMode::Auto);
+        assert_eq!(EngineMode::from_api_str(Some("native")), EngineMode::Native);
+        assert_eq!(EngineMode::from_api_str(Some("vm")), EngineMode::Vm);
+        assert_eq!(EngineMode::from_api_str(Some("unknown")), EngineMode::Auto);
+
+        assert_eq!(engine_badge_label(Some("native"), Lang::Zh), Some("原生只读"));
+        assert_eq!(engine_badge_label(Some("native"), Lang::En), Some("Native RO"));
+        assert_eq!(engine_badge_label(Some("vm"), Lang::Zh), Some("macOS VM"));
+        assert_eq!(engine_badge_label(Some("vm"), Lang::En), Some("macOS VM"));
+        assert_eq!(engine_badge_label(Some("mixed"), Lang::Zh), Some("混合引擎"));
+        assert_eq!(engine_badge_label(Some("mixed"), Lang::En), Some("Mixed"));
+
+        // MountRequest omits engine when None, serializes string when Some.
+        let req_none = MountRequest {
+            target: "/tmp/a.img".to_owned(),
+            ..MountRequest::default()
+        };
+        let v_none = serde_json::to_value(&req_none).unwrap();
+        assert!(v_none.get("engine").is_none());
+
+        let req_native = MountRequest {
+            target: "/data/a.img".to_owned(),
+            read_only: Some(true),
+            engine: Some("native".to_owned()),
+            ..MountRequest::default()
+        };
+        let v_native = serde_json::to_value(&req_native).unwrap();
+        assert_eq!(v_native.get("engine").and_then(|v| v.as_str()), Some("native"));
+        assert_eq!(v_native.get("read_only").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn engine_selector_forces_ro_and_sends_engine_field() {
+        wp::dismiss_all_toasts();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        struct EngineMountMock {
+            captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        }
+        impl NativeBackend for EngineMountMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/mount" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    self.captured.lock().unwrap().push(j);
+                    return Ok(BackendReply {
+                        status: 202,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"mount_id":"m-ro","state":"mounted","message":"mounted"}"#
+                            .to_vec(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"lines":[]}"#.to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"idle","default_engine":"auto","mounts":[],"disks":[]}"#
+                        .to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(EngineMountMock {
+            captured: Arc::clone(&captured),
+        }));
+
+        #[component]
+        fn EngineSelectHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Idle,
+                default_engine: Some("auto".to_owned()),
+                ..Default::default()
+            });
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdc".to_owned(),
+                    model: "MacBackup".to_owned(),
+                    size_bytes: 500_000_000_000,
+                    usb_external: true,
+                    has_apple_fs: true,
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<EngineSelectHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:MacBackup").unwrap();
+        // Switch engine to 原生只读 from host disk header.
+        app.wait_for("text:原生只读").unwrap();
+        app.press("text:原生只读").unwrap();
+        app.wait_for("text:已选择原生只读引擎：免启动虚拟机，仅支持只读挂载。")
+            .unwrap();
+        app.press("text:挂载硬盘").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while captured.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].get("engine").and_then(|v| v.as_str()), Some("native"));
+        assert_eq!(reqs[0].get("read_only").and_then(|v| v.as_bool()), Some(true));
+        drop(reqs);
+
+        // Settings view also reflects 原生只读 selection and hint.
+        app.press("text:设置与日志").unwrap();
+        app.wait_for("text:挂载引擎").unwrap();
+        app.wait_for("text:已选原生只读：免启动虚拟机，所有新挂载将强制为只读模式。")
+            .unwrap();
+        // Switch to macOS 虚拟机.
+        app.press("text:macOS 虚拟机").unwrap();
+        app.wait_for_gone(
+            "text:已选原生只读：免启动虚拟机，所有新挂载将强制为只读模式。",
+            std::time::Duration::from_millis(80),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn engine_badges_render_for_native_vm_and_omit_when_none() {
+        #[component]
+        fn EngineBadgeHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                engine: Some("native".to_owned()),
+                mounts: vec![
+                    MountedDiskEntry {
+                        mount_id: "m-nat".to_owned(),
+                        display_name: "NativeDisk".to_owned(),
+                        target: "/images/plain.img".to_owned(),
+                        mount_point: "/mnt/native".to_owned(),
+                        phase: SessionPhase::Mounted,
+                        read_only: true,
+                        engine: Some("native".to_owned()),
+                        active_snapshot: Some("r3_snap_1".to_owned()),
+                        volumes: vec![MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "TestPlain".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            read_only: true,
+                            capacity_bytes: 1_000_000_000,
+                            free_bytes: 500_000_000,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    MountedDiskEntry {
+                        mount_id: "m-vm".to_owned(),
+                        display_name: "VmDisk".to_owned(),
+                        target: "/dev/sdd".to_owned(),
+                        mount_point: "/mnt/vm".to_owned(),
+                        phase: SessionPhase::Mounted,
+                        read_only: false,
+                        engine: Some("vm".to_owned()),
+                        ..Default::default()
+                    },
+                    MountedDiskEntry {
+                        mount_id: "m-legacy".to_owned(),
+                        display_name: "LegacyDisk".to_owned(),
+                        target: "/dev/sde".to_owned(),
+                        mount_point: "/mnt/legacy".to_owned(),
+                        phase: SessionPhase::Mounted,
+                        read_only: false,
+                        engine: None,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<EngineBadgeHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:NativeDisk").unwrap();
+        app.wait_for("text:原生只读 >> nth=0").unwrap();
+        app.wait_for("text:切回实时只读卷").unwrap();
+        app.wait_for("text:安全弹出").unwrap();
+        app.wait_for("text:挂载引擎").unwrap();
+
+        // Volume detail exposes engine badge and APFS snapshots panel.
+        app.press("text:TestPlain >> nth=0").unwrap();
+        app.wait_for("text:APFS 快照").unwrap();
+        app.wait_for("text:原生只读 >> nth=0").unwrap();
+
+        // VM mount shows macOS VM badge.
+        app.press("text:VmDisk").unwrap();
+        app.wait_for("text:macOS VM >> nth=0").unwrap();
+
+        // Legacy mount with engine=None omits 挂载引擎 cell in info grid.
+        app.press("text:LegacyDisk").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !app.screen().texts().iter().any(|t| *t == "/mnt/legacy")
+            && std::time::Instant::now() < deadline
+        {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            app.screen().texts().iter().any(|t| *t == "/mnt/legacy"),
+            "expected /mnt/legacy on screen, got {:?}",
+            app.screen().texts()
+        );
+        app.wait_for_gone("text:挂载引擎", std::time::Duration::from_millis(80))
+            .unwrap();
+
+        // Switching to English renders Native RO badge.
+        app.press("text:NativeDisk").unwrap();
+        app.press("text:语言: 中文").unwrap();
+        app.wait_for("text:Native RO >> nth=0").unwrap();
+        app.wait_for("text:Return to live volume (RO)").unwrap();
+
+        // Tray popup shows engine badges when present.
+        #[component]
+        fn EnNativeTrayHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                engine: Some("native".to_owned()),
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m-nat".to_owned(),
+                    display_name: "NativeDisk".to_owned(),
+                    target: "/images/plain.img".to_owned(),
+                    mount_point: "/mnt/native".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: true,
+                    engine: Some("native".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            tray::tray_popup_content(store)
+        }
+
+        let mut tray_app = start_headless_with_locale::<EnNativeTrayHarness>(
+            Viewport::new(px(380.0), px(480.0)),
+            "en-US",
+        );
+        tray_app.wait_for("text:NativeDisk").unwrap();
+        tray_app.wait_for("text:Native RO").unwrap();
     }
 }
