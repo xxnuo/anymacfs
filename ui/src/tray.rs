@@ -17,6 +17,9 @@ use crate::{
 };
 
 pub const TRAY_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="11" r="4" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="11" r="1.2" fill="currentColor"/><line x1="7" y1="17" x2="17" y2="17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
+pub const TRAY_POPUP_TITLE: &str = "AnyMacFS 快捷面板";
+pub const TRAY_POPUP_WIDTH: f32 = 360.0;
+pub const TRAY_POPUP_HEIGHT: f32 = 460.0;
 
 pub fn tray_tooltip(store: AppStore) -> String {
     if store.has_transitional_activity() {
@@ -49,10 +52,12 @@ pub fn install_desktop_tray(store: AppStore) {
                 .icon(icon)
                 .tooltip(tooltip)
                 .on_click(move |_| {
+                    crate::backend::notify_tray_interaction();
                     store.tray_popup_open.update(|v| *v = !*v);
                 })
                 .menu([
                     MenuItem::new("打开快捷操作小窗").on_select(move || {
+                        crate::backend::notify_tray_interaction();
                         store.tray_popup_open.set(true);
                     }),
                     MenuItem::new("打开主界面").on_select(move || {
@@ -106,8 +111,8 @@ pub fn tray_popup_window(store: AppStore) -> AnyElement {
     app_window()
         .id("tray-popup")
         .kind(WindowKind::Popup)
-        .title("AnyMacFS")
-        .default_size(WindowSize::new(px(360.0), px(460.0)))
+        .title(TRAY_POPUP_TITLE)
+        .default_size(WindowSize::new(px(TRAY_POPUP_WIDTH), px(TRAY_POPUP_HEIGHT)))
         .open(move || store.tray_popup_open.get())
         .on_open_change(move |e| {
             store.tray_popup_open.set(e.open);

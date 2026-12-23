@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
+#[cfg(target_os = "linux")]
+mod tray_position;
 
 #[cfg(target_os = "linux")]
 struct DesktopArgs {
@@ -847,7 +849,7 @@ mod single_instance {
     ) -> Result<SingleInstanceGuard, AcquireError> {
         acquire_single_instance_with(dir, show_tray, |tray| {
             anymacfs_ui::backend::request_window_activate(tray);
-            gtk4::glib::MainContext::default().invoke(present_existing_gtk_windows);
+            gtk4::glib::MainContext::default().invoke(move || present_existing_gtk_windows(tray));
         })
     }
 
@@ -916,11 +918,16 @@ mod single_instance {
         })
     }
 
-    fn present_existing_gtk_windows() {
+    fn present_existing_gtk_windows(show_tray: bool) {
         use gtk4::prelude::{Cast, GtkWindowExt, WidgetExt};
+        let target_title = if show_tray {
+            anymacfs_ui::tray::TRAY_POPUP_TITLE
+        } else {
+            "AnyMacFS"
+        };
         for widget in gtk4::Window::list_toplevels() {
             if let Ok(win) = widget.downcast::<gtk4::Window>()
-                && win.title().is_some_and(|t| t == "AnyMacFS")
+                && win.title().is_some_and(|t| t == target_title)
                 && win.is_visible()
             {
                 win.present();
@@ -1230,6 +1237,7 @@ fn main() -> std::process::ExitCode {
     }
 
     install_linux_popup_css_reset();
+    tray_position::install_tray_popup_positioner();
     if let Some(ms) = args.exit_after_ms {
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), || {
             anymacfs_ui::backend::run_quit_hook();

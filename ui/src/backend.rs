@@ -26,10 +26,12 @@ pub trait NativeBackend: Send + Sync + 'static {
 }
 
 type QuitHook = Box<dyn Fn() + Send + Sync + 'static>;
+type TrayInteractionHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 static NATIVE_BACKEND: RwLock<Option<Arc<dyn NativeBackend>>> = RwLock::new(None);
 static STARTUP_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static QUIT_HOOK: Mutex<Option<QuitHook>> = Mutex::new(None);
+static TRAY_INTERACTION_HOOK: Mutex<Option<TrayInteractionHook>> = Mutex::new(None);
 static ACTIVATE_SEQ: AtomicU64 = AtomicU64::new(0);
 static ACTIVATE_SHOW_TRAY: AtomicBool = AtomicBool::new(false);
 
@@ -66,6 +68,22 @@ pub fn set_quit_hook(f: impl Fn() + Send + Sync + 'static) {
 
 pub fn run_quit_hook() {
     let hook = QUIT_HOOK.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+pub fn set_tray_interaction_hook(f: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut slot) = TRAY_INTERACTION_HOOK.lock() {
+        *slot = Some(Arc::new(f));
+    }
+}
+
+pub fn notify_tray_interaction() {
+    let hook = TRAY_INTERACTION_HOOK
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
     if let Some(f) = hook {
         f();
     }
