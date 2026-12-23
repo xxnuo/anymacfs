@@ -29,6 +29,10 @@ const MOUNT_HFS_BIN: &str = "/sbin/mount_hfs";
 const MOUNT_EXFAT_BIN: &str = "/sbin/mount_exfat";
 const MOUNT_MSDOS_BIN: &str = "/sbin/mount_msdos";
 const MOUNT_NTFS_BIN: &str = "/sbin/mount_ntfs";
+const MOUNT_CD9660_BIN: &str = "/sbin/mount_cd9660";
+const MOUNT_UDF_BIN: &str = "/sbin/mount_udf";
+const NTFS_UNSUPPORTED_MSG: &str =
+    "当前 macOS Recovery 镜像未内置 mount_ntfs，无法挂载 NTFS 分区；请直接用 Linux 原生挂载";
 const UMOUNT_BIN: &str = "/sbin/umount";
 const FSCK_APFS_BIN: &str = "/sbin/fsck_apfs";
 const FSCK_HFS_BIN: &str = "/sbin/fsck_hfs";
@@ -1590,7 +1594,7 @@ pub fn parse_diskutil_list_dict(dict: &plist::Dictionary) -> ParsedDiskList {
 }
 
 fn is_mountable_partition_fs(fs_type: &str) -> bool {
-    matches!(fs_type, "hfs" | "exfat" | "msdos" | "ntfs")
+    matches!(fs_type, "hfs" | "exfat" | "msdos" | "ntfs" | "cd9660" | "udf")
 }
 
 fn is_secondary_non_apple_fs(fs_type: &str) -> bool {
@@ -1609,6 +1613,50 @@ fn normalize_basic_data_fs(fs_type: &str) -> Option<&'static str> {
         Some("msdos")
     } else if lower == "ntfs" || lower.contains("ntfs") {
         Some("ntfs")
+    } else if lower == "cd9660"
+        || lower == "iso9660"
+        || lower == "iso 9660"
+        || lower.contains("cd9660")
+        || lower.contains("iso9660")
+        || lower.contains("iso 9660")
+    {
+        Some("cd9660")
+    } else if lower == "udf" || lower == "universal disk format" || lower.contains("udf") {
+        Some("udf")
+    } else {
+        None
+    }
+}
+
+fn normalize_bare_disk_fs(fs_type: &str) -> Option<&'static str> {
+    let lower = fs_type.trim().to_ascii_lowercase();
+    if lower == "hfs" || lower == "hfs+" || lower == "hfsx" || lower.contains("mac os extended") {
+        Some("hfs")
+    } else {
+        normalize_basic_data_fs(fs_type)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionScheme {
+    Gpt,
+    Mbr,
+    Apm,
+}
+
+fn classify_partition_scheme(content: &str, io_class: &str) -> Option<PartitionScheme> {
+    if content.eq_ignore_ascii_case("GUID_partition_scheme")
+        || io_class == "IOGUIDPartitionScheme"
+    {
+        Some(PartitionScheme::Gpt)
+    } else if content.eq_ignore_ascii_case("FDisk_partition_scheme")
+        || io_class == "IOFDiskPartitionScheme"
+    {
+        Some(PartitionScheme::Mbr)
+    } else if content.eq_ignore_ascii_case("Apple_partition_scheme")
+        || io_class == "IOApplePartitionScheme"
+    {
+        Some(PartitionScheme::Apm)
     } else {
         None
     }
@@ -1633,6 +1681,20 @@ fn classify_partition_fs(content: &str) -> Option<&'static str> {
         || content.eq_ignore_ascii_case("53746F72-6167-11AA-AA11-00306543ECAC")
     {
         Some("corestorage")
+    } else if content.eq_ignore_ascii_case("Apple_ISO")
+        || content.eq_ignore_ascii_case("CD_ROM_Mode_1")
+        || content.eq_ignore_ascii_case("CD_ROM_Mode_2")
+        || content.eq_ignore_ascii_case("CD_ROM_Mode_2_Form_1")
+        || content.eq_ignore_ascii_case("CD_ROM_Mode_2_Form_2")
+        || content.eq_ignore_ascii_case("cd9660")
+        || content.eq_ignore_ascii_case("iso9660")
+    {
+        Some("cd9660")
+    } else if content.eq_ignore_ascii_case("Apple_UDF")
+        || content.eq_ignore_ascii_case("UDF")
+        || content.eq_ignore_ascii_case("udf")
+    {
+        Some("udf")
     } else if content.eq_ignore_ascii_case("Microsoft Basic Data")
         || content.eq_ignore_ascii_case("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
         || content.eq_ignore_ascii_case("Windows_NTFS")
@@ -1839,6 +1901,19 @@ impl IoregWalkState {
         let mut next_container = anc_container.map(str::to_string);
         let mut next_scheme_uuid = anc_scheme_uuid.map(str::to_string);
 
+        if matches!(
+            classify_partition_scheme(&content, &io_class),
+            Some(PartitionScheme::Apm)
+        ) {
+            if let Some(whole_dev) = anc_whole {
+                let di = self.ensure_disk(whole_dev);
+                self.disks[di].has_any_partition = true;
+                if self.disks[di].content.is_empty() {
+                    self.disks[di].content = "Apple_partition_scheme".to_string();
+                }
+            }
+        }
+
         if io_class == "AppleAPFSContainerScheme" {
             if let Some(u) = dict_str(d, "UUID")
                 .or_else(|| dict_str(d, "ContainerUUID"))
@@ -2029,7 +2104,7 @@ impl IoregWalkState {
                 entry.content = content.clone();
             }
 
-            // Whole-disk unpartitioned APFS / HFS+ / CoreStorage media
+            // Whole-disk unpartitioned APFS / HFS+ / ISO9660 / UDF / CoreStorage media
             if let Some(fs_type) = classify_partition_fs(&content) {
                 let live = live_mounts.get(&bsd_name);
                 if fs_type == "apfs" {
@@ -2053,7 +2128,7 @@ impl IoregWalkState {
                         },
                     );
                     next_store = Some(bsd_name.clone());
-                } else if fs_type == "hfs" {
+                } else if matches!(fs_type, "hfs" | "cd9660" | "udf") {
                     self.upsert_partition(
                         &bsd_name,
                         VolumeInfo {
@@ -2064,7 +2139,7 @@ impl IoregWalkState {
                                 bsd_name.clone()
                             },
                             uuid: dict_str(d, "UUID").unwrap_or_default(),
-                            fs_type: "hfs".to_string(),
+                            fs_type: fs_type.to_string(),
                             role: "None".to_string(),
                             encrypted: false,
                             locked: false,
@@ -2116,7 +2191,7 @@ impl IoregWalkState {
                         );
                         next_store = Some(bsd_name);
                     }
-                    Some("hfs") => {
+                    Some(fs @ ("hfs" | "cd9660" | "udf")) => {
                         self.upsert_partition(
                             &pw,
                             VolumeInfo {
@@ -2127,7 +2202,7 @@ impl IoregWalkState {
                                     bsd_name.clone()
                                 },
                                 uuid,
-                                fs_type: "hfs".to_string(),
+                                fs_type: fs.to_string(),
                                 role: "None".to_string(),
                                 encrypted: false,
                                 locked: false,
@@ -2327,6 +2402,90 @@ async fn list_disks_filtered(target_disk_id: Option<&str>) -> Result<ListDisksRe
     list_disks_via_diskutil(target_disk_id).await
 }
 
+fn is_bare_whole_disk_candidate(
+    d: &IoregDiskEntry,
+    containers: &[ApfsContainerInfo],
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> bool {
+    if d.protocol == "Disk Image" {
+        return false;
+    }
+    if !d.content.trim().is_empty() || d.has_any_partition || !d.partitions.is_empty() {
+        return false;
+    }
+    if d.size_bytes == 0 {
+        return false;
+    }
+    let has_container = containers.iter().any(|c| {
+        c.container_dev == d.dev_id
+            || c.physical_store
+                .split(',')
+                .any(|s| !s.is_empty() && dev_belongs_to_disk(s, &d.dev_id))
+    });
+    if has_container {
+        return false;
+    }
+    if live_mounts
+        .get(&d.dev_id)
+        .is_some_and(|lm| is_system_mount_point(Some(&lm.mount_point)))
+    {
+        return false;
+    }
+    true
+}
+
+fn build_bare_whole_disk_volume(
+    dev_id: &str,
+    media_name: &str,
+    size_bytes: u64,
+    info: &DiskutilInfoSummary,
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> Option<VolumeInfo> {
+    let norm_fs = info
+        .filesystem_type
+        .as_deref()
+        .and_then(normalize_bare_disk_fs)?;
+    let live = live_mounts.get(dev_id);
+    let name = info
+        .volume_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !media_name.trim().is_empty() {
+                media_name.to_string()
+            } else {
+                dev_id.to_string()
+            }
+        });
+    let uuid = info.volume_uuid.clone().unwrap_or_default();
+    let mount_point = info
+        .mount_point
+        .clone()
+        .or_else(|| live.map(|l| l.mount_point.clone()));
+    let capacity_bytes = info
+        .size_bytes
+        .filter(|&s| s > 0)
+        .or_else(|| live.map(|l| l.capacity_bytes).filter(|&s| s > 0))
+        .unwrap_or(size_bytes);
+    let free_bytes = info
+        .free_bytes
+        .or_else(|| live.map(|l| l.free_bytes))
+        .unwrap_or(0);
+    Some(VolumeInfo {
+        dev_id: dev_id.to_string(),
+        name,
+        uuid,
+        fs_type: norm_fs.to_string(),
+        role: "None".to_string(),
+        encrypted: info.encrypted.unwrap_or(false),
+        locked: info.locked.unwrap_or(false),
+        mount_point,
+        capacity_bytes,
+        free_bytes,
+    })
+}
+
 async fn list_disks_via_ioreg(
     target_disk_id: Option<&str>,
     initial_live_mounts: &HashMap<String, LiveMountInfo>,
@@ -2453,7 +2612,8 @@ async fn list_disks_via_ioreg(
         }
     }
 
-    // Only run `diskutil info` for non-system HFS+ / Microsoft Basic Data partitions.
+    // Only run `diskutil info` for non-system HFS+ / ISO9660 / UDF / Microsoft Basic Data partitions
+    // and unpartitioned bare whole disks (`Content == ""`) whose real type lives in `FilesystemType`.
     let mut parts_to_enrich = Vec::new();
     for d in &parsed.disks {
         if d.protocol == "Disk Image" {
@@ -2464,6 +2624,10 @@ async fn list_disks_via_ioreg(
                 continue;
             }
         }
+        if is_bare_whole_disk_candidate(d, &containers, &live_mounts) {
+            parts_to_enrich.push(d.dev_id.clone());
+            continue;
+        }
         let disk_is_system = d
             .partitions
             .iter()
@@ -2472,7 +2636,7 @@ async fn list_disks_via_ioreg(
             continue;
         }
         for p in &d.partitions {
-            if matches!(p.fs_type.as_str(), "hfs" | "basic_data") {
+            if matches!(p.fs_type.as_str(), "hfs" | "basic_data" | "cd9660" | "udf") {
                 parts_to_enrich.push(p.dev_id.clone());
             }
         }
@@ -2503,7 +2667,7 @@ async fn list_disks_via_ioreg(
             }
         }
         for p in &mut d.partitions {
-            if p.fs_type == "hfs" {
+            if matches!(p.fs_type.as_str(), "hfs" | "cd9660" | "udf") {
                 if let Some(info) = part_info.get(&p.dev_id) {
                     if let Some(ref vn) = info.volume_name {
                         if !vn.is_empty() {
@@ -2524,11 +2688,13 @@ async fn list_disks_via_ioreg(
                     if let Some(fr) = info.free_bytes {
                         p.free_bytes = fr;
                     }
-                    if let Some(enc) = info.encrypted {
-                        p.encrypted = enc;
-                    }
-                    if let Some(lk) = info.locked {
-                        p.locked = lk;
+                    if p.fs_type == "hfs" {
+                        if let Some(enc) = info.encrypted {
+                            p.encrypted = enc;
+                        }
+                        if let Some(lk) = info.locked {
+                            p.locked = lk;
+                        }
                     }
                 }
             } else if p.fs_type == "basic_data" {
@@ -2570,6 +2736,19 @@ async fn list_disks_via_ioreg(
             }
         }
         d.partitions.retain(|p| p.fs_type != "basic_data");
+        if is_bare_whole_disk_candidate(&d, &containers, &live_mounts) {
+            if let Some(info) = part_info.get(&d.dev_id) {
+                if let Some(vol) = build_bare_whole_disk_volume(
+                    &d.dev_id,
+                    &d.media_name,
+                    d.size_bytes,
+                    info,
+                    &live_mounts,
+                ) {
+                    d.partitions.push(vol);
+                }
+            }
+        }
         if !cs_volumes.is_empty() && d.partitions.iter().any(|p| p.fs_type == "corestorage") {
             d.partitions.retain(|p| p.fs_type != "corestorage");
             d.partitions.extend(cs_volumes.iter().cloned());
@@ -2639,7 +2818,7 @@ async fn list_disks_via_diskutil(target_disk_id: Option<&str>) -> Result<ListDis
         for part in &raw.partitions {
             if matches!(
                 classify_partition_fs(&part.content),
-                Some("hfs" | "basic_data")
+                Some("hfs" | "basic_data" | "cd9660" | "udf")
             ) && !is_system_mount_point(part.mount_point.as_deref())
             {
                 devs_to_query.push(part.dev_id.clone());
@@ -2716,7 +2895,7 @@ fn assemble_disks(
                 continue;
             };
 
-            if fs_type == "hfs" {
+            if matches!(fs_type, "hfs" | "cd9660" | "udf") {
                 let pinfo = info_map.get(&part.dev_id);
                 let name = pinfo
                     .and_then(|i| i.volume_name.clone())
@@ -2734,14 +2913,22 @@ fn assemble_disks(
                     .filter(|&s| s > 0)
                     .unwrap_or(part.size_bytes);
                 let free = pinfo.and_then(|i| i.free_bytes).unwrap_or(0);
-                let encrypted = pinfo.and_then(|i| i.encrypted).unwrap_or(false);
-                let locked = pinfo.and_then(|i| i.locked).unwrap_or(false);
+                let encrypted = if fs_type == "hfs" {
+                    pinfo.and_then(|i| i.encrypted).unwrap_or(false)
+                } else {
+                    false
+                };
+                let locked = if fs_type == "hfs" {
+                    pinfo.and_then(|i| i.locked).unwrap_or(false)
+                } else {
+                    false
+                };
 
                 partitions.push(VolumeInfo {
                     dev_id: part.dev_id.clone(),
                     name,
                     uuid,
-                    fs_type: "hfs".to_string(),
+                    fs_type: fs_type.to_string(),
                     role: "None".to_string(),
                     encrypted,
                     locked,
@@ -2838,28 +3025,57 @@ fn assemble_disks(
             }
         }
 
-        // Handle unpartitioned whole-disk HFS+ volumes if any
-        if raw.partitions.is_empty() && classify_partition_fs(&raw.content) == Some("hfs") {
-            partitions.push(VolumeInfo {
-                dev_id: raw.dev_id.clone(),
-                name: info
-                    .and_then(|i| i.volume_name.clone())
-                    .or_else(|| raw.volume_name.clone())
-                    .unwrap_or_else(|| raw.dev_id.clone()),
-                uuid: info
-                    .and_then(|i| i.volume_uuid.clone())
-                    .or_else(|| raw.volume_uuid.clone())
-                    .unwrap_or_default(),
-                fs_type: "hfs".to_string(),
-                role: "None".to_string(),
-                encrypted: info.and_then(|i| i.encrypted).unwrap_or(false),
-                locked: info.and_then(|i| i.locked).unwrap_or(false),
-                mount_point: info
-                    .and_then(|i| i.mount_point.clone())
-                    .or_else(|| raw.mount_point.clone()),
-                capacity_bytes: size_bytes,
-                free_bytes: info.and_then(|i| i.free_bytes).unwrap_or(0),
-            });
+        // Handle unpartitioned whole-disk HFS+ / ISO9660 / UDF or bare volumes with empty Content.
+        if raw.partitions.is_empty() {
+            if let Some(fs_type @ ("hfs" | "cd9660" | "udf")) = classify_partition_fs(&raw.content)
+            {
+                partitions.push(VolumeInfo {
+                    dev_id: raw.dev_id.clone(),
+                    name: info
+                        .and_then(|i| i.volume_name.clone())
+                        .or_else(|| raw.volume_name.clone())
+                        .unwrap_or_else(|| raw.dev_id.clone()),
+                    uuid: info
+                        .and_then(|i| i.volume_uuid.clone())
+                        .or_else(|| raw.volume_uuid.clone())
+                        .unwrap_or_default(),
+                    fs_type: fs_type.to_string(),
+                    role: "None".to_string(),
+                    encrypted: if fs_type == "hfs" {
+                        info.and_then(|i| i.encrypted).unwrap_or(false)
+                    } else {
+                        false
+                    },
+                    locked: if fs_type == "hfs" {
+                        info.and_then(|i| i.locked).unwrap_or(false)
+                    } else {
+                        false
+                    },
+                    mount_point: info
+                        .and_then(|i| i.mount_point.clone())
+                        .or_else(|| raw.mount_point.clone()),
+                    capacity_bytes: size_bytes,
+                    free_bytes: info.and_then(|i| i.free_bytes).unwrap_or(0),
+                });
+            } else if raw.content.trim().is_empty()
+                && !raw.is_apfs_container_synth
+                && !is_system_mount_point(
+                    info.and_then(|i| i.mount_point.as_deref())
+                        .or(raw.mount_point.as_deref()),
+                )
+            {
+                if let Some(info) = info {
+                    if let Some(vol) = build_bare_whole_disk_volume(
+                        &raw.dev_id,
+                        &media_name,
+                        size_bytes,
+                        info,
+                        &HashMap::new(),
+                    ) {
+                        partitions.push(vol);
+                    }
+                }
+            }
         }
 
         disks.push(DiskInfo {
@@ -3174,9 +3390,24 @@ pub async fn mount_volumes(
         .is_some_and(|s| !s.is_empty());
     let mut mounted_out = Vec::with_capacity(total_selected);
     for cand in selected {
-        let effective_ro = req.read_only || cand.vol.fs_type == "ntfs";
-        let supports_noowners = matches!(cand.vol.fs_type.as_str(), "apfs" | "hfs");
-        let effective_ignore_perms = req.ignore_permissions && supports_noowners;
+        let spec = resolve_mount_spec(&cand.vol.fs_type, req.read_only, req.ignore_permissions)?;
+        if spec.fs == "ntfs" {
+            if let Err(e) = check_ntfs_mount_available(Path::new(MOUNT_NTFS_BIN)) {
+                if total_selected > 1
+                    && !has_volume_filter
+                    && is_secondary_non_apple_fs(&cand.vol.fs_type)
+                {
+                    warn!(
+                        "skipping secondary {} volume {} ({}): {}",
+                        cand.vol.fs_type, cand.vol.dev_id, cand.vol.name, e
+                    );
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+        let effective_ro = spec.read_only;
+        let effective_ignore_perms = spec.ignore_permissions;
         let vol_id = registry.allocate_vol_id();
         let mount_path = PathBuf::from(format!("{MOUNT_BASE_DIR}/vol_{vol_id}"));
 
@@ -3235,22 +3466,39 @@ pub async fn mount_volumes(
                 .get(&cand.vol.dev_id)
                 .map(|m| m.mount_point.clone())
                 .or_else(|| cand.vol.mount_point.clone());
+            let mut adopted_ro = None;
             if let Some(existing_mp) = pre_mp {
                 if let Err(e) = ensure_unmounted(&cand.vol.dev_id, &existing_mp, false).await {
-                    if total_selected > 1
-                        && !has_volume_filter
-                        && is_secondary_non_apple_fs(&cand.vol.fs_type)
-                    {
-                        warn!(
-                            "skipping secondary {} volume {} ({}): unmount failed: {}",
-                            cand.vol.fs_type, cand.vol.dev_id, cand.vol.name, e
-                        );
-                        continue;
+                    if matches!(spec.fs, "cd9660" | "udf") {
+                        let after = tokio::task::spawn_blocking(query_live_mounts)
+                            .await
+                            .unwrap_or_default();
+                        if let Some(lm) = after.get(&normalize_dev_id(&cand.vol.dev_id)) {
+                            if lm.read_only {
+                                info!(
+                                    "adopted pre-mounted read-only {} volume {} at {} (unmount failed: {})",
+                                    spec.fs, cand.vol.dev_id, lm.mount_point, e
+                                );
+                                adopted_ro = Some(PathBuf::from(&lm.mount_point));
+                            }
+                        }
                     }
-                    return Err(e);
+                    if adopted_ro.is_none() {
+                        if total_selected > 1
+                            && !has_volume_filter
+                            && is_secondary_non_apple_fs(&cand.vol.fs_type)
+                        {
+                            warn!(
+                                "skipping secondary {} volume {} ({}): unmount failed: {}",
+                                cand.vol.fs_type, cand.vol.dev_id, cand.vol.name, e
+                            );
+                            continue;
+                        }
+                        return Err(e);
+                    }
                 }
             }
-            None
+            adopted_ro
         };
 
         let actual_path = match actual_path {
@@ -3730,6 +3978,75 @@ async fn run_mount_cmd_retry_busy(
     unreachable!("loop returns when attempt reaches max")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MountSpec {
+    fs: &'static str,
+    direct_bin: &'static str,
+    read_only: bool,
+    ignore_permissions: bool,
+}
+
+fn resolve_mount_spec(
+    fs_type: &str,
+    read_only: bool,
+    ignore_permissions: bool,
+) -> Result<MountSpec, DiskError> {
+    let (fs, direct_bin, force_ro, supports_noowners) = match fs_type {
+        "apfs" => ("apfs", MOUNT_APFS_BIN, false, true),
+        "hfs" => ("hfs", MOUNT_HFS_BIN, false, true),
+        "exfat" => ("exfat", MOUNT_EXFAT_BIN, false, false),
+        "msdos" => ("msdos", MOUNT_MSDOS_BIN, false, false),
+        "ntfs" => ("ntfs", MOUNT_NTFS_BIN, true, false),
+        "cd9660" => ("cd9660", MOUNT_CD9660_BIN, true, false),
+        "udf" => ("udf", MOUNT_UDF_BIN, true, false),
+        other => {
+            return Err(DiskError::new(
+                darwin_errno::ENOTSUP,
+                format!("unsupported filesystem type for mount: {other}"),
+            ));
+        }
+    };
+    Ok(MountSpec {
+        fs,
+        direct_bin,
+        read_only: read_only || force_ro,
+        ignore_permissions: ignore_permissions && supports_noowners,
+    })
+}
+
+fn check_ntfs_mount_available(mount_ntfs_path: &Path) -> Result<(), DiskError> {
+    if !mount_ntfs_path.exists() {
+        return Err(DiskError::new(darwin_errno::ENOTSUP, NTFS_UNSUPPORTED_MSG));
+    }
+    Ok(())
+}
+
+fn build_mount_opts(spec: &MountSpec) -> String {
+    let mut opts = Vec::new();
+    if spec.read_only {
+        opts.push("rdonly");
+    }
+    if spec.ignore_permissions {
+        opts.push("noowners");
+    }
+    opts.join(",")
+}
+
+fn build_direct_mount_args<'a>(
+    opt_str: &'a str,
+    dev_node: &'a str,
+    mnt_str: &'a str,
+) -> Vec<&'a str> {
+    let mut direct_args = Vec::new();
+    if !opt_str.is_empty() {
+        direct_args.push("-o");
+        direct_args.push(opt_str);
+    }
+    direct_args.push(dev_node);
+    direct_args.push(mnt_str);
+    direct_args
+}
+
 async fn mount_single_volume(
     dev_id: &str,
     fs_type: &str,
@@ -3738,37 +4055,22 @@ async fn mount_single_volume(
     ignore_permissions: bool,
     is_encrypted: bool,
 ) -> Result<PathBuf, DiskError> {
+    let spec = resolve_mount_spec(fs_type, read_only, ignore_permissions)?;
+    if spec.fs == "ntfs" {
+        check_ntfs_mount_available(Path::new(MOUNT_NTFS_BIN))?;
+    }
+    let fs = spec.fs;
+    let direct_bin = spec.direct_bin;
+    let effective_ro = spec.read_only;
+    let effective_ignore_perms = spec.ignore_permissions;
+
     let dev_node = format!("/dev/{}", normalize_dev_id(dev_id));
     let mnt_str = mount_path.to_string_lossy().into_owned();
-
-    let (fs, direct_bin, supports_noowners) = match fs_type {
-        "hfs" => ("hfs", MOUNT_HFS_BIN, true),
-        "exfat" => ("exfat", MOUNT_EXFAT_BIN, false),
-        "msdos" => ("msdos", MOUNT_MSDOS_BIN, false),
-        "ntfs" => ("ntfs", MOUNT_NTFS_BIN, false),
-        _ => ("apfs", MOUNT_APFS_BIN, true),
-    };
-    let effective_ro = read_only || fs == "ntfs";
-    let effective_ignore_perms = ignore_permissions && supports_noowners;
-
-    let mut opts = Vec::new();
-    if effective_ro {
-        opts.push("rdonly");
-    }
-    if effective_ignore_perms {
-        opts.push("noowners");
-    }
-    let opt_str = opts.join(",");
+    let opt_str = build_mount_opts(&spec);
 
     // Attempt 1 (FAST PATH): invoke `/sbin/mount_<fs>` directly to avoid `/sbin/mount` / `diskutil` overhead.
     if Path::new(direct_bin).exists() {
-        let mut direct_args: Vec<&str> = Vec::new();
-        if !opt_str.is_empty() {
-            direct_args.push("-o");
-            direct_args.push(&opt_str);
-        }
-        direct_args.push(&dev_node);
-        direct_args.push(&mnt_str);
+        let direct_args = build_direct_mount_args(&opt_str, &dev_node, &mnt_str);
 
         match run_mount_cmd_retry_busy(
             dev_id,
@@ -6266,5 +6568,404 @@ mod tests {
         let probed = extract_probe_disk_response(&list, "disk4", true);
         assert_eq!(probed.hfs_volumes.len(), 2);
         assert_eq!(probed.hfs_volumes[1].fs_type, "exfat");
+    }
+
+    #[test]
+    fn cd9660_udf_classification_and_forced_readonly_mount_args() {
+        for fs in ["cd9660", "udf"] {
+            assert!(is_mountable_partition_fs(fs));
+            assert!(!is_secondary_non_apple_fs(fs));
+        }
+        for fs in ["exfat", "msdos", "ntfs"] {
+            assert!(is_mountable_partition_fs(fs));
+            assert!(is_secondary_non_apple_fs(fs));
+        }
+
+        for content in [
+            "Apple_ISO",
+            "CD_ROM_Mode_1",
+            "CD_ROM_Mode_2",
+            "CD_ROM_Mode_2_Form_1",
+            "CD_ROM_Mode_2_Form_2",
+            "cd9660",
+            "iso9660",
+        ] {
+            assert_eq!(classify_partition_fs(content), Some("cd9660"), "{content}");
+        }
+        for content in ["Apple_UDF", "UDF", "udf"] {
+            assert_eq!(classify_partition_fs(content), Some("udf"), "{content}");
+        }
+        assert_eq!(classify_partition_fs("Apple_partition_map"), None);
+
+        assert_eq!(normalize_basic_data_fs("cd9660"), Some("cd9660"));
+        assert_eq!(normalize_basic_data_fs("ISO9660"), Some("cd9660"));
+        assert_eq!(normalize_basic_data_fs("ISO 9660"), Some("cd9660"));
+        assert_eq!(normalize_basic_data_fs("udf"), Some("udf"));
+        assert_eq!(normalize_basic_data_fs("Universal Disk Format"), Some("udf"));
+        assert_eq!(normalize_bare_disk_fs("hfs"), Some("hfs"));
+        assert_eq!(normalize_bare_disk_fs("HFS+"), Some("hfs"));
+        assert_eq!(normalize_bare_disk_fs("HFSX"), Some("hfs"));
+        assert_eq!(normalize_bare_disk_fs("ext4"), None);
+
+        let cd_spec = resolve_mount_spec("cd9660", false, true).unwrap();
+        assert_eq!(cd_spec.fs, "cd9660");
+        assert_eq!(cd_spec.direct_bin, MOUNT_CD9660_BIN);
+        assert!(cd_spec.read_only);
+        assert!(!cd_spec.ignore_permissions);
+        let cd_opts = build_mount_opts(&cd_spec);
+        assert_eq!(cd_opts, "rdonly");
+        assert_eq!(
+            build_direct_mount_args(&cd_opts, "/dev/disk2", "/Volumes/anymacfs_mnt/vol_1"),
+            vec!["-o", "rdonly", "/dev/disk2", "/Volumes/anymacfs_mnt/vol_1"]
+        );
+
+        let udf_spec = resolve_mount_spec("udf", false, true).unwrap();
+        assert_eq!(udf_spec.fs, "udf");
+        assert_eq!(udf_spec.direct_bin, MOUNT_UDF_BIN);
+        assert!(udf_spec.read_only);
+        assert!(!udf_spec.ignore_permissions);
+        let udf_opts = build_mount_opts(&udf_spec);
+        assert_eq!(udf_opts, "rdonly");
+        assert_eq!(
+            build_direct_mount_args(&udf_opts, "/dev/disk3", "/Volumes/anymacfs_mnt/vol_2"),
+            vec!["-o", "rdonly", "/dev/disk3", "/Volumes/anymacfs_mnt/vol_2"]
+        );
+
+        // Bare exFAT / FAT32 whole-disk args in both RO and RW modes (no `noowners`).
+        let exfat_ro = resolve_mount_spec("exfat", true, true).unwrap();
+        assert_eq!(exfat_ro.direct_bin, MOUNT_EXFAT_BIN);
+        assert!(exfat_ro.read_only && !exfat_ro.ignore_permissions);
+        let exfat_ro_opts = build_mount_opts(&exfat_ro);
+        assert_eq!(
+            build_direct_mount_args(&exfat_ro_opts, "/dev/disk2", "/Volumes/anymacfs_mnt/vol_3"),
+            vec!["-o", "rdonly", "/dev/disk2", "/Volumes/anymacfs_mnt/vol_3"]
+        );
+        let exfat_rw = resolve_mount_spec("exfat", false, true).unwrap();
+        let exfat_rw_opts = build_mount_opts(&exfat_rw);
+        assert_eq!(exfat_rw_opts, "");
+        assert_eq!(
+            build_direct_mount_args(&exfat_rw_opts, "/dev/disk2", "/Volumes/anymacfs_mnt/vol_3"),
+            vec!["/dev/disk2", "/Volumes/anymacfs_mnt/vol_3"]
+        );
+
+        let msdos_ro = resolve_mount_spec("msdos", true, true).unwrap();
+        assert_eq!(msdos_ro.direct_bin, MOUNT_MSDOS_BIN);
+        assert_eq!(build_mount_opts(&msdos_ro), "rdonly");
+        let msdos_rw = resolve_mount_spec("msdos", false, true).unwrap();
+        assert_eq!(build_mount_opts(&msdos_rw), "");
+        assert_eq!(
+            build_direct_mount_args("", "/dev/disk4", "/Volumes/anymacfs_mnt/vol_4"),
+            vec!["/dev/disk4", "/Volumes/anymacfs_mnt/vol_4"]
+        );
+
+        let hfs_spec = resolve_mount_spec("hfs", true, true).unwrap();
+        assert_eq!(hfs_spec.direct_bin, MOUNT_HFS_BIN);
+        assert_eq!(build_mount_opts(&hfs_spec), "rdonly,noowners");
+        let apfs_spec = resolve_mount_spec("apfs", false, true).unwrap();
+        assert_eq!(apfs_spec.direct_bin, MOUNT_APFS_BIN);
+        assert_eq!(build_mount_opts(&apfs_spec), "noowners");
+    }
+
+    #[tokio::test]
+    async fn mount_single_volume_rejects_unknown_fs_and_missing_ntfs() {
+        for unknown in ["ext4", "btrfs", "xfs", ""] {
+            let err = resolve_mount_spec(unknown, true, false).unwrap_err();
+            assert_eq!(err.darwin_errno, darwin_errno::ENOTSUP);
+
+            let err2 = mount_single_volume(
+                "disk99",
+                unknown,
+                Path::new("/nonexistent"),
+                true,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err2.darwin_errno, darwin_errno::ENOTSUP);
+            assert!(err2.message.contains("unsupported filesystem"));
+        }
+
+        let ntfs_err = check_ntfs_mount_available(Path::new("/nonexistent/mount_ntfs")).unwrap_err();
+        assert_eq!(ntfs_err.darwin_errno, darwin_errno::ENOTSUP);
+        assert_eq!(ntfs_err.message, NTFS_UNSUPPORTED_MSG);
+
+        if !Path::new(MOUNT_NTFS_BIN).exists() {
+            let err = mount_single_volume(
+                "disk99",
+                "ntfs",
+                Path::new("/nonexistent"),
+                true,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.darwin_errno, darwin_errno::ENOTSUP);
+            assert_eq!(err.message, NTFS_UNSUPPORTED_MSG);
+        }
+    }
+
+    #[test]
+    fn bare_whole_disk_discovery_for_hfs_cd9660_udf_exfat_msdos() {
+        let bare_ioreg_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<array>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>ANYMACFS-TGT Media</string>
+        <key>BSD Name</key>
+        <string>disk2</string>
+        <key>Content</key>
+        <string></string>
+        <key>Size</key>
+        <integer>41943040</integer>
+        <key>Whole</key>
+        <true/>
+    </dict>
+</array>
+</plist>"#;
+
+        let parsed = parse_ioreg_iomedia_plist(bare_ioreg_xml, &HashMap::new()).unwrap();
+        assert_eq!(parsed.disks.len(), 1);
+        let d = &parsed.disks[0];
+        assert!(d.content.is_empty());
+        assert!(!d.has_any_partition);
+        assert!(is_bare_whole_disk_candidate(d, &parsed.containers, &HashMap::new()));
+
+        let mut sys_mounts = HashMap::new();
+        sys_mounts.insert(
+            "disk2".to_string(),
+            LiveMountInfo {
+                mount_point: "/private/var/tmp".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(!is_bare_whole_disk_candidate(d, &parsed.containers, &sys_mounts));
+
+        let mut user_mounts = HashMap::new();
+        user_mounts.insert(
+            "disk2".to_string(),
+            LiveMountInfo {
+                mount_point: "/Volumes/PROBEISO".to_string(),
+                capacity_bytes: 41_943_040,
+                free_bytes: 0,
+                block_size: 2048,
+                read_only: true,
+            },
+        );
+        assert!(is_bare_whole_disk_candidate(d, &parsed.containers, &user_mounts));
+
+        for (raw_fs, expected_fs, label) in [
+            ("hfs", "hfs", "BareHFS"),
+            ("cd9660", "cd9660", "PROBEISO"),
+            ("udf", "udf", "PROBEUDF"),
+            ("exfat", "exfat", "PROBEEXFAT"),
+            ("msdos", "msdos", "PROBEFAT32"),
+            ("ntfs", "ntfs", "PROBENTFS"),
+        ] {
+            let mut info_dict = plist::Dictionary::new();
+            info_dict.insert("FilesystemType".into(), plist::Value::String(raw_fs.into()));
+            info_dict.insert("VolumeName".into(), plist::Value::String(label.into()));
+            let info = parse_diskutil_info_dict(&info_dict);
+
+            let vol = build_bare_whole_disk_volume(
+                "disk2",
+                "ANYMACFS-TGT Media",
+                41_943_040,
+                &info,
+                &user_mounts,
+            )
+            .expect("bare whole disk should be recognized");
+            assert_eq!(vol.dev_id, "disk2");
+            assert_eq!(vol.fs_type, expected_fs);
+            assert_eq!(vol.name, label);
+            assert_eq!(vol.mount_point.as_deref(), Some("/Volumes/PROBEISO"));
+
+            let list_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>AllDisksAndPartitions</key>
+    <array>
+        <dict>
+            <key>Content</key>
+            <string></string>
+            <key>DeviceIdentifier</key>
+            <string>disk2</string>
+            <key>Size</key>
+            <integer>41943040</integer>
+        </dict>
+    </array>
+</dict>
+</plist>"#;
+            let parsed_list = parse_diskutil_list_dict(&parse_plist_dict(list_xml).unwrap());
+            let mut info_map = HashMap::new();
+            info_map.insert("disk2".to_string(), info);
+            let disks = assemble_disks(&parsed_list, &HashSet::new(), &[], &info_map, None);
+            assert_eq!(disks.len(), 1);
+            assert_eq!(disks[0].partitions.len(), 1);
+            assert_eq!(disks[0].partitions[0].fs_type, expected_fs);
+            assert_eq!(disks[0].partitions[0].dev_id, "disk2");
+        }
+    }
+
+    #[test]
+    fn parse_ioreg_apm_apple_partition_scheme_fixture() {
+        assert_eq!(
+            classify_partition_scheme("Apple_partition_scheme", ""),
+            Some(PartitionScheme::Apm)
+        );
+        assert_eq!(
+            classify_partition_scheme("", "IOApplePartitionScheme"),
+            Some(PartitionScheme::Apm)
+        );
+        assert_eq!(
+            classify_partition_scheme("GUID_partition_scheme", ""),
+            Some(PartitionScheme::Gpt)
+        );
+        assert_eq!(
+            classify_partition_scheme("FDisk_partition_scheme", ""),
+            Some(PartitionScheme::Mbr)
+        );
+
+        let apm_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<array>
+    <dict>
+        <key>IOObjectClass</key>
+        <string>IOMedia</string>
+        <key>IORegistryEntryName</key>
+        <string>ANYMACFS-TGT Media</string>
+        <key>BSD Name</key>
+        <string>disk26</string>
+        <key>Content</key>
+        <string>Apple_partition_scheme</string>
+        <key>Size</key>
+        <integer>104857600</integer>
+        <key>Whole</key>
+        <true/>
+        <key>IORegistryEntryChildren</key>
+        <array>
+            <dict>
+                <key>IOObjectClass</key>
+                <string>IOApplePartitionScheme</string>
+                <key>IORegistryEntryChildren</key>
+                <array>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>Apple</string>
+                        <key>BSD Name</key>
+                        <string>disk26s1</string>
+                        <key>Content</key>
+                        <string>Apple_partition_map</string>
+                        <key>Size</key>
+                        <integer>32256</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>LegacyMac</string>
+                        <key>BSD Name</key>
+                        <string>disk26s2</string>
+                        <key>Content</key>
+                        <string>Apple_HFS</string>
+                        <key>Size</key>
+                        <integer>52428800</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>IsoTrack</string>
+                        <key>BSD Name</key>
+                        <string>disk26s3</string>
+                        <key>Content</key>
+                        <string>Apple_ISO</string>
+                        <key>Size</key>
+                        <integer>10485760</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>UdfTrack</string>
+                        <key>BSD Name</key>
+                        <string>disk26s4</string>
+                        <key>Content</key>
+                        <string>Apple_UDF</string>
+                        <key>Size</key>
+                        <integer>10485760</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                    <dict>
+                        <key>IOObjectClass</key>
+                        <string>IOMedia</string>
+                        <key>IORegistryEntryName</key>
+                        <string>CaseSensHFS</string>
+                        <key>BSD Name</key>
+                        <string>disk26s5</string>
+                        <key>Content</key>
+                        <string>Apple_HFSX</string>
+                        <key>Size</key>
+                        <integer>10485760</integer>
+                        <key>Whole</key>
+                        <false/>
+                    </dict>
+                </array>
+            </dict>
+        </array>
+    </dict>
+</array>
+</plist>"#;
+
+        let parsed = parse_ioreg_iomedia_plist(apm_xml, &HashMap::new()).unwrap();
+        assert_eq!(parsed.disks.len(), 1);
+        let d = &parsed.disks[0];
+        assert_eq!(d.content, "Apple_partition_scheme");
+        assert!(d.has_any_partition);
+        assert!(!is_bare_whole_disk_candidate(d, &parsed.containers, &HashMap::new()));
+        assert_eq!(d.partitions.len(), 4);
+        assert_eq!(
+            d.partitions
+                .iter()
+                .map(|p| (p.dev_id.as_str(), p.fs_type.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("disk26s2", "hfs"),
+                ("disk26s3", "cd9660"),
+                ("disk26s4", "udf"),
+                ("disk26s5", "hfs"),
+            ]
+        );
+
+        let list = ListDisksResponse {
+            disks: vec![DiskInfo {
+                dev_id: d.dev_id.clone(),
+                media_name: d.media_name.clone(),
+                size_bytes: d.size_bytes,
+                sector_size: d.sector_size,
+                protocol: d.protocol.clone(),
+                removable: d.removable,
+                internal: d.internal,
+                ejectable: d.ejectable,
+                partitions: d.partitions.clone(),
+            }],
+            containers: vec![],
+        };
+        let probed = extract_probe_disk_response(&list, "disk26", true);
+        assert_eq!(probed.hfs_volumes.len(), 4);
+        assert!(probe_disk_response_is_ready(&probed));
     }
 }
