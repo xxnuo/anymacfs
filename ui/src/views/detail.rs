@@ -499,16 +499,48 @@ fn host_disk_hero_header(
                     } else {
                         "内置"
                     };
-                    format!(
-                        "{fs_label} · {} · {} · {iface}",
-                        snapshot.path,
-                        format_disk_size_decimal(snapshot.size_bytes)
-                    )
+                    let mut parts = vec![
+                        fs_label,
+                        snapshot.path.clone(),
+                        format_disk_size_decimal(snapshot.size_bytes),
+                        iface.to_owned(),
+                    ];
+                    if let Some(detail) = snapshot
+                        .format_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(detail.to_owned());
+                    }
+                    parts.join(" · ")
                 })
             })
             .unwrap_or_default()
     });
     let hw_ro_memo = computed(move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.read_only)));
+    let format_ro_memo =
+        computed(move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.format_read_only)));
+    let effective_ro_memo = computed(move || hw_ro_memo.get() || format_ro_memo.get());
+    let format_label_memo = computed(move || {
+        disk_memo.with(|d| {
+            d.as_ref()
+                .and_then(|x| x.format_label.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    let unsupported_reason_memo = computed(move || {
+        disk_memo.with(|d| {
+            d.as_ref()
+                .and_then(|x| x.unsupported_reason.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    let has_unsupported_memo = computed(move || unsupported_reason_memo.with(Option::is_some));
     let is_protected_memo = computed(move || {
         disk_memo.with(|d| {
             d.as_ref()
@@ -549,12 +581,34 @@ fn host_disk_hero_header(
                                 .text_color(move || tokens::foreground()),
                         )
                         .child(when(
+                            move || format_label_memo.with(Option::is_some),
+                            move || {
+                                wp::badge(move || format_label_memo.get().unwrap_or_default())
+                                    .preserve_case(true)
+                                    .variant(move || {
+                                        if has_unsupported_memo.get() {
+                                            BadgeVariant::Danger
+                                        } else {
+                                            BadgeVariant::Default
+                                        }
+                                    })
+                            },
+                        ))
+                        .child(when(
                             move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.has_apple_fs)),
                             || wp::badge("Apple FS").preserve_case(true).variant(BadgeVariant::Info),
                         ))
                         .child(when(
+                            move || has_unsupported_memo.get(),
+                            || wp::badge("暂不支持").variant(BadgeVariant::Danger),
+                        ))
+                        .child(when(
                             move || hw_ro_memo.get(),
                             || wp::badge("硬件只读").variant(BadgeVariant::Warning),
+                        ))
+                        .child(when(
+                            move || format_ro_memo.get() && !hw_ro_memo.get(),
+                            || wp::badge("格式只读").variant(BadgeVariant::Warning),
                         ))
                         .child(when(
                             move || access_denied_memo.get(),
@@ -576,11 +630,12 @@ fn host_disk_hero_header(
                         ))
                         .child(when(
                             move || {
-                                disk_memo.with(|d| {
-                                    d.as_ref().is_some_and(|x| {
-                                        !x.is_system_disk && !x.has_apple_fs && !x.access_denied
+                                !has_unsupported_memo.get()
+                                    && disk_memo.with(|d| {
+                                        d.as_ref().is_some_and(|x| {
+                                            !x.is_system_disk && !x.has_apple_fs && !x.access_denied
+                                        })
                                     })
-                                })
                             },
                             || wp::badge("非 Mac 格式").variant(BadgeVariant::Default),
                         )),
@@ -608,36 +663,51 @@ fn host_disk_hero_header(
                             .on_press(move || store.wake_from_sleep())
                     },
                 ))
-                .child(crate::views::compact_toggle(
-                    "只读保护",
-                    move || {
-                        let Some(d) = disk_memo.get() else {
-                            return false;
-                        };
-                        store.is_ro_preferred(&d.path, d.read_only)
-                    },
-                    false,
-                    "RO",
-                    "RW",
-                    move |v| {
-                        if let Some(d) = disk_memo.get_untracked()
-                            && !d.read_only
-                        {
-                            store.set_ro_preferred(d.path, v);
-                        }
-                    },
-                ))
+                .child(dynamic(move || {
+                    let toggle_disabled = effective_ro_memo.get() || has_unsupported_memo.get();
+                    crate::views::compact_toggle(
+                        "只读保护",
+                        move || {
+                            let Some(d) = disk_memo.get() else {
+                                return false;
+                            };
+                            store.is_ro_preferred(&d.path, d.read_only || d.format_read_only)
+                        },
+                        toggle_disabled,
+                        "RO",
+                        "RW",
+                        move |v| {
+                            if let Some(d) = disk_memo.get_untracked()
+                                && !d.read_only
+                                && !d.format_read_only
+                                && d.unsupported_reason
+                                    .as_deref()
+                                    .is_none_or(|s| s.trim().is_empty())
+                            {
+                                store.set_ro_preferred(d.path, v);
+                            }
+                        },
+                    )
+                }))
                 .child(
                     wp::button("挂载硬盘")
                         .primary()
                         .small()
                         .disabled(move || {
                             store.action_busy.get()
+                                || has_unsupported_memo.get()
                                 || (is_protected_memo.get() && !store.system_disks_unlocked.get())
                         })
                         .on_press(move || {
                             if let Some(d) = disk_memo.get_untracked() {
-                                let ro = store.is_ro_preferred(&d.path, d.read_only);
+                                if d.unsupported_reason
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    return;
+                                }
+                                let ro =
+                                    store.is_ro_preferred(&d.path, d.read_only || d.format_read_only);
                                 store.mount_target(d.path, ro);
                             }
                         }),
@@ -1420,6 +1490,46 @@ fn host_disk_overview_tab(
         computed(move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.access_denied)));
     let can_elevate_memo =
         computed(move || store.is_desktop_native() && store.status.with(|s| s.can_elevate));
+    let unsupported_reason_memo = computed(move || {
+        disk_memo.with(|d| {
+            d.as_ref()
+                .and_then(|x| x.unsupported_reason.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    let readonly_lock_memo = computed(move || {
+        disk_memo.with(|d| {
+            let Some(x) = d.as_ref() else {
+                return None;
+            };
+            if x.unsupported_reason
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return None;
+            }
+            if x.format_read_only {
+                let detail = x
+                    .format_detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(detail) = detail {
+                    Some(format!(
+                        "该格式仅支持只读挂载（{detail}），已锁定为只读保护模式。"
+                    ))
+                } else {
+                    Some("该格式仅支持只读挂载，已锁定为只读保护模式。".to_owned())
+                }
+            } else if x.read_only {
+                Some("该设备为硬件只读，仅支持只读挂载，已锁定为只读保护模式。".to_owned())
+            } else {
+                None
+            }
+        })
+    });
 
     scroll()
         .w_full()
@@ -1431,6 +1541,46 @@ fn host_disk_overview_tab(
                 .flex_col()
                 .p(px(tokens::SPACE_6))
                 .gap(px(tokens::SPACE_4))
+                .child(when(
+                    move || unsupported_reason_memo.with(Option::is_some),
+                    move || {
+                        view()
+                            .w_full()
+                            .p(px(tokens::SPACE_3))
+                            .bg(move || tokens::surface())
+                            .border_1()
+                            .border_color(move || tokens::border())
+                            .border_l(px(tokens::ACCENT_BAR))
+                            .border_l_color(move || tokens::danger())
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                text("暂不支持挂载此格式")
+                                    .text_size(px(tokens::TYPE_BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || tokens::danger()),
+                            )
+                            .child(wp::caption(move || {
+                                unsupported_reason_memo.get().unwrap_or_default()
+                            }))
+                    },
+                ))
+                .child(when(
+                    move || readonly_lock_memo.with(Option::is_some),
+                    move || {
+                        view()
+                            .w_full()
+                            .p(px(tokens::SPACE_3))
+                            .bg(move || tokens::surface())
+                            .border_1()
+                            .border_color(move || tokens::border())
+                            .border_l(px(tokens::ACCENT_BAR))
+                            .border_l_color(move || tokens::warning())
+                            .child(wp::caption(move || {
+                                readonly_lock_memo.get().unwrap_or_default()
+                            }))
+                    },
+                ))
                 .child(when(
                     move || access_denied_memo.get(),
                     move || {
@@ -1515,8 +1665,12 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || {
                         disk_memo.with(|d| {
-                            d.as_ref()
-                                .is_some_and(|x| !crate::state::is_apple_candidate_disk(x))
+                            d.as_ref().is_some_and(|x| {
+                                !crate::state::is_apple_candidate_disk(x)
+                                    && x.unsupported_reason
+                                        .as_deref()
+                                        .is_none_or(|s| s.trim().is_empty())
+                            })
                         })
                     },
                     move || {
@@ -1620,7 +1774,7 @@ fn host_disk_overview_tab(
                                         if p.fs_type.trim().is_empty() {
                                             "未知".to_owned()
                                         } else {
-                                            p.fs_type.to_uppercase()
+                                            format_volume_fs_badge(&p.fs_type)
                                         }
                                     })))
                                     .child(
@@ -1669,7 +1823,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                         .child(wp::dialog_title().text("挂载磁盘镜像"))
                         .child(
                             wp::dialog_description()
-                                .text("支持 .dmg / .img / .qcow2 / .raw / .iso 镜像文件。"),
+                                .text("支持 .img / .raw / .qcow2 / .dmg / .vmdk / .vhdx / .vhd / .iso / .cdr（兼容 .bin / .dd）。DMG（zlib/bzip2/未压缩）与 ISO/CDR 自动只读挂载；加密/LZFSE/LZMA DMG 与 VDI 暂不支持。"),
                         ),
                 )
                 .child(
@@ -2001,10 +2155,14 @@ pub fn format_volume_fs_badge(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "apfs" => "APFS".to_owned(),
-        "hfs" | "hfs+" | "hfsplus" => "HFS+".to_owned(),
+        "hfs" | "hfs+" | "hfsplus" | "hfsx" => "HFS+".to_owned(),
         "exfat" => "exFAT".to_owned(),
-        "msdos" | "vfat" | "fat32" | "fat16" | "fat12" => "FAT32".to_owned(),
+        "msdos" | "vfat" | "fat32" => "FAT32".to_owned(),
+        "fat16" => "FAT16".to_owned(),
+        "fat12" => "FAT12".to_owned(),
         "ntfs" => "NTFS".to_owned(),
+        "cd9660" | "iso9660" | "apple_iso" => "ISO9660".to_owned(),
+        "udf" => "UDF".to_owned(),
         _ => trimmed.to_uppercase(),
     }
 }
@@ -2028,22 +2186,33 @@ pub fn host_disk_fs_summary(d: &HostDiskInfo) -> String {
     let mut apple = Vec::new();
     let mut other = Vec::new();
     for p in &d.partitions {
-        let t = p.fs_type.trim().to_uppercase();
-        if t.is_empty() || t == "未探测" {
+        let raw = p.fs_type.trim();
+        if raw.is_empty() || raw == "未探测" {
             continue;
         }
-        if matches!(t.as_str(), "APFS" | "HFS+" | "HFSPLUS" | "CORESTORAGE") {
-            let norm = if t == "HFSPLUS" { "HFS+".to_owned() } else { t };
+        let upper = raw.to_ascii_uppercase();
+        if matches!(upper.as_str(), "APFS" | "HFS" | "HFS+" | "HFSPLUS" | "HFSX" | "CORESTORAGE") {
+            let norm = format_volume_fs_badge(raw);
             if !apple.contains(&norm) {
                 apple.push(norm);
             }
-        } else if !other.contains(&t) {
-            other.push(t);
+        } else {
+            let norm = format_volume_fs_badge(raw);
+            if !other.contains(&norm) {
+                other.push(norm);
+            }
         }
     }
     apple.extend(other);
     if apple.is_empty() {
-        if d.has_apple_fs {
+        if let Some(label) = d
+            .format_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            label.to_owned()
+        } else if d.has_apple_fs {
             "Apple FS".to_owned()
         } else if d.partitions.iter().any(|p| p.fs_type.trim() == "未探测") {
             "未探测".to_owned()

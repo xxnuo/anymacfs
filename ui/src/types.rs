@@ -189,6 +189,14 @@ pub struct HostDiskInfo {
     pub physical_sector_size: u32,
     pub partitions: Vec<HostPartitionInfo>,
     pub recommended_mount_cmd: String,
+    #[serde(default)]
+    pub format_label: Option<String>,
+    #[serde(default)]
+    pub format_detail: Option<String>,
+    #[serde(default)]
+    pub format_read_only: bool,
+    #[serde(default)]
+    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

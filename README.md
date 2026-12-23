@@ -10,7 +10,7 @@
 
 | 方案 | 支持格式 | 读写能力 | 加密盘 (FileVault) | 写盘安全性 | 费用与开源 | 上手与维护 |
 |---|---|---|---|---|---|---|
-| **anymacfs（本方案）** | APFS / HFS+ 等 macOS 全格式 | 完整读写 | 原生支持 | 苹果原版驱动，可靠不伤盘 | 免费开源 | 单文件 / Docker 开箱即用，自带网页控制台，不挑内核 |
+| **anymacfs（本方案）** | APFS / HFS+ / exFAT / FAT32 / ISO9660 / UDF | 完整读写（光盘与 DMG 只读） | 原生支持 | 苹果原版驱动，可靠不伤盘 | 免费开源 | 单文件 / Docker 开箱即用，自带网页控制台，不挑内核 |
 | **apfs-fuse** | 仅 APFS | 仅只读（不能写） | 仅只读 | 只读不改数据 | 免费开源 | 需自行安装或编译，无法写入 |
 | **linux-apfs-rw** | 仅 APFS | 实验性写入 | 不支持完整加密写 | 逆向驱动，写盘有损盘风险 | 免费开源 | 需编译内核模块，升级内核易失效 |
 | **商业闭源驱动（如 Paragon）** | APFS / HFS+（通常分售） | 完整读写 | 受限 / 部分不支持 | 第三方闭源驱动 | 付费闭源 | 依赖内核模块，新 Linux 内核适配滞后 |
@@ -45,6 +45,12 @@ docker compose -f docker/docker-compose.yml up
 ```
 
 **统一 Rust 前端**：Web 与 Linux 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui`（Metro 风格界面，已取代旧 `webui/` React/pnpm 前端）。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（`nsh package --target web`，嵌入 `dist/anymacfs`）与 `dist/anymacfs-desktop`。
+
+## 支持格式
+
+- **镜像格式（QEMU 10.2.4 实测支持）**：`RAW`（`.img` / `.raw` / `.bin` / `.dd`）、`QCOW2`（无压缩 / `zlib` / `zstd`）、`DMG`（`zlib` / `bzip2` / 未压缩 `UDRW`，强制只读）、`VMDK`（sparse / `monolithicFlat` 可读写，`streamOptimized` 只读）、`VHDX`、`VHD`（`VPC` dynamic / fixed）、`ISO` / `CDR`（强制只读）。
+- **文件系统（macOS Sequoia 15.6.1 Recovery 实测）**：`APFS`（含 FileVault 加密卷）、`HFS+`、`exFAT`、`FAT32`、`ISO9660`（`cd9660`，只读）、`UDF`（只读）。
+- **当前限制**：Sequoia 15.6.1 Recovery 中缺失 `mount_ntfs`，暂不支持 NTFS 挂载；加密 / `LZFSE` / `LZMA` / `ADC` DMG、`QCOW2`（LUKS / AES）、`VDI`、`Parallels`、`QED`、`Bochs` 及 `sparsebundle` 暂不支持。
 
 ## 实测性能参考
 

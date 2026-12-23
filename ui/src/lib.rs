@@ -1693,11 +1693,56 @@ mod tests {
 
     #[test]
     fn helpers_for_images_and_settings() {
-        assert!(state::is_image_target("/home/user/mac.dmg"));
-        assert!(state::is_image_target("/data/disk.img"));
-        assert!(state::is_image_target("/data/disk.qcow2"));
+        for path in [
+            "/home/user/mac.dmg",
+            "/data/disk.img",
+            "/data/disk.qcow2",
+            "/data/disk.raw",
+            "/data/disk.bin",
+            "/data/disk.dd",
+            "/data/disk.vmdk",
+            "/data/disk.vhdx",
+            "/data/disk.vhd",
+            "/data/disc.iso",
+            "/data/disc.cdr",
+            "/dev/fake.dmg",
+            "/dev/fake.img",
+            "/dev/fake.qcow2",
+            "/dev/fake.raw",
+            "/dev/fake.bin",
+            "/dev/fake.dd",
+            "/dev/fake.vmdk",
+            "/dev/fake.vhdx",
+            "/dev/fake.vhd",
+            "/dev/fake.iso",
+            "/dev/fake.cdr",
+            "/dev/FAKE.VHDX",
+        ] {
+            assert!(state::is_image_target(path), "expected image target: {path}");
+        }
         assert!(!state::is_image_target("/dev/sdb"));
+        assert!(!state::is_image_target("/dev/nvme0n1"));
+        assert!(!state::is_image_target("/dev/disk.vdi"));
         assert!(!state::is_image_target(""));
+
+        assert!(state::is_readonly_image_extension("/data/app.dmg"));
+        assert!(state::is_readonly_image_extension("/data/DISC.ISO"));
+        assert!(state::is_readonly_image_extension("/data/master.cdr"));
+        assert!(!state::is_readonly_image_extension("/data/disk.qcow2"));
+        assert!(!state::is_readonly_image_extension("/data/disk.vmdk"));
+        assert!(!state::is_readonly_image_extension("/data/disk.vhdx"));
+        assert!(!state::is_readonly_image_extension("/data/disk.vhd"));
+
+        assert_eq!(views::detail::format_volume_fs_badge("apfs"), "APFS");
+        assert_eq!(views::detail::format_volume_fs_badge("hfs"), "HFS+");
+        assert_eq!(views::detail::format_volume_fs_badge("hfsplus"), "HFS+");
+        assert_eq!(views::detail::format_volume_fs_badge("exfat"), "exFAT");
+        assert_eq!(views::detail::format_volume_fs_badge("msdos"), "FAT32");
+        assert_eq!(views::detail::format_volume_fs_badge("fat32"), "FAT32");
+        assert_eq!(views::detail::format_volume_fs_badge("fat16"), "FAT16");
+        assert_eq!(views::detail::format_volume_fs_badge("ntfs"), "NTFS");
+        assert_eq!(views::detail::format_volume_fs_badge("cd9660"), "ISO9660");
+        assert_eq!(views::detail::format_volume_fs_badge("udf"), "UDF");
 
         assert_eq!(views::settings::idle_label(0), "不自动释放");
         assert_eq!(views::settings::idle_label(300), "5 分钟");
@@ -1705,6 +1750,169 @@ mod tests {
         let lines = vec!["INFO ok".to_owned(), "WARN busy".to_owned()];
         assert_eq!(views::settings::filter_logs(&lines, "BUSY").len(), 1);
         assert_eq!(views::settings::filter_logs(&lines, "  ").len(), 2);
+    }
+
+    #[test]
+    fn format_badges_readonly_lock_and_unsupported_reason_render() {
+        struct NoMountBackend {
+            mount_called: Arc<AtomicBool>,
+        }
+        impl NativeBackend for NoMountBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/mount" {
+                    self.mount_called.store(true, Ordering::SeqCst);
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let _guard = NativeBackendGuard;
+        let mount_called = Arc::new(AtomicBool::new(false));
+        register_native_backend(Arc::new(NoMountBackend {
+            mount_called: Arc::clone(&mount_called),
+        }));
+
+        #[component]
+        fn FormatsHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                state: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m-disc".to_owned(),
+                    display_name: "OpticalDiscs".to_owned(),
+                    target: "/images/disc.iso".to_owned(),
+                    mount_point: "/mnt/m-disc".to_owned(),
+                    finder_root: "/OpticalDiscs".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: true,
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "IsoVol".to_owned(),
+                            dev: "disk4".to_owned(),
+                            fs_type: "cd9660".to_owned(),
+                            read_only: true,
+                            capacity_bytes: 700_000_000,
+                            free_bytes: 0,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            name: "UdfVol".to_owned(),
+                            dev: "disk5".to_owned(),
+                            fs_type: "udf".to_owned(),
+                            read_only: true,
+                            capacity_bytes: 4_700_000_000,
+                            free_bytes: 0,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            store.disks.set(types::DiskListResult {
+                disks: vec![
+                    HostDiskInfo {
+                        path: "/images/stream.vmdk".to_owned(),
+                        kind: "vmdk".to_owned(),
+                        model: "Stream VMDK".to_owned(),
+                        size_bytes: 2_000_000_000,
+                        has_apple_fs: true,
+                        format_label: Some("VMDK".to_owned()),
+                        format_detail: Some("streamOptimized".to_owned()),
+                        format_read_only: true,
+                        ..Default::default()
+                    },
+                    HostDiskInfo {
+                        path: "/images/data.vhdx".to_owned(),
+                        kind: "vhdx".to_owned(),
+                        model: "Data VHDX".to_owned(),
+                        size_bytes: 4_000_000_000,
+                        has_apple_fs: true,
+                        format_label: Some("VHDX".to_owned()),
+                        format_detail: Some("Hyper-V".to_owned()),
+                        format_read_only: false,
+                        ..Default::default()
+                    },
+                    HostDiskInfo {
+                        path: "/images/legacy.vdi".to_owned(),
+                        kind: "vdi".to_owned(),
+                        model: "Legacy VDI".to_owned(),
+                        size_bytes: 1_000_000_000,
+                        has_apple_fs: true,
+                        format_label: Some("VDI".to_owned()),
+                        format_read_only: true,
+                        unsupported_reason: Some("静态 QEMU 未编译 vdi 驱动".to_owned()),
+                        ..Default::default()
+                    },
+                ],
+                guest_disks: None,
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<FormatsHarness>(Viewport::new(px(1060.0), px(680.0)));
+
+        // Mounted optical volume badges.
+        app.wait_for("text:ISO9660").unwrap();
+        app.wait_for("text:UDF").unwrap();
+
+        // StreamOptimized VMDK: format badge + readonly lock notice.
+        app.press("text:Stream VMDK").unwrap();
+        app.wait_for("text:VMDK").unwrap();
+        app.wait_for("text:格式只读").unwrap();
+        app.wait_for("text:该格式仅支持只读挂载（streamOptimized），已锁定为只读保护模式。")
+            .unwrap();
+
+        // VHDX: format badge, no readonly lock notice.
+        app.press("text:Data VHDX").unwrap();
+        app.wait_for("text:VHDX").unwrap();
+        app.wait_for_gone("text:格式只读", std::time::Duration::from_millis(50))
+            .unwrap();
+        app.wait_for_gone(
+            "text:该格式仅支持只读挂载",
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Unsupported VDI: danger badge + alert bar + mount button disabled.
+        app.press("text:Legacy VDI").unwrap();
+        app.wait_for("text:VDI").unwrap();
+        app.wait_for("text:暂不支持").unwrap();
+        app.wait_for("text:暂不支持挂载此格式").unwrap();
+        app.wait_for("text:静态 QEMU 未编译 vdi 驱动").unwrap();
+        let _ = app.press("text:挂载硬盘");
+        let _ = app.settle();
+        assert!(
+            !mount_called.load(Ordering::SeqCst),
+            "unsupported format must block mount requests"
+        );
+
+        // Image mount modal copy covers new formats and caveats.
+        app.press("text:挂载镜像").unwrap();
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|t| t.contains(".vmdk")
+                && t.contains(".vhdx")
+                && t.contains(".vhd")
+                && t.contains(".iso")
+                && t.contains(".cdr")
+                && t.contains("VDI")),
+            "image modal copy missing new formats, got {texts:?}"
+        );
     }
 
     #[test]

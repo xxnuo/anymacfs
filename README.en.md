@@ -10,7 +10,7 @@ Plug and play Mac drives (both standard and encrypted) on Linux with full read/w
 
 | Solution | Formats | Read / Write | FileVault Encryption | Write Safety | License & Cost | Setup & Maintenance |
 |---|---|---|---|---|---|---|
-| **anymacfs (This Project)** | APFS / HFS+ and all macOS formats | Full R/W | Native support | Official Apple drivers, safe for data | Free & Open Source | Single binary / Docker, built-in Web UI, kernel-independent |
+| **anymacfs (This Project)** | APFS / HFS+ / exFAT / FAT32 / ISO9660 / UDF | Full R/W (optical & DMG read-only) | Native support | Official Apple drivers, safe for data | Free & Open Source | Single binary / Docker, built-in Web UI, kernel-independent |
 | **apfs-fuse** | APFS only | Read-only (no write) | Read-only | Read-only, does not modify disk | Free & Open Source | Needs install/build, cannot write |
 | **linux-apfs-rw** | APFS only | Experimental write | No full encrypted write | Reverse-engineered, risky for writing | Free & Open Source | Out-of-tree kernel module, breaks on kernel upgrades |
 | **Commercial drivers (e.g. Paragon)** | APFS / HFS+ (often sold separately) | Full R/W | Limited / partial support | Closed-source third-party driver | Paid & Closed Source | Kernel module dependency, slow support for new kernels |
@@ -45,6 +45,12 @@ docker compose -f docker/docker-compose.yml up
 ```
 
 **Unified Rust frontend**: the Web console and the Linux desktop app share one pure-Rust `NSH + nsh-wpui` Metro UI in `ui/` (replacing the old React/pnpm `webui/`). `./scripts/build-ui.sh` produces `ui/dist-web/` (`nsh package --target web`, embedded into `dist/anymacfs`) and `dist/anymacfs-desktop`.
+
+## Supported Formats
+
+- **Disk Image Formats (verified on QEMU 10.2.4)**: `RAW` (`.img` / `.raw` / `.bin` / `.dd`), `QCOW2` (uncompressed / `zlib` / `zstd`), `DMG` (`zlib` / `bzip2` / uncompressed `UDRW`, forced read-only), `VMDK` (sparse / `monolithicFlat` read-write, `streamOptimized` read-only), `VHDX`, `VHD` (`VPC` dynamic / fixed), `ISO` / `CDR` (forced read-only).
+- **Filesystems (verified on macOS Sequoia 15.6.1 Recovery)**: `APFS` (including FileVault encrypted volumes), `HFS+`, `exFAT`, `FAT32`, `ISO9660` (`cd9660`, read-only), `UDF` (read-only).
+- **Current Limitations**: Sequoia 15.6.1 Recovery does not ship `mount_ntfs`, so NTFS mounting is currently unsupported; encrypted / `LZFSE` / `LZMA` / `ADC` DMG, `QCOW2` (LUKS / AES), `VDI`, `Parallels`, `QED`, `Bochs`, and `sparsebundle` are not supported yet.
 
 ## Performance Benchmarks
 

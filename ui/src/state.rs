@@ -86,7 +86,16 @@ pub fn is_image_target(target: &str) -> bool {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    [".dmg", ".img", ".qcow2", ".raw", ".iso"]
+    [
+        ".dmg", ".img", ".qcow2", ".raw", ".bin", ".dd", ".vmdk", ".vhdx", ".vhd", ".iso", ".cdr",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+pub fn is_readonly_image_extension(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [".dmg", ".iso", ".cdr"]
         .iter()
         .any(|ext| lower.ends_with(ext))
 }
@@ -1191,14 +1200,19 @@ impl AppStore {
                     .button_label("选择")
                     .filter(nsh_core::file_dialog::FileFilter::new(
                         "磁盘镜像",
-                        ["img", "dmg", "qcow2", "raw", "iso"],
+                        [
+                            "img", "raw", "qcow2", "dmg", "vmdk", "vhdx", "vhd", "iso", "cdr",
+                            "bin", "dd",
+                        ],
                     ));
                 match pick_paths(dialog).await {
                     Ok(Some(paths)) => {
                         if let Some(first) = paths.into_iter().next() {
-                            store
-                                .image_path_input
-                                .set(SharedString::from(first.display().to_string()));
+                            let path_str = first.display().to_string();
+                            if is_readonly_image_extension(&path_str) {
+                                store.image_ro.set(true);
+                            }
+                            store.image_path_input.set(SharedString::from(path_str));
                             store.show_image_modal.set(true);
                         }
                     }
