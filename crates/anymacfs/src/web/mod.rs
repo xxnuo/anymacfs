@@ -130,6 +130,14 @@ pub struct HostDiskInfo {
     #[serde(default)]
     pub partitions: Vec<HostPartitionInfo>,
     pub recommended_mount_cmd: String,
+    #[serde(default)]
+    pub format_label: Option<String>,
+    #[serde(default)]
+    pub format_detail: Option<String>,
+    #[serde(default)]
+    pub format_read_only: bool,
+    #[serde(default)]
+    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2064,6 +2072,10 @@ mod tests {
                             encrypted: false,
                         }],
                         recommended_mount_cmd: "anymacfs mount /dev/sdb /mnt/apfs".into(),
+                        format_label: None,
+                        format_detail: None,
+                        format_read_only: false,
+                        unsupported_reason: None,
                     }],
                     guest_disks: None,
                 })
@@ -3028,6 +3040,10 @@ mod tests {
                     },
                 ],
                 recommended_mount_cmd: String::new(),
+                format_label: None,
+                format_detail: None,
+                format_read_only: false,
+                unsupported_reason: None,
             }
         };
 

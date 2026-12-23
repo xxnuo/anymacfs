@@ -2158,7 +2158,10 @@ fn collect_scan_extra_paths(base_cfg: &RuntimeConfig) -> Vec<PathBuf> {
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_default();
-                if matches!(ext.as_str(), "img" | "raw" | "qcow2" | "dmg" | "bin" | "dd") {
+                if matches!(
+                    ext.as_str(),
+                    "img" | "raw" | "qcow2" | "dmg" | "vmdk" | "vhdx" | "vhd" | "iso" | "cdr" | "bin" | "dd"
+                ) {
                     dir_files.push(p);
                 }
             }
@@ -2225,14 +2228,7 @@ fn format_disk_vendor_model(
 fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     let mounted_on_host = check_host_mount_conflicts(&d.path, false, false).is_err();
     let is_system_disk = disk::is_host_system_disk(&d.path);
-    let kind = match d.kind {
-        disk::DiskKind::BlockDevice => "block",
-        disk::DiskKind::RawImage => "raw",
-        disk::DiskKind::Qcow2Image => "qcow2",
-        disk::DiskKind::DmgImage => "dmg",
-        disk::DiskKind::ImageFile => "image",
-    }
-    .to_string();
+    let kind = d.kind.kind_str().to_string();
 
     let model = format_disk_vendor_model(d.vendor.as_deref(), d.model.as_deref(), &d.name);
 
@@ -2257,9 +2253,18 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         })
         .collect();
 
-    let recommended_mount_cmd = d
-        .mount_command
-        .unwrap_or_else(|| format!("anymacfs mount {} /mnt/apfs", d.path));
+    let effective_ro = d.read_only || d.format_read_only;
+    let recommended_mount_cmd = if d.unsupported_reason.is_some() {
+        String::new()
+    } else {
+        d.mount_command.unwrap_or_else(|| {
+            if effective_ro {
+                format!("anymacfs mount --read-only {} /mnt/apfs", d.path)
+            } else {
+                format!("anymacfs mount {} /mnt/apfs", d.path)
+            }
+        })
+    };
 
     let logical_sector_size = d.sector_size;
     let physical_sector_size = d.physical_sector_size.max(d.sector_size);
@@ -2272,7 +2277,7 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         size_bytes: d.size_bytes,
         model,
         removable: d.removable,
-        read_only: d.read_only,
+        read_only: effective_ro,
         mounted_on_host,
         is_system_disk,
         has_apple_fs: d.has_apple_fs,
@@ -2283,6 +2288,10 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
         physical_sector_size,
         partitions,
         recommended_mount_cmd,
+        format_label: d.format_label,
+        format_detail: d.format_detail,
+        format_read_only: d.format_read_only,
+        unsupported_reason: d.unsupported_reason,
     }
 }
 
@@ -2337,7 +2346,6 @@ impl MountController for LiveWebController {
                 .ok_or_else(|| WebControllerError::BadRequest("请求参数 target 不能为空".to_string()))?;
             let target_path = PathBuf::from(&target_str);
             let canon_target = canonical_target_string(&target_str).await;
-            let effective_ro = mount_cfg.read_only || mount_cfg.snapshot.is_some();
 
             if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
                 return Err(WebControllerError::BadRequest(format!(
@@ -2345,6 +2353,35 @@ impl MountController for LiveWebController {
                     target_path.display()
                 )));
             }
+
+            let detected_fmt = match tokio::task::spawn_blocking({
+                let p = target_path.clone();
+                move || crate::disk::format::probe_image_format(&p)
+            })
+            .await
+            {
+                Ok(Ok(fmt)) => fmt,
+                Ok(Err(e)) => {
+                    return Err(WebControllerError::BadRequest(format!(
+                        "无法读取目标磁盘或镜像 {}: {e}",
+                        target_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(WebControllerError::Internal(format!(
+                        "镜像格式探测任务异常: {e}"
+                    )));
+                }
+            };
+            if !detected_fmt.supported {
+                let reason = detected_fmt
+                    .unsupported_reason
+                    .unwrap_or_else(|| format!("不支持的镜像格式: {}", target_path.display()));
+                return Err(WebControllerError::BadRequest(reason));
+            }
+            let effective_ro = mount_cfg.read_only
+                || mount_cfg.snapshot.is_some()
+                || detected_fmt.force_read_only;
 
             // Pre-flight permission check before registering session state or booting QEMU.
             let preflight_path = target_path.clone();
@@ -3972,6 +4009,10 @@ mod tests {
             partitions: Vec::new(),
             mount_command: Some("anymacfs mount /dev/sdb /mnt/apfs".to_string()),
             note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
         };
         let mapped_usb = map_discovered_to_host_disk(usb_512e);
         assert!(mapped_usb.usb_external);
@@ -3999,12 +4040,48 @@ mod tests {
             partitions: Vec::new(),
             mount_command: None,
             note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
         };
         let mapped_4kn = map_discovered_to_host_disk(native_4kn);
         assert!(!mapped_4kn.usb_external);
         assert!(mapped_4kn.is_4kn);
         assert_eq!(mapped_4kn.logical_sector_size, 4096);
         assert_eq!(mapped_4kn.physical_sector_size, 4096);
+
+        let vdi_disk = DiscoveredDisk {
+            path: "/disks/test.vdi".to_string(),
+            name: "test.vdi".to_string(),
+            kind: disk::DiskKind::VdiImage,
+            size_bytes: 1024,
+            sector_size: 512,
+            physical_sector_size: 512,
+            is_4kn: false,
+            model: Some("VirtualBox VDI".to_string()),
+            vendor: None,
+            removable: false,
+            usb_external: false,
+            access_denied: false,
+            read_only: false,
+            partition_table: disk::PartitionTableKind::Unknown,
+            has_apple_fs: false,
+            partitions: Vec::new(),
+            mount_command: None,
+            note: Some("unsupported".to_string()),
+            format_label: Some("VDI".to_string()),
+            format_detail: Some("VirtualBox VDI".to_string()),
+            format_read_only: false,
+            unsupported_reason: Some("不支持 VDI".to_string()),
+        };
+        let mapped_vdi = map_discovered_to_host_disk(vdi_disk);
+        assert_eq!(mapped_vdi.kind, "vdi");
+        assert_eq!(mapped_vdi.format_label.as_deref(), Some("VDI"));
+        assert_eq!(mapped_vdi.format_detail.as_deref(), Some("VirtualBox VDI"));
+        assert!(!mapped_vdi.format_read_only);
+        assert_eq!(mapped_vdi.unsupported_reason.as_deref(), Some("不支持 VDI"));
+        assert!(mapped_vdi.recommended_mount_cmd.is_empty());
     }
 
     #[test]

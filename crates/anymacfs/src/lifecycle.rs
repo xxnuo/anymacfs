@@ -1,6 +1,6 @@
 use std::ffi::CString;
-use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write as _};
+use std::fs;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -2238,41 +2238,12 @@ fn apply_unmount_response(report: &mut UnmountReport, resp: UnmountAllResponse) 
     report.warnings.extend(resp.warnings);
 }
 
-const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
-
 pub(crate) fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
-
-    let ext_is_qcow2 = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("qcow2"));
-    if ext_is_qcow2 {
+    let detected = crate::disk::format::probe_image_format(path).ok()?;
+    if !detected.supported {
         return None;
     }
-
-    let meta = fs::metadata(path).ok()?;
-    if meta.is_file() && meta.len() > 0 {
-        return Some(meta.len());
-    }
-
-    let mut file = File::open(path).ok()?;
-    if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
-        let mut blk_bytes: u64 = 0;
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut blk_bytes) };
-        if rc == 0 && blk_bytes > 0 {
-            return Some(blk_bytes);
-        }
-    }
-
-    // Fallback for special files / block devices if BLKGETSIZE64 is unavailable.
-    let size = file.seek(SeekFrom::End(0)).ok()?;
-    if size > 0 {
-        Some(size)
-    } else {
-        None
-    }
+    detected.virtual_size_hint
 }
 
 /// Full end-to-end mount lifecycle:
@@ -2311,6 +2282,15 @@ where
     let target_path = PathBuf::from(target_str);
     if !target_path.exists() {
         return Err(LifecycleError::TargetNotFound(target_path));
+    }
+    let detected_fmt = crate::disk::format::probe_image_format(&target_path)?;
+    if !detected_fmt.supported {
+        let reason = detected_fmt
+            .unsupported_reason
+            .unwrap_or_else(|| format!("不支持的镜像格式: {}", target_path.display()));
+        return Err(LifecycleError::Qemu(
+            crate::qemu::QemuError::UnsupportedDiskFormat(reason),
+        ));
     }
 
     // M3 Safety Gates BEFORE starting QEMU or touching ctrl.sock:

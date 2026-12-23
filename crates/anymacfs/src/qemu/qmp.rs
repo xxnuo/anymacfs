@@ -252,6 +252,36 @@ impl QmpClient {
         self.execute("device_del", Some(json!({ "id": id }))).await?;
         Ok(())
     }
+
+    pub async fn query_named_block_nodes(&mut self) -> Result<Vec<Value>, QmpError> {
+        let val = self.execute("query-named-block-nodes", None).await?;
+        match val {
+            Value::Array(items) => Ok(items),
+            other => Err(QmpError::Protocol(format!(
+                "expected array from query-named-block-nodes, got: {other}"
+            ))),
+        }
+    }
+
+    pub async fn query_block_node_virtual_size(
+        &mut self,
+        node_name: &str,
+    ) -> Result<Option<u64>, QmpError> {
+        let nodes = self.query_named_block_nodes().await?;
+        Ok(extract_block_node_virtual_size(&nodes, node_name))
+    }
+}
+
+pub fn extract_block_node_virtual_size(nodes: &[Value], node_name: &str) -> Option<u64> {
+    nodes.iter().find_map(|node| {
+        if node.get("node-name").and_then(|v| v.as_str()) != Some(node_name) {
+            return None;
+        }
+        node.get("image")
+            .and_then(|img| img.get("virtual-size"))
+            .and_then(|v| v.as_u64())
+            .filter(|&sz| sz > 0)
+    })
 }
 
 #[cfg(test)]
@@ -424,6 +454,54 @@ mod tests {
             })])
             .await
             .unwrap();
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qmp_client_query_named_block_nodes_extracts_virtual_size() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qmp-nodes")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_fd = std::fs::File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!(
+            "/proc/self/fd/{}/qmp.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+        ));
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "query-named-block-nodes");
+            wr.write_all(
+                br#"{"return":[{"node-name":"other","image":{"virtual-size":1024}},{"node-name":"d_fmt_7","image":{"virtual-size":16781312}}]}"#,
+            )
+            .await
+            .unwrap();
+            wr.write_all(b"\n").await.unwrap();
+        });
+
+        let mut client = QmpClient::connect(&sock, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let vsize = client.query_block_node_virtual_size("d_fmt_7").await.unwrap();
+        assert_eq!(vsize, Some(16_781_312));
         server.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);

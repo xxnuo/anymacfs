@@ -233,13 +233,13 @@ pub struct ListArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Optional raw/qcow2 image paths to inspect alongside /sys/block
+    /// Optional disk image paths (.img, .raw, .qcow2, .dmg, .vmdk, .vhdx, .vhd, .iso, .cdr) to inspect alongside /sys/block
     pub paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args, Default, Clone)]
 pub struct MountArgs {
-    /// Block device (/dev/sdX, /dev/nvmeXnY) or disk image (.img, .raw, .qcow2)
+    /// Block device (/dev/sdX, /dev/nvmeXnY) or disk image (.img, .raw, .qcow2, .dmg, .vmdk, .vhdx, .vhd, .iso, .cdr)
     pub target: Option<String>,
 
     /// Linux FUSE3 mount point (default: ~/MacDrives or /mnt/apfs)

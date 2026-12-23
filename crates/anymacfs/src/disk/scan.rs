@@ -31,6 +31,8 @@ const QCOW2_MAX_BACKING_DEPTH: usize = 8;
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 const GPT_MAX_ENTRIES_READ: usize = 4096;
 
+use crate::disk::format::{probe_image_format_from_file, ImageFormat};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskKind {
@@ -38,6 +40,12 @@ pub enum DiskKind {
     RawImage,
     Qcow2Image,
     DmgImage,
+    VmdkImage,
+    VhdxImage,
+    VhdImage,
+    IsoImage,
+    CdrImage,
+    VdiImage,
     ImageFile,
 }
 
@@ -48,7 +56,47 @@ impl DiskKind {
             Self::RawImage => "RAW 镜像",
             Self::Qcow2Image => "QCOW2 镜像",
             Self::DmgImage => "DMG 镜像",
+            Self::VmdkImage => "VMDK 镜像",
+            Self::VhdxImage => "VHDX 镜像",
+            Self::VhdImage => "VHD 镜像",
+            Self::IsoImage => "ISO 镜像",
+            Self::CdrImage => "CDR 镜像",
+            Self::VdiImage => "VDI 镜像",
             Self::ImageFile => "磁盘镜像",
+        }
+    }
+
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::BlockDevice => "block",
+            Self::RawImage => "raw",
+            Self::Qcow2Image => "qcow2",
+            Self::DmgImage => "dmg",
+            Self::VmdkImage => "vmdk",
+            Self::VhdxImage => "vhdx",
+            Self::VhdImage => "vhd",
+            Self::IsoImage => "iso",
+            Self::CdrImage => "cdr",
+            Self::VdiImage => "vdi",
+            Self::ImageFile => "image",
+        }
+    }
+
+    pub const fn from_image_format(fmt: ImageFormat) -> Self {
+        match fmt {
+            ImageFormat::BlockDevice => Self::BlockDevice,
+            ImageFormat::Raw => Self::RawImage,
+            ImageFormat::Qcow2 | ImageFormat::Qcow1 => Self::Qcow2Image,
+            ImageFormat::Dmg | ImageFormat::EncryptedDmg => Self::DmgImage,
+            ImageFormat::Vmdk => Self::VmdkImage,
+            ImageFormat::Vhdx => Self::VhdxImage,
+            ImageFormat::Vpc => Self::VhdImage,
+            ImageFormat::Iso => Self::IsoImage,
+            ImageFormat::Cdr => Self::CdrImage,
+            ImageFormat::Vdi => Self::VdiImage,
+            ImageFormat::Parallels | ImageFormat::Qed | ImageFormat::Bochs | ImageFormat::Cloop => {
+                Self::ImageFile
+            }
         }
     }
 }
@@ -159,6 +207,14 @@ pub struct DiscoveredDisk {
     pub partitions: Vec<DiscoveredPartition>,
     pub mount_command: Option<String>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub format_label: Option<String>,
+    #[serde(default)]
+    pub format_detail: Option<String>,
+    #[serde(default)]
+    pub format_read_only: bool,
+    #[serde(default)]
+    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -553,6 +609,18 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
                         DiskKind::Qcow2Image
                     } else if ext_lower == "dmg" {
                         DiskKind::DmgImage
+                    } else if ext_lower == "vmdk" {
+                        DiskKind::VmdkImage
+                    } else if ext_lower == "vhdx" {
+                        DiskKind::VhdxImage
+                    } else if ext_lower == "vhd" {
+                        DiskKind::VhdImage
+                    } else if ext_lower == "iso" {
+                        DiskKind::IsoImage
+                    } else if ext_lower == "cdr" {
+                        DiskKind::CdrImage
+                    } else if ext_lower == "vdi" {
+                        DiskKind::VdiImage
                     } else if matches!(ext_lower.as_str(), "img" | "raw" | "bin" | "dd") {
                         DiskKind::RawImage
                     } else {
@@ -577,6 +645,10 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
                         partitions: Vec::new(),
                         mount_command: None,
                         note: Some(format!("镜像解析失败（已跳过探测）: {err}")),
+                        format_label: None,
+                        format_detail: None,
+                        format_read_only: false,
+                        unsupported_reason: None,
                     });
                 } else {
                     return Err(err);
@@ -648,6 +720,10 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             partitions: Vec::new(),
             mount_command: None,
             note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
         };
         probe_reader_into_disk(&reader, &[], &mut disk);
         finalize_disk_summary(&mut disk);
@@ -661,10 +737,15 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
     let file_len = meta.len();
     let file = File::open(path)
         .with_context(|| format!("无法打开镜像文件: {}", path.display()))?;
-    let mut magic = [0u8; 4];
-    let is_qcow2 = file_len >= 4 && file.read_exact_at(&mut magic, 0).is_ok() && magic == QCOW2_MAGIC;
+    let detected = probe_image_format_from_file(&file, file_len, path);
+    let format_label = detected.format_label().map(str::to_string);
+    let format_detail = detected.detail.clone();
+    let format_read_only = detected.force_read_only;
+    let unsupported_reason = detected.unsupported_reason.clone();
+    let file_ro = meta.permissions().readonly();
+    let effective_ro = file_ro || format_read_only;
 
-    if is_qcow2 {
+    if detected.format == ImageFormat::Qcow2 && detected.supported {
         let qcow2 = Qcow2Reader::open(path, 0)
             .with_context(|| format!("解析 QCOW2 镜像头失败: {}", path.display()))?;
         let mut notes = Vec::new();
@@ -689,7 +770,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             removable: false,
             usb_external: false,
             access_denied: false,
-            read_only: meta.permissions().readonly(),
+            read_only: effective_ro,
             partition_table: PartitionTableKind::Unknown,
             has_apple_fs: false,
             partitions: Vec::new(),
@@ -699,66 +780,75 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             } else {
                 Some(notes.join("; "))
             },
+            format_label,
+            format_detail,
+            format_read_only,
+            unsupported_reason,
         };
         probe_reader_into_disk(&qcow2, &[], &mut disk);
         finalize_disk_summary(&mut disk);
         return Ok(disk);
     }
 
-    let is_udif_dmg = check_udif_koly_trailer(&file, file_len);
-    let ext_lower = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let kind = if is_udif_dmg || ext_lower == "dmg" {
-        DiskKind::DmgImage
-    } else if matches!(ext_lower.as_str(), "img" | "raw" | "bin" | "dd") {
-        DiskKind::RawImage
+    let kind = DiskKind::from_image_format(detected.format);
+    let size_bytes = detected.virtual_size_hint.unwrap_or(file_len);
+    let note = if let Some(ref reason) = unsupported_reason {
+        Some(reason.clone())
     } else {
-        DiskKind::ImageFile
+        match detected.format {
+            ImageFormat::Dmg => Some(format!(
+                "检测到 {}，将通过 QEMU dmg 驱动只读挂载",
+                format_detail.as_deref().unwrap_or("UDIF DMG")
+            )),
+            ImageFormat::Vmdk | ImageFormat::Vhdx | ImageFormat::Vpc => format_detail.clone(),
+            ImageFormat::Iso | ImageFormat::Cdr => format_detail.clone(),
+            ImageFormat::Raw => format_detail.clone(),
+            _ => None,
+        }
     };
 
-    let reader = RawFileReader {
-        file,
-        size: file_len,
-    };
     let mut disk = DiscoveredDisk {
         path: display_path,
         name,
         kind,
-        size_bytes: file_len,
+        size_bytes,
         sector_size: 512,
         physical_sector_size: 512,
         is_4kn: false,
-        model: None,
+        model: format_detail.clone(),
         vendor: None,
         removable: false,
         usb_external: false,
         access_denied: false,
-        read_only: meta.permissions().readonly(),
+        read_only: effective_ro,
         partition_table: PartitionTableKind::Unknown,
         has_apple_fs: false,
         partitions: Vec::new(),
         mount_command: None,
-        note: if is_udif_dmg {
-            Some("检测到 UDIF 压缩 DMG (koly trailer)，需通过 QEMU dmg 驱动挂载".to_string())
-        } else {
-            None
-        },
+        note,
+        format_label,
+        format_detail,
+        format_read_only,
+        unsupported_reason,
     };
-    probe_reader_into_disk(&reader, &[], &mut disk);
+
+    // Only probe raw sector layout for actual raw/optical images; container formats
+    // (UDIF DMG, VMDK, VHDX, VHD, encrypted/unsupported containers) are decoded by QEMU.
+    if detected.supported
+        && matches!(
+            detected.format,
+            ImageFormat::Raw | ImageFormat::Iso | ImageFormat::Cdr
+        )
+    {
+        let reader = RawFileReader {
+            file,
+            size: file_len,
+        };
+        probe_reader_into_disk(&reader, &[], &mut disk);
+    }
+
     finalize_disk_summary(&mut disk);
     Ok(disk)
-}
-
-fn check_udif_koly_trailer(file: &File, file_len: u64) -> bool {
-    if file_len < 512 {
-        return false;
-    }
-    let mut koly = [0u8; 4];
-    file.read_exact_at(&mut koly, file_len - 512).is_ok() && &koly == b"koly"
 }
 
 fn should_include_sysfs_block_device(sys_block_root: &Path, name: &str) -> bool {
@@ -1145,6 +1235,10 @@ fn probe_sysfs_disk_with_udev(
         partitions: Vec::new(),
         mount_command: None,
         note: None,
+        format_label: None,
+        format_detail: None,
+        format_read_only: false,
+        unsupported_reason: None,
     };
 
     match File::open(&path) {
@@ -1609,15 +1703,24 @@ fn finalize_disk_summary(disk: &mut DiscoveredDisk) {
         disk.physical_sector_size = disk.sector_size;
     }
     disk.is_4kn = disk.sector_size == 4096;
+    if disk.format_read_only {
+        disk.read_only = true;
+    }
 
     disk.has_apple_fs = disk
         .partitions
         .iter()
         .any(|p| p.fs_kind.is_mountable_apple());
 
-    if disk.has_apple_fs {
+    if disk.unsupported_reason.is_some() {
+        disk.mount_command = None;
+    } else if disk.has_apple_fs || disk.kind == DiskKind::DmgImage {
         let quoted = shell_quote(&disk.path);
-        disk.mount_command = Some(format!("anymacfs mount {quoted} /mnt/apfs"));
+        if disk.format_read_only || disk.read_only {
+            disk.mount_command = Some(format!("anymacfs mount --read-only {quoted} /mnt/apfs"));
+        } else {
+            disk.mount_command = Some(format!("anymacfs mount {quoted} /mnt/apfs"));
+        }
     }
 }
 
@@ -2491,7 +2594,14 @@ mod tests {
         assert_eq!(bad_entry.kind, DiskKind::Qcow2Image);
         assert_eq!(bad_entry.partition_table, PartitionTableKind::Unknown);
         assert!(!bad_entry.has_apple_fs);
-        assert!(bad_entry.note.as_deref().is_some_and(|n| n.contains("解析失败")));
+        assert!(bad_entry
+            .unsupported_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("v99")));
+        assert!(bad_entry
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("v99") || n.contains("解析失败")));
 
         let good_entry = disks
             .iter()
@@ -2697,6 +2807,10 @@ mod tests {
             }],
             mount_command: None,
             note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
         };
         let sysfs_parts = vec![SysfsPartitionInfo {
             name: "sdb2".to_string(),
@@ -2760,6 +2874,10 @@ mod tests {
             partitions: Vec::new(),
             mount_command: None,
             note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
         };
         enrich_partitions_from_udev(&mut gadget, &disk_sys, &[], &udev_dir, true);
         let _ = fs::remove_dir_all(&dir);
@@ -2769,5 +2887,84 @@ mod tests {
         assert_eq!(gadget.partitions[0].name.as_deref(), Some("L4T-README"));
         assert_eq!(gadget.partitions[0].fs_label, "FAT16");
         assert_eq!(gadget.partitions[0].fs_kind, AppleFsKind::Unknown);
+    }
+
+    #[test]
+    fn inspect_disk_path_handles_dmg_streamopt_vmdk_iso_and_vdi_safely() {
+        let dir = make_temp_dir("formats_scan");
+
+        // Valid UDZO DMG (not parsed by RawFileReader, forced RO, --read-only mount command)
+        let dmg_path = dir.join("backup.dmg");
+        let mut mish = vec![0u8; 204 + 2 * 40];
+        mish[0..4].copy_from_slice(b"mish");
+        mish[200..204].copy_from_slice(&2u32.to_be_bytes());
+        mish[204..208].copy_from_slice(&0x8000_0005u32.to_be_bytes());
+        mish[244..248].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        let b64 = {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut s = String::new();
+            for c in mish.chunks(3) {
+                let b0 = c[0];
+                let b1 = *c.get(1).unwrap_or(&0);
+                let b2 = *c.get(2).unwrap_or(&0);
+                s.push(T[(b0 >> 2) as usize] as char);
+                s.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+                s.push(if c.len() > 1 { T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+                s.push(if c.len() > 2 { T[(b2 & 0x3f) as usize] as char } else { '=' });
+            }
+            s
+        };
+        let xml = format!(
+            "<plist><dict><key>resource-fork</key><dict><key>blkx</key><array><dict><key>Data</key><data>{b64}</data></dict></array></dict></dict></plist>"
+        );
+        let mut dmg = xml.into_bytes();
+        let xml_len = dmg.len() as u64;
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(b"koly");
+        koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+        koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+        koly[224..232].copy_from_slice(&xml_len.to_be_bytes());
+        koly[492..500].copy_from_slice(&8192u64.to_be_bytes());
+        dmg.extend_from_slice(&koly);
+        fs::write(&dmg_path, &dmg).unwrap();
+
+        let dmg_disk = inspect_disk_path(&dmg_path).unwrap();
+        assert_eq!(dmg_disk.kind, DiskKind::DmgImage);
+        assert_eq!(dmg_disk.size_bytes, 8192 * 512);
+        assert!(dmg_disk.read_only);
+        assert!(dmg_disk.format_read_only);
+        assert_eq!(dmg_disk.format_label.as_deref(), Some("DMG"));
+        assert!(dmg_disk.unsupported_reason.is_none());
+        assert!(dmg_disk
+            .mount_command
+            .as_deref()
+            .is_some_and(|c| c.contains("--read-only")));
+
+        // streamOptimized VMDK forced RO
+        let vmdk_path = dir.join("stream.vmdk");
+        let mut vmdk = vec![0u8; 64];
+        vmdk[0..4].copy_from_slice(b"KDMV");
+        vmdk[4..8].copy_from_slice(&3u32.to_le_bytes());
+        vmdk[12..20].copy_from_slice(&4096u64.to_le_bytes());
+        fs::write(&vmdk_path, &vmdk).unwrap();
+        let vmdk_disk = inspect_disk_path(&vmdk_path).unwrap();
+        assert_eq!(vmdk_disk.kind, DiskKind::VmdkImage);
+        assert!(vmdk_disk.read_only);
+        assert!(vmdk_disk.format_read_only);
+        assert_eq!(vmdk_disk.size_bytes, 4096 * 512);
+
+        // VDI rejected cleanly
+        let vdi_path = dir.join("vm.vdi");
+        let mut vdi = vec![0u8; 128];
+        vdi[0x40..0x44].copy_from_slice(&0xbeda_107fu32.to_le_bytes());
+        fs::write(&vdi_path, &vdi).unwrap();
+        let vdi_disk = inspect_disk_path(&vdi_path).unwrap();
+        assert_eq!(vdi_disk.kind, DiskKind::VdiImage);
+        assert_eq!(vdi_disk.format_label.as_deref(), Some("VDI"));
+        assert!(vdi_disk.unsupported_reason.is_some());
+        assert!(vdi_disk.mount_command.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

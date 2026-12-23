@@ -17,6 +17,7 @@ use crate::net::NetMode;
 
 const BLKSSZGET: libc::Ioctl = 0x1268;
 const BLKPBSZGET: libc::Ioctl = 0x127B;
+#[allow(dead_code)]
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
 // ROT13-encoded Apple SMC OSK key (decoded at runtime, never stored in plaintext).
@@ -558,6 +559,7 @@ pub fn probe_block_sector_sizes(path: &Path) -> Option<SectorSizes> {
 }
 
 /// Probes total byte size of a target image file or Linux block device.
+#[allow(dead_code)]
 pub fn probe_target_size_bytes(path: &Path) -> Option<u64> {
     let meta = fs::metadata(path).ok()?;
     if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
@@ -577,9 +579,25 @@ pub fn probe_target_size_bytes(path: &Path) -> Option<u64> {
 }
 
 /// Probes guest-visible virtual byte size for a target disk.
-/// For `qcow2` regular files, reads the big-endian `u64` virtual size from header offset 24;
-/// otherwise falls back to [`probe_target_size_bytes`].
+/// Prefers container header metadata from magic probing (`qcow2`, `dmg`, sparse `vmdk`, `vpc`);
+/// returns `None` for sparse/descriptor containers without a header size hint (caller should
+/// query QMP `query-named-block-nodes` after `blockdev-add`).
+#[allow(dead_code)]
 pub fn probe_disk_virtual_size_bytes(path: &Path, format: &str) -> Option<u64> {
+    if let Ok(detected) = crate::disk::format::probe_image_format(path) {
+        if let Some(hint) = detected.virtual_size_hint {
+            return Some(hint);
+        }
+        if matches!(
+            detected.format,
+            crate::disk::format::ImageFormat::Vmdk
+                | crate::disk::format::ImageFormat::Vhdx
+                | crate::disk::format::ImageFormat::Vpc
+                | crate::disk::format::ImageFormat::Dmg
+        ) {
+            return None;
+        }
+    }
     if format.trim().eq_ignore_ascii_case("qcow2") && !is_block_device(path) {
         if let Ok(mut file) = File::open(path) {
             let mut hdr = [0u8; 32];
@@ -1196,11 +1214,14 @@ pub fn build_blockdev_add_for_node(
     cache_direct: bool,
     is_blk: bool,
 ) -> serde_json::Value {
+    let effective_ro = read_only
+        || format.trim().eq_ignore_ascii_case("dmg")
+        || crate::disk::format::probe_image_format(path).is_ok_and(|f| f.force_read_only);
     let file_driver = if is_blk { "host_device" } else { "file" };
     let mut obj = serde_json::json!({
         "node-name": node_name,
         "driver": format,
-        "read-only": read_only,
+        "read-only": effective_ro,
         "cache": {
             "direct": cache_direct,
             "no-flush": false
@@ -1215,7 +1236,7 @@ pub fn build_blockdev_add_for_node(
             }
         }
     });
-    let discard_opts = resolve_target_discard_opts_from_env(format, read_only, is_blk);
+    let discard_opts = resolve_target_discard_opts_from_env(format, effective_ro, is_blk);
     if let Some(map) = obj.as_object_mut() {
         if discard_opts.discard_unmap {
             map.insert("discard".to_string(), serde_json::json!("unmap"));
@@ -1420,17 +1441,12 @@ pub fn hotplug_boot_args_with_sector_size(
     args
 }
 
+#[allow(dead_code)]
 pub fn detect_disk_format(path: &Path) -> &'static str {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("qcow2"))
-        .unwrap_or(false)
-    {
-        "qcow2"
-    } else {
-        "raw"
-    }
+    crate::disk::format::probe_image_format(path)
+        .ok()
+        .and_then(|f| f.driver)
+        .unwrap_or("raw")
 }
 
 pub fn build_qemu_args(
@@ -1640,20 +1656,24 @@ pub fn build_qemu_args(
     } else {
         if spec.incoming_exec.is_none() {
             if let Some(ref target) = spec.target {
+                let effective_ro = target.read_only
+                    || target.format.trim().eq_ignore_ascii_case("dmg")
+                    || crate::disk::format::probe_image_format(&target.path)
+                        .is_ok_and(|f| f.force_read_only);
                 let (t_aio, t_cache, _t_cache_direct) =
-                    select_target_aio_and_cache_with_probes(&target.path, target.read_only, probes);
+                    select_target_aio_and_cache_with_probes(&target.path, effective_ro, probes);
                 let mut drive_arg = format!(
                     "id=target,if=none,file={},format={},cache={t_cache},aio={}",
                     target.path.display(),
                     target.format,
                     t_aio.as_str()
                 );
-                if target.read_only {
+                if effective_ro {
                     drive_arg.push_str(",readonly=on");
                 } else {
                     let discard_opts = resolve_target_discard_opts_from_env(
                         &target.format,
-                        target.read_only,
+                        effective_ro,
                         is_block_device(&target.path),
                     );
                     append_target_discard_drive_opts(&mut drive_arg, discard_opts);
@@ -3646,6 +3666,127 @@ mod tests {
         let _ = qmp.quit().await;
         let status = child.wait().await.unwrap();
         assert!(status.success(), "QEMU exited with {status}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magic_detection_virtual_size_and_forced_ro_blockdev_add() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-fmt-args")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Renamed QCOW2 with `.img` suffix -> detect_disk_format returns "qcow2".
+        let qcow = dir.join("renamed.img");
+        create_ephemeral_ro_qcow2_overlay(&qcow, 8 * 1024 * 1024).unwrap();
+        assert_eq!(detect_disk_format(&qcow), "qcow2");
+        assert_eq!(probe_disk_virtual_size_bytes(&qcow, "qcow2"), Some(8 * 1024 * 1024));
+
+        // streamOptimized VMDK forces read-only: true even when caller passes read_only=false.
+        let vmdk = dir.join("stream.bin");
+        let mut vmdk_hdr = vec![0u8; 64];
+        vmdk_hdr[0..4].copy_from_slice(b"KDMV");
+        vmdk_hdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+        vmdk_hdr[12..20].copy_from_slice(&32768u64.to_le_bytes());
+        fs::write(&vmdk, &vmdk_hdr).unwrap();
+        assert_eq!(detect_disk_format(&vmdk), "vmdk");
+        assert_eq!(probe_disk_virtual_size_bytes(&vmdk, "vmdk"), Some(16 * 1024 * 1024));
+        let bdev = build_blockdev_add_for_node(
+            "d_fmt_1",
+            &vmdk,
+            "vmdk",
+            false,
+            AioBackend::Threads,
+            false,
+            false,
+        );
+        assert_eq!(bdev["read-only"], true);
+
+        // VHDX returns None for virtual size probe (must come from QMP) rather than file len.
+        let vhdx = dir.join("disk.img");
+        let mut vhdx_hdr = vec![0u8; 64];
+        vhdx_hdr[0..8].copy_from_slice(b"vhdxfile");
+        fs::write(&vhdx, &vhdx_hdr).unwrap();
+        assert_eq!(detect_disk_format(&vhdx), "vhdx");
+        assert_eq!(probe_disk_virtual_size_bytes(&vhdx, "vhdx"), None);
+
+        // Driver "dmg" always forces read-only: true even on synthetic path.
+        let dmg_bdev = build_blockdev_add_for_node(
+            "d_fmt_2",
+            Path::new("/nonexistent/test.dmg"),
+            "dmg",
+            false,
+            AioBackend::Threads,
+            false,
+            false,
+        );
+        assert_eq!(dmg_bdev["read-only"], true);
+
+        // build_qemu_args enforces readonly=on when target format is dmg or streamOptimized vmdk.
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let rec_raw = dir.join("BaseSystem.raw");
+        let share = dir.join("share");
+        fs::create_dir_all(&share).unwrap();
+        fs::write(&ovmf_code, b"code").unwrap();
+        fs::write(&ovmf_vars, b"vars").unwrap();
+        fs::write(&boot_img, b"boot").unwrap();
+        fs::write(&rec_raw, b"rec").unwrap();
+        let spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 2,
+            ram_mib: 2048,
+            mac_address: "52:54:00:12:34:56".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dir.join("BaseSystem.dmg"),
+            recovery_raw: Some(rec_raw),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: share,
+            qmp_sock: dir.join("qmp.sock"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Vsock { cid: 100, port: 4444 },
+            target: Some(TargetDiskSpec {
+                path: vmdk.clone(),
+                format: "vmdk".into(),
+                bus: DiskBus::VirtioBlk,
+                read_only: false,
+                sector_sizes: None,
+            }),
+            target_logical_block_size: 512,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: false,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+        let probes = HostProbes {
+            kvm_available: false,
+            ignore_msrs: None,
+            clocksource: None,
+            io_uring_allowed: false,
+            linux_aio_allowed: false,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: HostCpuInfo {
+                vendor: CpuVendor::Intel,
+                flags: HashSet::new(),
+            },
+        };
+        let args = build_qemu_args(&spec, &probes).unwrap();
+        let target_drive = args
+            .iter()
+            .find(|a| a.starts_with("id=target,"))
+            .expect("missing target -drive");
+        assert!(
+            target_drive.contains("readonly=on"),
+            "expected readonly=on in {target_drive}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

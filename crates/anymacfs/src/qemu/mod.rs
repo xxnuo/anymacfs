@@ -32,11 +32,10 @@ use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
     build_blockdev_add_for_node, build_hotplug_blockdev_add, build_hotplug_device_adds,
     build_qemu_args, build_ro_overlay_blockdev_add, build_slot_reopen_option,
-    create_ephemeral_ro_qcow2_overlay, detect_disk_format, fast_slot_raw_node,
-    fast_slot_serial, fast_slot_null_node, is_block_device, normalize_cpu_cores,
-    probe_block_sector_sizes, probe_disk_virtual_size_bytes, probe_host,
-    resolve_recovery_raw_path, select_target_aio_and_cache_with_probes, HostProbes, HotplugBus,
-    QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes, TargetDiskSpec,
+    create_ephemeral_ro_qcow2_overlay, fast_slot_null_node, fast_slot_raw_node,
+    fast_slot_serial, is_block_device, normalize_cpu_cores, probe_block_sector_sizes,
+    probe_host, resolve_recovery_raw_path, select_target_aio_and_cache_with_probes, HostProbes,
+    HotplugBus, QemuArgsError, QemuLaunchSpec, RamBackendSpec, SectorSizes, TargetDiskSpec,
     FAST_BOOT_PLACEHOLDER_BYTES, FAST_SLOT_512_COUNT, FAST_SLOT_TOTAL_COUNT,
     HOTPLUG_BLOCKDEV_NODE, HOTPLUG_USB_BUS,
 };
@@ -75,6 +74,33 @@ pub enum QemuError {
 
     #[error("snapshot error: {0}")]
     Snapshot(#[from] SnapshotError),
+
+    #[error("{0}")]
+    UnsupportedDiskFormat(String),
+}
+
+fn inspect_and_validate_target(
+    path: &Path,
+    requested_ro: bool,
+) -> Result<(&'static str, bool, Option<u64>), QemuError> {
+    let detected = crate::disk::format::probe_image_format(path)?;
+    if !detected.supported {
+        let reason = detected
+            .unsupported_reason
+            .unwrap_or_else(|| format!("不支持的镜像格式: {}", path.display()));
+        return Err(QemuError::UnsupportedDiskFormat(reason));
+    }
+    let driver = detected.driver.unwrap_or("raw");
+    let effective_ro = requested_ro || detected.force_read_only;
+    if !requested_ro && detected.force_read_only {
+        info!(
+            target = %path.display(),
+            driver,
+            detail = ?detected.detail,
+            "镜像格式要求只读，已自动强制 read-only=true"
+        );
+    }
+    Ok((driver, effective_ro, detected.virtual_size_hint))
 }
 
 static VM_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -990,19 +1016,19 @@ impl QemuVm {
 
         let target_spec = if omit_target {
             None
-        } else {
-            cfg.target.as_ref().map(|t| {
-                let p = PathBuf::from(t);
-                let format = detect_disk_format(&p).to_string();
-                let sector_sizes = probe_block_sector_sizes(&p);
-                TargetDiskSpec {
-                    path: p,
-                    format,
-                    bus: cfg.disk_bus,
-                    read_only: cfg.read_only,
-                    sector_sizes,
-                }
+        } else if let Some(ref t) = cfg.target {
+            let p = PathBuf::from(t);
+            let (driver, effective_ro, _) = inspect_and_validate_target(&p, cfg.read_only)?;
+            let sector_sizes = probe_block_sector_sizes(&p);
+            Some(TargetDiskSpec {
+                path: p,
+                format: driver.to_string(),
+                bus: cfg.disk_bus,
+                read_only: effective_ro,
+                sector_sizes,
             })
+        } else {
+            None
         };
         let target_already_attached = target_spec.is_some();
         let effective_target_bus = if fast_boot || incoming_exec.is_some() {
@@ -1667,10 +1693,10 @@ async fn attach_target_disk_on_qmp(
     target: &Path,
     read_only: bool,
 ) -> Result<AttachedDiskSlot, QemuError> {
-    let format = detect_disk_format(target).to_string();
+    let (driver, read_only, virtual_size_hint) = inspect_and_validate_target(target, read_only)?;
+    let format = driver.to_string();
     let sector_sizes = probe_block_sector_sizes(target);
     let logical_sector = sector_sizes.map(|s| s.logical).unwrap_or(512);
-    let virtual_size_bytes = probe_disk_virtual_size_bytes(target, &format);
     let is_blk = is_block_device(target);
     let (aio, cache_mode, cache_direct) =
         select_target_aio_and_cache_with_probes(target, read_only, probes);
@@ -1680,7 +1706,7 @@ async fn attach_target_disk_on_qmp(
 
     let fast_slot = if hotplug_bus.is_preattached_swap()
         && matches!(logical_sector, 512 | 4096)
-        && virtual_size_bytes.is_some_and(|b| b > 0 && b <= FAST_BOOT_PLACEHOLDER_BYTES)
+        && virtual_size_hint.is_none_or(|b| b > 0 && b <= FAST_BOOT_PLACEHOLDER_BYTES)
     {
         slots.alloc_fast_slot(logical_sector)
     } else {
@@ -1705,8 +1731,39 @@ async fn attach_target_disk_on_qmp(
             return Err(QemuError::Qmp(e));
         }
 
-        if read_only {
-            let vsize = virtual_size_bytes.expect("checked Some(>0) above");
+        // Fetch authoritative virtual size from QEMU (`query-named-block-nodes`) after
+        // `blockdev-add` so sparse VMDK/VHD/VHDX and compressed DMG overlays never truncate.
+        let authoritative_vsize = match qmp.query_block_node_virtual_size(&fmt_node).await {
+            Ok(Some(vsize)) => Some(vsize),
+            Ok(None) => virtual_size_hint,
+            Err(e) => {
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Qmp(e));
+            }
+        };
+
+        let fits_fast_slot =
+            authoritative_vsize.is_some_and(|b| b > 0 && b <= FAST_BOOT_PLACEHOLDER_BYTES);
+        if !fits_fast_slot {
+            if read_only && authoritative_vsize.is_none() {
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Qmp(QmpError::Protocol(format!(
+                    "无法从 QEMU 获取只读镜像 {fmt_node} ({}) 的真实虚拟大小，拒绝创建可能截断的 overlay",
+                    target.display()
+                ))));
+            }
+            warn!(
+                target = %target.display(),
+                format = %format,
+                authoritative_vsize = ?authoritative_vsize,
+                "目标镜像虚拟大小超出 fast slot 范围或无法确认，回退 USB 存储槽位"
+            );
+            let _ = qmp.blockdev_del(&fmt_node).await;
+            slots.release_fast_slot(slot_idx, true);
+        } else if read_only {
+            let vsize = authoritative_vsize.expect("checked Some(>0) above");
             let ovl_node = format!("d_ovl_{seq}");
             let ovl_path = run_dir.join(format!("ro-ovl-{seq}.qcow2"));
             if let Err(e) = create_ephemeral_ro_qcow2_overlay(&ovl_path, vsize) {
@@ -1737,6 +1794,7 @@ async fn attach_target_disk_on_qmp(
                 slot_idx,
                 serial = %serial_tag,
                 format = %format,
+                virtual_size_bytes = vsize,
                 read_only = true,
                 aio = aio.as_str(),
                 cache = cache_mode,
@@ -1754,38 +1812,39 @@ async fn attach_target_disk_on_qmp(
                 usb_dev_id: None,
                 usb_port: None,
             });
-        }
+        } else {
+            if let Err(e) = qmp
+                .blockdev_reopen(vec![build_slot_reopen_option(&raw_node, &fmt_node)])
+                .await
+            {
+                let _ = qmp.blockdev_del(&fmt_node).await;
+                slots.release_fast_slot(slot_idx, true);
+                return Err(QemuError::Qmp(e));
+            }
 
-        if let Err(e) = qmp
-            .blockdev_reopen(vec![build_slot_reopen_option(&raw_node, &fmt_node)])
-            .await
-        {
-            let _ = qmp.blockdev_del(&fmt_node).await;
-            slots.release_fast_slot(slot_idx, true);
-            return Err(QemuError::Qmp(e));
+            info!(
+                target = %target.display(),
+                slot_idx,
+                serial = %serial_tag,
+                format = %format,
+                virtual_size_bytes = ?authoritative_vsize,
+                read_only = false,
+                aio = aio.as_str(),
+                cache = cache_mode,
+                "attached RW target disk to virtio-blk-pci fast slot via blockdev-reopen"
+            );
+            return Ok(AttachedDiskSlot {
+                slot_index: Some(slot_idx),
+                serial_tag,
+                bus: DiskBus::VirtioBlk,
+                fast_disk_bus: true,
+                fmt_node,
+                overlay_node: None,
+                ro_overlay_path: None,
+                usb_dev_id: None,
+                usb_port: None,
+            });
         }
-
-        info!(
-            target = %target.display(),
-            slot_idx,
-            serial = %serial_tag,
-            format = %format,
-            read_only = false,
-            aio = aio.as_str(),
-            cache = cache_mode,
-            "attached RW target disk to virtio-blk-pci fast slot via blockdev-reopen"
-        );
-        return Ok(AttachedDiskSlot {
-            slot_index: Some(slot_idx),
-            serial_tag,
-            bus: DiskBus::VirtioBlk,
-            fast_disk_bus: true,
-            fmt_node,
-            overlay_node: None,
-            ro_overlay_path: None,
-            usb_dev_id: None,
-            usb_port: None,
-        });
     }
 
     // Overflow / exotic sector size / >64 TiB / non-VirtioBlkSwap -> USB storage on xhci.0.
@@ -1945,14 +2004,15 @@ async fn hotplug_target_on_qmp(
         return Ok(());
     };
     let target_path = PathBuf::from(target_str);
-    let format = detect_disk_format(&target_path).to_string();
+    let (driver, read_only, _) = inspect_and_validate_target(&target_path, cfg.read_only)?;
+    let format = driver.to_string();
     let sector_sizes = probe_block_sector_sizes(&target_path);
     let (aio, cache_mode, cache_direct) =
-        select_target_aio_and_cache_with_probes(&target_path, cfg.read_only, probes);
+        select_target_aio_and_cache_with_probes(&target_path, read_only, probes);
     let is_blk = is_block_device(&target_path);
 
     let blockdev_opts =
-        build_hotplug_blockdev_add(&target_path, &format, cfg.read_only, aio, cache_direct, is_blk);
+        build_hotplug_blockdev_add(&target_path, &format, read_only, aio, cache_direct, is_blk);
     let device_opts = build_hotplug_device_adds(bus, sector_sizes.as_ref());
 
     qmp.blockdev_add(blockdev_opts).await?;
@@ -1966,7 +2026,7 @@ async fn hotplug_target_on_qmp(
     info!(
         target = %target_str,
         format = %format,
-        read_only = cfg.read_only,
+        read_only,
         aio = aio.as_str(),
         cache = cache_mode,
         is_block_device = is_blk,
@@ -2852,5 +2912,124 @@ mod tests {
             UsbAllocPlan::CreateHub(p) => assert_eq!(p.hub_port, "4"),
             other => panic!("expected hub on port 4, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn attach_target_disk_uses_qmp_virtual_size_for_ro_overlay_and_rejects_unsupported() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-attach-fmt")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unsupported format (VDI) rejected before QMP calls.
+        let vdi = dir.join("disk.vdi");
+        let mut vdi_buf = vec![0u8; 128];
+        vdi_buf[0x40..0x44].copy_from_slice(&0xbeda_107fu32.to_le_bytes());
+        fs::write(&vdi, &vdi_buf).unwrap();
+        let err = inspect_and_validate_target(&vdi, false).unwrap_err();
+        assert!(matches!(err, QemuError::UnsupportedDiskFormat(_)));
+
+        // 2. streamOptimized VMDK (small file, large backing virtual size) forces RO and builds
+        //    ro-ovl with QMP `query-named-block-nodes` virtual-size (NOT meta.len()).
+        let vmdk = dir.join("so.vmdk");
+        let mut vmdk_buf = vec![0u8; 64];
+        vmdk_buf[0..4].copy_from_slice(b"KDMV");
+        vmdk_buf[4..8].copy_from_slice(&3u32.to_le_bytes());
+        vmdk_buf[12..20].copy_from_slice(&32768u64.to_le_bytes()); // 16 MiB hint
+        fs::write(&vmdk, &vmdk_buf).unwrap();
+
+        let dir_fd = fs::File::open(&dir).unwrap();
+        let sock = PathBuf::from(format!(
+            "/proc/self/fd/{}/qmp.sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+        ));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let expected_qmp_vsize = 16_781_312u64; // cylinder-rounded size distinct from file len (64) & hint (16 MiB)
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            // qmp_capabilities
+            reader.read_line(&mut line).await.unwrap();
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+            // blockdev-add d_fmt_1 (must have read-only: true)
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "blockdev-add");
+            assert_eq!(v["arguments"]["driver"], "vmdk");
+            assert_eq!(v["arguments"]["read-only"], true);
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+            // query-named-block-nodes
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "query-named-block-nodes");
+            let reply = format!(
+                "{{\"return\":[{{\"node-name\":\"d_fmt_1\",\"image\":{{\"virtual-size\":{expected_qmp_vsize}}}}}]}}\n"
+            );
+            wr.write_all(reply.as_bytes()).await.unwrap();
+            // blockdev-add d_ovl_1
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "blockdev-add");
+            assert_eq!(v["arguments"]["node-name"], "d_ovl_1");
+            assert_eq!(v["arguments"]["backing"], "d_fmt_1");
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+            // blockdev-reopen
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["execute"], "blockdev-reopen");
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+        });
+
+        let mut qmp = QmpClient::connect(&sock, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut slots = SlotTable::new(HotplugBus::VirtioBlkSwap);
+        let probes = HostProbes {
+            kvm_available: false,
+            ignore_msrs: None,
+            clocksource: None,
+            io_uring_allowed: false,
+            linux_aio_allowed: false,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: args::HostCpuInfo {
+                vendor: args::CpuVendor::Intel,
+                flags: HashSet::new(),
+            },
+        };
+        let attached = attach_target_disk_on_qmp(
+            &mut qmp,
+            &mut slots,
+            &dir,
+            &probes,
+            HotplugBus::VirtioBlkSwap,
+            &vmdk,
+            false,
+        )
+        .await
+        .unwrap();
+        let ovl_path = attached.ro_overlay_path.expect("expected ro overlay");
+        let ovl_bytes = fs::read(&ovl_path).unwrap();
+        let ovl_vsize = u64::from_be_bytes(ovl_bytes[24..32].try_into().unwrap());
+        assert_eq!(
+            ovl_vsize,
+            expected_qmp_vsize.next_multiple_of(4096)
+        );
+        server.await.unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -149,7 +149,7 @@ pub async fn get_disks(State(state): State<WebAppState>) -> Response {
 
 pub async fn post_mount(
     State(state): State<WebAppState>,
-    Json(params): Json<MountParams>,
+    Json(mut params): Json<MountParams>,
 ) -> Response {
     let target = params.target.trim().to_string();
     if target.is_empty() {
@@ -158,6 +158,27 @@ pub async fn post_mount(
             "bad_request",
             "请求参数 target 不能为空",
         );
+    }
+
+    let format_check = tokio::task::spawn_blocking({
+        let p = PathBuf::from(&target);
+        move || crate::disk::format::probe_image_format(&p).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(ref fmt) = format_check {
+        if !fmt.supported {
+            let msg = fmt
+                .unsupported_reason
+                .clone()
+                .unwrap_or_else(|| format!("不支持的镜像格式: {target}"));
+            return err_response(StatusCode::BAD_REQUEST, "unsupported_format", msg);
+        }
+    }
+    let format_force_ro = format_check.as_ref().is_some_and(|f| f.force_read_only);
+    if format_force_ro {
+        params.read_only = Some(true);
     }
 
     let active_snapshot = params
@@ -169,8 +190,10 @@ pub async fn post_mount(
 
     let effective_ro = params
         .read_only
-        .map(|ro| ro || active_snapshot.is_some())
-        .unwrap_or_else(|| state.config.read_only || active_snapshot.is_some());
+        .map(|ro| ro || active_snapshot.is_some() || format_force_ro)
+        .unwrap_or_else(|| {
+            state.config.read_only || active_snapshot.is_some() || format_force_ro
+        });
     let allow_shared_ro = state.config.allow_shared_ro;
     let auto_unmount_confirmed = params.auto_unmount_host_conflicts;
 
@@ -308,8 +331,10 @@ pub async fn post_mount(
             .unwrap_or_else(|| state.config.mount_point.clone());
         let entry_ro = params
             .read_only
-            .map(|ro| ro || active_snapshot.is_some())
-            .unwrap_or_else(|| state.config.read_only || active_snapshot.is_some());
+            .map(|ro| ro || active_snapshot.is_some() || format_force_ro)
+            .unwrap_or_else(|| {
+                state.config.read_only || active_snapshot.is_some() || format_force_ro
+            });
         let entry_ignore_perms = params
             .ignore_permissions
             .unwrap_or(state.config.ignore_permissions);
@@ -1110,9 +1135,21 @@ pub async fn post_snapshots_mount(
     }
 
     remount_params.snapshot = snap_opt.clone();
+    let force_ro = tokio::task::spawn_blocking({
+        let p = PathBuf::from(&remount_params.target);
+        move || {
+            crate::disk::format::probe_image_format(&p)
+                .ok()
+                .is_some_and(|f| f.force_read_only)
+        }
+    })
+    .await
+    .unwrap_or(false);
     if snap_opt.is_none() {
-        // Returning to live R/W mount.
-        remount_params.read_only = Some(false);
+        // Returning to live mount; keep inherent read-only formats locked to RO.
+        remount_params.read_only = Some(force_ro);
+    } else if force_ro {
+        remount_params.read_only = Some(true);
     }
 
     if let Some(ref mid) = target_mount_id {
@@ -1487,6 +1524,29 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        let format_check = tokio::task::spawn_blocking({
+            let p = PathBuf::from(&target);
+            move || crate::disk::format::probe_image_format(&p).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ref fmt) = format_check {
+            if !fmt.supported {
+                state
+                    .push_log(format!(
+                        "跳过热唤醒不支持的镜像 [{target}]: {}",
+                        fmt.unsupported_reason.as_deref().unwrap_or("不支持的镜像格式")
+                    ))
+                    .await;
+                continue;
+            }
+        }
+        let force_ro = format_check.as_ref().is_some_and(|f| f.force_read_only);
+        if force_ro {
+            params.read_only = Some(true);
+        }
 
         state.save_mount_params_for_id(&mount_id, &params).await;
         mount_ids.push(mount_id.clone());
