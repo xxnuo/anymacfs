@@ -13,16 +13,54 @@ use nsh_core::{
 };
 use nsh_wpui::{self as wp, BadgeVariant, IconName, ThemeMode, WpAccent, tokens};
 
-pub use state::{AppStore, SelectedItem};
+pub use state::{AppStore, SelectedItem, ThemePreference};
 use types::{
     HostDiskInfo, MountedDiskEntry, SessionPhase, format_bytes, format_disk_size_decimal,
     format_io_rate,
 };
 
+fn init_system_theme() {
+    nsh_core::prelude::set_color_scheme(nsh_core::platform::Appearance::System);
+    let initial_mode = if untracked(nsh_core::prelude::dark) {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    wp::init_with(initial_mode, WpAccent::Cobalt);
+    nsh_core::prelude::set_color_scheme(nsh_core::platform::Appearance::System);
+}
+
+fn install_theme_sync(store: AppStore) {
+    effect(move || {
+        let pref = store.theme_pref.get();
+        let sys_dark = nsh_core::prelude::dark();
+        let (target_mode, target_appearance) = match pref {
+            ThemePreference::System => (
+                if sys_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                nsh_core::platform::Appearance::System,
+            ),
+            ThemePreference::Light => (ThemeMode::Light, nsh_core::platform::Appearance::Light),
+            ThemePreference::Dark => (ThemeMode::Dark, nsh_core::platform::Appearance::Dark),
+        };
+        if untracked(|| wp::active_theme().mode()) != target_mode {
+            wp::set_mode(target_mode);
+        }
+        nsh_core::prelude::set_color_scheme(target_appearance);
+        if store.theme_mode.get_untracked() != target_mode {
+            store.theme_mode.set(target_mode);
+        }
+    });
+}
+
 #[component]
 pub fn AnymacfsApp() -> impl IntoElement {
-    wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+    init_system_theme();
     let store = AppStore::create();
+    install_theme_sync(store);
     tray::install_desktop_tray(store);
     store.start_polling();
     if store.is_desktop_native() {
@@ -178,12 +216,6 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 .gap(px(tokens::SPACE_2))
                 .flex_shrink_0()
                 .child(
-                    wp::button("挂载镜像")
-                        .secondary()
-                        .small()
-                        .on_press(move || store.show_image_modal.set(true)),
-                )
-                .child(
                     wp::button("刷新")
                         .secondary()
                         .small()
@@ -219,14 +251,11 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                         }),
                 )
                 .child(
-                    wp::button(move || match store.theme_mode.get() {
-                        ThemeMode::Dark => "浅色",
-                        _ => "深色",
-                    })
-                    .secondary()
-                    .small()
-                    .accessibility_label("切换深色或浅色主题")
-                    .on_press(move || store.toggle_theme()),
+                    wp::button(move || store.theme_pref.get().label_zh())
+                        .secondary()
+                        .small()
+                        .accessibility_label("切换主题模式（跟随系统、浅色、深色）")
+                        .on_press(move || store.toggle_theme()),
                 ),
         )
         .into_element()
@@ -559,13 +588,48 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                 |d: &HostDiskInfo| format!("hd:{}", d.path),
                                 move |sig, _| sidebar_host_disk_row(store, sig, selection),
                             )),
-                    )
-                    .child(
+                    ),
+            ),
+        )
+        .child(
+            view()
+                .w_full()
+                .border_t_1()
+                .border_color(move || tokens::border())
+                .p(px(tokens::SPACE_2))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .cursor_pointer()
+                        .px(px(tokens::SPACE_2))
+                        .py(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .on_press(move || store.images_expanded.update(|v| *v = !*v))
+                        .child(
+                            text(move || {
+                                let count = mounted_imgs.with(Vec::len);
+                                if count > 0 {
+                                    format!("磁盘镜像 ({count})")
+                                } else {
+                                    "磁盘镜像".to_owned()
+                                }
+                            })
+                            .text_size(px(tokens::TYPE_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || tokens::subtle()),
+                        )
+                        .child(wp::wp_icon(IconName::ChevronDown).size(12.0)),
+                )
+                .child(when(
+                    move || store.images_expanded.get() || !mounted_imgs.with(Vec::is_empty),
+                    move || {
                         view()
                             .w_full()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(sidebar_group_header("磁盘镜像"))
                             .child(each(
                                 mounted_imgs,
                                 |m: &MountedDiskEntry| format!("mi:{}", m.mount_id),
@@ -573,14 +637,20 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             ))
                             .child(
                                 view().pt(px(2.0)).items_start().child(
-                                    wp::button("+ 选择镜像文件")
+                                    wp::button("+ 挂载镜像文件")
                                         .secondary()
                                         .small()
-                                        .on_press(move || store.pick_local_image()),
+                                        .on_press(move || {
+                                            if store.is_desktop_native() {
+                                                store.pick_local_image();
+                                            } else {
+                                                store.show_image_modal.set(true);
+                                            }
+                                        }),
                                 ),
-                            ),
-                    ),
-            ),
+                            )
+                    },
+                )),
         )
         .child(when(
             move || sys_disks.with(|l| !l.is_empty()),
@@ -1093,7 +1163,11 @@ mod tests {
         app.wait_for("text:磁盘镜像").unwrap();
         app.wait_for("text:插入 Mac 移动硬盘，或选择磁盘镜像文件").unwrap();
         app.wait_for("text:默认开启闲置 5 分钟自动释放虚拟机内存").unwrap();
-        app.wait_for("text:浅色").unwrap();
+        app.wait_for("text:主题: 跟随系统").unwrap();
+        app.wait_for_gone("text:挂载镜像", std::time::Duration::from_millis(50))
+            .unwrap();
+        app.wait_for_gone("text:+ 挂载镜像文件", std::time::Duration::from_millis(50))
+            .unwrap();
         app.wait_for_gone(
             "text:ANYMACFS · MACOS 原生文件系统引擎",
             std::time::Duration::from_millis(50),
@@ -1108,10 +1182,12 @@ mod tests {
         app.wait_for_gone("text:刷新磁盘", std::time::Duration::from_millis(50))
             .unwrap();
 
-        app.press("text:浅色").unwrap();
-        app.wait_for("text:深色").unwrap();
-        app.press("text:深色").unwrap();
-        app.wait_for("text:浅色").unwrap();
+        app.press("text:主题: 跟随系统").unwrap();
+        app.wait_for("text:主题: 浅色").unwrap();
+        app.press("text:主题: 浅色").unwrap();
+        app.wait_for("text:主题: 深色").unwrap();
+        app.press("text:主题: 深色").unwrap();
+        app.wait_for("text:主题: 跟随系统").unwrap();
     }
 
     #[test]
@@ -1901,8 +1977,13 @@ mod tests {
             "unsupported format must block mount requests"
         );
 
-        // Image mount modal copy covers new formats and caveats.
-        app.press("text:挂载镜像").unwrap();
+        // Image mount modal copy covers new formats and caveats (section is auto-expanded for mounted image).
+        app.on_pick_paths(vec![std::path::PathBuf::from("/images/disc.iso")])
+            .unwrap();
+        app.wait_for("text:磁盘镜像 (1)").unwrap();
+        app.wait_for("text:+ 挂载镜像文件").unwrap();
+        app.press("text:+ 挂载镜像文件").unwrap();
+        app.wait_for("text:挂载磁盘镜像").unwrap();
         let texts = app.screen().texts();
         assert!(
             texts.iter().any(|t| t.contains(".vmdk")
@@ -2519,5 +2600,143 @@ mod tests {
         app.wait_for("text:0.2%").unwrap();
         app.wait_for("text:48.0 MiB").unwrap();
         app.wait_for("text:R 0 B/s · W 0 B/s").unwrap();
+    }
+
+    #[test]
+    fn sidebar_images_section_is_collapsible_and_auto_expands_with_mounted_image() {
+        let mut app = start_app();
+        app.wait_for_gone("text:挂载镜像", std::time::Duration::from_millis(50))
+            .unwrap();
+        app.wait_for("text:磁盘镜像").unwrap();
+        app.wait_for_gone("text:+ 挂载镜像文件", std::time::Duration::from_millis(50))
+            .unwrap();
+
+        app.press("text:磁盘镜像").unwrap();
+        app.wait_for("text:+ 挂载镜像文件").unwrap();
+        app.press("text:磁盘镜像").unwrap();
+        app.wait_for_gone("text:+ 挂载镜像文件", std::time::Duration::from_millis(100))
+            .unwrap();
+
+        // Web environment opens image mount modal directly without native file picker.
+        let mut web_config = EngineConfig {
+            viewport: Viewport::new(px(1060.0), px(680.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<AnymacfsApp>())
+        };
+        web_config.environment.os = Os::Web;
+        let mut web_app = Headless::start(web_config).unwrap();
+        web_app.first_render().unwrap();
+        web_app.press("text:磁盘镜像").unwrap();
+        web_app.wait_for("text:+ 挂载镜像文件").unwrap();
+        web_app.press("text:+ 挂载镜像文件").unwrap();
+        web_app.wait_for("text:挂载磁盘镜像").unwrap();
+
+        // Mounted image auto-expands the sidebar images section even when images_expanded is false.
+        #[component]
+        fn MountedImageHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_theme_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                state: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "img-1".to_owned(),
+                    display_name: "Installer".to_owned(),
+                    target: "/data/installer.dmg".to_owned(),
+                    mount_point: "/mnt/anymacfs/img-1".to_owned(),
+                    finder_root: "/Installer".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut img_app =
+            start_headless::<MountedImageHarness>(Viewport::new(px(1060.0), px(680.0)));
+        img_app.wait_for("text:磁盘镜像 (1)").unwrap();
+        img_app.wait_for("text:Installer").unwrap();
+        img_app.wait_for("text:+ 挂载镜像文件").unwrap();
+        img_app
+            .wait_for_gone("text:挂载镜像", std::time::Duration::from_millis(50))
+            .unwrap();
+    }
+
+    #[test]
+    fn theme_preference_cycles_system_light_dark_and_syncs_mode() {
+        static SNAPSHOT: std::sync::Mutex<Option<(ThemePreference, ThemeMode, ThemeMode)>> =
+            std::sync::Mutex::new(None);
+        *SNAPSHOT.lock().unwrap() = None;
+
+        #[component]
+        fn ThemeHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_theme_sync(store);
+            effect(move || {
+                let pref = store.theme_pref.get();
+                let wp_mode = wp::active_theme().mode();
+                let store_mode = store.theme_mode.get();
+                *SNAPSHOT.lock().unwrap() = Some((pref, wp_mode, store_mode));
+            });
+            main_shell(store)
+        }
+
+        let mut config = EngineConfig {
+            viewport: Viewport::new(px(1060.0), px(680.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<ThemeHarness>())
+        };
+        config.environment.os = Os::Linux;
+        config.environment.color_scheme = nsh_core::platform::ColorScheme::Light;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        let snap = || SNAPSHOT.lock().unwrap().unwrap();
+
+        app.wait_for("text:主题: 跟随系统").unwrap();
+        assert_eq!(snap(), (ThemePreference::System, ThemeMode::Light, ThemeMode::Light));
+
+        // Follow OS switches while in System mode.
+        app.set_environment("os dark", |e| {
+            e.color_scheme = nsh_core::platform::ColorScheme::Dark;
+        })
+        .unwrap();
+        assert_eq!(snap(), (ThemePreference::System, ThemeMode::Dark, ThemeMode::Dark));
+        app.set_environment("os light", |e| {
+            e.color_scheme = nsh_core::platform::ColorScheme::Light;
+        })
+        .unwrap();
+        assert_eq!(snap(), (ThemePreference::System, ThemeMode::Light, ThemeMode::Light));
+
+        // Force Light: ignores OS dark switch.
+        app.press("text:主题: 跟随系统").unwrap();
+        app.wait_for("text:主题: 浅色").unwrap();
+        assert_eq!(snap(), (ThemePreference::Light, ThemeMode::Light, ThemeMode::Light));
+        app.set_environment("os dark while light", |e| {
+            e.color_scheme = nsh_core::platform::ColorScheme::Dark;
+        })
+        .unwrap();
+        assert_eq!(snap(), (ThemePreference::Light, ThemeMode::Light, ThemeMode::Light));
+
+        // Force Dark: ignores OS light switch.
+        app.press("text:主题: 浅色").unwrap();
+        app.wait_for("text:主题: 深色").unwrap();
+        assert_eq!(snap(), (ThemePreference::Dark, ThemeMode::Dark, ThemeMode::Dark));
+        app.set_environment("os light while dark", |e| {
+            e.color_scheme = nsh_core::platform::ColorScheme::Light;
+        })
+        .unwrap();
+        assert_eq!(snap(), (ThemePreference::Dark, ThemeMode::Dark, ThemeMode::Dark));
+
+        // Back to System: snaps to current OS light appearance.
+        app.press("text:主题: 深色").unwrap();
+        app.wait_for("text:主题: 跟随系统").unwrap();
+        let _ = app.settle();
+        assert_eq!(snap(), (ThemePreference::System, ThemeMode::Light, ThemeMode::Light));
     }
 }

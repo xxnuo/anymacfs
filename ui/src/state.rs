@@ -4,7 +4,7 @@ use std::{
 };
 
 use nsh_core::{platform::Os, prelude::*};
-use nsh_wpui::{self as wp, ThemeMode};
+use nsh_wpui::ThemeMode;
 
 use crate::{
     api::{ApiClient, ApiError},
@@ -14,6 +14,31 @@ use crate::{
         WebSessionSnapshot,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::System => "主题: 跟随系统",
+            Self::Light => "主题: 浅色",
+            Self::Dark => "主题: 深色",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedItem {
@@ -119,6 +144,7 @@ pub struct AppStore {
     pub hotplug_prompt_enabled: Signal<bool>,
     pub dismissed_hotplug_seq: Signal<u64>,
     pub last_notified_hotplug_seq: Signal<u64>,
+    pub theme_pref: Signal<ThemePreference>,
     pub theme_mode: Signal<ThemeMode>,
     pub toast: Signal<Option<ToastMessage>>,
     pub toast_seq: Signal<u64>,
@@ -133,6 +159,7 @@ pub struct AppStore {
     pub elevating: Signal<bool>,
     pub image_path_input: Signal<SharedString>,
     pub image_ro: Signal<bool>,
+    pub images_expanded: Signal<bool>,
     pub system_disks_expanded: Signal<bool>,
     pub system_disks_unlocked: Signal<bool>,
     pub refreshing: Signal<bool>,
@@ -161,7 +188,12 @@ impl AppStore {
             hotplug_prompt_enabled: signal(true),
             dismissed_hotplug_seq: signal(0),
             last_notified_hotplug_seq: signal(0),
-            theme_mode: signal(ThemeMode::Dark),
+            theme_pref: signal(ThemePreference::System),
+            theme_mode: signal(if untracked(dark) {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }),
             toast: signal(None),
             toast_seq: signal(0),
             busy_modal: signal(None),
@@ -175,6 +207,7 @@ impl AppStore {
             elevating: signal(false),
             image_path_input: signal(SharedString::default()),
             image_ro: signal(false),
+            images_expanded: signal(false),
             system_disks_expanded: signal(false),
             system_disks_unlocked: signal(false),
             refreshing: signal(false),
@@ -276,12 +309,8 @@ impl AppStore {
     }
 
     pub fn toggle_theme(self) {
-        let next = match self.theme_mode.get_untracked() {
-            ThemeMode::Dark => ThemeMode::Light,
-            _ => ThemeMode::Dark,
-        };
-        self.theme_mode.set(next);
-        wp::set_mode(next);
+        let next = self.theme_pref.get_untracked().next();
+        self.theme_pref.set(next);
     }
 
     pub fn open_settings(self) {
