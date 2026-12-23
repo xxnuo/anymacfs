@@ -18,14 +18,6 @@ pub trait NativeBackend: Send + Sync + 'static {
         body: Vec<u8>,
     ) -> Result<BackendReply, String>;
 
-    fn import_local_file(&self, _local_src: &str, _finder_dir: &str) -> Result<String, String> {
-        Err("unsupported".into())
-    }
-
-    fn export_local_file(&self, _finder_path: &str, _local_dest: &str) -> Result<u64, String> {
-        Err("unsupported".into())
-    }
-
     fn open_path(&self, _path: &str) -> Result<(), String> {
         Err("unsupported".into())
     }

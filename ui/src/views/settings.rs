@@ -57,7 +57,7 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                                 .text_size(px(20.0))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(wp::caption("内存释放策略、热插拔提示、运行日志与接口说明")),
+                        .child(wp::caption("内存释放策略、热插拔提示与运行日志")),
                 )
                 .child(
                     wp::button("返回")
@@ -80,7 +80,7 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                         .child(idle_memory_section(store))
                         .child(hotplug_section(store))
                         .child(logs_section(store))
-                        .child(cli_api_section(store)),
+                        .child(web_auth_section(store)),
                 ),
         )
         .into_element()
@@ -319,87 +319,41 @@ fn logs_section(store: AppStore) -> AnyElement {
         .into_element()
 }
 
-fn cli_api_section(store: AppStore) -> AnyElement {
+fn web_auth_section(store: AppStore) -> AnyElement {
     let show_web_auth = computed(move || store.is_web() && store.auth_unauthorized.get());
 
-    section_card(
-        "命令行与 API 说明",
-        "支持通过命令行参数控制桌面端与后台服务。",
-    )
-    .child(
-        view()
-            .w_full()
-            .p(px(tokens::SPACE_3))
-            .bg(move || tokens::inset())
-            .border_1()
-            .border_color(move || tokens::border())
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(tokens::SPACE_4))
-                    .child(
-                        view().w(px(220.0)).flex_shrink_0().child(
-                            text("anymacfs --help")
-                                .font_family(tokens::font_mono())
-                                .text_size(px(12.0)),
-                        ),
-                    )
-                    .child(wp::caption("查看全部命令行参数")),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(tokens::SPACE_4))
-                    .child(
-                        view().w(px(220.0)).flex_shrink_0().child(
-                            text("anymacfs web --port 8080")
-                                .font_family(tokens::font_mono())
-                                .text_size(px(12.0)),
-                        ),
-                    )
-                    .child(wp::caption("启动独立 Web 控制台与 REST API")),
-            )
-            .child(
-                text("GET /api/v1/status · GET /openapi.json · GET /llms.txt")
-                    .font_family(tokens::font_mono())
-                    .text_size(px(12.0))
-                    .text_color(move || tokens::subtle()),
-            ),
-    )
-    .child(when(
+    when(
         move || show_web_auth.get(),
         move || {
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(tokens::SPACE_2))
-                .pt(px(tokens::SPACE_2))
-                .child(
-                    view().flex_1().min_w(px(220.0)).child(
-                        wp::password_box()
+            section_card(
+                "Web 访问令牌",
+                "当前浏览器会话尚未认证，请输入服务端配置的 WEB_TOKEN。",
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(tokens::SPACE_2))
+                    .child(
+                        view().flex_1().min_w(px(220.0)).child(
+                            wp::password_box()
+                                .small()
+                                .placeholder("输入 WEB_TOKEN 访问令牌")
+                                .value(move || Some(store.token_input.get()))
+                                .on_change(move |v: &SharedString| store.token_input.set(v.clone())),
+                        ),
+                    )
+                    .child(
+                        wp::button("验证并连接")
+                            .primary()
                             .small()
-                            .placeholder("输入 WEB_TOKEN 访问令牌")
-                            .value(move || Some(store.token_input.get()))
-                            .on_change(move |v: &SharedString| store.token_input.set(v.clone())),
+                            .on_press(move || store.submit_auth_token()),
                     ),
-                )
-                .child(
-                    wp::button("验证并连接")
-                        .primary()
-                        .small()
-                        .on_press(move || store.submit_auth_token()),
-                )
+            )
+            .into_element()
         },
-    ))
+    )
     .into_element()
 }

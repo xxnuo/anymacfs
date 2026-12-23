@@ -31,20 +31,20 @@ flowchart LR
 - **全链路纯 Rust 零 GC 加速**：宿主机 `anymacfs`（纯 Rust FUSE3 写回缓存与预读池）与客体 `anymacfs-agent`（零 GC 并发代理、`clonefile` 盘内克隆与批量目录读取）两端全 Rust 实现，消除运行时停顿与多余拷贝。
 - **零网络栈直连 + 多路复用**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 配合多路复用二进制 RPC，绕过 TCP/IP 协议栈，普通用户免 `sudo` 同样满速。
 - **秒级快照 + 原版硬件加速**：无头 Recovery 仅保留苹果原版磁盘驱动并透传 `AES-NI` 硬件加密加速，配合 `FAST_BOOT` 共享内存快照约 **1.2 ~ 2 秒**热挂载（加密盘约 **1.9 ~ 2.5 秒**），底层 `O_DIRECT` 直通硬盘不占双倍空间。
-- **单共享 VM 无限多盘挂载与跨盘 Finder**：单一共享虚拟机预置 16 个多队列 `virtio-blk-pci` 热切槽位（12x512B + 4x4Kn，512B/4Kn 共用统一快照），超出或异构扇区自动级联溢出至 `XHCI / USB Hub`（`usb-storage`）。每块盘拥有独立 Host FUSE3 挂载目录、独立 FileVault 异步解锁、独立繁忙检测与安全弹出，内置多根 Finder 支持跨盘与只读到读写复制（实测 4 盘 `RssAnon 1167.7 MiB`、17 盘溢出同驻 `1309.7 MiB`、热重启 `2.1 s`、2 MiB 跨盘复制 `4 ms`、单盘弹出 `736 ms`）。
+- **单共享 VM 无限多盘挂载**：单一共享虚拟机预置 16 个多队列 `virtio-blk-pci` 热切槽位（12x512B + 4x4Kn，512B/4Kn 共用统一快照），超出或异构扇区自动级联溢出至 `XHCI / USB Hub`（`usb-storage`）。每块盘拥有独立 Host FUSE3 挂载目录、独立 FileVault 异步解锁、独立繁忙检测与安全弹出（实测 4 盘 `RssAnon 1167.7 MiB`、17 盘溢出同驻 `1309.7 MiB`、热重启 `2.1 s`、单盘弹出 `736 ms`）。
 
 ## 快速开始
 
 ```bash
-# 方式一：Linux 桌面（X11 / Wayland）零参数启动，自动打开图形控制台与内置 Finder 文件管理器
+# 方式一：Linux 桌面（X11 / Wayland）零参数启动，自动打开图形控制台
 # （默认开启 1~2 秒极速启动与 ~/MacDrives 挂载目录；直通裸块设备 /dev/sdX 时可加 sudo）
-./dist/anymacfs          # 有桌面会话时启动原生 dist/anymacfs-desktop；加 --browser 强制改用浏览器打开 Web 控制台
+./dist/anymacfs
 
-# 方式二：Docker 零配置启动，浏览器打开 http://127.0.0.1:8080 即可一键挂载与网页传输文件
+# 方式二：Docker 零配置启动，浏览器打开 http://127.0.0.1:8080 即可一键挂载与管理磁盘
 docker compose -f docker/docker-compose.yml up
 ```
 
-**统一 Rust 前端**：Web 与 Linux 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui`（Metro 风格界面，已取代旧 `webui/` React/pnpm 前端）。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（`nsh package --target web`，嵌入 `dist/anymacfs`）与 `dist/anymacfs-desktop`。恢复终端走 REST PTY 接口：`/api/v1/terminal/{open,input,poll,resize,close}`。
+**统一 Rust 前端**：Web 与 Linux 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui`（Metro 风格界面，已取代旧 `webui/` React/pnpm 前端）。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（`nsh package --target web`，嵌入 `dist/anymacfs`）与 `dist/anymacfs-desktop`。
 
 ## 实测性能参考
 

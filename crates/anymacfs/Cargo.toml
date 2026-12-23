@@ -40,4 +40,3 @@ hex.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["full"] }
-tokio-tungstenite = "0.29"

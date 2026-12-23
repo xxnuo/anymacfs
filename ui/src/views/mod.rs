@@ -1,7 +1,5 @@
 pub mod detail;
-pub mod finder;
 pub mod settings;
-pub mod terminal_view;
 
 use nsh_core::prelude::*;
 use nsh_wpui as wp;

@@ -8,11 +8,10 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult, ElevateResponse,
-    FsCopyResponse, FsDeleteResponse, FsListResponse, FsPathOkResponse, FsPreviewResponse,
-    FsUploadResponse, GenericOkResponse, HostMountConflictItem, IdleSettingsResponse,
-    ListSnapshotsResponse, LogsResponse, MountBusyResponse, MountRequest, MountResponse,
-    MountSnapshotResponse, TerminalOpenResponse, TerminalPollResponse, UnlockRequest,
-    UnlockResponse, UnmountRequest, UnmountResponse, UsageGuideResponse, WebSessionSnapshot,
+    GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
+    LogsResponse, MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse,
+    UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse, UsageGuideResponse,
+    WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -473,93 +472,6 @@ impl ApiClient {
         self.get_json(&format!("/api/v1/logs?tail={tail}")).await
     }
 
-    pub async fn get_fs_list(
-        &self,
-        path: &str,
-        show_hidden: bool,
-    ) -> Result<FsListResponse, ApiError> {
-        let q = format!(
-            "/api/v1/fs/list?path={}&show_hidden={show_hidden}",
-            url_encode_component(path)
-        );
-        self.get_json(&q).await
-    }
-
-    pub async fn get_fs_preview_text(&self, path: &str) -> Result<FsPreviewResponse, ApiError> {
-        let q = format!("/api/v1/fs/preview?path={}", url_encode_component(path));
-        self.get_json(&q).await
-    }
-
-    pub async fn post_fs_mkdir(&self, path: &str) -> Result<FsPathOkResponse, ApiError> {
-        let body = serde_json::json!({ "path": path });
-        self.post_json("/api/v1/fs/mkdir", &body).await
-    }
-
-    pub async fn post_fs_rename(
-        &self,
-        from: &str,
-        to: &str,
-        overwrite: bool,
-    ) -> Result<FsPathOkResponse, ApiError> {
-        let body = serde_json::json!({
-            "from": from,
-            "to": to,
-            "overwrite": overwrite,
-        });
-        self.post_json("/api/v1/fs/rename", &body).await
-    }
-
-    pub async fn post_fs_copy(
-        &self,
-        from: &str,
-        to: Option<&str>,
-        dst_dir: Option<&str>,
-        overwrite: bool,
-    ) -> Result<FsCopyResponse, ApiError> {
-        let body = serde_json::json!({
-            "from": from,
-            "to": to,
-            "dst_dir": dst_dir,
-            "overwrite": overwrite,
-        });
-        self.post_json("/api/v1/fs/copy", &body).await
-    }
-
-    pub async fn post_fs_delete(&self, paths: &[String]) -> Result<FsDeleteResponse, ApiError> {
-        let body = serde_json::json!({ "paths": paths });
-        self.post_json("/api/v1/fs/delete", &body).await
-    }
-
-    pub async fn get_fs_download_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
-        let q = format!(
-            "/api/v1/fs/download?path={}",
-            url_encode_component(path)
-        );
-        let reply = self.send_raw("GET", &q, None, Vec::new()).await?;
-        if (200..300).contains(&reply.status) {
-            Ok(reply.body)
-        } else {
-            let body_text = String::from_utf8_lossy(&reply.body);
-            Err(parse_error_response(reply.status, &body_text))
-        }
-    }
-
-    pub async fn post_fs_upload(
-        &self,
-        dir: &str,
-        name: &str,
-        overwrite: bool,
-        bytes: Vec<u8>,
-    ) -> Result<FsUploadResponse, ApiError> {
-        let path = format!(
-            "/api/v1/fs/upload?dir={}&name={}&overwrite={overwrite}",
-            url_encode_component(dir),
-            url_encode_component(name)
-        );
-        self.send_json_raw("POST", &path, Some("application/octet-stream"), bytes)
-            .await
-    }
-
     pub async fn post_system_open_folder(
         &self,
         path: Option<&str>,
@@ -575,64 +487,6 @@ impl ApiClient {
     pub async fn post_system_elevate(&self) -> Result<ElevateResponse, ApiError> {
         let body = serde_json::json!({});
         self.post_json("/api/v1/system/elevate", &body).await
-    }
-
-    pub async fn terminal_open(
-        &self,
-        target: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<TerminalOpenResponse, ApiError> {
-        let body = serde_json::json!({
-            "target": target,
-            "cols": cols,
-            "rows": rows,
-        });
-        self.post_json("/api/v1/terminal/open", &body).await
-    }
-
-    pub async fn terminal_poll(
-        &self,
-        session_id: &str,
-        timeout_ms: u32,
-    ) -> Result<TerminalPollResponse, ApiError> {
-        let path = format!(
-            "/api/v1/terminal/poll?session_id={}&timeout_ms={timeout_ms}",
-            url_encode_component(session_id)
-        );
-        self.get_json(&path).await
-    }
-
-    pub async fn terminal_input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ApiError> {
-        let body = serde_json::json!({
-            "session_id": session_id,
-            "data_hex": hex::encode(bytes),
-        });
-        let _: GenericOkResponse = self.post_json("/api/v1/terminal/input", &body).await?;
-        Ok(())
-    }
-
-    pub async fn terminal_resize(
-        &self,
-        session_id: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), ApiError> {
-        let body = serde_json::json!({
-            "session_id": session_id,
-            "cols": cols,
-            "rows": rows,
-        });
-        let _: GenericOkResponse = self.post_json("/api/v1/terminal/resize", &body).await?;
-        Ok(())
-    }
-
-    pub async fn terminal_close(&self, session_id: &str) -> Result<(), ApiError> {
-        let body = serde_json::json!({
-            "session_id": session_id,
-        });
-        let _: GenericOkResponse = self.post_json("/api/v1/terminal/close", &body).await?;
-        Ok(())
     }
 }
 

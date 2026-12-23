@@ -280,76 +280,33 @@ fn real_machine_ipc_vm_fuse_full_lifecycle() {
     assert_eq!(st, 202, "mount plain: {m1}");
     let m1_id = m1["mount_id"].as_str().unwrap().to_string();
     let m1_state = sb.wait_mount_phase(&m1_id, "mounted", Duration::from_secs(120));
-    let m1_finder_root = m1_state["volumes"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|v| v["finder_path"].as_str())
-        .or_else(|| m1_state["finder_root"].as_str())
-        .unwrap()
-        .to_string();
+    let m1_vol_mp = PathBuf::from(
+        m1_state["volumes"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["mount_point"].as_str())
+            .or_else(|| m1_state["mount_point"].as_str())
+            .unwrap(),
+    );
 
-    let test_dir = format!("{m1_finder_root}/autotest_dir");
-    let (st, _) = sb.req_json("POST", "/api/v1/fs/mkdir", Some(json!({ "path": test_dir })));
-    assert_eq!(st, 200);
+    let test_dir = m1_vol_mp.join("autotest_dir");
+    fs::create_dir_all(&test_dir).expect("mkdir autotest_dir");
 
-    let local_sample = work_dir.join("测试文件.txt");
     let sample_bytes = b"anymacfs-e2e-payload-0123456789-hello-apfs\n".repeat(128);
-    fs::write(&local_sample, &sample_bytes).unwrap();
     let sample_sha = sha256_bytes(&sample_bytes);
+    let imported = test_dir.join("测试文件.txt");
+    fs::write(&imported, &sample_bytes).expect("write sample to FUSE");
+    let listed_names: Vec<String> = fs::read_dir(&test_dir)
+        .expect("read_dir autotest_dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(listed_names.iter().any(|n| n == "测试文件.txt"));
 
-    let imported = sb
-        .client()
-        .import_local_file(&local_sample, &test_dir)
-        .expect("import local file");
-    let (st, listed) = sb.req_json(
-        "GET",
-        &format!(
-            "/api/v1/fs/list?path={}&show_hidden=false",
-            percent_encode(&test_dir)
-        ),
-        None,
-    );
-    assert_eq!(st, 200, "fs list: {listed}");
-    assert!(listed["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["name"] == "测试文件.txt"));
-
-    let (st, preview) = sb.req_json(
-        "GET",
-        &format!("/api/v1/fs/preview?path={}", percent_encode(&imported)),
-        None,
-    );
-    assert_eq!(st, 200, "fs preview: {preview}");
-    assert!(preview["text_content"]
-        .as_str()
-        .unwrap_or("")
-        .contains("anymacfs-e2e-payload"));
-
-    let copied_path = format!("{test_dir}/cloned.txt");
-    let (st, _) = sb.req_json(
-        "POST",
-        "/api/v1/fs/copy",
-        Some(json!({ "from": imported, "to": copied_path, "overwrite": true })),
-    );
-    assert_eq!(st, 200);
-
-    let renamed_path = format!("{test_dir}/renamed.txt");
-    let (st, _) = sb.req_json(
-        "POST",
-        "/api/v1/fs/rename",
-        Some(json!({ "from": copied_path, "to": renamed_path, "overwrite": true })),
-    );
-    assert_eq!(st, 200);
-
-    let exported_dest = work_dir.join("exported.txt");
-    let n = sb
-        .client()
-        .export_local_file(&renamed_path, &exported_dest)
-        .expect("export local file");
-    assert_eq!(n, sample_bytes.len() as u64);
-    assert_eq!(sha256_file(&exported_dest), sample_sha);
+    let copied_path = test_dir.join("cloned.txt");
+    fs::copy(&imported, &copied_path).expect("copy inside FUSE");
+    let renamed_path = test_dir.join("renamed.txt");
+    fs::rename(&copied_path, &renamed_path).expect("rename inside FUSE");
+    assert_eq!(sha256_file(&renamed_path), sample_sha);
 
     // 3. Simultaneous FileVault APFS mount: wrong password rejected, right password unlocks, cross-disk copy.
     let (st, m2) = sb.req_json(
@@ -388,98 +345,20 @@ fn real_machine_ipc_vm_fuse_full_lifecycle() {
     );
     assert_eq!(ok_st, 200, "unlock fv: {ok_body}");
     let m2_state = sb.wait_mount_phase(&m2_id, "mounted", Duration::from_secs(60));
-    let m2_finder_root = m2_state["volumes"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|v| v["finder_path"].as_str())
-        .or_else(|| m2_state["finder_root"].as_str())
-        .unwrap()
-        .to_string();
+    let m2_vol_mp = PathBuf::from(
+        m2_state["volumes"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["mount_point"].as_str())
+            .or_else(|| m2_state["mount_point"].as_str())
+            .unwrap(),
+    );
 
-    let fv_dst = format!("{m2_finder_root}/from_plain.txt");
-    let (st, cross) = sb.req_json(
-        "POST",
-        "/api/v1/fs/copy",
-        Some(json!({ "from": imported, "to": fv_dst, "overwrite": true })),
-    );
-    assert_eq!(st, 200, "cross-disk copy: {cross}");
-    let exported_fv = work_dir.join("exported_fv.txt");
-    sb.client()
-        .export_local_file(&fv_dst, &exported_fv)
-        .expect("export cross-copied fv file");
-    assert_eq!(sha256_file(&exported_fv), sample_sha);
+    let fv_dst = m2_vol_mp.join("from_plain.txt");
+    fs::copy(&imported, &fv_dst).expect("cross-disk copy via FUSE");
+    assert_eq!(sha256_file(&fv_dst), sample_sha);
 
-    // 4. Guest + Container terminals concurrently over multiplexed IPC while long-polling.
-    let (st, gopen) = sb.req_json(
-        "POST",
-        "/api/v1/terminal/open",
-        Some(json!({ "target": "guest", "cols": 80, "rows": 24 })),
-    );
-    assert_eq!(st, 200, "guest terminal open: {gopen}");
-    let g_sid = gopen["session_id"].as_str().unwrap().to_string();
-
-    let client_poll = Arc::clone(sb.client());
-    let g_sid_poll = g_sid.clone();
-    let poll_th = std::thread::spawn(move || {
-        let mut out = String::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            let rep = client_poll
-                .call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: format!(
-                        "/api/v1/terminal/poll?session_id={g_sid_poll}&timeout_ms=6000"
-                    ),
-                    body: Vec::new(),
-                })
-                .expect("guest poll");
-            if rep.status != 200 {
-                break;
-            }
-            let j: Value = serde_json::from_slice(&rep.body).unwrap();
-            if let Some(h) = j["data_hex"].as_str() {
-                if let Ok(bytes) = hex::decode(h) {
-                    out.push_str(&String::from_utf8_lossy(&bytes));
-                }
-            }
-            if out.contains("APFS Container") {
-                break;
-            }
-        }
-        out
-    });
-
-    std::thread::sleep(Duration::from_millis(100));
-    let t_status = Instant::now();
-    let (st, _) = sb.req_json("GET", "/api/v1/status", None);
-    assert_eq!(st, 200);
-    assert!(
-        t_status.elapsed() < Duration::from_millis(500),
-        "status blocked during guest terminal long-poll: {:?}",
-        t_status.elapsed()
-    );
-    let (st, _) = sb.req_json(
-        "POST",
-        "/api/v1/terminal/input",
-        Some(json!({
-            "session_id": g_sid,
-            "data_hex": hex::encode(b"diskutil apfs list\n")
-        })),
-    );
-    assert_eq!(st, 200);
-    let g_out = poll_th.join().expect("guest poll thread");
-    assert!(
-        g_out.contains("APFS Container"),
-        "guest terminal output missing APFS Container: {g_out}"
-    );
-    let (st, _) = sb.req_json(
-        "POST",
-        "/api/v1/terminal/close",
-        Some(json!({ "session_id": g_sid })),
-    );
-    assert_eq!(st, 200);
-
-    // 5. APFS snapshot create -> delete live -> mount snapshot RO -> verify file returns & RO enforced -> back to RW.
+    // 4. APFS snapshot create -> delete live -> mount snapshot RO -> verify file returns & RO enforced -> back to RW.
     let plain_dev = m1_state["volumes"][0]["dev"].as_str().unwrap().to_string();
     let (st, snap_c) = sb.req_json(
         "POST",
@@ -488,12 +367,7 @@ fn real_machine_ipc_vm_fuse_full_lifecycle() {
     );
     assert_eq!(st, 200, "create snapshot: {snap_c}");
 
-    let (st, _) = sb.req_json(
-        "POST",
-        "/api/v1/fs/delete",
-        Some(json!({ "paths": [renamed_path] })),
-    );
-    assert_eq!(st, 200);
+    fs::remove_file(&renamed_path).expect("delete live renamed.txt");
 
     let (st, sm) = sb.req_json(
         "POST",
@@ -503,23 +377,18 @@ fn real_machine_ipc_vm_fuse_full_lifecycle() {
     assert_eq!(st, 202, "mount snapshot: {sm}");
     let snap_m = sb.wait_any_mounted_for_target("plain.img", Duration::from_secs(60));
     assert_eq!(snap_m["read_only"], true);
-    let snap_root = snap_m["volumes"][0]["finder_path"]
-        .as_str()
-        .or_else(|| snap_m["finder_root"].as_str())
-        .unwrap()
-        .to_string();
-    let snap_file = format!("{snap_root}/autotest_dir/renamed.txt");
-    let snap_export = work_dir.join("snap_export.txt");
-    sb.client()
-        .export_local_file(&snap_file, &snap_export)
-        .expect("export file from snapshot");
-    assert_eq!(sha256_file(&snap_export), sample_sha);
-    let (ro_st, _) = sb.req_json(
-        "POST",
-        "/api/v1/fs/mkdir",
-        Some(json!({ "path": format!("{snap_root}/should_fail_ro") })),
+    let snap_mp = PathBuf::from(
+        snap_m["volumes"][0]["mount_point"]
+            .as_str()
+            .or_else(|| snap_m["mount_point"].as_str())
+            .unwrap(),
     );
-    assert!(ro_st >= 400, "mkdir on RO snapshot must fail, got {ro_st}");
+    let snap_file = snap_mp.join("autotest_dir/renamed.txt");
+    assert_eq!(sha256_file(&snap_file), sample_sha);
+    assert!(
+        fs::create_dir(snap_mp.join("should_fail_ro")).is_err(),
+        "mkdir on RO snapshot must fail"
+    );
 
     let snap_dev = snap_m["volumes"][0]["dev"].as_str().unwrap().to_string();
     let (st, _) = sb.req_json(
@@ -862,23 +731,16 @@ fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
         1,
         "expected only 1 unencrypted volume mounted with skip_locked: {mounted_s}"
     );
-    let froot_s = vols_s[0]["finder_path"].as_str().expect("finder_path");
     let mp_s = PathBuf::from(mounted_s["mount_point"].as_str().unwrap());
-    let sample_s = work_dir.join("skip_locked_sample.txt");
     let payload_s = "skip-locked-plain-only-".repeat(32);
-    fs::write(&sample_s, payload_s.as_bytes()).unwrap();
     let expected_sha_s = sha256_bytes(payload_s.as_bytes());
-    let imported_s = sb
-        .client()
-        .import_local_file(&sample_s, froot_s)
-        .expect("import into plain volume under skip_locked");
     let subpath_s = vols_s[0]["mount_subpath"]
         .as_str()
         .unwrap_or("/")
         .trim_start_matches('/');
     let fuse_file_s = mp_s.join(subpath_s).join("skip_locked_sample.txt");
+    fs::write(&fuse_file_s, payload_s.as_bytes()).expect("write plain volume under skip_locked");
     assert_eq!(sha256_file(&fuse_file_s), expected_sha_s);
-    let _ = imported_s;
     let (est_s, ebody_s) = sb.req_json(
         "POST",
         "/api/v1/unmount",
@@ -930,27 +792,16 @@ fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
     let mp = PathBuf::from(mounted["mount_point"].as_str().unwrap());
 
     for (idx, vol) in vols.iter().enumerate() {
-        let froot = vol["finder_path"].as_str().expect("finder_path");
         let subpath = vol["mount_subpath"]
             .as_str()
             .unwrap_or("/")
             .trim_start_matches('/');
-        let sample = work_dir.join(format!("multi_sample_{idx}.txt"));
         let payload = format!("multi-container-vol-{idx}-payload-").repeat(64);
-        fs::write(&sample, payload.as_bytes()).unwrap();
         let expected_sha = sha256_bytes(payload.as_bytes());
 
-        let imported = sb
-            .client()
-            .import_local_file(&sample, froot)
-            .unwrap_or_else(|e| panic!("import into vol {idx} ({froot}) failed: {e}"));
-        let exported = work_dir.join(format!("multi_export_{idx}.txt"));
-        sb.client()
-            .export_local_file(&imported, &exported)
-            .unwrap_or_else(|e| panic!("export from vol {idx} failed: {e}"));
-        assert_eq!(sha256_file(&exported), expected_sha);
-
         let fuse_file = mp.join(subpath).join(format!("multi_sample_{idx}.txt"));
+        fs::write(&fuse_file, payload.as_bytes())
+            .unwrap_or_else(|e| panic!("write vol {idx} ({}) failed: {e}", fuse_file.display()));
         assert_eq!(
             sha256_file(&fuse_file),
             expected_sha,
@@ -1029,50 +880,6 @@ fn real_machine_sudo_split_process_ipc_e2e() {
                 );
             }
 
-            // Concurrent container terminal long-poll must not block /api/v1/status.
-            let orep = client
-                .call_sync(InProcessRequest {
-                    method: "POST".into(),
-                    path_and_query: "/api/v1/terminal/open".into(),
-                    body: serde_json::to_vec(&json!({ "target": "container", "cols": 80, "rows": 24 }))
-                        .unwrap(),
-                })
-                .expect("terminal open");
-            assert_eq!(orep.status, 200);
-            let opened: Value = serde_json::from_slice(&orep.body).unwrap();
-            let sid = opened["session_id"].as_str().unwrap().to_string();
-            let client_poll = Arc::clone(&client);
-            let sid_poll = sid.clone();
-            let poll_th = std::thread::spawn(move || {
-                let _ = client_poll.call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: format!(
-                        "/api/v1/terminal/poll?session_id={sid_poll}&timeout_ms=2500"
-                    ),
-                    body: Vec::new(),
-                });
-            });
-            std::thread::sleep(Duration::from_millis(120));
-            let t0 = Instant::now();
-            let srep = client
-                .call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: "/api/v1/status".into(),
-                    body: Vec::new(),
-                })
-                .expect("concurrent status");
-            assert_eq!(srep.status, 200);
-            assert!(
-                t0.elapsed() < Duration::from_millis(500),
-                "status blocked during terminal long-poll: {:?}",
-                t0.elapsed()
-            );
-            let _ = client.call_sync(InProcessRequest {
-                method: "POST".into(),
-                path_and_query: "/api/v1/terminal/close".into(),
-                body: serde_json::to_vec(&json!({ "session_id": sid })).unwrap(),
-            });
-            let _ = poll_th.join();
             let _ = client.shutdown();
         }
         Some("parent") => {
@@ -1639,26 +1446,15 @@ fn real_machine_mixed_apfs_and_exfat_e2e() {
     assert_ne!(mp0, mp1, "multi-volume cards must expose distinct subpaths: {vols:?}");
 
     for (idx, vol) in vols.iter().enumerate() {
-        let froot = vol["finder_path"].as_str().expect("finder_path");
         let vol_mp = PathBuf::from(vol["mount_point"].as_str().expect("vol mount_point"));
         let fs_tag = vol["fs_type"].as_str().unwrap_or("fs");
         let fname = format!("mixed_{fs_tag}_{idx}.txt");
-        let sample = work_dir.join(&fname);
         let payload = format!("mixed-payload-{fs_tag}-{idx}-").repeat(32);
-        fs::write(&sample, payload.as_bytes()).unwrap();
         let expected_sha = sha256_bytes(payload.as_bytes());
 
-        let imported = sb
-            .client()
-            .import_local_file(&sample, froot)
-            .unwrap_or_else(|e| panic!("import into {fs_tag} ({froot}) failed: {e}"));
-        let exported = work_dir.join(format!("export_{fname}"));
-        sb.client()
-            .export_local_file(&imported, &exported)
-            .unwrap_or_else(|e| panic!("export from {fs_tag} failed: {e}"));
-        assert_eq!(sha256_file(&exported), expected_sha);
-
         let fuse_file = vol_mp.join(&fname);
+        fs::write(&fuse_file, payload.as_bytes())
+            .unwrap_or_else(|e| panic!("write {fs_tag} ({}) failed: {e}", fuse_file.display()));
         assert_eq!(
             sha256_file(&fuse_file),
             expected_sha,

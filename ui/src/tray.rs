@@ -397,17 +397,14 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                 .items_center()
                 .gap(px(tokens::SPACE_2))
                 .child(
-                    wp::button("打开文件")
+                    wp::button("打开文件夹")
                         .small()
                         .primary()
                         .on_press(move || {
                             let e = entry_sig.get_untracked();
-                            let root = if e.finder_root.trim().is_empty() {
-                                "/".to_owned()
-                            } else {
-                                e.finder_root
-                            };
-                            store.open_main_to_files(root);
+                            let mid_opt = (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
+                            store.tray_popup_open.set(false);
+                            store.open_host_folder(None, mid_opt, Some(e.mount_point));
                         }),
                 )
                 .child(

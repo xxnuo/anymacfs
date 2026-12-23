@@ -31,20 +31,20 @@ flowchart LR
 - **End-to-End Pure-Rust Zero-GC Acceleration**: Both the host `anymacfs` engine (pure-Rust FUSE3 writeback cache and prefetch pool) and guest `anymacfs-agent` (zero-GC concurrent proxy, `clonefile` CoW cloning, and bulk directory reads) are written in Rust, eliminating runtime pauses and extra copies.
 - **Zero-TCP Multiplexed Transport**: Docker, root, and rootless modes all default to `virtio-vsock` with multiplexed binary RPC, bypassing the TCP/IP stack so non-root runs at full speed.
 - **1-2s Snapshot + Native Hardware Acceleration**: Stripped headless Recovery keeps only official Apple disk drivers with `AES-NI` passthrough, warm-mounting `FAST_BOOT` shared-memory snapshots in **~1.2 - 2 s** (**~1.9 - 2.5 s** for FileVault) with `O_DIRECT` zero double-caching.
-- **Unlimited Multi-Disk on One Shared VM & Cross-Disk Finder**: A single shared VM pre-allocates 16 multi-queue `virtio-blk-pci` fast-swap slots (12x512B + 4x4Kn sharing one unified snapshot) and overflows seamlessly onto cascaded `XHCI / USB Hub` (`usb-storage`) ports. Every disk gets its own isolated host FUSE3 mount point, async FileVault unlock, busy guard, safe eject, and multi-root Finder with cross-disk RO-to-RW copy (verified: 4 disks `1167.7 MiB` `RssAnon`, 17-disk overflow `1309.7 MiB`, warm restart `2.1 s`, 2 MiB cross-disk copy `4 ms`, single-disk eject `736 ms`).
+- **Unlimited Multi-Disk on One Shared VM**: A single shared VM pre-allocates 16 multi-queue `virtio-blk-pci` fast-swap slots (12x512B + 4x4Kn sharing one unified snapshot) and overflows seamlessly onto cascaded `XHCI / USB Hub` (`usb-storage`) ports. Every disk gets its own isolated host FUSE3 mount point, async FileVault unlock, busy guard, and safe eject (verified: 4 disks `1167.7 MiB` `RssAnon`, 17-disk overflow `1309.7 MiB`, warm restart `2.1 s`, single-disk eject `736 ms`).
 
 ## Quick Start
 
 ```bash
-# Option 1: Zero-arg Linux Desktop (X11 / Wayland) launch — auto-opens the Web Console & built-in Finder
+# Option 1: Zero-arg Linux Desktop (X11 / Wayland) launch — auto-opens the desktop console
 # (FAST_BOOT 1-2s restore & ~/MacDrives enabled by default; prepend sudo for raw /dev/sdX access if needed)
-./dist/anymacfs          # launches native dist/anymacfs-desktop on a desktop session; add --browser to force the browser Web Console
+./dist/anymacfs
 
-# Option 2: Zero-config Docker launch — open http://127.0.0.1:8080 to mount and manage files in Finder
+# Option 2: Zero-config Docker launch — open http://127.0.0.1:8080 to mount and manage drives
 docker compose -f docker/docker-compose.yml up
 ```
 
-**Unified Rust frontend**: the Web console and the Linux desktop app share one pure-Rust `NSH + nsh-wpui` Metro UI in `ui/` (replacing the old React/pnpm `webui/`). `./scripts/build-ui.sh` produces `ui/dist-web/` (`nsh package --target web`, embedded into `dist/anymacfs`) and `dist/anymacfs-desktop`. The recovery terminal uses the REST PTY API: `/api/v1/terminal/{open,input,poll,resize,close}`.
+**Unified Rust frontend**: the Web console and the Linux desktop app share one pure-Rust `NSH + nsh-wpui` Metro UI in `ui/` (replacing the old React/pnpm `webui/`). `./scripts/build-ui.sh` produces `ui/dist-web/` (`nsh package --target web`, embedded into `dist/anymacfs`) and `dist/anymacfs-desktop`.
 
 ## Performance Benchmarks
 

@@ -221,7 +221,7 @@ mod native_glue {
                 idx += 1;
                 continue;
             }
-            if matches!(s.as_ref(), "web" | "serve" | "app") {
+            if matches!(s.as_ref(), "web") {
                 has_web_cmd = true;
             }
             delegate = true;
@@ -287,32 +287,6 @@ mod native_glue {
             })
         }
 
-        fn import_local_file(&self, local_src: &str, finder_dir: &str) -> Result<String, String> {
-            let guard = self
-                .handle
-                .read()
-                .map_err(|_| "引擎状态锁异常".to_owned())?;
-            let Some(handle) = guard.as_ref() else {
-                return Err("引擎已关闭".to_owned());
-            };
-            handle
-                .import_local_file(Path::new(local_src), finder_dir)
-                .map_err(|e| e.to_string())
-        }
-
-        fn export_local_file(&self, finder_path: &str, local_dest: &str) -> Result<u64, String> {
-            let guard = self
-                .handle
-                .read()
-                .map_err(|_| "引擎状态锁异常".to_owned())?;
-            let Some(handle) = guard.as_ref() else {
-                return Err("引擎已关闭".to_owned());
-            };
-            handle
-                .export_local_file(finder_path, Path::new(local_dest))
-                .map_err(|e| e.to_string())
-        }
-
         fn open_path(&self, path: &str) -> Result<(), String> {
             anymacfs::desktop::open_in_desktop_session(path)
         }
@@ -359,18 +333,6 @@ mod native_glue {
                 content_type: reply.content_type,
                 body: reply.body,
             })
-        }
-
-        fn import_local_file(&self, local_src: &str, finder_dir: &str) -> Result<String, String> {
-            self.client
-                .import_local_file(Path::new(local_src), finder_dir)
-                .map_err(|e| e.to_string())
-        }
-
-        fn export_local_file(&self, finder_path: &str, local_dest: &str) -> Result<u64, String> {
-            self.client
-                .export_local_file(finder_path, Path::new(local_dest))
-                .map_err(|e| e.to_string())
         }
 
         fn open_path(&self, path: &str) -> Result<(), String> {

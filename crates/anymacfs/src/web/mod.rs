@@ -1,8 +1,5 @@
 pub mod api;
 pub mod assets;
-pub mod docs;
-pub mod finder;
-pub mod terminal;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -10,14 +7,14 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{
     CreateSnapshotResponse, ListDisksResponse, ListSnapshotsResponse, UnlockVolumeResponse,
 };
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,7 +24,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -35,12 +32,10 @@ use crate::config::RuntimeConfig;
 use crate::lifecycle::{
     CtrlStatusResponse, IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
 };
-use crate::net::PooledConn;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_LOG_LINES: usize = 2000;
-const MAX_WEB_PTYS: usize = 8;
 
 #[allow(dead_code)]
 #[derive(Debug, Error)]
@@ -317,8 +312,6 @@ pub trait MountController: Send + Sync {
         params: UnmountParams,
     ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>>;
 
-    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>>;
-
     fn list_snapshots(
         &self,
         dev_id: String,
@@ -384,14 +377,6 @@ impl MountController for NoopMountController {
                 message: "当前未挂载任何磁盘".to_string(),
                 warnings: Vec::new(),
             })
-        })
-    }
-
-    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
-        Box::pin(async {
-            Err(WebControllerError::ServiceUnavailable(
-                "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
-            ))
         })
     }
 
@@ -850,16 +835,6 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-pub struct WebPtyGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for WebPtyGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 #[derive(Clone)]
 pub struct WebAppState {
     pub config: RuntimeConfig,
@@ -867,9 +842,6 @@ pub struct WebAppState {
     pub controller: Arc<dyn MountController>,
     pub auth: WebAuthPolicy,
     pub logs: Arc<RwLock<VecDeque<String>>>,
-    pub pty_slots: Arc<Semaphore>,
-    pub active_web_ptys: Arc<AtomicUsize>,
-    pub http_ptys: Arc<tokio::sync::Mutex<HashMap<String, Arc<terminal::HttpPtySession>>>>,
     pub last_mount_params: Arc<RwLock<Option<MountParams>>>,
     pub saved_sleep_mounts: Arc<RwLock<Vec<MountParams>>>,
     pub mount_params_by_id: Arc<RwLock<HashMap<String, MountParams>>>,
@@ -1010,9 +982,6 @@ impl WebAppState {
             controller,
             auth,
             logs,
-            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
-            active_web_ptys: Arc::new(AtomicUsize::new(0)),
-            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
             saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
             mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
@@ -1028,17 +997,6 @@ impl WebAppState {
     pub fn next_mount_id(&self) -> String {
         let seq = self.next_mount_seq.fetch_add(1, Ordering::Relaxed);
         format!("m-{seq}")
-    }
-
-    pub fn track_web_pty(&self) -> WebPtyGuard {
-        self.active_web_ptys.fetch_add(1, Ordering::Relaxed);
-        WebPtyGuard {
-            counter: Arc::clone(&self.active_web_ptys),
-        }
-    }
-
-    pub fn active_web_pty_count(&self) -> usize {
-        self.active_web_ptys.load(Ordering::Relaxed)
     }
 
     pub fn get_idle_timeout_secs(&self) -> u64 {
@@ -1454,25 +1412,11 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/wake", post(api::post_wake))
         .route("/api/v1/usage", get(api::get_usage))
         .route("/api/v1/logs", get(api::get_logs))
-        .route("/api/v1/fs/list", get(finder::get_fs_list))
-        .route("/api/v1/fs/preview", get(finder::get_fs_preview))
-        .route("/api/v1/fs/download", get(finder::get_fs_download))
-        .route("/api/v1/fs/mkdir", post(finder::post_fs_mkdir))
-        .route("/api/v1/fs/rename", post(finder::post_fs_rename))
-        .route("/api/v1/fs/copy", post(finder::post_fs_copy))
-        .route("/api/v1/fs/delete", post(finder::post_fs_delete))
         .route(
-            "/api/v1/fs/upload",
-            post(finder::post_fs_upload).layer(DefaultBodyLimit::disable()),
+            "/api/v1/system/open-folder",
+            post(api::post_system_open_folder),
         )
-        .route("/api/v1/system/open-folder", post(finder::post_system_open_folder))
         .route("/api/v1/system/elevate", post(api::post_system_elevate))
-        .route("/api/v1/terminal/open", post(terminal::post_terminal_open))
-        .route("/api/v1/terminal/poll", get(terminal::get_terminal_poll))
-        .route("/api/v1/terminal/input", post(terminal::post_terminal_input))
-        .route("/api/v1/terminal/resize", post(terminal::post_terminal_resize))
-        .route("/api/v1/terminal/close", post(terminal::post_terminal_close))
-        .route("/ws/terminal", get(terminal::ws_terminal))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -1480,10 +1424,6 @@ pub fn build_router(state: WebAppState) -> Router {
 
     let public_routes = Router::new()
         .route("/api/v1/health", get(api::get_health))
-        .route("/llms.txt", get(docs::get_llms_txt))
-        .route("/openapi.json", get(docs::get_openapi_json))
-        .route("/api/v1/docs", get(docs::get_docs))
-        .route("/api/v1/llm-guide", get(docs::get_llm_guide))
         .route("/", get(assets::serve_index))
         .route("/assets/{*path}", get(assets::serve_asset_path))
         .fallback(get(assets::serve_fallback));
@@ -1539,10 +1479,8 @@ pub async fn serve_web_with_listener(
         None
     };
 
-    let pty_reaper_task = terminal::spawn_http_pty_reaper(state.clone());
     let app = build_router(state);
     let res = axum::serve(listener, app).await;
-    pty_reaper_task.abort();
     if let Some((idle_task, hotplug_task)) = bg_tasks {
         idle_task.abort();
         hotplug_task.abort();
@@ -1776,12 +1714,6 @@ pub(crate) fn spawn_web_background_monitors(
                 seen_epoch = cur_epoch;
                 last_ops = Some(ops_total);
                 idle_since = Some(*idle_state.idle_reset_at.read().await);
-            }
-
-            if idle_state.active_web_pty_count() > 0 {
-                last_ops = Some(ops_total);
-                idle_since = Some(Instant::now());
-                continue;
             }
 
             match last_ops {
@@ -2034,15 +1966,6 @@ mod tests {
     use std::time::Duration;
 
     use anymacfs_dmg::MacOsVersion;
-    use anymacfs_proto::control::{
-        decode_json as proto_decode_json, encode_json as proto_encode_json, AuthRequest,
-        AuthResponse, ChannelRole, ShellExit, ShellPtyOpen, ShellResize,
-    };
-    use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::io::AsyncWriteExt;
-    use tokio::sync::Mutex as AsyncMutex;
-    use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     use crate::config::{DiskBus, RecoveryBus, SecretString};
 
@@ -2089,9 +2012,7 @@ mod tests {
         snapshot: Arc<RwLock<WebSessionSnapshot>>,
         mount_called: AtomicBool,
         unmount_called: AtomicBool,
-        guest_shell_addr: AsyncMutex<Option<SocketAddr>>,
-        guest_token: [u8; 32],
-        snapshots: AsyncMutex<Vec<anymacfs_proto::control::ApfsSnapshotInfo>>,
+        snapshots: tokio::sync::Mutex<Vec<anymacfs_proto::control::ApfsSnapshotInfo>>,
     }
 
     impl MockWebController {
@@ -2101,9 +2022,7 @@ mod tests {
                 snapshot,
                 mount_called: AtomicBool::new(false),
                 unmount_called: AtomicBool::new(false),
-                guest_shell_addr: AsyncMutex::new(None),
-                guest_token: [0x5Au8; 32],
-                snapshots: AsyncMutex::new(Vec::new()),
+                snapshots: tokio::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -2255,26 +2174,6 @@ mod tests {
             })
         }
 
-        fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
-            let token = self.guest_token;
-            Box::pin(async move {
-                let addr = { *self.guest_shell_addr.lock().await };
-                let Some(addr) = addr else {
-                    return Err(WebControllerError::ServiceUnavailable(
-                        "macOS Recovery 虚拟机未运行".into(),
-                    ));
-                };
-                PooledConn::connect_and_auth(
-                    addr,
-                    token,
-                    ChannelRole::Shell,
-                    Duration::from_secs(3),
-                )
-                .await
-                .map_err(|e| WebControllerError::ServiceUnavailable(e.to_string()))
-            })
-        }
-
         fn list_snapshots(
             &self,
             dev_id: String,
@@ -2326,9 +2225,6 @@ mod tests {
             controller: ctrl.clone(),
             auth,
             logs: Arc::new(RwLock::new(VecDeque::new())),
-            pty_slots: Arc::new(Semaphore::new(MAX_WEB_PTYS)),
-            active_web_ptys: Arc::new(AtomicUsize::new(0)),
-            http_ptys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             last_mount_params: Arc::new(RwLock::new(None)),
             saved_sleep_mounts: Arc::new(RwLock::new(Vec::new())),
             mount_params_by_id: Arc::new(RwLock::new(HashMap::new())),
@@ -2414,40 +2310,6 @@ mod tests {
         let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["auth_required"], true);
-
-        let llms = client
-            .get(format!("{base}/llms.txt"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(llms.status(), StatusCode::OK);
-        let llms_txt = llms.text().await.unwrap();
-        assert!(llms_txt.contains("anymacfs"));
-        assert!(llms_txt.contains("/api/v1/eject"));
-
-        let openapi_bytes = client
-            .get(format!("{base}/openapi.json"))
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let openapi: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
-        assert_eq!(openapi["openapi"], "3.1.0");
-        assert!(openapi["paths"]["/api/v1/mount"].is_object());
-        assert!(openapi["paths"]["/ws/terminal"].is_object());
-
-        let guide_bytes = client
-            .get(format!("{base}/api/v1/llm-guide"))
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let guide: serde_json::Value = serde_json::from_slice(&guide_bytes).unwrap();
-        assert!(guide["tools"].as_array().unwrap().len() >= 5);
 
         let root_resp = client.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(root_resp.status(), StatusCode::OK);
@@ -2596,420 +2458,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_terminal_container_and_guest_roundtrip() {
-        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), Some("ws-tok"), false);
-        let (addr, _state, ctrl) = spawn_test_server(cfg).await;
-
-        // 1. Unauthorized WS connection rejected
-        let unauth_ws = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=container"
-        ))
-        .await;
-        assert!(unauth_ws.is_err());
-
-        // 2. Container PTY WS roundtrip (resize + command + exit)
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=container&cols=80&rows=24&token=ws-tok"
-        ))
-        .await
-        .unwrap();
-
-        ws.send(WsMsg::Text(
-            r#"{"type":"resize","cols":110,"rows":35}"#.into(),
-        ))
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ws.send(WsMsg::Text(
-            "stty size && echo WS_CONTAINER_OK && exit 6\n".into(),
-        ))
-        .await
-        .unwrap();
-
-        let mut out = Vec::new();
-        let mut exit_code = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            let Ok(Some(Ok(msg))) =
-                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
-            else {
-                break;
-            };
-            match msg {
-                WsMsg::Binary(b) => out.extend_from_slice(&b),
-                WsMsg::Text(t) => {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                        if v["type"] == "exit" {
-                            exit_code = v["code"].as_i64();
-                            break;
-                        }
-                    }
-                }
-                WsMsg::Close(_) => break,
-                _ => {}
-            }
-        }
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("35 110"), "expected '35 110', got: {text:?}");
-        assert!(text.contains("WS_CONTAINER_OK"), "got: {text:?}");
-        assert_eq!(exit_code, Some(6));
-
-        // 3. Guest PTY WS when VM not running -> readable error + graceful close
-        let (mut ws_err, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=guest&token=ws-tok"
-        ))
-        .await
-        .unwrap();
-        let first = ws_err.next().await.unwrap().unwrap();
-        match first {
-            WsMsg::Text(t) => {
-                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
-                assert_eq!(v["type"], "error");
-            }
-            other => panic!("expected error text frame, got {other:?}"),
-        }
-
-        // 4. Guest PTY WS bridged to mock OP_SHELL_PTY server
-        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_listener.local_addr().unwrap();
-        let expected_tok = ctrl.guest_token;
-        *ctrl.guest_shell_addr.lock().await = Some(mock_addr);
-
-        tokio::spawn(async move {
-            let Ok((mut stream, _)) = mock_listener.accept().await else {
-                return;
-            };
-            let (hdr, body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(hdr.opcode, Opcode::Auth);
-            let auth = AuthRequest::decode(&body).unwrap();
-            assert_eq!(auth.token, expected_tok);
-            assert_eq!(auth.role, ChannelRole::Shell);
-            let ar = proto_encode_json(&AuthResponse {
-                accepted: true,
-                role: ChannelRole::Shell,
-                message: None,
-            })
-            .unwrap();
-            write_frame(
-                &mut stream,
-                &FrameHeader::response(Opcode::Auth, hdr.request_id, ar.len() as u32, 0),
-                &ar,
-            )
-            .await
-            .unwrap();
-
-            let (sh_hdr, sh_body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(sh_hdr.opcode, Opcode::ShellPty);
-            let open: ShellPtyOpen = proto_decode_json(&sh_body).unwrap();
-            assert_eq!(open.cols, 95);
-            assert_eq!(open.rows, 30);
-            write_frame(
-                &mut stream,
-                &FrameHeader::response(Opcode::ShellPty, sh_hdr.request_id, 0, 0),
-                &[],
-            )
-            .await
-            .unwrap();
-
-            // Expect resize frame then stdin frame
-            let (rz_hdr, rz_body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(rz_hdr.opcode, Opcode::ShellResize);
-            let rz = ShellResize::decode(&rz_body).unwrap();
-            assert_eq!(rz.cols, 120);
-            assert_eq!(rz.rows, 40);
-
-            let (in_hdr, in_body) = read_frame(&mut stream).await.unwrap();
-            assert_eq!(in_hdr.opcode, Opcode::ShellPty);
-            assert_eq!(in_body.as_ref(), b"diskutil list\n");
-
-            let out_bytes = b"GUEST_DISKUTIL_OK\n";
-            write_frame(
-                &mut stream,
-                &FrameHeader::request(Opcode::ShellPty, 1, out_bytes.len() as u32, 0),
-                out_bytes,
-            )
-            .await
-            .unwrap();
-
-            let ex = proto_encode_json(&ShellExit { code: 0 }).unwrap();
-            write_frame(
-                &mut stream,
-                &FrameHeader::request(Opcode::ShellExit, 2, ex.len() as u32, 0),
-                &ex,
-            )
-            .await
-            .unwrap();
-            let _ = stream.shutdown().await;
-        });
-
-        let (mut ws_guest, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=guest&cols=95&rows=30&token=ws-tok"
-        ))
-        .await
-        .unwrap();
-        ws_guest
-            .send(WsMsg::Text(
-                r#"{"type":"resize","cols":120,"rows":40}"#.into(),
-            ))
-            .await
-            .unwrap();
-        ws_guest
-            .send(WsMsg::Text("diskutil list\n".into()))
-            .await
-            .unwrap();
-
-        let mut guest_out = Vec::new();
-        let mut guest_exit = None;
-        while let Some(Ok(msg)) = ws_guest.next().await {
-            match msg {
-                WsMsg::Binary(b) => guest_out.extend_from_slice(&b),
-                WsMsg::Text(t) => {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                        if v["type"] == "exit" {
-                            guest_exit = v["code"].as_i64();
-                            break;
-                        }
-                    }
-                }
-                WsMsg::Close(_) => break,
-                _ => {}
-            }
-        }
-        assert_eq!(String::from_utf8_lossy(&guest_out), "GUEST_DISKUTIL_OK\n");
-        assert_eq!(guest_exit, Some(0));
-    }
-
-    #[tokio::test]
-    async fn http_terminal_container_lifecycle_and_errors() {
-        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), Some("http-pty-tok"), false);
-        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
-        let base = format!("http://{addr}");
-        let client = reqwest::Client::new();
-
-        // Unauthorized access returns 401
-        let unauth = client
-            .post(format!("{base}/api/v1/terminal/open"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&serde_json::json!({ "target": "container" })).unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-        // Open container PTY
-        let open_resp = client
-            .post(format!("{base}/api/v1/terminal/open"))
-            .bearer_auth("http-pty-tok")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(
-                serde_json::to_vec(&serde_json::json!({
-                    "target": "container",
-                    "cols": 80,
-                    "rows": 24,
-                }))
-                .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(open_resp.status(), StatusCode::OK);
-        let open_bytes = open_resp.bytes().await.unwrap();
-        let open_json: serde_json::Value = serde_json::from_slice(&open_bytes).unwrap();
-        assert_eq!(open_json["ok"], true);
-        assert_eq!(open_json["target"], "container");
-        let session_id = open_json["session_id"].as_str().unwrap().to_string();
-        assert_eq!(session_id.len(), 32);
-        assert!(session_id.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(state.active_web_pty_count(), 1);
-
-        // Resize PTY
-        let resize_resp = client
-            .post(format!("{base}/api/v1/terminal/resize"))
-            .bearer_auth("http-pty-tok")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(
-                serde_json::to_vec(&serde_json::json!({
-                    "session_id": session_id,
-                    "cols": 105,
-                    "rows": 33,
-                }))
-                .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resize_resp.status(), StatusCode::OK);
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Invalid hex returns 400
-        let bad_hex = client
-            .post(format!("{base}/api/v1/terminal/input"))
-            .bearer_auth("http-pty-tok")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(
-                serde_json::to_vec(&serde_json::json!({
-                    "session_id": session_id,
-                    "data_hex": "not-valid-hex!",
-                }))
-                .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_hex.status(), StatusCode::BAD_REQUEST);
-
-        // Send command input
-        let input_resp = client
-            .post(format!("{base}/api/v1/terminal/input"))
-            .bearer_auth("http-pty-tok")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(
-                serde_json::to_vec(&serde_json::json!({
-                    "session_id": session_id,
-                    "data_hex": hex::encode("stty size && echo hello_nsh\n"),
-                }))
-                .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(input_resp.status(), StatusCode::OK);
-
-        // Poll until expected output arrives
-        let mut collected = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            let poll_resp = client
-                .get(format!(
-                    "{base}/api/v1/terminal/poll?session_id={session_id}&timeout_ms=1000"
-                ))
-                .bearer_auth("http-pty-tok")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(poll_resp.status(), StatusCode::OK);
-            let poll_bytes = poll_resp.bytes().await.unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
-            assert_eq!(v["ok"], true);
-            let chunk = hex::decode(v["data_hex"].as_str().unwrap()).unwrap();
-            collected.extend_from_slice(&chunk);
-            let text = String::from_utf8_lossy(&collected);
-            if text.contains("33 105") && text.contains("hello_nsh") {
-                break;
-            }
-        }
-        let output = String::from_utf8_lossy(&collected);
-        assert!(output.contains("33 105"), "expected '33 105', got: {output:?}");
-        assert!(
-            output.contains("hello_nsh"),
-            "expected 'hello_nsh', got: {output:?}"
-        );
-
-        // Unknown session_id returns 404 across endpoints
-        let missing_id = "00000000000000000000000000000000";
-        assert_eq!(
-            client
-                .get(format!(
-                    "{base}/api/v1/terminal/poll?session_id={missing_id}&timeout_ms=100"
-                ))
-                .bearer_auth("http-pty-tok")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .post(format!("{base}/api/v1/terminal/input"))
-                .bearer_auth("http-pty-tok")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "session_id": missing_id,
-                        "data_hex": "0a",
-                    }))
-                    .unwrap(),
-                )
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .post(format!("{base}/api/v1/terminal/resize"))
-                .bearer_auth("http-pty-tok")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "session_id": missing_id,
-                        "cols": 80,
-                        "rows": 24,
-                    }))
-                    .unwrap(),
-                )
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .post(format!("{base}/api/v1/terminal/close"))
-                .bearer_auth("http-pty-tok")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({ "session_id": missing_id }))
-                        .unwrap(),
-                )
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-
-        // Close session and confirm cleanup
-        let close_resp = client
-            .post(format!("{base}/api/v1/terminal/close"))
-            .bearer_auth("http-pty-tok")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&serde_json::json!({ "session_id": session_id })).unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(close_resp.status(), StatusCode::OK);
-        assert_eq!(state.active_web_pty_count(), 0);
-        assert_eq!(state.pty_slots.available_permits(), MAX_WEB_PTYS);
-
-        let after_close = client
-            .get(format!(
-                "{base}/api/v1/terminal/poll?session_id={session_id}&timeout_ms=100"
-            ))
-            .bearer_auth("http-pty-tok")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(after_close.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn cli_container_shell_executes_command_with_exit_code() {
-        let code = tokio::time::timeout(
-            Duration::from_secs(10),
-            terminal::run_cli_container_shell(Some("exit 9")),
-        )
-        .await
-        .expect("run_cli_container_shell timed out")
-        .unwrap();
-        assert_eq!(code, 9);
-    }
-
-    #[tokio::test]
     async fn assets_static_serving_and_traversal_block() {
         let _env_guard = assets::WEB_DIR_ENV_TEST_LOCK.lock().await;
         let dir = PathBuf::from(".tmp/test-web-assets");
@@ -3111,17 +2559,6 @@ mod tests {
                 .unwrap();
             assert_eq!(r2.status(), StatusCode::UNAUTHORIZED, "POST {ep} with bad token");
         }
-        // /ws/terminal without auth or wrong token must fail handshake (401)
-        assert!(tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=container"
-        ))
-        .await
-        .is_err());
-        assert!(tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/ws/terminal?target=container&token=wrong"
-        ))
-        .await
-        .is_err());
 
         // 2. Traversal probes (single-encoded, double-encoded, /%2e%2e/) via raw TCP
         for raw_req_path in [
@@ -3244,80 +2681,6 @@ mod tests {
             sanitize_log_line("KEY_FILE_CONTENT=mykeybytes passphrase=hunter2"),
             "KEY_FILE_CONTENT=<redacted> passphrase=<redacted>"
         );
-    }
-
-    #[tokio::test]
-    async fn docs_resolve_base_url_and_authenticated_curl_templates() {
-        let cfg = test_cfg(IpAddr::from([0, 0, 0, 0]), Some("tok-xyz"), false);
-        let (addr, _, _) = spawn_test_server(cfg).await;
-        let client = reqwest::Client::new();
-
-        // When Host is 0.0.0.0:8080 or unspecified web_bind, fallback to 127.0.0.1
-        let guide_bytes = client
-            .get(format!("http://{addr}/api/v1/llm-guide"))
-            .header(header::HOST, "0.0.0.0:8080")
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let guide: serde_json::Value = serde_json::from_slice(&guide_bytes).unwrap();
-        assert_eq!(guide["base_url"], "http://127.0.0.1:8080");
-        assert!(guide["curl_templates"]["disks"]
-            .as_str()
-            .unwrap()
-            .contains("Authorization: Bearer $WEB_TOKEN"));
-        assert!(guide["curl_templates"]["mount"]
-            .as_str()
-            .unwrap()
-            .contains("Authorization: Bearer $WEB_TOKEN"));
-        assert!(guide["curl_templates"]["eject"]
-            .as_str()
-            .unwrap()
-            .contains("Authorization: Bearer $WEB_TOKEN"));
-
-        let mount_props = &guide["tools"][1]["function"]["parameters"]["properties"];
-        assert!(mount_props["key_file"].is_object());
-        assert!(mount_props["macos_version"].is_object());
-        assert!(mount_props["disk_bus"].is_object());
-
-        // Host header is respected when routable
-        let llms = client
-            .get(format!("http://{addr}/llms.txt"))
-            .header(header::HOST, "nas.local:8080")
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(llms.contains("http://nas.local:8080"));
-        assert!(!llms.contains("http://0.0.0.0"));
-
-        // OpenAPI HostPartitionInfo.encrypted and /api/v1/disks schema ref
-        let openapi_bytes = client
-            .get(format!("http://{addr}/openapi.json"))
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let openapi: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
-        assert_eq!(
-            openapi["components"]["schemas"]["HostPartitionInfo"]["properties"]["encrypted"]
-                ["type"],
-            "boolean"
-        );
-        assert_eq!(
-            openapi["paths"]["/api/v1/disks"]["get"]["responses"]["200"]["content"]
-                ["application/json"]["schema"]["$ref"],
-            "#/components/schemas/DiskListResponse"
-        );
-        let status_props = &openapi["components"]["schemas"]["StatusResponse"]["properties"];
-        assert_eq!(status_props["runtime_mode"]["type"], "string");
-        assert_eq!(status_props["kvm_available"]["type"], "boolean");
     }
 
     #[tokio::test]

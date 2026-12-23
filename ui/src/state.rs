@@ -14,31 +14,6 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetailTab {
-    Overview,
-    Files,
-    Terminal,
-}
-
-impl DetailTab {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Overview => "overview",
-            Self::Files => "files",
-            Self::Terminal => "terminal",
-        }
-    }
-
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::Overview => "卷与概览",
-            Self::Files => "文件",
-            Self::Terminal => "终端",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedItem {
     Mount(String),
@@ -125,7 +100,6 @@ pub struct AppStore {
     pub conn_error: Signal<Option<SharedString>>,
     pub auth_unauthorized: Signal<bool>,
     pub token_input: Signal<SharedString>,
-    pub detail_tab: Signal<DetailTab>,
     pub show_settings: Signal<bool>,
     pub show_image_modal: Signal<bool>,
     pub selected_item: Signal<Option<SelectedItem>>,
@@ -137,7 +111,6 @@ pub struct AppStore {
     pub theme_mode: Signal<ThemeMode>,
     pub toast: Signal<Option<ToastMessage>>,
     pub toast_seq: Signal<u64>,
-    pub finder_path: Signal<SharedString>,
     pub busy_modal: Signal<Option<BusyModalState>>,
     pub host_conflict_modal: Signal<Option<HostConflictModalState>>,
     pub pending_unplug_notices: Signal<Vec<UnplugNotice>>,
@@ -154,7 +127,6 @@ pub struct AppStore {
     pub refreshing: Signal<bool>,
     pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
-    pub pending_terminal_closes: Signal<Vec<String>>,
 }
 
 impl AppStore {
@@ -169,7 +141,6 @@ impl AppStore {
             conn_error: signal(None),
             auth_unauthorized: signal(false),
             token_input: signal(SharedString::default()),
-            detail_tab: signal(DetailTab::Overview),
             show_settings: signal(false),
             show_image_modal: signal(false),
             selected_item: signal(None),
@@ -181,7 +152,6 @@ impl AppStore {
             theme_mode: signal(ThemeMode::Dark),
             toast: signal(None),
             toast_seq: signal(0),
-            finder_path: signal(SharedString::from("/")),
             busy_modal: signal(None),
             host_conflict_modal: signal(None),
             pending_unplug_notices: signal(Vec::new()),
@@ -198,7 +168,6 @@ impl AppStore {
             refreshing: signal(false),
             quitting: signal(false),
             idle_timeout_override: signal(None),
-            pending_terminal_closes: signal(Vec::new()),
         }
     }
 
@@ -311,95 +280,14 @@ impl AppStore {
         self.show_settings.set(false);
     }
 
-    pub fn preferred_finder_path_for_mount(entry: &MountedDiskEntry) -> String {
-        let unlocked_vols: Vec<_> = entry
-            .volumes
-            .iter()
-            .filter(|v| !v.locked)
-            .collect();
-        if unlocked_vols.len() == 1
-            && let Some(fp) = unlocked_vols[0]
-                .finder_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return fp.to_owned();
-        }
-        let root = entry.finder_root.trim();
-        if root.is_empty() {
-            "/".to_owned()
-        } else {
-            root.to_owned()
-        }
-    }
-
-    pub fn sync_finder_path_for_selection(self, force_when_root: bool) {
-        let cur = self.finder_path.get_untracked().to_string();
-        let target_entry = match self.effective_selection() {
-            Some(SelectedItem::Mount(mid)) => self
-                .active_mounts()
-                .into_iter()
-                .find(|m| m.mount_id == mid && m.phase == SessionPhase::Mounted),
-            _ => {
-                let mounted: Vec<_> = self
-                    .active_mounts()
-                    .into_iter()
-                    .filter(|m| m.phase == SessionPhase::Mounted)
-                    .collect();
-                if mounted.len() == 1 {
-                    mounted.into_iter().next()
-                } else {
-                    None
-                }
-            }
-        };
-        let Some(entry) = target_entry else {
-            return;
-        };
-        let root = entry.finder_root.trim_end_matches('/');
-        let inside_entry = !root.is_empty()
-            && (cur.trim_end_matches('/') == root || cur.starts_with(&format!("{root}/")));
-        if (force_when_root && cur == "/") || (!root.is_empty() && !inside_entry && cur != "/") {
-            let next = Self::preferred_finder_path_for_mount(&entry);
-            if next != cur {
-                self.finder_path.set(SharedString::from(next));
-            }
-        }
-    }
-
     pub fn select_mount(self, mount_id: String) {
-        let entry_opt = self
-            .active_mounts()
-            .into_iter()
-            .find(|m| m.mount_id == mount_id && m.phase == SessionPhase::Mounted);
-        if let Some(entry) = entry_opt {
-            let cur = self.finder_path.get_untracked().to_string();
-            let root = entry.finder_root.trim_end_matches('/');
-            let inside = !root.is_empty()
-                && (cur.trim_end_matches('/') == root || cur.starts_with(&format!("{root}/")));
-            if !inside {
-                self.finder_path
-                    .set(SharedString::from(Self::preferred_finder_path_for_mount(&entry)));
-            }
-        }
         self.selected_item.set(Some(SelectedItem::Mount(mount_id)));
         self.show_settings.set(false);
-    }
-
-    pub fn set_detail_tab(self, tab: DetailTab) {
-        if tab == DetailTab::Files {
-            self.sync_finder_path_for_selection(true);
-        }
-        self.detail_tab.set(tab);
     }
 
     pub fn select_host_disk(self, path: String) {
         self.selected_item.set(Some(SelectedItem::HostDisk(path)));
         self.show_settings.set(false);
-        if self.detail_tab.get_untracked() == DetailTab::Files {
-            self.detail_tab.set(DetailTab::Overview);
-        }
     }
 
     pub fn effective_selection(self) -> Option<SelectedItem> {
@@ -499,25 +387,6 @@ impl AppStore {
                 *cur = seq;
             }
         });
-    }
-
-    pub fn navigate_finder(self, path: impl Into<String>) {
-        let mut p = path.into();
-        if p.trim().is_empty() {
-            p = "/".to_owned();
-        }
-        if !p.starts_with('/') {
-            p.insert(0, '/');
-        }
-        self.finder_path.set(SharedString::from(p));
-        self.show_settings.set(false);
-        self.detail_tab.set(DetailTab::Files);
-    }
-
-    pub fn open_main_to_files(self, path: impl Into<String>) {
-        self.navigate_finder(path);
-        self.tray_popup_open.set(false);
-        self.main_window_open.set(true);
     }
 
     pub fn is_ro_preferred(self, target: &str, hardware_ro: bool) -> bool {
@@ -845,7 +714,6 @@ impl AppStore {
                     store.busy_modal.set(None);
                     store.show_image_modal.set(false);
                     store.show_settings.set(false);
-                    store.detail_tab.set(DetailTab::Overview);
                     store.show_toast(msg, false);
                     store.poll_once(true).await;
                 }

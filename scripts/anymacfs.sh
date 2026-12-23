@@ -30,7 +30,6 @@ anymacfs 宿主机便捷入口脚本
   unmount [container_or_mount]            安全卸载并弹出运行中的 anymacfs 实例
   web [mount_point] [-d] [--port N] [-- ...]
                                           启动 WebUI / API 管理服务 (默认 127.0.0.1:8080)
-  shell [--container] [container]         附加到运行中容器或 macOS Recovery 客户机终端
   status [container]                      查看运行中的 anymacfs 容器与卷状态
   help                                    显示此帮助信息
 
@@ -55,7 +54,7 @@ anymacfs 宿主机便捷入口脚本
   anymacfs.sh list /path/to/disk.img
   anymacfs.sh mount /dev/sdb ./mnt/apfs
   anymacfs.sh mount ./apfs.img ./mnt/apfs -- READ_ONLY=true FAST_BOOT=true
-  anymacfs.sh mount ./apfs.img ./mnt/apfs -- --read-only --fast-boot
+  anymacfs.sh mount ./apfs.img ./mnt/apfs -- --read-only
   anymacfs.sh unmount ./mnt/apfs
   anymacfs.sh web
 EOF
@@ -429,14 +428,6 @@ cmd_mount() {
                     extra_cli_flags+=("$item")
                     if [ "$item" = "--read-only" ]; then
                         extra_read_only="true"
-                    elif [ "$item" = "--no-web" ]; then
-                        extra_web_enable="false"
-                    elif [ "$item" = "--web-port" ] && [ "$#" -gt 0 ]; then
-                        extra_web_port="$1"
-                        extra_cli_flags+=("$1")
-                        shift
-                    elif [[ "$item" == --web-port=* ]]; then
-                        extra_web_port="${item#--web-port=}"
                     fi
                     ;;
             esac
@@ -809,53 +800,6 @@ cmd_web() {
     return "$rc"
 }
 
-cmd_shell() {
-    require_docker
-
-    local use_container=0
-    local target_query=""
-    local -a extra_args=()
-
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --container)
-                use_container=1
-                shift
-                ;;
-            -h|--help)
-                printf '用法: anymacfs.sh shell [--container] [container_or_mount]\n'
-                return 0
-                ;;
-            --cmd)
-                if [ "$#" -lt 2 ]; then
-                    log_err "--cmd 需要参数"
-                    exit 1
-                fi
-                extra_args+=(--cmd "$2")
-                shift 2
-                ;;
-            *)
-                target_query="$1"
-                shift
-                ;;
-        esac
-    done
-
-    local cid
-    cid="$(resolve_target_container "$target_query")"
-
-    local -a exec_flags=(-i)
-    if [ -t 0 ] && [ -t 1 ]; then
-        exec_flags+=(-t)
-    fi
-
-    if [ "$use_container" -eq 1 ]; then
-        exec docker exec "${exec_flags[@]}" "$cid" /usr/local/bin/anymacfs shell --container ${extra_args[@]+"${extra_args[@]}"}
-    else
-        exec docker exec "${exec_flags[@]}" "$cid" /usr/local/bin/anymacfs shell ${extra_args[@]+"${extra_args[@]}"}
-    fi
-}
-
 cmd_status() {
     require_docker
 
@@ -912,11 +856,8 @@ main() {
         unmount|umount)
             cmd_unmount "$@"
             ;;
-        web|serve)
+        web)
             cmd_web "$@"
-            ;;
-        shell)
-            cmd_shell "$@"
             ;;
         status)
             cmd_status "$@"

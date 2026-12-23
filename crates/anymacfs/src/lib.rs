@@ -1,4 +1,3 @@
-mod bench;
 mod config;
 pub mod desktop;
 mod disk;
@@ -32,12 +31,12 @@ use std::process::{Child, Command as StdCommand, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::{ensure_recovery_dmg, MacOsVersion};
 use anymacfs_proto::control::{
-    ChannelRole, CreateSnapshotRequest, CreateSnapshotResponse, ListSnapshotsRequest,
+    CreateSnapshotRequest, CreateSnapshotResponse, ListSnapshotsRequest,
     ListSnapshotsResponse, ProbeDiskSlotRequest, UnlockVolumeRequest, UnlockVolumeResponse,
     UnmountDiskRequest,
 };
@@ -49,27 +48,27 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    probe_kvm_rw, BenchArgs, CacheAction, Cli, Command, DiskBus,
-    InternalZstdArgs, MountArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
+    probe_kvm_rw, CacheAction, Cli, Command, DiskBus,
+    InternalZstdArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
 };
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
     collect_locked_target_volumes, collect_unlocked_target_volumes, ctrl_sock_path,
     mount_target_snapshot, mount_target_volumes,
-    query_guest_agent_info_via_sock, query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
+    query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
     unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse, CtrlUnmountResponse,
     FuseHandleLike, IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions,
     MountedDiskEntry, MountedVolumeStatus, SessionPhase, ShutdownCoordinator,
     TargetDiskSelection, AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT, GUEST_SYNC_TIMEOUT,
     GUEST_UNMOUNT_TIMEOUT,
 };
-use net::{AgentPool, PooledConn, RpcError};
+use net::{AgentPool, RpcError};
 use qemu::{AttachedDiskSlot, QemuVm};
 use web::{
     format_host_usage_hint, serve_web_with_listener, BoxFuture, DiskListResult, HostDiskInfo,
@@ -166,6 +165,7 @@ pub struct NativeEngineOptions {
 
 pub struct NativeEngineHandle {
     runtime: Option<tokio::runtime::Runtime>,
+    #[allow(dead_code)]
     state: WebAppState,
     controller: Arc<LiveWebController>,
     router: axum::Router,
@@ -228,8 +228,7 @@ impl NativeEngineHandle {
         let bg_tasks = runtime.block_on(async {
             web::spawn_prewarm_snapshot_files(cfg.cache_dir.clone(), "native engine startup");
             let (idle_task, hotplug_task) = web::spawn_web_background_monitors(state.clone());
-            let pty_reaper_task = web::terminal::spawn_http_pty_reaper(state.clone());
-            vec![idle_task, hotplug_task, pty_reaper_task]
+            vec![idle_task, hotplug_task]
         });
 
         let router = web::build_web_router(state.clone());
@@ -363,32 +362,6 @@ impl NativeEngineHandle {
         })
     }
 
-    /// Copies a host file directly into a mounted writable Finder directory (zero HTTP).
-    pub fn import_local_file(&self, local_src: &Path, finder_dir: &str) -> Result<String> {
-        let Some(ref rt) = self.runtime else {
-            bail!("引擎已关闭");
-        };
-        let state = self.state.clone();
-        rt.block_on(web::finder::import_local_file_to_finder(
-            &state,
-            local_src,
-            finder_dir,
-        ))
-    }
-
-    /// Copies a file directly from a mounted Finder path to a host destination (zero HTTP).
-    pub fn export_local_file(&self, finder_path: &str, local_dest: &Path) -> Result<u64> {
-        let Some(ref rt) = self.runtime else {
-            bail!("引擎已关闭");
-        };
-        let state = self.state.clone();
-        rt.block_on(web::finder::export_local_file_from_finder(
-            &state,
-            finder_path,
-            local_dest,
-        ))
-    }
-
     /// Cleanly ejects active mounts, stops QEMU, aborts background tasks, and shuts down Tokio.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
@@ -417,22 +390,12 @@ impl Drop for NativeEngineHandle {
 #[derive(Debug, Serialize, Deserialize)]
 enum IpcCommand {
     Request(InProcessRequest),
-    ImportLocalFile {
-        local_src: PathBuf,
-        finder_dir: String,
-    },
-    ExportLocalFile {
-        finder_path: String,
-        local_dest: PathBuf,
-    },
     Shutdown,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum IpcResponse {
     Reply(InProcessReply),
-    ImportOk { finder_path: String },
-    ExportOk { bytes: u64 },
     ShutdownOk,
     Error { message: String },
 }
@@ -545,58 +508,6 @@ pub fn serve_ipc_stream(handle: NativeEngineHandle, mut stream: UnixStream) -> R
                     );
                 }
             }
-            IpcCommand::ImportLocalFile {
-                local_src,
-                finder_dir,
-            } => {
-                let state = handle.state.clone();
-                let writer_bg = Arc::clone(&writer);
-                if let Some(ref rt) = handle.runtime {
-                    rt.spawn(async move {
-                        let resp = match web::finder::import_local_file_to_finder(
-                            &state,
-                            &local_src,
-                            &finder_dir,
-                        )
-                        .await
-                        {
-                            Ok(finder_path) => IpcResponse::ImportOk { finder_path },
-                            Err(e) => IpcResponse::Error {
-                                message: e.to_string(),
-                            },
-                        };
-                        if let Err(e) = send_ipc_response(&writer_bg, req_id, resp) {
-                            warn!(error = %e, req_id, "IPC 服务端回写导入结果失败");
-                        }
-                    });
-                }
-            }
-            IpcCommand::ExportLocalFile {
-                finder_path,
-                local_dest,
-            } => {
-                let state = handle.state.clone();
-                let writer_bg = Arc::clone(&writer);
-                if let Some(ref rt) = handle.runtime {
-                    rt.spawn(async move {
-                        let resp = match web::finder::export_local_file_from_finder(
-                            &state,
-                            &finder_path,
-                            &local_dest,
-                        )
-                        .await
-                        {
-                            Ok(bytes) => IpcResponse::ExportOk { bytes },
-                            Err(e) => IpcResponse::Error {
-                                message: e.to_string(),
-                            },
-                        };
-                        if let Err(e) = send_ipc_response(&writer_bg, req_id, resp) {
-                            warn!(error = %e, req_id, "IPC 服务端回写导出结果失败");
-                        }
-                    });
-                }
-            }
         }
     }
 
@@ -696,28 +607,6 @@ impl IpcEngineClient {
     pub fn call_sync(&self, req: InProcessRequest) -> Result<InProcessReply> {
         match self.exchange(IpcCommand::Request(req))? {
             IpcResponse::Reply(reply) => Ok(reply),
-            IpcResponse::Error { message } => bail!("{message}"),
-            other => bail!("意外的 IPC 响应类型: {other:?}"),
-        }
-    }
-
-    pub fn import_local_file(&self, local_src: &Path, finder_dir: &str) -> Result<String> {
-        match self.exchange(IpcCommand::ImportLocalFile {
-            local_src: local_src.to_path_buf(),
-            finder_dir: finder_dir.to_string(),
-        })? {
-            IpcResponse::ImportOk { finder_path } => Ok(finder_path),
-            IpcResponse::Error { message } => bail!("{message}"),
-            other => bail!("意外的 IPC 响应类型: {other:?}"),
-        }
-    }
-
-    pub fn export_local_file(&self, finder_path: &str, local_dest: &Path) -> Result<u64> {
-        match self.exchange(IpcCommand::ExportLocalFile {
-            finder_path: finder_path.to_string(),
-            local_dest: local_dest.to_path_buf(),
-        })? {
-            IpcResponse::ExportOk { bytes } => Ok(bytes),
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("意外的 IPC 响应类型: {other:?}"),
         }
@@ -909,48 +798,26 @@ fn run_internal_zstd(args: &InternalZstdArgs) -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
-    let (mount_args_override, is_probe_cmd) = match &cli.command {
-        Some(Command::Mount(m)) => (Some(m.clone()), false),
-        Some(Command::Probe(p)) => {
-            let m = MountArgs {
-                target: p.target.clone(),
-                macos_version: p.macos_version,
-                disk_bus: p.disk_bus,
-                recovery_bus: p.recovery_bus,
-                read_only: p.read_only,
-                probe_only: true,
-                ..Default::default()
-            };
-            (Some(m), true)
-        }
-        _ => (None, false),
+    let mount_args_override = match &cli.command {
+        Some(Command::Mount(m)) => Some(m.clone()),
+        _ => None,
     };
 
     let mut cfg = RuntimeConfig::from_env_and_cli(&cli, mount_args_override.as_ref())
         .context("解析配置失败")?;
-    if is_probe_cmd {
-        cfg.probe_only = true;
-    }
 
     init_tracing(cfg.debug);
 
     match cli.command {
         Some(Command::Cache(cache_args)) => handle_cache(&cfg, cache_args.action).await,
-        Some(Command::Probe(_)) => run_m1_probe(&cfg).await,
         Some(Command::Mount(ref mount_args)) => {
-            if cfg.probe_only {
-                run_m1_probe(&cfg).await
-            } else {
-                if cfg.target.is_none() && mount_args.auto {
-                    cfg.target = Some(resolve_auto_apple_disk()?);
-                }
-                handle_mount(&cfg).await
+            if cfg.target.is_none() && mount_args.auto {
+                cfg.target = Some(resolve_auto_apple_disk()?);
             }
+            handle_mount(&cfg).await
         }
         None => {
-            if cfg.probe_only {
-                run_m1_probe(&cfg).await
-            } else if cfg.target.is_some() {
+            if cfg.target.is_some() {
                 handle_mount(&cfg).await
             } else if cli.default_mount.auto {
                 cfg.target = Some(resolve_auto_apple_disk()?);
@@ -962,9 +829,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(Command::List(args)) => handle_list(&args),
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
-        Some(Command::Shell(args)) => handle_shell(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
-        Some(Command::Bench(args)) => handle_bench(&cfg, &args),
         Some(Command::InternalZstd(_)) => unreachable!("__internal-zstd handled synchronously"),
     }
 }
@@ -1030,28 +895,6 @@ fn handle_list(args: &config::ListArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&disks)?);
     } else {
         println!("{}", format_disk_table(&disks));
-    }
-    Ok(())
-}
-
-async fn handle_shell(cfg: &RuntimeConfig, args: &config::ShellArgs) -> Result<()> {
-    let code = if args.container {
-        web::terminal::run_cli_container_shell(args.cmd.as_deref()).await?
-    } else {
-        let sock_path = resolve_existing_ctrl_sock(cfg);
-        let (addr, mut token) = query_guest_agent_info_via_sock(&sock_path)
-            .await
-            .map_err(anyhow::Error::from)?;
-        let conn_res =
-            PooledConn::connect_and_auth(addr, token, ChannelRole::Shell, Duration::from_secs(10))
-                .await;
-        token.zeroize();
-        let conn = conn_res.context("连接 Guest Recovery Shell 失败")?;
-        web::terminal::run_cli_guest_shell_with_conn(conn, args.cmd.as_deref()).await?
-    };
-
-    if code != 0 {
-        std::process::exit(code);
     }
     Ok(())
 }
@@ -3425,24 +3268,6 @@ impl MountController for LiveWebController {
         })
     }
 
-    fn open_guest_shell(&self) -> BoxFuture<'_, Result<PooledConn, WebControllerError>> {
-        Box::pin(async move {
-            let pool = self.current_pool().ok_or_else(|| {
-                WebControllerError::ServiceUnavailable(
-                    "macOS Recovery 虚拟机未运行，请先挂载磁盘或启动会话".to_string(),
-                )
-            })?;
-
-            pool.open_shell_conn(Duration::from_secs(10))
-                .await
-                .map_err(|e| {
-                    WebControllerError::ServiceUnavailable(format!(
-                        "打开 Guest Recovery 终端通道失败: {e}"
-                    ))
-                })
-        })
-    }
-
     fn list_snapshots(
         &self,
         dev_id: String,
@@ -3710,11 +3535,10 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
     }
 
     if config::has_desktop_gui_session() && !cfg.web_no_open {
-        let force_browser = args.browser
-            || std::env::var("ANYMACFS_OPEN_BROWSER")
-                .ok()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on" | "y"));
+        let force_browser = std::env::var("ANYMACFS_OPEN_BROWSER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on" | "y"));
         let _ = desktop::launch_desktop_ui_or_browser(
             &base_url,
             state.auth.expected_token.as_ref().map(|s| s.as_str()),
@@ -4001,69 +3825,8 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
             }
             Ok(())
         }
-        CacheAction::Pull {
-            macos_version,
-            probe_only,
-        } => {
-            let mut pull_cfg = cfg.clone();
-            if let Some(v) = macos_version {
-                pull_cfg.macos_version = v.into();
-            }
-
-            info!(
-                version = %pull_cfg.macos_version,
-                cache_dir = %pull_cfg.cache_dir.display(),
-                "拉取并校验 Apple Recovery 镜像"
-            );
-            let recovery = ensure_recovery_dmg(&pull_cfg.cache_dir, pull_cfg.macos_version)
-                .await
-                .context("拉取或修补 Recovery BaseSystem.dmg 失败")?;
-
-            let boot_img = ensure_boot_img(&BootImgOptions {
-                cache_dir: pull_cfg.cache_dir.clone(),
-                opencore_dir: pull_cfg.opencore_dir(),
-                config_tmpl_path: pull_cfg.resolve_config_plist_tmpl(),
-                model: Some(pull_cfg.macos_version.default_model().to_string()),
-                debug: pull_cfg.debug,
-            })
-            .context("构建 OpenCore boot.img 失败")?;
-
-            println!(
-                "缓存准备完成: version={}, dmg={}, boot_img={} (rebuilt={})",
-                recovery.version,
-                recovery.dmg_path.display(),
-                boot_img.boot_img_path.display(),
-                boot_img.rebuilt
-            );
-
-            if probe_only {
-                run_m1_probe(&pull_cfg).await?;
-            }
-            Ok(())
-        }
-        CacheAction::Clear { macos_version, all } => {
-            if let Some(v) = macos_version {
-                let ver: MacOsVersion = v.into();
-                let removed_snaps = qemu::snapshot::clear_snapshots(&cfg.cache_dir, Some(ver))
-                    .context("清理指定版本快照片段失败")?;
-                let dir = cfg.cache_dir.join(ver.as_str());
-                if dir.exists() {
-                    fs::remove_dir_all(&dir)?;
-                    println!(
-                        "已清理 {} 缓存及 {} 个关联快照: {}",
-                        ver,
-                        removed_snaps,
-                        dir.display()
-                    );
-                } else {
-                    println!(
-                        "{} 缓存不存在 (已清理 {} 个关联快照): {}",
-                        ver,
-                        removed_snaps,
-                        dir.display()
-                    );
-                }
-            } else if all {
+        CacheAction::Clear { all } => {
+            if all {
                 let removed_snaps = qemu::snapshot::clear_snapshots(&cfg.cache_dir, None)
                     .context("清理全部快照片段失败")?;
                 if cfg.cache_dir.exists() {
@@ -4094,154 +3857,13 @@ async fn handle_cache(cfg: &RuntimeConfig, action: CacheAction) -> Result<()> {
                     }
                 }
                 println!(
-                    "已清理 boot.img、{} 个 FAST_BOOT 快照与临时缓存（如需清空 Recovery DMG 请加 --all 或 --macos-version）",
+                    "已清理 boot.img、{} 个 FAST_BOOT 快照与临时缓存（如需清空 Recovery DMG 请加 --all）",
                     removed_snaps
                 );
             }
             Ok(())
         }
     }
-}
-
-async fn run_m1_probe(cfg: &RuntimeConfig) -> Result<()> {
-    let total_start = Instant::now();
-    info!(
-        macos = %cfg.macos_version,
-        cache_dir = %cfg.cache_dir.display(),
-        assets_dir = %cfg.assets_dir.display(),
-        "开始 M1 无头恢复环境引导探测"
-    );
-
-    let recovery = ensure_recovery_dmg(&cfg.cache_dir, cfg.macos_version)
-        .await
-        .context("准备 Recovery BaseSystem.dmg 失败")?;
-
-    let boot_img = ensure_boot_img(&BootImgOptions {
-        cache_dir: cfg.cache_dir.clone(),
-        opencore_dir: cfg.opencore_dir(),
-        config_tmpl_path: cfg.resolve_config_plist_tmpl(),
-        model: Some(cfg.macos_version.default_model().to_string()),
-        debug: cfg.debug,
-    })
-    .context("准备 OpenCore boot.img 失败")?;
-
-    let boot_start = Instant::now();
-    let mut vm = QemuVm::launch(cfg, &recovery, &boot_img)
-        .await
-        .context("启动无头 QEMU/KVM 失败")?;
-
-    let ready_timeout = Duration::from_secs(150);
-    let wait_res = tokio::select! {
-        res = vm.wait_for_agent(ready_timeout) => Some(res),
-        _ = wait_shutdown_signal() => {
-            warn!("收到中断信号，正在清理 QEMU 实例");
-            None
-        }
-    };
-
-    let Some(wait_res) = wait_res else {
-        vm.shutdown(None).await;
-        bail!("引导探测被信号中断");
-    };
-
-    let (pool, ping) = match wait_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            error!(error = %err, serial_log = %vm.serial_log().display(), "等待 anymacfs-agent 就绪失败");
-            vm.shutdown(None).await;
-            return Err(err.into());
-        }
-    };
-
-    let boot_elapsed = boot_start.elapsed();
-    info!(
-        boot_secs = format!("{:.2}", boot_elapsed.as_secs_f64()),
-        net_mode = vm.net_mode().label(),
-        mtu = ping.mtu,
-        cpu_cores = ping.cpu_cores,
-        kernel = %ping.kernel_release,
-        agent_version = %ping.agent_version,
-        "OP_AUTH + OP_PING 验证通过"
-    );
-
-    let disks = match pool.list_disks().await {
-        Ok(d) => d,
-        Err(err) => {
-            vm.shutdown(Some(&pool)).await;
-            return Err(err).context("OP_LIST_DISKS 失败");
-        }
-    };
-
-    println!("=== M1 Probe 成功 ===");
-    println!(
-        "macOS 版本: {} | 启动耗时: {:.2}s (总耗时: {:.2}s)",
-        cfg.macos_version,
-        boot_elapsed.as_secs_f64(),
-        total_start.elapsed().as_secs_f64()
-    );
-    println!(
-        "网络模式: {} | Guest IP: {} | 协商 MTU: {}",
-        vm.net_mode().label(),
-        ping.en0_ip.as_deref().unwrap_or("unknown"),
-        ping.mtu
-    );
-    println!(
-        "Guest 信息: cpu_cores={}, ram={} MiB, kernel={}, agent={}",
-        ping.cpu_cores,
-        ping.ram_bytes / (1024 * 1024),
-        ping.kernel_release,
-        ping.agent_version
-    );
-    println!(
-        "磁盘列表: {} 个物理盘, {} 个 APFS 容器",
-        disks.disks.len(),
-        disks.containers.len()
-    );
-    for d in &disks.disks {
-        println!(
-            "  - /dev/{} [{}] {} MiB ({})",
-            d.dev_id,
-            d.protocol,
-            d.size_bytes / (1024 * 1024),
-            d.media_name
-        );
-    }
-
-    vm.shutdown(Some(&pool)).await;
-    info!("安全关闭虚拟机完成");
-    Ok(())
-}
-
-fn handle_bench(cfg: &RuntimeConfig, args: &BenchArgs) -> Result<()> {
-    let target_dir = match args.target.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw),
-        _ => cfg.mount_point.clone(),
-    };
-
-    if target_dir.is_dir() {
-        let opts = bench::BenchOptions {
-            mount_point: target_dir,
-            seq_mb: args.seq_mb,
-            rand_ios: args.rand_ios,
-            meta_files: args.meta_files,
-            json: args.json,
-        };
-        let report = bench::run_local_bench(&opts)?;
-        bench::print_bench_report(&report, opts.json)?;
-        return Ok(());
-    }
-
-    if target_dir.exists() {
-        bail!(
-            "'{}' 是镜像或块设备而非已挂载目录；请先使用 `anymacfs mount` 挂载后再对挂载点运行 `anymacfs bench`，或执行 `tests/bench.sh` 进行全链路性能测试",
-            target_dir.display()
-        );
-    }
-
-    bail!(
-        "基准测试目录不存在: {}；请先挂载目标磁盘或传入已挂载目录路径",
-        target_dir.display()
-    );
 }
 
 async fn wait_shutdown_signal() {
@@ -4473,95 +4095,6 @@ mod tests {
     }
 
     #[test]
-    fn native_engine_handle_in_process_and_local_file_io() {
-        let handle = NativeEngineHandle::start().expect("start zero-port engine");
-
-        let health = handle.call_in_process_sync(InProcessRequest {
-            method: "GET".into(),
-            path_and_query: "/api/v1/health".into(),
-            body: Vec::new(),
-        });
-        assert_eq!(health.status, 200);
-        assert!(health.content_type.contains("application/json"));
-        let health_json: serde_json::Value = serde_json::from_slice(&health.body).unwrap();
-        assert_eq!(health_json["ok"], true);
-
-        let status = handle.call_in_process_sync(InProcessRequest {
-            method: "GET".into(),
-            path_and_query: "/api/v1/status".into(),
-            body: Vec::new(),
-        });
-        assert_eq!(status.status, 200);
-        let status_json: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
-        assert_eq!(status_json["hotplug_seq"], 0);
-        assert!(status_json["recent_hotplug_event"].is_null());
-
-        // POST with non-empty JSON body must automatically supply Content-Type: application/json.
-        let set_idle = handle.call_in_process_sync(InProcessRequest {
-            method: "POST".into(),
-            path_and_query: "/api/v1/settings/idle".into(),
-            body: br#"{"idle_timeout_secs":120}"#.to_vec(),
-        });
-        assert_eq!(set_idle.status, 200);
-        let set_idle_json: serde_json::Value = serde_json::from_slice(&set_idle.body).unwrap();
-        assert_eq!(set_idle_json["idle_timeout_secs"], 120);
-
-        // Local file import/export against a simulated mounted Finder root (zero HTTP).
-        let base_dir = PathBuf::from(format!(".tmp/native-io-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base_dir);
-        let mount_dir = base_dir.join("mnt");
-        let src_file = base_dir.join("hello.txt");
-        let export_file = base_dir.join("out/hello_exported.txt");
-        fs::create_dir_all(&mount_dir).unwrap();
-        fs::write(&src_file, b"anymacfs-zero-port-io").unwrap();
-
-        {
-            let rt = handle.runtime.as_ref().unwrap();
-            let state = handle.state.clone();
-            let mp = mount_dir.clone();
-            rt.block_on(async move {
-                let mut snap = state.snapshot.write().await;
-                snap.mounts.push(MountedDiskEntry {
-                    mount_id: "m-local".into(),
-                    canon_target: "/dev/fake0".into(),
-                    slot_serial: None,
-                    disk_bus: Some("virtio-blk".into()),
-                    phase: SessionPhase::Mounted,
-                    target: "/dev/fake0".into(),
-                    display_name: "TestMac".into(),
-                    mount_point: mp,
-                    finder_root: "/TestMac".into(),
-                    host_usage_hint: None,
-                    read_only: false,
-                    ignore_permissions: true,
-                    active_snapshot: None,
-                    locked_devices: Vec::new(),
-                    stage: None,
-                    stage_detail: None,
-                    stage_pct: None,
-                    volumes: Vec::new(),
-                    stats: IoStatsSnapshot::default(),
-                    error: None,
-                });
-                snap.set_phase(SessionPhase::Mounted);
-            });
-        }
-
-        let imported = handle
-            .import_local_file(&src_file, "/TestMac")
-            .expect("import local file");
-        assert_eq!(imported, "/TestMac/hello.txt");
-        let exported_bytes = handle
-            .export_local_file(&imported, &export_file)
-            .expect("export local file");
-        assert_eq!(exported_bytes, b"anymacfs-zero-port-io".len() as u64);
-        assert_eq!(fs::read(&export_file).unwrap(), b"anymacfs-zero-port-io");
-
-        let _ = fs::remove_dir_all(&base_dir);
-        handle.shutdown();
-    }
-
-    #[test]
     fn ipc_stream_roundtrip_over_anonymous_socketpair() {
         let handle = NativeEngineHandle::start().expect("start engine for ipc");
         let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
@@ -4580,172 +4113,9 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["ok"], true);
 
-        let import_err = client.import_local_file(Path::new("nonexistent.bin"), "/Missing");
-        assert!(import_err.is_err());
-
         client.shutdown().expect("ipc shutdown");
         let server_res = server_thread.join().expect("server thread join");
         assert!(server_res.is_ok());
     }
 
-    #[test]
-    fn ipc_multiplexing_does_not_block_during_terminal_long_poll() {
-        let base_dir = PathBuf::from(format!(
-            ".tmp/autotest-ipc-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base_dir);
-        fs::create_dir_all(&base_dir).unwrap();
-        let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
-            cache_dir: Some(base_dir.join("cache")),
-            run_dir: Some(base_dir.join("run")),
-            mount_point: Some(base_dir.join("mnt")),
-            assets_dir: None,
-            idle_timeout_secs: Some(0),
-        })
-        .expect("start isolated engine");
-        let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
-        let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-        let client = Arc::new(IpcEngineClient::from_stream(client_stream));
-
-        let open_reply = client
-            .call_sync(InProcessRequest {
-                method: "POST".into(),
-                path_and_query: "/api/v1/terminal/open".into(),
-                body: br#"{"target":"container","cols":80,"rows":24}"#.to_vec(),
-            })
-            .expect("open container pty");
-        assert_eq!(open_reply.status, 200);
-        let open_json: serde_json::Value = serde_json::from_slice(&open_reply.body).unwrap();
-        let sid = open_json["session_id"].as_str().unwrap().to_string();
-
-        // Thread A blocks inside a 5s terminal long-poll.
-        let client_poll = Arc::clone(&client);
-        let sid_poll = sid.clone();
-        let poll_thread = std::thread::spawn(move || {
-            let mut collected = String::new();
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                let rep = client_poll
-                    .call_sync(InProcessRequest {
-                        method: "GET".into(),
-                        path_and_query: format!(
-                            "/api/v1/terminal/poll?session_id={sid_poll}&timeout_ms=5000"
-                        ),
-                        body: Vec::new(),
-                    })
-                    .expect("poll pty");
-                if rep.status != 200 {
-                    break;
-                }
-                let j: serde_json::Value = serde_json::from_slice(&rep.body).unwrap();
-                if let Some(h) = j["data_hex"].as_str() {
-                    if let Ok(bytes) = hex::decode(h) {
-                        collected.push_str(&String::from_utf8_lossy(&bytes));
-                    }
-                }
-                if collected.contains("IPC_CONCURRENT_OK") {
-                    break;
-                }
-            }
-            collected
-        });
-
-        std::thread::sleep(Duration::from_millis(80));
-        let t0 = Instant::now();
-        for _ in 0..5 {
-            let st = client
-                .call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: "/api/v1/status".into(),
-                    body: Vec::new(),
-                })
-                .expect("concurrent status");
-            assert_eq!(st.status, 200);
-        }
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "status calls blocked behind terminal long-poll: {:?}",
-            t0.elapsed()
-        );
-
-        let inp = client
-            .call_sync(InProcessRequest {
-                method: "POST".into(),
-                path_and_query: "/api/v1/terminal/input".into(),
-                body: serde_json::to_vec(&serde_json::json!({
-                    "session_id": sid,
-                    "data_hex": hex::encode(b"echo IPC_CONCURRENT_OK\n"),
-                }))
-                .unwrap(),
-            })
-            .expect("concurrent terminal input");
-        assert_eq!(inp.status, 200);
-
-        let out = poll_thread.join().expect("poll thread");
-        assert!(
-            out.contains("IPC_CONCURRENT_OK"),
-            "expected echoed token from concurrent poll, got: {out:?}"
-        );
-
-        let _ = client.call_sync(InProcessRequest {
-            method: "POST".into(),
-            path_and_query: "/api/v1/terminal/close".into(),
-            body: serde_json::to_vec(&serde_json::json!({ "session_id": sid })).unwrap(),
-        });
-
-        // Pre-flight permission check must return 403 immediately without booting QEMU.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::PermissionsExt as _;
-            let forbidden = base_dir.join("forbidden.img");
-            fs::write(&forbidden, b"x").unwrap();
-            fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o000)).unwrap();
-            let mr = client
-                .call_sync(InProcessRequest {
-                    method: "POST".into(),
-                    path_and_query: "/api/v1/mount".into(),
-                    body: serde_json::to_vec(&serde_json::json!({
-                        "target": forbidden.to_string_lossy(),
-                        "read_only": true
-                    }))
-                    .unwrap(),
-                })
-                .expect("mount forbidden");
-            assert_eq!(mr.status, 202);
-            std::thread::sleep(Duration::from_millis(120));
-            let st_after = client
-                .call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: "/api/v1/status".into(),
-                    body: Vec::new(),
-                })
-                .unwrap();
-            let sj: serde_json::Value = serde_json::from_slice(&st_after.body).unwrap();
-            assert_eq!(sj["mounts"].as_array().unwrap().len(), 0);
-            let logs_rep = client
-                .call_sync(InProcessRequest {
-                    method: "GET".into(),
-                    path_and_query: "/api/v1/logs?tail=50".into(),
-                    body: Vec::new(),
-                })
-                .unwrap();
-            let lj: serde_json::Value = serde_json::from_slice(&logs_rep.body).unwrap();
-            let joined = lj["lines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                joined.contains("权限不足"),
-                "expected permission error in logs, got: {joined}"
-            );
-            let _ = fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o644));
-        }
-
-        client.shutdown().expect("shutdown");
-        assert!(server_thread.join().unwrap().is_ok());
-        let _ = fs::remove_dir_all(&base_dir);
-    }
 }

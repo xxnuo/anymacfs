@@ -1653,3 +1653,186 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
         }
     }
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OpenFolderBody {
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+pub async fn post_system_open_folder(
+    State(state): State<WebAppState>,
+    body: Bytes,
+) -> Response {
+    if !crate::config::has_desktop_gui_session() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "no_desktop_gui",
+            "当前运行于无图形桌面或容器环境，无法打开系统文件管理器",
+        );
+    }
+
+    let req: OpenFolderBody = if body.is_empty() {
+        OpenFolderBody::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+
+    let mount_id_opt = req
+        .mount_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (mount_root, finder_root) = {
+        let snap = state.snapshot.read().await;
+        if let Some(ref mid) = mount_id_opt {
+            let Some(entry) = snap
+                .mounts
+                .iter()
+                .find(|m| m.mount_id == *mid && m.phase == SessionPhase::Mounted)
+            else {
+                return err_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("未找到对应的已挂载硬盘会话: {mid}"),
+                );
+            };
+            (entry.mount_point.clone(), entry.finder_root.clone())
+        } else if let Some(entry) = snap
+            .mounts
+            .iter()
+            .find(|m| m.phase == SessionPhase::Mounted)
+        {
+            (entry.mount_point.clone(), entry.finder_root.clone())
+        } else if snap.phase == SessionPhase::Mounted {
+            (snap.mount_point.clone(), "/".to_string())
+        } else {
+            return err_response(
+                StatusCode::CONFLICT,
+                "not_mounted",
+                "当前没有已挂载的硬盘",
+            );
+        }
+    };
+
+    let raw_path = req.path.unwrap_or_default();
+    let resolved = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        if raw_path.contains('\0') {
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "路径包含非法空字符",
+            ));
+        }
+        let canon_root = std::fs::canonicalize(&mount_root).map_err(|e| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                "mount_missing",
+                format!("挂载目录不存在或不可访问: {e}"),
+            )
+        })?;
+        let trimmed = raw_path.trim();
+        let rel = if trimmed.is_empty() || trimmed == "/" {
+            ""
+        } else {
+            let normalized = trimmed.trim_start_matches('/');
+            let root_key = finder_root.trim().trim_matches('/');
+            if !root_key.is_empty() {
+                if normalized == root_key {
+                    ""
+                } else if let Some(rest) = normalized.strip_prefix(&format!("{root_key}/")) {
+                    rest
+                } else {
+                    normalized
+                }
+            } else {
+                normalized
+            }
+        };
+
+        let candidate = if rel.is_empty() {
+            canon_root.clone()
+        } else {
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(err_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "不允许越界路径",
+                ));
+            }
+            canon_root.join(rel_path)
+        };
+
+        let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("目标路径不存在: {e}"),
+            )
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(err_response(
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "目标路径超出挂载目录范围",
+            ));
+        }
+        let open_dir = if canon_target.is_dir() {
+            canon_target
+        } else {
+            canon_target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(canon_root)
+        };
+        Ok(open_dir.to_string_lossy().into_owned())
+    })
+    .await;
+
+    let open_path = match resolved {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("解析打开目录失败: {e}"),
+            );
+        }
+    };
+
+    let path_for_open = open_path.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::desktop::open_in_desktop_session(&path_for_open)
+    })
+    .await
+    {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "opened": open_path,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "open_failed",
+            format!("打开系统文件管理器失败: {err}"),
+        ),
+        Err(e) => err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "open_failed",
+            format!("打开系统文件管理器任务异常: {e}"),
+        ),
+    }
+}

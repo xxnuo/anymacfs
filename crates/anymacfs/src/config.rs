@@ -162,23 +162,6 @@ impl FromStr for RecoveryBus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MacOsVersionArg {
-    Sequoia,
-    Sonoma,
-    Ventura,
-}
-
-impl From<MacOsVersionArg> for MacOsVersion {
-    fn from(v: MacOsVersionArg) -> Self {
-        match v {
-            MacOsVersionArg::Sequoia => MacOsVersion::Sequoia,
-            MacOsVersionArg::Sonoma => MacOsVersion::Sonoma,
-            MacOsVersionArg::Ventura => MacOsVersion::Ventura,
-        }
-    }
-}
-
 #[derive(Debug, Parser)]
 #[command(
     name = "anymacfs",
@@ -195,11 +178,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Assets directory containing opencore/, ovmf/, guest/launch.sh (env: ASSETS_DIR)
-    #[arg(long, global = true)]
-    pub assets_dir: Option<PathBuf>,
-
-    /// Automatically unmount and stop QEMU after SECS of FUSE/terminal inactivity (default: 300, 0 = disabled, env: IDLE_UNMOUNT_SECS)
+    /// Automatically unmount and stop QEMU after SECS of FUSE inactivity (default: 300, 0 = disabled, env: IDLE_UNMOUNT_SECS)
     #[arg(long, global = true, value_name = "SECS")]
     pub idle_timeout: Option<u64>,
 
@@ -225,21 +204,11 @@ pub enum Command {
     /// Show status of a running anymacfs instance
     Status(StatusArgs),
 
-    /// Attach an interactive shell to the running container or macOS Recovery guest
-    Shell(ShellArgs),
-
-    /// Start the WebUI / REST API / Web Terminal management server
-    #[command(visible_aliases = ["serve", "app"])]
+    /// Start the WebUI and REST API server
     Web(WebArgs),
 
     /// Manage cached Apple Recovery DMGs, boot.img, and FAST_BOOT snapshots
     Cache(CacheArgs),
-
-    /// Run built-in I/O and boot latency benchmarks
-    Bench(BenchArgs),
-
-    /// M1 PoC probe: pull/verify Recovery DMG, boot headless VM, run OP_AUTH + OP_PING + OP_LIST_DISKS + OP_SHUTDOWN
-    Probe(ProbeArgs),
 
     /// Internal streaming zstd helper for QEMU snapshot save/restore
     #[command(name = "__internal-zstd", hide = true)]
@@ -273,24 +242,12 @@ pub struct MountArgs {
     /// Block device (/dev/sdX, /dev/nvmeXnY) or disk image (.img, .raw, .qcow2)
     pub target: Option<String>,
 
-    /// Linux FUSE3 mount point (default: /mnt/apfs)
+    /// Linux FUSE3 mount point (default: ~/MacDrives or /mnt/apfs)
     pub mount_point: Option<PathBuf>,
 
     /// Mount strictly read-only across QEMU, macOS guest, and Linux FUSE3
     #[arg(long)]
     pub read_only: bool,
-
-    /// Ignore macOS ownership/permissions and map all files to PUID/PGID (default: true)
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub ignore_permissions: Option<bool>,
-
-    /// Host UID mapped when IGNORE_PERMISSIONS=true
-    #[arg(long)]
-    pub puid: Option<u32>,
-
-    /// Host GID mapped when IGNORE_PERMISSIONS=true
-    #[arg(long)]
-    pub pgid: Option<u32>,
 
     /// Specific APFS/HFS+ volume name or UUID to expose at root
     #[arg(long)]
@@ -308,49 +265,13 @@ pub struct MountArgs {
     #[arg(long)]
     pub passphrase: Option<SecretString>,
 
-    /// macOS Recovery release (sequoia | sonoma | ventura)
-    #[arg(long, value_enum)]
-    pub macos_version: Option<MacOsVersionArg>,
-
-    /// Target disk bus inside QEMU (auto | nvme | virtio-blk | sata | usb)
-    #[arg(long, value_enum)]
-    pub disk_bus: Option<DiskBus>,
-
-    /// Recovery DMG / OpenCore boot disk bus inside QEMU (virtio-blk | sata)
-    #[arg(long, value_enum)]
-    pub recovery_bus: Option<RecoveryBus>,
-
     /// Automatically pick the single connected external Apple disk when TARGET is omitted
     #[arg(long)]
     pub auto: bool,
 
-    /// Enable FAST_BOOT QMP snapshot restore + hotplug (enabled by default)
-    #[arg(long)]
-    pub fast_boot: bool,
-
-    /// Disable FAST_BOOT snapshot restore and force cold boot
-    #[arg(long = "no-fast-boot")]
-    pub no_fast_boot: bool,
-
-    /// Disable embedded WebUI server
-    #[arg(long)]
-    pub no_web: bool,
-
-    /// Embedded WebUI HTTP listen port
-    #[arg(long)]
-    pub web_port: Option<u16>,
-
-    /// Run in daemon/background mode
-    #[arg(long)]
-    pub daemon: bool,
-
     /// Automatically unmount conflicting non-system host partitions without interactive prompt
     #[arg(long)]
     pub auto_unmount_host: bool,
-
-    /// M1 PoC mode: boot Recovery VM, run OP_AUTH + OP_PING + OP_LIST_DISKS, then OP_SHUTDOWN without starting FUSE
-    #[arg(long)]
-    pub probe_only: bool,
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -364,17 +285,6 @@ pub struct StatusArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Debug, Args, Default, Clone)]
-pub struct ShellArgs {
-    /// Attach to container shell instead of macOS Recovery guest shell
-    #[arg(long)]
-    pub container: bool,
-
-    /// Optional non-interactive command to execute
-    #[arg(long)]
-    pub cmd: Option<String>,
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -394,10 +304,6 @@ pub struct WebArgs {
     /// Do not automatically open the desktop browser on startup (env: WEB_NO_OPEN)
     #[arg(long = "no-open")]
     pub no_open: bool,
-
-    /// Force opening the WebUI in a browser instead of launching anymacfs-desktop (env: ANYMACFS_OPEN_BROWSER)
-    #[arg(long)]
-    pub browser: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -411,83 +317,12 @@ pub enum CacheAction {
     /// Show cached Recovery DMGs, OpenCore boot.img, and snapshots
     Status,
 
-    /// Download, CNKL-verify, UDIF-patch Recovery DMG, and build boot.img
-    Pull {
-        /// macOS Recovery release to pull
-        #[arg(long, value_enum)]
-        macos_version: Option<MacOsVersionArg>,
-
-        /// Also boot headless VM to probe OP_PING + OP_LIST_DISKS + OP_SHUTDOWN
-        #[arg(long)]
-        probe_only: bool,
-    },
-
     /// Remove cached Recovery images or snapshots
     Clear {
-        /// Specific macOS version to clear (omit with --all to clear everything)
-        #[arg(long, value_enum)]
-        macos_version: Option<MacOsVersionArg>,
-
         /// Clear entire CACHE_DIR contents (DMGs, boot.img, snapshots)
         #[arg(long)]
         all: bool,
     },
-}
-
-#[derive(Debug, Args, Clone)]
-pub struct BenchArgs {
-    /// Target mounted directory path (defaults to MOUNT_POINT)
-    pub target: Option<String>,
-
-    /// Sequential read/write test size in MiB
-    #[arg(long = "seq-mb", default_value_t = 256)]
-    pub seq_mb: usize,
-
-    /// Number of 4 KiB random read/write IOs
-    #[arg(long = "rand-ios", default_value_t = 2048)]
-    pub rand_ios: usize,
-
-    /// Number of metadata create/stat/unlink files
-    #[arg(long = "meta-files", default_value_t = 10_000)]
-    pub meta_files: usize,
-
-    /// Output benchmark report as JSON
-    #[arg(long)]
-    pub json: bool,
-}
-
-impl Default for BenchArgs {
-    fn default() -> Self {
-        Self {
-            target: None,
-            seq_mb: 256,
-            rand_ios: 2048,
-            meta_files: 10_000,
-            json: false,
-        }
-    }
-}
-
-#[derive(Debug, Args, Default, Clone)]
-pub struct ProbeArgs {
-    /// Optional target disk/image to pass through during OP_LIST_DISKS probe
-    pub target: Option<String>,
-
-    /// macOS Recovery release (sequoia | sonoma | ventura)
-    #[arg(long, value_enum)]
-    pub macos_version: Option<MacOsVersionArg>,
-
-    /// Target disk bus inside QEMU
-    #[arg(long, value_enum)]
-    pub disk_bus: Option<DiskBus>,
-
-    /// Recovery DMG bus inside QEMU (virtio-blk | sata)
-    #[arg(long, value_enum)]
-    pub recovery_bus: Option<RecoveryBus>,
-
-    /// Mount target strictly read-only during probe
-    #[arg(long)]
-    pub read_only: bool,
 }
 
 /// Fully resolved runtime configuration merged from CLI flags and environment variables.
@@ -544,10 +379,8 @@ impl RuntimeConfig {
             .or_else(|| env_nonempty("CACHE_DIR").map(PathBuf::from))
             .unwrap_or_else(|| resolve_default_cache_dir(container, euid, env_nonempty));
 
-        let assets_dir = cli
-            .assets_dir
-            .clone()
-            .or_else(|| env_nonempty("ASSETS_DIR").map(PathBuf::from))
+        let assets_dir = env_nonempty("ASSETS_DIR")
+            .map(PathBuf::from)
             .unwrap_or_else(default_assets_dir);
 
         let run_dir = env_nonempty("RUN_DIR")
@@ -565,9 +398,7 @@ impl RuntimeConfig {
             .or_else(|| env_nonempty("MOUNT_POINT").map(PathBuf::from))
             .unwrap_or_else(|| resolve_default_mount_point(container, euid, env_nonempty));
 
-        let macos_version = if let Some(v) = mount.macos_version {
-            v.into()
-        } else if let Some(s) = env_nonempty("MACOS_VERSION") {
+        let macos_version = if let Some(s) = env_nonempty("MACOS_VERSION") {
             MacOsVersion::from_str(&s).map_err(|e| ConfigError::InvalidValue {
                 key: "MACOS_VERSION",
                 reason: e.to_string(),
@@ -576,19 +407,10 @@ impl RuntimeConfig {
             MacOsVersion::Sequoia
         };
 
-        let puid = match mount.puid {
-            Some(v) => v,
-            None => resolve_default_id("PUID", "SUDO_UID", container, euid)?,
-        };
-        let pgid = match mount.pgid {
-            Some(v) => v,
-            None => resolve_default_id("PGID", "SUDO_GID", container, egid)?,
-        };
+        let puid = resolve_default_id("PUID", "SUDO_UID", container, euid)?;
+        let pgid = resolve_default_id("PGID", "SUDO_GID", container, egid)?;
 
-        let ignore_permissions = match mount.ignore_permissions {
-            Some(v) => v,
-            None => parse_env_bool("IGNORE_PERMISSIONS", true)?,
-        };
+        let ignore_permissions = parse_env_bool("IGNORE_PERMISSIONS", true)?;
 
         let read_only = mount.read_only || parse_env_bool("READ_ONLY", false)?;
 
@@ -638,42 +460,25 @@ impl RuntimeConfig {
             });
         }
 
-        let disk_bus = if let Some(b) = mount.disk_bus {
-            b
-        } else if let Some(s) = env_nonempty("DISK_BUS") {
+        let disk_bus = if let Some(s) = env_nonempty("DISK_BUS") {
             <DiskBus as FromStr>::from_str(&s)?
         } else {
             DiskBus::Auto
         };
 
-        let recovery_bus = if let Some(b) = mount.recovery_bus {
-            b
-        } else if let Some(s) = env_nonempty("RECOVERY_BUS") {
+        let recovery_bus = if let Some(s) = env_nonempty("RECOVERY_BUS") {
             <RecoveryBus as FromStr>::from_str(&s)?
         } else {
             RecoveryBus::VirtioBlk
         };
 
-        let fast_boot = if mount.no_fast_boot {
-            false
-        } else if mount.fast_boot {
-            true
-        } else {
-            parse_env_bool("FAST_BOOT", true)?
-        };
+        let fast_boot = parse_env_bool("FAST_BOOT", true)?;
 
         let debug = cli.debug || parse_env_bool("DEBUG", false)?;
 
-        let web_enable = if mount.no_web {
-            false
-        } else {
-            parse_env_bool("WEB_ENABLE", true)?
-        };
+        let web_enable = parse_env_bool("WEB_ENABLE", true)?;
 
-        let web_port = match mount.web_port {
-            Some(p) => p,
-            None => parse_env_u16("WEB_PORT", 8080)?,
-        };
+        let web_port = parse_env_u16("WEB_PORT", 8080)?;
         if web_port == 0 {
             return Err(ConfigError::InvalidValue {
                 key: "WEB_PORT",
@@ -745,8 +550,8 @@ impl RuntimeConfig {
             agent_port,
             allow_shared_ro,
             auto_unmount_host,
-            daemon: mount.daemon,
-            probe_only: mount.probe_only,
+            daemon: false,
+            probe_only: false,
         })
     }
 
@@ -1422,11 +1227,11 @@ mod tests {
 
     #[test]
     fn cli_subcommands_parse_without_env_conflict() {
-        let cli = Cli::try_parse_from(["anymacfs", "cache", "pull", "--macos-version", "sonoma"]).unwrap();
+        let cli = Cli::try_parse_from(["anymacfs", "cache", "clear", "--all"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Cache(CacheArgs {
-                action: CacheAction::Pull { .. }
+                action: CacheAction::Clear { all: true }
             }))
         ));
 
@@ -1434,9 +1239,7 @@ mod tests {
             "anymacfs",
             "mount",
             "--read-only",
-            "--probe-only",
-            "--disk-bus",
-            "virtio-blk",
+            "--auto-unmount-host",
             "/tmp/test.img",
             "/mnt/test",
         ])
@@ -1446,22 +1249,40 @@ mod tests {
         };
         let cfg = RuntimeConfig::from_env_and_cli(&cli2, Some(m)).unwrap();
         assert!(cfg.read_only);
-        assert!(cfg.probe_only);
-        assert_eq!(cfg.disk_bus, DiskBus::VirtioBlk);
+        assert!(cfg.auto_unmount_host);
         assert_eq!(cfg.target.as_deref(), Some("/tmp/test.img"));
         assert_eq!(cfg.mount_point, PathBuf::from("/mnt/test"));
 
-        let cli3 = Cli::try_parse_from(["anymacfs", "serve"]).unwrap();
-        assert!(matches!(cli3.command, Some(Command::Web(_))));
-
-        let cli4 = Cli::try_parse_from(["anymacfs", "app", "--web-port", "9090"]).unwrap();
+        let cli_web = Cli::try_parse_from(["anymacfs", "web", "--port", "9090", "--no-open"]).unwrap();
         assert!(matches!(
-            cli4.command,
+            cli_web.command,
             Some(Command::Web(WebArgs {
                 port: Some(9090),
+                no_open: true,
                 ..
             }))
         ));
+
+        // Removed flags and subcommands must be rejected (bare names no longer match any subcommand).
+        for removed_sub in ["probe", "bench", "shell", "serve", "app"] {
+            let parsed = Cli::try_parse_from(["anymacfs", removed_sub]).unwrap();
+            assert!(
+                parsed.command.is_none(),
+                "expected '{removed_sub}' not to match any subcommand, got {:?}",
+                parsed.command
+            );
+        }
+        for removed_flags in [
+            vec!["anymacfs", "cache", "pull"],
+            vec!["anymacfs", "mount", "--disk-bus", "virtio-blk", "a.img"],
+            vec!["anymacfs", "mount", "--probe-only", "a.img"],
+            vec!["anymacfs", "web", "--browser"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&removed_flags).is_err(),
+                "expected removed CLI invocation to fail: {removed_flags:?}"
+            );
+        }
 
         let cli5 = Cli::try_parse_from(["anymacfs", "__internal-zstd", "--compress", "/tmp/a.zst"]).unwrap();
         assert!(matches!(
@@ -1619,26 +1440,12 @@ mod tests {
     }
 
     #[test]
-    fn fast_boot_defaults_true_and_respects_no_fast_boot_flag() {
+    fn fast_boot_defaults_true_and_auto_parses() {
         let cli_default = Cli::try_parse_from(["anymacfs"]).unwrap();
         let cfg_default = RuntimeConfig::from_env_and_cli(&cli_default, None).unwrap();
         if env_nonempty("FAST_BOOT").is_none() {
             assert!(cfg_default.fast_boot);
         }
-
-        let cli_off = Cli::try_parse_from([
-            "anymacfs",
-            "mount",
-            "--no-fast-boot",
-            ".tmp/test.img",
-            ".tmp/mnt",
-        ])
-        .unwrap();
-        let Some(Command::Mount(ref m_off)) = cli_off.command else {
-            panic!("expected mount");
-        };
-        let cfg_off = RuntimeConfig::from_env_and_cli(&cli_off, Some(m_off)).unwrap();
-        assert!(!cfg_off.fast_boot);
 
         let cli_auto = Cli::try_parse_from(["anymacfs", "mount", "--auto"]).unwrap();
         let Some(Command::Mount(ref m_auto)) = cli_auto.command else {

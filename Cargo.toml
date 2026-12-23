@@ -52,7 +52,7 @@ fatfs = "0.3"
 zstd = { version = "0.13", features = ["zstdmt"] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 futures-util = "0.3"
 
 [profile.release]

@@ -422,81 +422,6 @@ pub struct LogsResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FinderEntry {
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub size_bytes: u64,
-    pub modified_ms: u64,
-    pub symlink_target: Option<String>,
-    pub ext: String,
-}
-
-impl FinderEntry {
-    pub fn is_dir(&self) -> bool {
-        self.kind == "dir"
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsListResponse {
-    pub ok: bool,
-    pub path: String,
-    pub parent_path: Option<String>,
-    pub read_only: bool,
-    pub total_bytes: u64,
-    pub free_bytes: u64,
-    pub entries: Vec<FinderEntry>,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsPreviewResponse {
-    pub ok: bool,
-    pub name: String,
-    pub path: String,
-    pub size_bytes: u64,
-    pub modified_ms: u64,
-    pub mime: String,
-    pub preview_kind: String,
-    pub text_content: Option<String>,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsPathOkResponse {
-    pub ok: bool,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsCopyResponse {
-    pub ok: bool,
-    pub path: String,
-    pub elapsed_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsDeleteResponse {
-    pub ok: bool,
-    pub deleted: usize,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FsUploadResponse {
-    pub ok: bool,
-    pub path: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct GenericOkResponse {
     pub ok: bool,
     pub message: Option<String>,
@@ -510,22 +435,6 @@ pub struct ElevateResponse {
     pub already_root: bool,
     pub cancelled: bool,
     pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TerminalOpenResponse {
-    pub ok: bool,
-    pub session_id: String,
-    pub target: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TerminalPollResponse {
-    pub ok: bool,
-    pub data_hex: String,
-    pub exited: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
