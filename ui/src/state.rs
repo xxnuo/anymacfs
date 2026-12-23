@@ -363,17 +363,19 @@ impl AppStore {
         timeout: Option<Duration>,
     ) {
         let msg = message.into();
-        let toast = match kind {
-            wp::ToastKind::Success => wp::Toast::new(msg.clone()).success(),
-            wp::ToastKind::Warning => wp::Toast::new(msg.clone()).warning(),
-            wp::ToastKind::Error => wp::Toast::new(msg.clone()).error(),
-            _ => wp::Toast::new(msg.clone()).info(),
-        };
-        let toast = match timeout {
-            Some(dur) => toast.timeout(Some(dur)),
-            None => toast,
-        };
-        let _ = wp::toast_with(toast);
+        if !self.is_desktop_native() || self.main_window_open.get_untracked() {
+            let toast = match kind {
+                wp::ToastKind::Success => wp::Toast::new(msg.clone()).success(),
+                wp::ToastKind::Warning => wp::Toast::new(msg.clone()).warning(),
+                wp::ToastKind::Error => wp::Toast::new(msg.clone()).error(),
+                _ => wp::Toast::new(msg.clone()).info(),
+            };
+            let toast = match timeout {
+                Some(dur) => toast.timeout(Some(dur)),
+                None => toast,
+            };
+            let _ = wp::toast_with(toast);
+        }
 
         let tone = match kind {
             wp::ToastKind::Success => wp::ErrorBarTone::Success,

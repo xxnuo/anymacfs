@@ -3926,4 +3926,114 @@ mod tests {
         tray_app.wait_for("text:NativeDisk").unwrap();
         tray_app.wait_for("text:Native RO").unwrap();
     }
+
+    #[test]
+    fn toast_auto_dismisses_recovers_after_hovered_close_and_keeps_errors_persistent() {
+        wp::dismiss_all_toasts();
+        #[component]
+        fn ToastBehaviorHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.main_window_open.set(true);
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .gap(px(8.0))
+                        .child(wp::button("TriggerDelayedSuccess").on_press(move || {
+                            store.show_success("第一条提示");
+                            store.spawn_root(async move {
+                                timer(std::time::Duration::from_millis(6500)).await;
+                                store.show_success("第二条提示");
+                            });
+                        }))
+                        .child(wp::button("TriggerErrorToast").on_press(move || {
+                            store.show_error("严重错误提示");
+                        })),
+                )
+                .child(view().flex_1().min_h_0().w_full().child(main_shell(store)))
+        }
+
+        let mut app = start_headless::<ToastBehaviorHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:TriggerDelayedSuccess").unwrap();
+        app.wait_for("text:第一条提示").unwrap();
+
+        // Hovering pauses auto-dismiss past the default 4.5s lifetime.
+        app.hover("text:第一条提示").unwrap();
+        assert!(
+            app.wait_for_gone("text:第一条提示", std::time::Duration::from_secs(6))
+                .is_err(),
+            "hovered toast should stay paused while hovered"
+        );
+
+        // Dismissing while hovered without moving the pointer must not freeze later toasts.
+        app.press("role:button[Dismiss notification]").unwrap();
+        app.wait_for_gone("text:第一条提示", std::time::Duration::from_millis(500))
+            .unwrap();
+        app.wait_for("text:第二条提示").unwrap();
+        app.wait_for_gone("text:第二条提示", std::time::Duration::from_secs(6))
+            .unwrap();
+
+        // Error toasts stay persistent until manually dismissed.
+        app.press("text:TriggerErrorToast").unwrap();
+        app.wait_for("text:严重错误提示").unwrap();
+        assert!(
+            app.wait_for_gone("text:严重错误提示", std::time::Duration::from_secs(6))
+                .is_err(),
+            "error toast must persist until manually dismissed"
+        );
+        app.press("role:button[Dismiss notification]").unwrap();
+        app.wait_for_gone("text:严重错误提示", std::time::Duration::from_millis(500))
+            .unwrap();
+        wp::dismiss_all_toasts();
+    }
+
+    #[test]
+    fn tray_hidden_notice_does_not_queue_stale_main_window_toast() {
+        wp::dismiss_all_toasts();
+        #[component]
+        fn HiddenMainWindowHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.main_window_open.set(false);
+            view()
+                .size_full()
+                .flex_col()
+                .child(wp::button("NotifyHidden").on_press(move || {
+                    store.show_success("后台操作完成");
+                }))
+                .child(wp::button("ReopenMain").on_press(move || {
+                    store.main_window_open.set(true);
+                }))
+                .child(text(move || {
+                    format!(
+                        "tray={}",
+                        store
+                            .tray_notice
+                            .get()
+                            .map(|n| n.message.to_string())
+                            .unwrap_or_default()
+                    )
+                }))
+                .child(when(
+                    move || store.main_window_open.get(),
+                    move || main_shell(store),
+                ))
+        }
+
+        let mut app =
+            start_headless::<HiddenMainWindowHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:NotifyHidden").unwrap();
+        app.wait_for("text:tray=后台操作完成").unwrap();
+
+        app.press("text:ReopenMain").unwrap();
+        app.wait_for("text:外置与 Mac 磁盘").unwrap();
+        app.wait_for_gone("text:后台操作完成", std::time::Duration::from_millis(100))
+            .unwrap();
+        wp::dismiss_all_toasts();
+    }
 }
