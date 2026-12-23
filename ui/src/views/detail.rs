@@ -2,12 +2,11 @@ use nsh_core::prelude::*;
 use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, IconName, tokens};
 
 use crate::{
-    state::{AppStore, DetailTab, SelectedItem, is_image_target},
+    state::{AppStore, SelectedItem, is_image_target},
     types::{
         ApfsSnapshotInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry, MountedVolumeStatus,
         SessionPhase, format_bytes, format_disk_size_decimal,
     },
-    views::{finder, terminal_view},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,30 +129,18 @@ fn mount_detail(store: AppStore, mount_id: String) -> AnyElement {
                         passphrase,
                         mid_hero.clone(),
                     ))
-                    .child(detail_segmented_tabs(store, true))
                     .child(
                         view()
                             .flex_1()
                             .min_h_0()
                             .w_full()
                             .flex_col()
-                            .child(dynamic({
-                                let mid_tabs = mid_tabs.clone();
-                                move || {
-                                    let tab = store.detail_tab.get();
-                                    let mid_tabs = mid_tabs.clone();
-                                    untracked(move || match tab {
-                                        DetailTab::Overview => mount_overview_tab(
-                                            store,
-                                            entry_memo,
-                                            passphrase,
-                                            mid_tabs,
-                                        ),
-                                        DetailTab::Files => finder::finder_view(store),
-                                        DetailTab::Terminal => terminal_view::terminal_view(store),
-                                    })
-                                }
-                            })),
+                            .child(mount_overview_tab(
+                                store,
+                                entry_memo,
+                                passphrase,
+                                mid_tabs.clone(),
+                            )),
                     )
             }
         }))
@@ -178,30 +165,13 @@ fn host_disk_detail(store: AppStore, disk_path: String) -> AnyElement {
                 .size_full()
                 .flex_col()
                 .child(host_disk_hero_header(store, disk_memo))
-                .child(detail_segmented_tabs(store, false))
                 .child(
                     view()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .flex_col()
-                        .child(dynamic(move || {
-                            let tab = store.detail_tab.get();
-                            untracked(move || match tab {
-                                DetailTab::Overview => host_disk_overview_tab(store, disk_memo),
-                                DetailTab::Files => view()
-                                    .size_full()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .p(px(tokens::SPACE_6))
-                                    .gap(px(tokens::SPACE_3))
-                                    .child(wp::body("此磁盘尚未挂载"))
-                                    .child(wp::caption("请先点击右上角“挂载硬盘”，挂载完成后即可浏览文件。"))
-                                    .into_element(),
-                                DetailTab::Terminal => terminal_view::terminal_view(store),
-                            })
-                        })),
+                        .child(host_disk_overview_tab(store, disk_memo)),
                 )
         }))
         .into_element()
@@ -344,23 +314,11 @@ fn mount_hero_header(
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(tokens::SPACE_2))
-                                        .child(
-                                            wp::button("浏览文件")
-                                                .primary()
-                                                .small()
-                                                .on_press(move || {
-                                                    if let Some(e) = entry_memo.get_untracked() {
-                                                        store.navigate_finder(
-                                                            AppStore::preferred_finder_path_for_mount(&e),
-                                                        );
-                                                    }
-                                                }),
-                                        )
                                         .child(when(
                                             move || show_open,
                                             move || {
                                                 wp::button("系统文件夹")
-                                                    .secondary()
+                                                    .primary()
                                                     .small()
                                                     .on_press(move || {
                                                         if let Some(e) = entry_memo.get_untracked() {
@@ -715,35 +673,6 @@ fn mount_status_badge(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement 
     .into_element()
 }
 
-fn detail_segmented_tabs(store: AppStore, _is_mounted: bool) -> AnyElement {
-    let tabs = [DetailTab::Overview, DetailTab::Files, DetailTab::Terminal];
-    let mut list = wp::tabs_list();
-    for tab in tabs {
-        list = list.child(wp::tabs_trigger().value(tab.key()).label(tab.label_zh()));
-    }
-
-    view()
-        .w_full()
-        .px(px(tokens::SPACE_6))
-        .bg(move || tokens::background())
-        .child(
-            wp::tabs()
-                .underline()
-                .small()
-                .value(move || Some(SharedString::from(store.detail_tab.get().key())))
-                .on_change(move |val: &SharedString| {
-                    let next = match val.as_str() {
-                        "files" => DetailTab::Files,
-                        "terminal" => DetailTab::Terminal,
-                        _ => DetailTab::Overview,
-                    };
-                    store.set_detail_tab(next);
-                })
-                .child(list),
-        )
-        .into_element()
-}
-
 fn mount_overview_tab(
     store: AppStore,
     entry_memo: Memo<Option<MountedDiskEntry>>,
@@ -812,7 +741,7 @@ fn mount_overview_tab(
                                             .flex_row()
                                             .items_center()
                                             .gap(px(tokens::SPACE_2))
-                                            .child(wp::spinner().active(true))
+                                            .child(wp::spinner().active(true).size(18.0))
                                             .child(wp::body(move || detail_memo.get())),
                                     )
                                     .child(
@@ -1048,20 +977,35 @@ fn mount_overview_tab(
                                                             }
                                                         }),
                                                 )
-                                                .child(
-                                                    wp::button("浏览文件")
-                                                        .small()
-                                                        .primary()
-                                                        .on_press(move || {
-                                                            if let Some(e) =
-                                                                entry_memo.get_untracked()
-                                                            {
-                                                                store.navigate_finder(
-                                                                    AppStore::preferred_finder_path_for_mount(&e),
-                                                                );
-                                                            }
-                                                        }),
-                                                ),
+                                                .child(when(
+                                                    move || {
+                                                        store.is_desktop_native()
+                                                            || store
+                                                                .status
+                                                                .with_untracked(|s| s.desktop_gui)
+                                                    },
+                                                    move || {
+                                                        wp::button("系统文件夹")
+                                                            .small()
+                                                            .primary()
+                                                            .on_press(move || {
+                                                                if let Some(e) =
+                                                                    entry_memo.get_untracked()
+                                                                {
+                                                                    let mid_opt = (!e
+                                                                        .mount_id
+                                                                        .trim()
+                                                                        .is_empty())
+                                                                        .then_some(e.mount_id);
+                                                                    store.open_host_folder(
+                                                                        None,
+                                                                        mid_opt,
+                                                                        Some(e.mount_point),
+                                                                    );
+                                                                }
+                                                            })
+                                                    },
+                                                )),
                                         )
                                 },
                             ))
@@ -1271,19 +1215,27 @@ fn mounted_volume_card(
                         .child(wp::button("复制路径").secondary().small().on_press(move || {
                             store.copy_text(display_path_memo.get_untracked(), "挂载路径")
                         }))
-                        .child(wp::button("浏览文件").small().primary().on_press(move || {
-                            let vol = vol_sig.get_untracked();
-                            let target = vol
-                                .finder_path
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| {
-                                    entry_memo
+                        .child(when(
+                            move || {
+                                store.is_desktop_native()
+                                    || store.status.with_untracked(|s| s.desktop_gui)
+                            },
+                            move || {
+                                wp::button("打开文件夹").small().primary().on_press(move || {
+                                    let path = display_path_memo.get_untracked();
+                                    let mid_opt = entry_memo
                                         .get_untracked()
-                                        .map(|e| AppStore::preferred_finder_path_for_mount(&e))
+                                        .map(|e| e.mount_id)
+                                        .filter(|id| !id.trim().is_empty());
+                                    let vol = vol_sig.get_untracked();
+                                    store.open_host_folder(
+                                        vol.finder_path.filter(|s| !s.trim().is_empty()),
+                                        mid_opt,
+                                        Some(path),
+                                    );
                                 })
-                                .unwrap_or_else(|| "/".to_owned());
-                            store.navigate_finder(target);
-                        })),
+                            },
+                        )),
                 ),
         )
         .child(when(
@@ -1685,6 +1637,8 @@ fn host_disk_overview_tab(
                                         view()
                                             .w(px(80.0))
                                             .flex_shrink_0()
+                                            .flex_row()
+                                            .items_center()
                                             .child(when(
                                                 move || part_sig.get().encrypted,
                                                 || wp::badge("FileVault").preserve_case(true).variant(BadgeVariant::Warning),

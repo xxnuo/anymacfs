@@ -13,7 +13,7 @@ use nsh_core::{
 };
 use nsh_wpui::{self as wp, BadgeVariant, IconName, ThemeMode, WpAccent, tokens};
 
-pub use state::{AppStore, DetailTab, SelectedItem};
+pub use state::{AppStore, SelectedItem};
 use types::{HostDiskInfo, MountedDiskEntry, SessionPhase, format_disk_size_decimal};
 
 #[component]
@@ -73,34 +73,31 @@ fn native(registry: &mut Registry) {
 }
 
 pub fn main_shell(store: AppStore) -> AnyElement {
-    effect({
-        let pending = store.pending_terminal_closes;
-        let api = store.api;
-        move || {
-            let sids = pending.get();
-            if sids.is_empty() {
-                return;
-            }
-            let _ = pending.try_set(Vec::new());
-            for sid in sids {
-                spawn(async move {
-                    let _ = api.terminal_close(&sid).await;
-                });
-            }
-        }
-    });
-
     view()
         .relative()
         .size_full()
         .flex_col()
         .bg(move || tokens::background())
         .text_color(move || tokens::foreground())
-        .child(top_toolbar(store))
-        .child(when(
-            move || store.has_transitional_activity(),
-            || wp::performance_progress_bar().active(true),
-        ))
+        .child(
+            view()
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .child(top_toolbar(store))
+                .child(when(
+                    move || store.has_transitional_activity(),
+                    || {
+                        view()
+                            .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(wp::performance_progress_bar().active(true))
+                    },
+                )),
+        )
         .child(hotplug_banner(store))
         .child(status_alerts_strip(store))
         .child(unplug_notices_strip(store))
@@ -572,7 +569,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                 move |sig, _| sidebar_mount_row(store, sig, selection),
                             ))
                             .child(
-                                view().pt(px(2.0)).child(
+                                view().pt(px(2.0)).items_start().child(
                                     wp::button("+ 选择镜像文件")
                                         .secondary()
                                         .small()
@@ -943,7 +940,8 @@ mod tests {
         app.wait_for("text:立即释放内存").unwrap();
         app.wait_for("text:热插拔提示").unwrap();
         app.wait_for("text:运行日志").unwrap();
-        app.wait_for("text:命令行与 API 说明").unwrap();
+        app.wait_for_gone("text:命令行与 API 说明", std::time::Duration::from_millis(50))
+            .unwrap();
         app.wait_for_gone("text:强调色", std::time::Duration::from_millis(50))
             .unwrap();
         app.press("text:返回").unwrap();
@@ -1024,14 +1022,10 @@ mod tests {
         app.press("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for_gone("text:System NVMe", std::time::Duration::from_millis(100))
             .unwrap();
-
-        app.press("text:文件").unwrap();
-        app.wait_for("text:当前路径: /TimeMachine/Macintosh HD").unwrap();
-        app.press("text:终端").unwrap();
-        app.wait_for("text:macOS 恢复环境终端").unwrap();
-        app.wait_for("text:宿主机终端").unwrap();
-        app.press("text:卷与概览").unwrap();
-        app.wait_for("text:Macintosh HD").unwrap();
+        app.wait_for_gone("text:浏览文件", std::time::Duration::from_millis(50))
+            .unwrap();
+        app.wait_for_gone("text:终端", std::time::Duration::from_millis(50))
+            .unwrap();
     }
 
     #[test]
@@ -1479,36 +1473,6 @@ mod tests {
                 .unwrap();
         }
         app.wait_for("text:收起 APFS 快照").unwrap();
-
-        // Open Finder -> must auto-enter /MacDisk/Data (not "/"), load photo.png once, keep modal alive across polling.
-        // Also start background polling so status updates run while the dialog overlay is open!
-        app.press("text:文件").unwrap();
-        app.wait_for("text:当前路径: /MacDisk/Data").unwrap();
-        app.wait_for("text:photo.png").unwrap();
-        let calls_before = fs_list_calls.load(Ordering::SeqCst);
-        app.press("text:新建文件夹").unwrap();
-        app.wait_for("text:确定").unwrap();
-        *status_body.lock().unwrap() = make_status_json(99, 401);
-        status_hit.store(false, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        while !status_hit.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            let _ = app.settle();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let _ = app.settle();
-        app.wait_for("text:确定").unwrap();
-        assert_eq!(fs_list_calls.load(Ordering::SeqCst), calls_before);
-        app.press("text:取消").unwrap();
-
-        // Open PNG preview -> must fetch image bytes via NativeBackend (zero HTTP).
-        app.press("text:photo.png").unwrap();
-        app.wait_for("text:导出...").unwrap();
-        assert!(downloaded_image.load(Ordering::SeqCst));
-
-        // Switch sidebar mount -> Finder automatically switches to /MacDisk2.
-        app.press("text:MacDisk2 >> nth=0").unwrap();
-        app.wait_for("text:当前路径: /MacDisk2").unwrap();
-        app.wait_for("text:second.txt").unwrap();
     }
 
     #[test]
@@ -1591,102 +1555,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_tab_error_detail_fallback_and_cleanup_close() {
-        struct TermMockBackend {
-            term_close_calls: Arc<std::sync::atomic::AtomicUsize>,
-        }
-        impl NativeBackend for TermMockBackend {
-            fn request(
-                &self,
-                method: &str,
-                path_and_query: &str,
-                body: Vec<u8>,
-            ) -> Result<BackendReply, String> {
-                if method == "POST" && path_and_query == "/api/v1/terminal/open" {
-                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    if j.get("target").and_then(|v| v.as_str()) == Some("guest") {
-                        return Ok(BackendReply {
-                            status: 503,
-                            content_type: "application/json".to_owned(),
-                            body: br#"{"ok":false,"error":"service_unavailable","message":"vm not booted detail"}"#.to_vec(),
-                        });
-                    }
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: br#"{"ok":true,"session_id":"pty-host-1"}"#.to_vec(),
-                    });
-                }
-                if method == "GET" && path_and_query.starts_with("/api/v1/terminal/poll") {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: br#"{"ok":true,"data_hex":""}"#.to_vec(),
-                    });
-                }
-                if method == "POST" && path_and_query == "/api/v1/terminal/close" {
-                    self.term_close_calls.fetch_add(1, Ordering::SeqCst);
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: br#"{"ok":true}"#.to_vec(),
-                    });
-                }
-                Ok(BackendReply {
-                    status: 200,
-                    content_type: "application/json".to_owned(),
-                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
-                })
-            }
-        }
-
-        let _guard = NativeBackendGuard;
-        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        register_native_backend(Arc::new(TermMockBackend {
-            term_close_calls: Arc::clone(&close_calls),
-        }));
-
-        #[component]
-        fn TermHarness() -> impl IntoElement {
-            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
-            let store = AppStore::create();
-            store.connected.set(true);
-            store.disks.set(types::DiskListResult {
-                disks: vec![HostDiskInfo {
-                    path: "/dev/sdb".to_owned(),
-                    model: "External SSD".to_owned(),
-                    size_bytes: 500_000_000_000,
-                    usb_external: true,
-                    has_apple_fs: true,
-                    ..Default::default()
-                }],
-                guest_disks: None,
-            });
-            main_shell(store)
-        }
-
-        let mut app = start_headless::<TermHarness>(Viewport::new(px(1060.0), px(680.0)));
-        app.press("text:终端").unwrap();
-        app.wait_for("text:宿主机终端").unwrap();
-        app.wait_for("text:macOS 恢复环境终端").unwrap();
-        // Switch to guest while no VM is booted -> shows exact error detail & fallback button.
-        app.press("text:macOS 恢复环境终端").unwrap();
-        app.wait_for("text:vm not booted detail").unwrap();
-        app.wait_for("text:切换到宿主机终端").unwrap();
-        app.press("text:切换到宿主机终端").unwrap();
-        app.wait_for("text:已连接").unwrap();
-        app.press("text:卷与概览").unwrap();
-        app.wait_for("text:External SSD").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while close_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            let _ = app.settle();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(close_calls.load(Ordering::SeqCst) >= 1, "expected terminal/close on tab exit");
-    }
-
-    #[test]
     fn url_and_token_parsing_handles_web_origin() {
         let (origin, token) =
             api::parse_app_url_origin_and_token("http://192.168.1.5:8080/?token=abc%2B123&foo=bar#x");
@@ -1713,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn helpers_for_images_settings_and_terminal() {
+    fn helpers_for_images_and_settings() {
         assert!(state::is_image_target("/home/user/mac.dmg"));
         assert!(state::is_image_target("/data/disk.img"));
         assert!(state::is_image_target("/data/disk.qcow2"));
@@ -1726,12 +1594,6 @@ mod tests {
         let lines = vec!["INFO ok".to_owned(), "WARN busy".to_owned()];
         assert_eq!(views::settings::filter_logs(&lines, "BUSY").len(), 1);
         assert_eq!(views::settings::filter_logs(&lines, "  ").len(), 2);
-
-        assert_eq!(views::terminal_view::command_bytes("mount"), b"mount\n".to_vec());
-        assert_eq!(views::terminal_view::decode_poll_hex("6869"), b"hi".to_vec());
-        assert!(views::terminal_view::decode_poll_hex("zz").is_empty());
-        assert_eq!(views::terminal_view::TermTarget::Guest.key(), "guest");
-        assert_eq!(views::terminal_view::TermTarget::Container.key(), "container");
     }
 
     #[test]
@@ -2042,206 +1904,6 @@ mod tests {
         app.press("text:取消挂载").unwrap();
         app.wait_for("text:已取消挂载").unwrap();
         assert!(unmount_called.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn terminal_host_target_survives_status_polling_when_mounted() {
-        struct TermPollingMockBackend {
-            open_targets: Arc<std::sync::Mutex<Vec<String>>>,
-            closed_sids: Arc<std::sync::Mutex<Vec<String>>>,
-            status_hits: Arc<std::sync::atomic::AtomicUsize>,
-            status_body: Arc<std::sync::Mutex<Vec<u8>>>,
-        }
-        impl NativeBackend for TermPollingMockBackend {
-            fn request(
-                &self,
-                method: &str,
-                path_and_query: &str,
-                body: Vec<u8>,
-            ) -> Result<BackendReply, String> {
-                if method == "POST" && path_and_query == "/api/v1/terminal/open" {
-                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    let target = j
-                        .get("target")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_owned();
-                    let mut list = self.open_targets.lock().unwrap();
-                    list.push(target.clone());
-                    let sid = if target == "container" {
-                        "pty-host-1"
-                    } else {
-                        "pty-guest-1"
-                    };
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: serde_json::to_vec(&serde_json::json!({
-                            "ok": true,
-                            "session_id": sid
-                        }))
-                        .unwrap(),
-                    });
-                }
-                if method == "GET" && path_and_query.starts_with("/api/v1/terminal/poll") {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: br#"{"ok":true,"data_hex":""}"#.to_vec(),
-                    });
-                }
-                if method == "POST" && path_and_query == "/api/v1/terminal/close" {
-                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    if let Some(sid) = j.get("session_id").and_then(|v| v.as_str()) {
-                        self.closed_sids.lock().unwrap().push(sid.to_owned());
-                    }
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: br#"{"ok":true}"#.to_vec(),
-                    });
-                }
-                if method == "GET" && path_and_query == "/api/v1/status" {
-                    self.status_hits.fetch_add(1, Ordering::SeqCst);
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body: self.status_body.lock().unwrap().clone(),
-                    });
-                }
-                Ok(BackendReply {
-                    status: 200,
-                    content_type: "application/json".to_owned(),
-                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
-                })
-            }
-        }
-
-        let make_status = |ops: u64, free: u64| -> Vec<u8> {
-            serde_json::to_vec(&serde_json::json!({
-                "phase": "mounted",
-                "state": "mounted",
-                "runtime_mode": "native",
-                "idle_timeout_secs": 300,
-                "mounts": [{
-                    "mount_id": "m1",
-                    "display_name": "MacDisk",
-                    "target": "/dev/sdb",
-                    "mount_point": "/mnt/m1",
-                    "finder_root": "/MacDisk",
-                    "phase": "mounted",
-                    "stats": { "read_bytes": ops * 1024, "write_bytes": 0, "ops_total": ops },
-                    "volumes": [{
-                        "vol_id": 1,
-                        "name": "Data",
-                        "dev": "disk4s1",
-                        "fs_type": "apfs",
-                        "capacity_bytes": 1000,
-                        "free_bytes": free,
-                        "finder_path": "/MacDisk/Data"
-                    }]
-                }]
-            }))
-            .unwrap()
-        };
-
-        let _guard = NativeBackendGuard;
-        let open_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let closed_sids = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let status_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let status_body = Arc::new(std::sync::Mutex::new(make_status(1, 500)));
-        register_native_backend(Arc::new(TermPollingMockBackend {
-            open_targets: Arc::clone(&open_targets),
-            closed_sids: Arc::clone(&closed_sids),
-            status_hits: Arc::clone(&status_hits),
-            status_body: Arc::clone(&status_body),
-        }));
-
-        #[component]
-        fn TermPollHarness() -> impl IntoElement {
-            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
-            let store = AppStore::create();
-            store.connected.set(true);
-            store.status.set(WebSessionSnapshot {
-                phase: SessionPhase::Mounted,
-                state: SessionPhase::Mounted,
-                runtime_mode: "native".to_owned(),
-                idle_timeout_secs: 300,
-                mounts: vec![MountedDiskEntry {
-                    mount_id: "m1".to_owned(),
-                    display_name: "MacDisk".to_owned(),
-                    target: "/dev/sdb".to_owned(),
-                    mount_point: "/mnt/m1".to_owned(),
-                    finder_root: "/MacDisk".to_owned(),
-                    phase: SessionPhase::Mounted,
-                    volumes: vec![MountedVolumeStatus {
-                        vol_id: 1,
-                        name: "Data".to_owned(),
-                        dev: "disk4s1".to_owned(),
-                        fs_type: "apfs".to_owned(),
-                        capacity_bytes: 1000,
-                        free_bytes: 500,
-                        finder_path: Some("/MacDisk/Data".to_owned()),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-            store.start_polling();
-            main_shell(store)
-        }
-
-        let mut app = start_headless::<TermPollHarness>(Viewport::new(px(1060.0), px(680.0)));
-        app.press("text:终端").unwrap();
-        app.wait_for("text:宿主机终端").unwrap();
-        app.press("text:宿主机终端").unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !open_targets.lock().unwrap().iter().any(|t| t == "container")
-            && std::time::Instant::now() < deadline
-        {
-            let _ = app.settle();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            open_targets.lock().unwrap().iter().any(|t| t == "container"),
-            "expected container terminal open, got {:?}",
-            *open_targets.lock().unwrap()
-        );
-        app.wait_for("text:已连接").unwrap();
-
-        // Trigger multiple status updates changing stats and free_bytes across polling.
-        let opens_before = open_targets.lock().unwrap().len();
-        for i in 2..=4u64 {
-            let prev_hits = status_hits.load(Ordering::SeqCst);
-            *status_body.lock().unwrap() = make_status(i * 10, 500 - i);
-            app.press("text:刷新").unwrap();
-            let hit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while status_hits.load(Ordering::SeqCst) <= prev_hits
-                && std::time::Instant::now() < hit_deadline
-            {
-                let _ = app.settle();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let _ = app.settle();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = app.settle();
-
-        let opens_after = open_targets.lock().unwrap().clone();
-        assert_eq!(
-            opens_after.len(),
-            opens_before,
-            "status polling must not reopen terminal, opens={opens_after:?}"
-        );
-        assert!(
-            !closed_sids.lock().unwrap().iter().any(|s| s == "pty-host-1"),
-            "status polling must not close host PTY, closed={:?}",
-            *closed_sids.lock().unwrap()
-        );
-        app.wait_for("text:已连接").unwrap();
     }
 
     #[test]
