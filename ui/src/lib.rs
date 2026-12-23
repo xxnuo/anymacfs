@@ -1189,12 +1189,8 @@ mod tests {
     }
 
     struct StatefulUiBackend {
-        fs_list_calls: Arc<std::sync::atomic::AtomicUsize>,
-        term_close_calls: Arc<std::sync::atomic::AtomicUsize>,
         force_unmount_called: Arc<AtomicBool>,
         sleep_busy: bool,
-        png_bytes: Vec<u8>,
-        downloaded_image: Arc<AtomicBool>,
     }
 
     impl NativeBackend for StatefulUiBackend {
@@ -1216,27 +1212,6 @@ mod tests {
                     status: 200,
                     content_type: "application/json".to_owned(),
                     body: br#"{"disks":[]}"#.to_vec(),
-                });
-            }
-            if method == "GET" && path_and_query.starts_with("/api/v1/fs/list") {
-                self.fs_list_calls.fetch_add(1, Ordering::SeqCst);
-                let body = if path_and_query.contains("MacDisk2") {
-                    br#"{"path":"/MacDisk2","read_only":false,"entries":[{"name":"second.txt","path":"/MacDisk2/second.txt","kind":"file","size_bytes":12,"modified_ms":1000,"ext":"txt"}]}"#.to_vec()
-                } else {
-                    br#"{"path":"/MacDisk/Data","read_only":false,"entries":[{"name":"photo.png","path":"/MacDisk/Data/photo.png","kind":"file","size_bytes":68,"modified_ms":1000,"ext":"png"}]}"#.to_vec()
-                };
-                return Ok(BackendReply {
-                    status: 200,
-                    content_type: "application/json".to_owned(),
-                    body,
-                });
-            }
-            if method == "GET" && path_and_query.starts_with("/api/v1/fs/download") {
-                self.downloaded_image.store(true, Ordering::SeqCst);
-                return Ok(BackendReply {
-                    status: 200,
-                    content_type: "image/png".to_owned(),
-                    body: self.png_bytes.clone(),
                 });
             }
             if method == "GET" && path_and_query.starts_with("/api/v1/snapshots") {
@@ -1272,21 +1247,6 @@ mod tests {
                     body: br#"{"ok":true,"message":"ejected"}"#.to_vec(),
                 });
             }
-            if method == "POST" && path_and_query == "/api/v1/terminal/open" {
-                return Ok(BackendReply {
-                    status: 503,
-                    content_type: "application/json".to_owned(),
-                    body: br#"{"ok":false,"error":"service_unavailable","message":"vm not booted detail"}"#.to_vec(),
-                });
-            }
-            if method == "POST" && path_and_query == "/api/v1/terminal/close" {
-                self.term_close_calls.fetch_add(1, Ordering::SeqCst);
-                return Ok(BackendReply {
-                    status: 200,
-                    content_type: "application/json".to_owned(),
-                    body: br#"{"ok":true}"#.to_vec(),
-                });
-            }
             if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
                 return Ok(BackendReply {
                     status: 200,
@@ -1299,15 +1259,12 @@ mod tests {
     }
 
     #[test]
-    fn polling_updates_preserve_finder_modal_snapshots_and_preview_bytes() {
+    fn polling_updates_preserve_snapshots_panel() {
         let status_hit = Arc::new(AtomicBool::new(false));
         let status_hit_clone = Arc::clone(&status_hit);
         struct PollingMockBackend {
             status_body: Arc<std::sync::Mutex<Vec<u8>>>,
             status_hit: Arc<AtomicBool>,
-            fs_list_calls: Arc<std::sync::atomic::AtomicUsize>,
-            png_bytes: Vec<u8>,
-            downloaded_image: Arc<AtomicBool>,
         }
         impl NativeBackend for PollingMockBackend {
             fn request(
@@ -1330,27 +1287,6 @@ mod tests {
                         status: 200,
                         content_type: "application/json".to_owned(),
                         body: br#"{"disks":[]}"#.to_vec(),
-                    });
-                }
-                if method == "GET" && path_and_query.starts_with("/api/v1/fs/list") {
-                    self.fs_list_calls.fetch_add(1, Ordering::SeqCst);
-                    let body = if path_and_query.contains("MacDisk2") {
-                        br#"{"path":"/MacDisk2","read_only":false,"entries":[{"name":"second.txt","path":"/MacDisk2/second.txt","kind":"file","size_bytes":12,"modified_ms":1000,"ext":"txt"}]}"#.to_vec()
-                    } else {
-                        br#"{"path":"/MacDisk/Data","read_only":false,"entries":[{"name":"photo.png","path":"/MacDisk/Data/photo.png","kind":"file","size_bytes":68,"modified_ms":1000,"ext":"png"}]}"#.to_vec()
-                    };
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "application/json".to_owned(),
-                        body,
-                    });
-                }
-                if method == "GET" && path_and_query.starts_with("/api/v1/fs/download") {
-                    self.downloaded_image.store(true, Ordering::SeqCst);
-                    return Ok(BackendReply {
-                        status: 200,
-                        content_type: "image/png".to_owned(),
-                        body: self.png_bytes.clone(),
                     });
                 }
                 if method == "GET" && path_and_query.starts_with("/api/v1/snapshots") {
@@ -1403,17 +1339,9 @@ mod tests {
 
         let _guard = NativeBackendGuard;
         let status_body = Arc::new(std::sync::Mutex::new(make_status_json(0, 500)));
-        let fs_list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let downloaded_image = Arc::new(AtomicBool::new(false));
-        let png_bytes = vec![
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D', b'R',
-        ];
         register_native_backend(Arc::new(PollingMockBackend {
             status_body: Arc::clone(&status_body),
             status_hit: status_hit_clone,
-            fs_list_calls: Arc::clone(&fs_list_calls),
-            png_bytes,
-            downloaded_image: Arc::clone(&downloaded_image),
         }));
 
         #[component]
@@ -1480,12 +1408,8 @@ mod tests {
         let _guard = NativeBackendGuard;
         let force_unmount = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(StatefulUiBackend {
-            fs_list_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            term_close_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             force_unmount_called: Arc::clone(&force_unmount),
             sleep_busy: true,
-            png_bytes: Vec::new(),
-            downloaded_image: Arc::new(AtomicBool::new(false)),
         }));
 
         #[component]

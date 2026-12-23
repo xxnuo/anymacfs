@@ -3450,7 +3450,7 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
     }
     if let Some(port) = args.port {
         if port == 0 {
-            bail!("--web-port 不能为 0");
+            bail!("--port 不能为 0");
         }
         cfg.web_port = port;
     }

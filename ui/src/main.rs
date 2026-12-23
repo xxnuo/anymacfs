@@ -170,7 +170,6 @@ fn effective_uid_from_proc() -> u32 {
 mod native_glue {
     use std::ffi::OsString;
     use std::os::unix::io::RawFd;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 

@@ -294,7 +294,7 @@ pub struct WebArgs {
     pub bind: Option<IpAddr>,
 
     /// HTTP listen port (env: WEB_PORT)
-    #[arg(long, visible_alias = "web-port")]
+    #[arg(long)]
     pub port: Option<u16>,
 
     /// Disable bearer token authentication (env: WEB_NO_AUTH)
@@ -1277,6 +1277,7 @@ mod tests {
             vec!["anymacfs", "mount", "--disk-bus", "virtio-blk", "a.img"],
             vec!["anymacfs", "mount", "--probe-only", "a.img"],
             vec!["anymacfs", "web", "--browser"],
+            vec!["anymacfs", "web", "--web-port", "8080"],
         ] {
             assert!(
                 Cli::try_parse_from(&removed_flags).is_err(),
