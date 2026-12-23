@@ -123,10 +123,10 @@ pub struct BusyModalState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnplugNotice {
-    pub id: String,
-    pub display_name: String,
-    pub message: String,
+pub struct TrayNotice {
+    pub seq: u64,
+    pub message: SharedString,
+    pub tone: wp::ErrorBarTone,
 }
 
 pub fn is_apple_candidate_disk(disk: &HostDiskInfo) -> bool {
@@ -190,7 +190,9 @@ pub struct AppStore {
     pub confirm_modal: Signal<Option<ConfirmModalState>>,
     pub busy_modal: Signal<Option<BusyModalState>>,
     pub host_conflict_modal: Signal<Option<HostConflictModalState>>,
-    pub pending_unplug_notices: Signal<Vec<UnplugNotice>>,
+    pub tray_notice: Signal<Option<TrayNotice>>,
+    pub tray_notice_seq: Signal<u64>,
+    pub last_mount_phases: Signal<HashMap<String, SessionPhase>>,
     pub sticky_ro_map: Signal<HashMap<String, bool>>,
     pub dismissed_error_ids: Signal<HashSet<String>>,
     pub unlock_errors: Signal<HashMap<String, String>>,
@@ -237,7 +239,9 @@ impl AppStore {
             confirm_modal: signal(None),
             busy_modal: signal(None),
             host_conflict_modal: signal(None),
-            pending_unplug_notices: signal(Vec::new()),
+            tray_notice: signal(None),
+            tray_notice_seq: signal(0),
+            last_mount_phases: signal(HashMap::new()),
             sticky_ro_map: signal(HashMap::new()),
             dismissed_error_ids: signal(HashSet::new()),
             unlock_errors: signal(HashMap::new()),
@@ -319,18 +323,89 @@ impl AppStore {
         "待命 · 内存已释放".to_owned()
     }
 
-    pub fn show_toast(self, message: impl Into<String>, is_error: bool) {
+    fn push_notice(
+        self,
+        message: impl Into<String>,
+        kind: wp::ToastKind,
+        timeout: Option<Duration>,
+    ) {
         let msg = message.into();
-        let t = if is_error {
-            wp::Toast::new(msg).error()
-        } else {
-            wp::Toast::new(msg).info()
+        let toast = match kind {
+            wp::ToastKind::Success => wp::Toast::new(msg.clone()).success(),
+            wp::ToastKind::Warning => wp::Toast::new(msg.clone()).warning(),
+            wp::ToastKind::Error => wp::Toast::new(msg.clone()).error(),
+            _ => wp::Toast::new(msg.clone()).info(),
         };
-        let _ = wp::toast_with(t);
+        let toast = match timeout {
+            Some(dur) => toast.timeout(Some(dur)),
+            None => toast,
+        };
+        let _ = wp::toast_with(toast);
+
+        let tone = match kind {
+            wp::ToastKind::Success => wp::ErrorBarTone::Success,
+            wp::ToastKind::Warning => wp::ErrorBarTone::Warning,
+            wp::ToastKind::Error => wp::ErrorBarTone::Error,
+            _ => wp::ErrorBarTone::Info,
+        };
+        let seq = self.tray_notice_seq.get_untracked().wrapping_add(1);
+        self.tray_notice_seq.set(seq);
+        self.tray_notice.set(Some(TrayNotice {
+            seq,
+            message: SharedString::from(msg),
+            tone,
+        }));
+        let auto_clear = if matches!(kind, wp::ToastKind::Error) {
+            None
+        } else {
+            Some(timeout.unwrap_or_else(|| Duration::from_millis(u64::from(wp::TOAST_TIMEOUT_MS))))
+        };
+        if let Some(dur) = auto_clear {
+            let store = self;
+            store.spawn_root(async move {
+                timer(dur).await;
+                if store.tray_notice_seq.get_untracked() == seq {
+                    store.tray_notice.set(None);
+                }
+            });
+        }
+    }
+
+    pub fn show_info(self, message: impl Into<String>) {
+        self.push_notice(message, wp::ToastKind::Info, None);
+    }
+
+    pub fn show_success(self, message: impl Into<String>) {
+        self.push_notice(message, wp::ToastKind::Success, None);
+    }
+
+    pub fn show_success_with_timeout(self, message: impl Into<String>, timeout: Duration) {
+        self.push_notice(message, wp::ToastKind::Success, Some(timeout));
+    }
+
+    pub fn show_warning(self, message: impl Into<String>) {
+        self.push_notice(message, wp::ToastKind::Warning, None);
+    }
+
+    pub fn show_error(self, message: impl Into<String>) {
+        self.push_notice(message, wp::ToastKind::Error, None);
+    }
+
+    pub fn show_toast(self, message: impl Into<String>, is_error: bool) {
+        if is_error {
+            self.show_error(message);
+        } else {
+            self.show_info(message);
+        }
+    }
+
+    pub fn dismiss_tray_notice(self) {
+        self.tray_notice.set(None);
     }
 
     pub fn dismiss_toast(self) {
         wp::dismiss_all_toasts();
+        self.tray_notice.set(None);
     }
 
     pub fn toggle_theme(self) {
@@ -488,7 +563,7 @@ impl AppStore {
     pub fn submit_auth_token(self) {
         let tok = self.token_input.get_untracked().trim().to_owned();
         if tok.is_empty() {
-            self.show_toast("请输入 WEB_TOKEN 访问令牌", true);
+            self.show_error("请输入 WEB_TOKEN 访问令牌");
             return;
         }
         self.api.token.set(Some(SharedString::from(tok)));
@@ -557,11 +632,6 @@ impl AppStore {
         self.dismissed_error_ids.update(|set| {
             set.insert(mount_id);
         });
-    }
-
-    pub fn dismiss_unplug_notice(self, id: String) {
-        self.pending_unplug_notices
-            .update(|list| list.retain(|n| n.id != id));
     }
 
     pub fn dismiss_busy_modal(self) {
@@ -758,7 +828,7 @@ impl AppStore {
         let store = self;
         store.spawn_root(async move {
             let _ = set_clipboard_text(val).await;
-            store.show_toast(format!("已复制{label}"), false);
+            store.show_success(format!("已复制{label}"));
         });
     }
 
@@ -776,7 +846,7 @@ impl AppStore {
                 && std::path::Path::new(hp).is_absolute()
                 && let Ok(()) = backend.open_path(hp)
             {
-                store.show_toast("已在系统文件管理器中打开", false);
+                store.show_success("已在系统文件管理器中打开");
                 return;
             }
             match store
@@ -785,7 +855,7 @@ impl AppStore {
                 .await
             {
                 Ok(_) => {
-                    store.show_toast("已在系统文件管理器中打开", false);
+                    store.show_success("已在系统文件管理器中打开");
                 }
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -794,11 +864,11 @@ impl AppStore {
                         && std::path::Path::new(hp).is_absolute()
                         && open_path(hp).await.is_ok()
                     {
-                        store.show_toast("已在系统文件管理器中打开", false);
+                        store.show_success("已在系统文件管理器中打开");
                         return;
                     }
                     let _ = host_fallback;
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
         });
@@ -889,6 +959,50 @@ impl AppStore {
                     }
                 }
 
+                let prev_phases = self.last_mount_phases.get_untracked();
+                let mut next_phases = HashMap::with_capacity(snap.mounts.len());
+                let notify_bg = self.is_desktop_native()
+                    && self.hotplug_prompt_enabled.get_untracked()
+                    && !self.main_window_open.get_untracked();
+                for m in &snap.mounts {
+                    next_phases.insert(m.mount_id.clone(), m.phase);
+                    if notify_bg
+                        && let Some(prev) = prev_phases.get(&m.mount_id).copied()
+                        && prev != m.phase
+                    {
+                        match (prev, m.phase) {
+                            (SessionPhase::Booting, SessionPhase::Mounted) => {
+                                crate::tray::notify_desktop(
+                                    &format!("anymacfs-mounted-{}", m.mount_id),
+                                    "硬盘已连接",
+                                    &format!("{} 已挂载，可打开文件", m.display_name),
+                                );
+                            }
+                            (SessionPhase::Booting, SessionPhase::Locked) => {
+                                crate::tray::notify_desktop(
+                                    &format!("anymacfs-locked-{}", m.mount_id),
+                                    "需要输入磁盘密码",
+                                    &format!("{} 已加密，点击托盘输入密码", m.display_name),
+                                );
+                            }
+                            (SessionPhase::Booting | SessionPhase::Locked, SessionPhase::Error) => {
+                                let err_text = m
+                                    .error
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("未知错误");
+                                crate::tray::notify_desktop(
+                                    &format!("anymacfs-error-{}", m.mount_id),
+                                    "硬盘连接失败",
+                                    &format!("{}: {err_text}", m.display_name),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.last_mount_phases.set(next_phases);
+
                 let mut status_snap = snap;
                 let resources = status_snap.resources;
                 status_snap.resources = ResourceUsageSnapshot::default();
@@ -936,7 +1050,7 @@ impl AppStore {
     ) {
         let trimmed = target.trim().to_owned();
         if trimmed.is_empty() {
-            self.show_toast("请填写磁盘设备路径或镜像文件路径", true);
+            self.show_error("请填写磁盘设备路径或镜像文件路径");
             return;
         }
         self.set_ro_preferred(trimmed.clone(), read_only);
@@ -966,7 +1080,7 @@ impl AppStore {
                     store.busy_modal.set(None);
                     store.show_image_modal.set(false);
                     store.show_settings.set(false);
-                    store.show_toast(msg, false);
+                    store.show_info(msg);
                     store.poll_once(true).await;
                 }
                 Err(ApiError::HostConflict {
@@ -1005,7 +1119,7 @@ impl AppStore {
                     }));
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
             store.action_busy.set(false);
@@ -1038,7 +1152,7 @@ impl AppStore {
             };
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
-                    store.show_toast("密码正确，正在打开硬盘...", false);
+                    store.show_success("密码正确，正在打开硬盘...");
                     store.poll_once(false).await;
                 }
                 Ok(resp) => {
@@ -1050,14 +1164,14 @@ impl AppStore {
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
-                    store.show_toast(msg, true);
+                    store.show_error(msg);
                 }
                 Err(err) => {
                     let msg = err.to_string();
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
-                    store.show_toast(msg, true);
+                    store.show_error(msg);
                 }
             }
             store.unlock_busy.update(|s| {
@@ -1091,7 +1205,7 @@ impl AppStore {
                     } else {
                         resp.message
                     };
-                    store.show_toast(msg, false);
+                    store.show_success(msg);
                     store.poll_once(false).await;
                 }
                 Ok(resp) => {
@@ -1103,14 +1217,14 @@ impl AppStore {
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
-                    store.show_toast(msg, true);
+                    store.show_error(msg);
                 }
                 Err(err) => {
                     let msg = err.to_string();
                     store.unlock_errors.update(|m| {
                         m.insert(key_done.clone(), msg.clone());
                     });
-                    store.show_toast(msg, true);
+                    store.show_error(msg);
                 }
             }
             store.unlock_busy.update(|s| {
@@ -1228,23 +1342,27 @@ impl AppStore {
                     resp.message
                 };
                 if show_unplug_notice {
-                    let notice_id = mount_id.clone().unwrap_or_else(|| {
-                        if all {
-                            "all".to_owned()
-                        } else {
-                            display_name.clone()
-                        }
-                    });
-                    self.pending_unplug_notices.update(|list| {
-                        list.retain(|n| n.id != notice_id);
-                        list.push(UnplugNotice {
-                            id: notice_id,
-                            display_name: display_name.clone(),
-                            message: msg.clone(),
+                    self.show_success_with_timeout(msg.clone(), Duration::from_secs(8));
+                    if self.is_desktop_native()
+                        && self.hotplug_prompt_enabled.get_untracked()
+                        && !self.main_window_open.get_untracked()
+                    {
+                        let notice_id = mount_id.clone().unwrap_or_else(|| {
+                            if all {
+                                "all".to_owned()
+                            } else {
+                                display_name.clone()
+                            }
                         });
-                    });
+                        crate::tray::notify_desktop(
+                            &format!("anymacfs-eject-{notice_id}"),
+                            "可安全拔出硬盘",
+                            &msg,
+                        );
+                    }
+                } else {
+                    self.show_info(msg);
                 }
-                self.show_toast(msg, false);
                 self.poll_once(true).await;
             }
             Err(ApiError::Busy {
@@ -1263,7 +1381,7 @@ impl AppStore {
                 }));
             }
             Err(err) => {
-                self.show_toast(err.to_string(), true);
+                self.show_error(err.to_string());
                 self.poll_once(false).await;
             }
         }
@@ -1283,11 +1401,11 @@ impl AppStore {
                     } else {
                         resp.message
                     };
-                    store.show_toast(msg, false);
+                    store.show_info(msg);
                     store.poll_once(true).await;
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
             store.action_busy.set(false);
@@ -1304,7 +1422,7 @@ impl AppStore {
                         .message
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| "已释放虚拟机内存，进入待命休眠状态".to_owned());
-                    store.show_toast(msg, false);
+                    store.show_success(msg);
                     store.poll_once(true).await;
                 }
                 Err(ApiError::Busy {
@@ -1323,7 +1441,7 @@ impl AppStore {
                     }));
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
             store.action_busy.set(false);
@@ -1343,7 +1461,7 @@ impl AppStore {
                         .message
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| "已启动管理员权限实例，正在切换窗口".to_owned());
-                    store.show_toast(msg, false);
+                    store.show_info(msg);
                     #[cfg(not(target_arch = "wasm32"))]
                     if store.is_desktop_native() {
                         crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
@@ -1355,7 +1473,7 @@ impl AppStore {
                         .message
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| "当前已具备管理员权限".to_owned());
-                    store.show_toast(msg, false);
+                    store.show_success(msg);
                     store.poll_once(true).await;
                 }
                 Ok(resp) if resp.cancelled => {
@@ -1363,17 +1481,17 @@ impl AppStore {
                         .message
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| "已取消管理员授权".to_owned());
-                    store.show_toast(msg, false);
+                    store.show_warning(msg);
                 }
                 Ok(resp) => {
                     let msg = resp
                         .message
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| "管理员权限实例未启动".to_owned());
-                    store.show_toast(msg, true);
+                    store.show_error(msg);
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
             store.elevating.set(false);
@@ -1385,7 +1503,7 @@ impl AppStore {
             return;
         }
         self.quitting.set(true);
-        self.show_toast("正在安全同步磁盘并退出...", false);
+        self.show_info("正在安全同步磁盘并退出...");
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.spawn_root(async move {
@@ -1405,17 +1523,14 @@ impl AppStore {
             match store.api.post_idle_settings(secs).await {
                 Ok(resp) => {
                     store.idle_timeout_override.set(Some(resp.idle_timeout_secs));
-                    store.show_toast(
-                        format!(
-                            "自动释放设置已更新: {}",
-                            crate::views::settings::idle_label(resp.idle_timeout_secs)
-                        ),
-                        false,
-                    );
+                    store.show_success(format!(
+                        "自动释放设置已更新: {}",
+                        crate::views::settings::idle_label(resp.idle_timeout_secs)
+                    ));
                     store.poll_once(false).await;
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
         });
@@ -1453,7 +1568,7 @@ impl AppStore {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        store.show_toast(format!("无法打开文件选择器: {err}"), true);
+                        store.show_error(format!("无法打开文件选择器: {err}"));
                         store.show_image_modal.set(true);
                     }
                 }

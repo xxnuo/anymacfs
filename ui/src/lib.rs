@@ -141,7 +141,6 @@ pub fn main_shell(store: AppStore) -> AnyElement {
         )
         .child(hotplug_banner(store))
         .child(status_alerts_strip(store))
-        .child(unplug_notices_strip(store))
         .child(
             view()
                 .flex_1()
@@ -269,80 +268,66 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
             let ev_sig = computed(move || store.active_hotplug_event());
             view()
                 .w_full()
-                .px(px(tokens::SPACE_4))
-                .py(px(tokens::SPACE_2))
-                .bg(move || tokens::surface())
                 .border_b_1()
                 .border_color(move || tokens::border())
-                .border_l(px(tokens::ACCENT_BAR))
-                .border_l_color(move || tokens::accent())
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(tokens::SPACE_3))
                 .child(
-                    text(move || {
-                        let Some(ev) = ev_sig.get() else {
-                            return String::new();
-                        };
-                        let model = if ev.model.trim().is_empty() {
-                            ev.device
-                        } else {
-                            ev.model
-                        };
-                        let fs = if ev.fs_summary.trim().is_empty() {
-                            if ev.has_apple_fs { "Apple FS" } else { "外置磁盘" }
-                        } else {
-                            ev.fs_summary.as_str()
-                        };
-                        format!(
-                            "检测到新插入移动硬盘: {model} ({} · {fs})",
-                            format_disk_size_decimal(ev.size_bytes)
-                        )
-                    })
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || tokens::foreground()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens::SPACE_2))
+                    wp::alert()
+                        .info()
+                        .child(wp::alert_title(move || {
+                            let Some(ev) = ev_sig.get() else {
+                                return String::new();
+                            };
+                            let model = if ev.model.trim().is_empty() {
+                                ev.device
+                            } else {
+                                ev.model
+                            };
+                            let fs = if ev.fs_summary.trim().is_empty() {
+                                if ev.has_apple_fs { "Apple FS" } else { "外置磁盘" }
+                            } else {
+                                ev.fs_summary.as_str()
+                            };
+                            format!(
+                                "检测到新插入移动硬盘: {model} ({} · {fs})",
+                                format_disk_size_decimal(ev.size_bytes)
+                            )
+                        }))
                         .child(
-                            wp::button("立即挂载")
-                                .primary()
-                                .small()
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                        store.mount_target(ev.device, false);
-                                    }
-                                }),
-                        )
-                        .child(
-                            wp::button("只读挂载")
-                                .secondary()
-                                .small()
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                        store.mount_target(ev.device, true);
-                                    }
-                                }),
-                        )
-                        .child(
-                            wp::button("忽略")
-                                .ghost()
-                                .small()
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                    }
-                                }),
+                            wp::alert_action()
+                                .child(
+                                    wp::button("立即挂载")
+                                        .primary()
+                                        .small()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                                store.mount_target(ev.device, false);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    wp::button("只读挂载")
+                                        .secondary()
+                                        .small()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                                store.mount_target(ev.device, true);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    wp::button("忽略")
+                                        .ghost()
+                                        .small()
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                            }
+                                        }),
+                                ),
                         ),
                 )
         },
@@ -359,50 +344,37 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
             move || {
                 view()
                     .w_full()
-                    .px(px(tokens::SPACE_4))
-                    .py(px(tokens::SPACE_2))
-                    .bg(move || tokens::surface())
                     .border_b_1()
                     .border_color(move || tokens::border())
-                    .border_l(px(tokens::ACCENT_BAR))
-                    .border_l_color(move || tokens::warning())
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(tokens::SPACE_3))
                     .child(
-                        text("需要 WEB_TOKEN 访问令牌认证")
-                            .text_size(px(13.0))
-                            .text_color(move || tokens::warning()),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::SPACE_2))
+                        wp::alert()
+                            .warning()
+                            .child(wp::alert_title("需要 WEB_TOKEN 访问令牌认证"))
                             .child(
-                                view().w(px(220.0)).child(
-                                    wp::password_box()
-                                        .small()
-                                        .placeholder("输入 WEB_TOKEN")
-                                        .value(move || Some(store.token_input.get()))
-                                        .on_change(move |v: &SharedString| {
-                                            store.token_input.set(v.clone())
-                                        }),
-                                ),
-                            )
-                            .child(
-                                wp::button("验证并连接")
-                                    .primary()
-                                    .small()
-                                    .on_press(move || store.submit_auth_token()),
-                            )
-                            .child(
-                                wp::button("清除")
-                                    .secondary()
-                                    .small()
-                                    .on_press(move || store.clear_auth_token()),
+                                wp::alert_action()
+                                    .child(
+                                        view().w(px(220.0)).child(
+                                            wp::password_box()
+                                                .small()
+                                                .placeholder("输入 WEB_TOKEN")
+                                                .value(move || Some(store.token_input.get()))
+                                                .on_change(move |v: &SharedString| {
+                                                    store.token_input.set(v.clone())
+                                                }),
+                                        ),
+                                    )
+                                    .child(
+                                        wp::button("验证并连接")
+                                            .primary()
+                                            .small()
+                                            .on_press(move || store.submit_auth_token()),
+                                    )
+                                    .child(
+                                        wp::button("清除")
+                                            .secondary()
+                                            .small()
+                                            .on_press(move || store.clear_auth_token()),
+                                    ),
                             ),
                     )
             },
@@ -416,85 +388,31 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
             move || {
                 view()
                     .w_full()
-                    .px(px(tokens::SPACE_4))
-                    .py(px(tokens::SPACE_2))
-                    .bg(move || tokens::surface())
                     .border_b_1()
                     .border_color(move || tokens::border())
-                    .border_l(px(tokens::ACCENT_BAR))
-                    .border_l_color(move || tokens::danger())
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(tokens::SPACE_2))
                     .child(
-                        text(move || {
-                            let err = store
-                                .conn_error
-                                .get()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "无法连接到 AnyMacFS 后端".to_owned());
-                            format!("后端离线: {err}")
-                        })
-                        .text_size(px(tokens::TYPE_CAPTION))
-                        .text_color(move || tokens::danger()),
-                    )
-                    .child(
-                        wp::button("重试")
-                            .secondary()
-                            .small()
-                            .on_press(move || store.refresh_all()),
+                        wp::alert()
+                            .danger()
+                            .child(wp::alert_title("后端离线"))
+                            .child(wp::alert_description(move || {
+                                store
+                                    .conn_error
+                                    .get()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "无法连接到 AnyMacFS 后端".to_owned())
+                            }))
+                            .child(
+                                wp::alert_action().child(
+                                    wp::button("重试")
+                                        .secondary()
+                                        .small()
+                                        .on_press(move || store.refresh_all()),
+                                ),
+                            ),
                     )
             },
         ))
         .into_element()
-}
-
-fn unplug_notices_strip(store: AppStore) -> AnyElement {
-    when(
-        move || store.pending_unplug_notices.with(|l| !l.is_empty()),
-        move || {
-            view()
-                .w_full()
-                .flex_col()
-                .child(each(
-                    move || store.pending_unplug_notices.get(),
-                    |n: &state::UnplugNotice| n.id.clone(),
-                    move |notice_sig, _| {
-                        let id = notice_sig.get_untracked().id;
-                        view()
-                            .w_full()
-                            .px(px(tokens::SPACE_4))
-                            .py(px(tokens::SPACE_2))
-                            .bg(move || tokens::surface())
-                            .border_b_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::success())
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(tokens::SPACE_2))
-                            .child(
-                                text(move || {
-                                    let n = notice_sig.get();
-                                    format!("{} · {}", n.display_name, n.message)
-                                })
-                                .text_size(px(tokens::TYPE_CAPTION))
-                                .text_color(move || tokens::foreground()),
-                            )
-                            .child(
-                                wp::button("关闭")
-                                    .ghost()
-                                    .small()
-                                    .on_press(move || store.dismiss_unplug_notice(id.clone())),
-                            )
-                    },
-                ))
-        },
-    )
-    .into_element()
 }
 
 fn disk_sidebar(store: AppStore) -> AnyElement {
@@ -550,11 +468,10 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                     ),
             ),
         )
+        .child(wp::separator().horizontal())
         .child(
             view()
                 .w_full()
-                .border_t_1()
-                .border_color(move || tokens::border())
                 .p(px(tokens::SPACE_2))
                 .flex_col()
                 .gap(px(2.0))
@@ -580,7 +497,16 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || tokens::subtle()),
                         )
-                        .child(wp::wp_icon(IconName::ChevronDown).size(12.0)),
+                        .child(dynamic(move || {
+                            let icon = if store.images_expanded.get()
+                                || !mounted_imgs.with(Vec::is_empty)
+                            {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            };
+                            wp::wp_icon(icon).size(12.0).into_element()
+                        })),
                 )
                 .child(when(
                     move || store.images_expanded.get() || !mounted_imgs.with(Vec::is_empty),
@@ -616,48 +542,60 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
             move || {
                 view()
                     .w_full()
-                    .border_t_1()
-                    .border_color(move || tokens::border())
-                    .p(px(tokens::SPACE_2))
                     .flex_col()
-                    .gap(px(2.0))
+                    .child(wp::separator().horizontal())
                     .child(
                         view()
-                            .cursor_pointer()
-                            .px(px(tokens::SPACE_2))
-                            .py(px(4.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .on_press(move || {
-                                store.system_disks_expanded.update(|v| *v = !*v)
-                            })
+                            .w_full()
+                            .p(px(tokens::SPACE_2))
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
-                                text(move || {
-                                    format!("其他非 Mac 磁盘 ({})", sys_disks.with(Vec::len))
-                                })
-                                .text_size(px(tokens::TYPE_CAPTION))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || tokens::subtle()),
+                                view()
+                                    .cursor_pointer()
+                                    .px(px(tokens::SPACE_2))
+                                    .py(px(4.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_press(move || {
+                                        store.system_disks_expanded.update(|v| *v = !*v)
+                                    })
+                                    .child(
+                                        text(move || {
+                                            format!("其他非 Mac 磁盘 ({})", sys_disks.with(Vec::len))
+                                        })
+                                        .text_size(px(tokens::TYPE_CAPTION))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || tokens::subtle()),
+                                    )
+                                    .child(dynamic(move || {
+                                        let icon = if store.system_disks_expanded.get() {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        };
+                                        wp::wp_icon(icon).size(12.0).into_element()
+                                    })),
                             )
-                            .child(wp::wp_icon(IconName::ChevronDown).size(12.0)),
+                            .child(when(
+                                move || store.system_disks_expanded.get(),
+                                move || {
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(each(
+                                            sys_disks,
+                                            |d: &HostDiskInfo| format!("sd:{}", d.path),
+                                            move |sig, _| sidebar_host_disk_row(store, sig, selection),
+                                        ))
+                                },
+                            )),
                     )
-                    .child(when(
-                        move || store.system_disks_expanded.get(),
-                        move || {
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(each(
-                                    sys_disks,
-                                    |d: &HostDiskInfo| format!("sd:{}", d.path),
-                                    move |sig, _| sidebar_host_disk_row(store, sig, selection),
-                                ))
-                        },
-                    ))
             },
         ))
+        .child(wp::separator().horizontal())
         .child(sidebar_resource_panel(store))
         .into_element()
 }
@@ -695,8 +633,6 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
     view()
         .w_full()
         .flex_shrink_0()
-        .border_t_1()
-        .border_color(move || tokens::border())
         .px(px(tokens::SPACE_3))
         .py(px(tokens::SPACE_2))
         .flex_col()
@@ -3049,6 +2985,294 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("/api/") || t.contains("轮询")),
             "toast must not expose API jargon, got {:?}",
+            app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn eject_emits_single_success_toast_without_duplicate_strip() {
+        wp::dismiss_all_toasts();
+        struct EjectMock {
+            phase: Arc<std::sync::Mutex<&'static str>>,
+        }
+        impl NativeBackend for EjectMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/unmount" {
+                    *self.phase.lock().unwrap() = "idle";
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"message":""}"#.to_vec(),
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    let p = *self.phase.lock().unwrap();
+                    let body = serde_json::json!({
+                        "phase": p,
+                        "state": p,
+                        "mounts": []
+                    });
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"ok":true,"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(EjectMock {
+            phase: Arc::new(std::sync::Mutex::new("mounted")),
+        }));
+
+        #[component]
+        fn EjectHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "MacSSD".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/MacSSD".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<EjectHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:MacSSD").unwrap();
+        app.press("text:安全弹出").unwrap();
+        app.wait_for("text:确认安全弹出硬盘？").unwrap();
+        app.press("text:确认弹出").unwrap();
+        app.wait_for("text:MacSSD 已安全弹出，可安全拔出硬盘").unwrap();
+        let _ = app.settle();
+        let matches = app
+            .screen()
+            .texts()
+            .into_iter()
+            .filter(|t| t.contains("可安全拔出"))
+            .count();
+        assert_eq!(
+            matches, 1,
+            "safe eject notice must render once (toast only, no duplicate strip), got {:?}",
+            app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn tray_popup_shows_error_bar_feedback_and_dismisses() {
+        wp::dismiss_all_toasts();
+        struct TrayFeedbackMock;
+        impl NativeBackend for TrayFeedbackMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/unmount" {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: r#"{"ok":true,"message":"MySSD 已安全弹出"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"idle","mounts":[],"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(TrayFeedbackMock));
+
+        #[component]
+        fn TrayNoticeHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "MySSD".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/MySSD".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            tray::tray_popup_content(store)
+        }
+
+        let mut app = start_headless::<TrayNoticeHarness>(Viewport::new(px(380.0), px(480.0)));
+        app.wait_for("text:MySSD").unwrap();
+        app.press("text:弹出").unwrap();
+        app.press("text:确认").unwrap();
+        app.wait_for("text:MySSD 已安全弹出").unwrap();
+        app.press("text:关闭").unwrap();
+        app.wait_for_gone("text:MySSD 已安全弹出", std::time::Duration::from_millis(100))
+            .unwrap();
+    }
+
+    #[test]
+    fn settings_toggle_group_updates_idle_timeout_and_ignores_deselect() {
+        wp::dismiss_all_toasts();
+        let idle_calls = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        struct IdleMock {
+            idle_calls: Arc<std::sync::Mutex<Vec<u64>>>,
+        }
+        impl NativeBackend for IdleMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/settings/idle" {
+                    let j: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let secs = j
+                        .get("idle_timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    self.idle_calls.lock().unwrap().push(secs);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "ok": true,
+                            "idle_timeout_secs": secs
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"lines":[]}"#.to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"idle","idle_timeout_secs":300,"mounts":[],"disks":[]}"#
+                        .to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(IdleMock {
+            idle_calls: Arc::clone(&idle_calls),
+        }));
+
+        let mut app =
+            start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)));
+        app.press("text:设置与日志").unwrap();
+        app.wait_for("text:15 分钟").unwrap();
+        app.press("text:15 分钟").unwrap();
+        app.wait_for("text:自动释放设置已更新: 15 分钟").unwrap();
+        assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
+
+        // Re-pressing active item emits empty selection; handler must ignore it.
+        app.press("text:15 分钟").unwrap();
+        let _ = app.settle();
+        assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
+    }
+
+    #[test]
+    fn offline_alert_and_volume_table_selection_work() {
+        #[component]
+        fn OfflineHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(false);
+            store
+                .conn_error
+                .set(Some(SharedString::from("connection refused")));
+            main_shell(store)
+        }
+
+        let mut offline_app =
+            start_headless::<OfflineHarness>(Viewport::new(px(1060.0), px(680.0)));
+        offline_app.wait_for("text:后端离线").unwrap();
+        offline_app.wait_for("text:connection refused").unwrap();
+        offline_app.wait_for("text:重试").unwrap();
+
+        #[component]
+        fn TableSelectHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "TableSSD".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/TableSSD".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "VOL_ONE".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            mount_point: Some("/mnt/TableSSD/VOL_ONE".to_owned()),
+                            capacity_bytes: 100_000,
+                            free_bytes: 40_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            name: "VOL_TWO".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            mount_point: Some("/mnt/TableSSD/VOL_TWO".to_owned()),
+                            capacity_bytes: 200_000,
+                            free_bytes: 100_000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<TableSelectHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:存储空间").unwrap();
+        // Press row inside the volume wp::table (nth=1 skips sidebar entry).
+        app.press("text:VOL_TWO >> nth=1").unwrap();
+        app.wait_for("text:复制路径").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "/mnt/TableSSD/VOL_TWO"),
+            "clicking wp::table row must open volume detail, got {:?}",
             app.screen().texts()
         );
     }

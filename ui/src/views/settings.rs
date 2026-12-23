@@ -1,5 +1,5 @@
 use nsh_core::prelude::*;
-use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, tokens};
+use nsh_wpui::{self as wp, BadgeVariant, tokens};
 
 use crate::state::AppStore;
 
@@ -86,27 +86,21 @@ pub fn settings_view(store: AppStore) -> AnyElement {
         .into_element()
 }
 
-fn section_card(title_text: &'static str, caption_text: &'static str) -> View {
-    view()
+fn section_card(
+    title_text: &'static str,
+    caption_text: &'static str,
+    content: impl IntoElement,
+) -> AnyElement {
+    wp::card()
+        .bordered(true)
         .w_full()
-        .p(px(tokens::SPACE_4))
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_col()
-        .gap(px(tokens::SPACE_3))
         .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(title_text)
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || tokens::foreground()),
-                )
-                .child(wp::caption(caption_text)),
+            wp::card_header()
+                .child(wp::card_title(title_text))
+                .child(wp::card_description(caption_text)),
         )
+        .child(wp::card_content().child(content))
+        .into_element()
 }
 
 fn idle_memory_section(store: AppStore) -> AnyElement {
@@ -126,83 +120,85 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
         }
     });
 
-    let mut presets_row = view().flex_row().flex_wrap().gap(px(tokens::SPACE_2));
+    let mut presets_group = wp::toggle_group()
+        .small()
+        .horizontal()
+        .accessibility_label("自动释放内存超时时间")
+        .value(move || Some(vec![SharedString::from(active_timeout.get().to_string())]))
+        .on_change(move |vals: &Vec<SharedString>| {
+            if let Some(secs) = vals.first().and_then(|s| s.parse::<u64>().ok())
+                && secs != active_timeout.get_untracked()
+            {
+                store.save_idle_timeout(secs);
+            }
+        });
     for (label, secs) in IDLE_PRESETS {
-        presets_row = presets_row.child(
-            wp::button(label)
-                .small()
-                .variant(move || {
-                    if active_timeout.get() == secs {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    }
-                })
-                .on_press(move || store.save_idle_timeout(secs)),
-        );
+        presets_group = presets_group.child(wp::toggle_group_item(secs.to_string(), label));
     }
 
     section_card(
         "常驻与内存释放",
         "无活动挂载超过设定时间后自动停止虚拟机并释放内存，随时可一键唤醒。",
-    )
-    .child(
         view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
+            .w_full()
+            .flex_col()
             .gap(px(tokens::SPACE_3))
             .child(
                 view()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(tokens::SPACE_2))
-                    .child(wp::caption("当前虚拟机状态"))
+                    .justify_between()
+                    .gap(px(tokens::SPACE_3))
                     .child(
-                        wp::badge(move || vm_state.get()).variant(move || {
-                            if store.mounted_count() > 0 {
-                                BadgeVariant::Success
-                            } else {
-                                BadgeVariant::Info
-                            }
-                        }),
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(tokens::SPACE_2))
+                            .child(wp::caption("当前虚拟机状态"))
+                            .child(
+                                wp::badge(move || vm_state.get()).variant(move || {
+                                    if store.mounted_count() > 0 {
+                                        BadgeVariant::Success
+                                    } else {
+                                        BadgeVariant::Info
+                                    }
+                                }),
+                            )
+                            .child(wp::caption(move || {
+                                format!("· 超时: {}", idle_label(active_timeout.get()))
+                            })),
                     )
-                    .child(wp::caption(move || {
-                        format!("· 超时: {}", idle_label(active_timeout.get()))
-                    })),
+                    .child(
+                        wp::button("立即释放内存")
+                            .secondary()
+                            .small()
+                            .disabled(move || {
+                                store.action_busy.get()
+                                    || store.has_transitional_activity()
+                                    || store.mounted_count() == 0
+                            })
+                            .on_press(move || store.request_sleep_now()),
+                    ),
             )
-            .child(
-                wp::button("立即释放内存")
-                    .secondary()
-                    .small()
-                    .disabled(move || {
-                        store.action_busy.get()
-                            || store.has_transitional_activity()
-                            || store.mounted_count() == 0
-                    })
-                    .on_press(move || store.request_sleep_now()),
-            ),
+            .child(presets_group),
     )
-    .child(presets_row)
-    .into_element()
 }
 
 fn hotplug_section(store: AppStore) -> AnyElement {
     section_card(
         "热插拔提示",
-        "插入新的外置硬盘或 Mac 移动硬盘时，在界面顶部显示提示条；桌面端同时发送系统通知。",
+        "插入新硬盘时在界面顶部提示；窗口隐藏到托盘时，同时推送新硬盘、挂载完成、需要解锁、连接失败与可安全拔出系统桌面通知。",
+        crate::views::compact_toggle(
+            "启用热插拔提示",
+            move || store.hotplug_prompt_enabled.get(),
+            false,
+            "已开启",
+            "已关闭",
+            move |v| store.hotplug_prompt_enabled.set(v),
+        ),
     )
-    .child(crate::views::compact_toggle(
-        "启用热插拔提示",
-        move || store.hotplug_prompt_enabled.get(),
-        false,
-        "已开启",
-        "已关闭",
-        move |v| store.hotplug_prompt_enabled.set(v),
-    ))
-    .into_element()
 }
 
 fn logs_section(store: AppStore) -> AnyElement {
@@ -226,7 +222,7 @@ fn logs_section(store: AppStore) -> AnyElement {
                     }
                     Err(err) => {
                         if alive_req.load(std::sync::atomic::Ordering::Relaxed) {
-                            store.show_toast(err.to_string(), true);
+                            store.show_error(err.to_string());
                         }
                     }
                 }
@@ -250,77 +246,83 @@ fn logs_section(store: AppStore) -> AnyElement {
         }
     });
 
-    section_card("运行日志", "最近 300 行后端运行日志（已脱敏）。")
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(tokens::SPACE_2))
-                .child(
-                    view().flex_1().min_w(px(200.0)).child(
-                        wp::input()
+    section_card(
+        "运行日志",
+        "最近 300 行后端运行日志（已脱敏）。",
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(tokens::SPACE_3))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(tokens::SPACE_2))
+                    .child(
+                        view().flex_1().min_w(px(200.0)).child(
+                            wp::input()
+                                .small()
+                                .placeholder("关键字过滤")
+                                .value(move || Some(filter.get()))
+                                .on_change(move |v: &SharedString| filter.set(v.clone())),
+                        ),
+                    )
+                    .child(
+                        wp::button("刷新日志")
+                            .secondary()
                             .small()
-                            .placeholder("关键字过滤")
-                            .value(move || Some(filter.get()))
-                            .on_change(move |v: &SharedString| filter.set(v.clone())),
+                            .disabled(move || loading.get())
+                            .on_press(refresh),
+                    )
+                    .child(
+                        wp::button("复制日志")
+                            .secondary()
+                            .small()
+                            .on_press(move || {
+                                store.copy_text(filtered.get_untracked().join("\n"), "日志")
+                            }),
                     ),
-                )
-                .child(
-                    wp::button("刷新日志")
-                        .secondary()
-                        .small()
-                        .disabled(move || loading.get())
-                        .on_press(refresh),
-                )
-                .child(
-                    wp::button("复制日志")
-                        .secondary()
-                        .small()
-                        .on_press(move || {
-                            store.copy_text(filtered.get_untracked().join("\n"), "日志")
-                        }),
-                ),
-        )
-        .child(
-            scroll()
-                .w_full()
-                .h(px(232.0))
-                .scrollbar(true)
-                .bg(move || tokens::background())
-                .border_1()
-                .border_color(move || tokens::border())
-                .py(px(8.0))
-                .px(px(tokens::SPACE_3))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(0.0))
-                        .child(when(
-                            move || filtered.with(Vec::is_empty),
-                            || wp::caption("暂无日志"),
-                        ))
-                        .child(each(
-                            move || {
-                                filtered
-                                    .get()
-                                    .into_iter()
-                                    .enumerate()
-                                    .collect::<Vec<(usize, String)>>()
-                            },
-                            |(i, l): &(usize, String)| format!("{i}:{l}"),
-                            |sig, _| {
-                                text(move || sig.get().1)
-                                    .font_family(tokens::font_mono())
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(move || tokens::foreground())
-                            },
-                        )),
-                ),
-        )
-        .into_element()
+            )
+            .child(
+                scroll()
+                    .w_full()
+                    .h(px(232.0))
+                    .scrollbar(true)
+                    .bg(move || tokens::background())
+                    .border_1()
+                    .border_color(move || tokens::border())
+                    .py(px(8.0))
+                    .px(px(tokens::SPACE_3))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(0.0))
+                            .child(when(
+                                move || filtered.with(Vec::is_empty),
+                                || wp::caption("暂无日志"),
+                            ))
+                            .child(each(
+                                move || {
+                                    filtered
+                                        .get()
+                                        .into_iter()
+                                        .enumerate()
+                                        .collect::<Vec<(usize, String)>>()
+                                },
+                                |(i, l): &(usize, String)| format!("{i}:{l}"),
+                                |sig, _| {
+                                    text(move || sig.get().1)
+                                        .font_family(tokens::font_mono())
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(move || tokens::foreground())
+                                },
+                            )),
+                    ),
+            ),
+    )
 }
 
 fn web_auth_section(store: AppStore) -> AnyElement {
@@ -332,8 +334,6 @@ fn web_auth_section(store: AppStore) -> AnyElement {
             section_card(
                 "Web 访问令牌",
                 "当前浏览器会话尚未认证，请输入服务端配置的 WEB_TOKEN。",
-            )
-            .child(
                 view()
                     .w_full()
                     .flex_row()
@@ -356,7 +356,6 @@ fn web_auth_section(store: AppStore) -> AnyElement {
                             .on_press(move || store.submit_auth_token()),
                     ),
             )
-            .into_element()
         },
     )
     .into_element()

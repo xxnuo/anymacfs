@@ -78,56 +78,38 @@ fn empty_state(store: AppStore) -> AnyElement {
         .justify_center()
         .p(px(tokens::SPACE_6))
         .child(
-            view()
-                .w_full()
-                .max_w(px(460.0))
-                .p(px(tokens::SPACE_6))
-                .bg(move || tokens::surface())
-                .border_1()
-                .border_color(move || tokens::border())
-                .flex_col()
-                .items_center()
-                .gap(px(tokens::SPACE_4))
-                .child(wp::wp_icon(IconName::Disk).size(32.0))
-                .child(
-                    text("插入 Mac 移动硬盘，或选择磁盘镜像文件")
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || tokens::foreground()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(tokens::SPACE_2))
-                        .child(
-                            wp::button("选择镜像文件")
-                                .primary()
-                                .on_press(move || store.pick_local_image()),
-                        )
-                        .child(
-                            wp::button("刷新磁盘列表")
-                                .secondary()
-                                .disabled(move || store.refreshing.get())
-                                .on_press(move || store.refresh_all()),
-                        )
-                        .child(when(
-                            move || auto_slept.get(),
-                            move || {
-                                wp::button("唤醒并恢复挂载")
+            view().w_full().max_w(px(480.0)).child(
+                wp::empty()
+                    .child(
+                        wp::empty_header()
+                            .child(wp::empty_media().icon(IconName::Disk))
+                            .child(wp::empty_title("插入 Mac 移动硬盘，或选择磁盘镜像文件"))
+                            .child(wp::empty_description("默认开启闲置 5 分钟自动释放虚拟机内存")),
+                    )
+                    .child(
+                        wp::empty_content()
+                            .child(
+                                wp::button("选择镜像文件")
+                                    .primary()
+                                    .on_press(move || store.pick_local_image()),
+                            )
+                            .child(
+                                wp::button("刷新磁盘列表")
                                     .secondary()
-                                    .disabled(move || store.action_busy.get())
-                                    .on_press(move || store.wake_from_sleep())
-                            },
-                        )),
-                )
-                .child(
-                    text("默认开启闲置 5 分钟自动释放虚拟机内存")
-                        .text_size(px(tokens::TYPE_CAPTION))
-                        .text_color(move || tokens::subtle()),
-                ),
+                                    .disabled(move || store.refreshing.get())
+                                    .on_press(move || store.refresh_all()),
+                            )
+                            .child(when(
+                                move || auto_slept.get(),
+                                move || {
+                                    wp::button("唤醒并恢复挂载")
+                                        .secondary()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || store.wake_from_sleep())
+                                },
+                            )),
+                    ),
+            ),
         )
         .into_element()
 }
@@ -805,70 +787,52 @@ fn mount_overview_tab(
                                 })
                                 .unwrap_or_default()
                         });
-                        view()
+                        wp::surface()
+                            .level(wp::SurfaceLevel::Surface)
+                            .bordered(true)
                             .w_full()
-                            .p(px(tokens::SPACE_4))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .flex_col()
-                            .gap(px(tokens::SPACE_3))
                             .child(
                                 view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(tokens::SPACE_3))
                                     .child(
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(tokens::SPACE_2))
-                                            .child(wp::spinner().active(true).size(18.0))
-                                            .child(wp::body(move || detail_memo.get())),
+                                            .justify_between()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(tokens::SPACE_2))
+                                                    .child(wp::spinner().active(true).size(18.0))
+                                                    .child(wp::body(move || detail_memo.get())),
+                                            )
+                                            .child(
+                                                text(move || format!("{:.0}%", pct_memo.get()))
+                                                    .font_family(tokens::font_mono())
+                                                    .tabular_nums()
+                                                    .text_size(px(tokens::TYPE_CAPTION)),
+                                            ),
                                     )
-                                    .child(
-                                        text(move || format!("{:.0}%", pct_memo.get()))
-                                            .font_family(tokens::font_mono())
-                                            .tabular_nums()
-                                            .text_size(px(tokens::TYPE_CAPTION)),
-                                    ),
+                                    .child(wp::progress(0.0).value(move || pct_memo.get())),
                             )
-                            .child(wp::progress(0.0).value(move || pct_memo.get()))
                             .into_element()
                     }
-                    Some(SessionPhase::Error) => view()
-                        .w_full()
-                        .p(px(tokens::SPACE_4))
-                        .bg(move || tokens::surface())
-                        .border_1()
-                        .border_color(move || tokens::border())
-                        .border_l(px(tokens::ACCENT_BAR))
-                        .border_l_color(move || tokens::danger())
-                        .flex_col()
-                        .gap(px(tokens::SPACE_2))
-                        .child(wp::subtitle("挂载失败"))
-                        .child(
-                            text(move || {
-                                entry_memo
-                                    .with(|m| m.as_ref().and_then(|e| e.error.clone()))
-                                    .unwrap_or_else(|| "未知错误".to_owned())
-                            })
-                            .text_size(px(tokens::TYPE_BODY))
-                            .text_color(move || tokens::danger()),
-                        )
+                    Some(SessionPhase::Error) => wp::alert()
+                        .danger()
+                        .child(wp::alert_title("挂载失败"))
+                        .child(wp::alert_description(move || {
+                            entry_memo
+                                .with(|m| m.as_ref().and_then(|e| e.error.clone()))
+                                .unwrap_or_else(|| "未知错误".to_owned())
+                        }))
                         .into_element(),
-                    Some(SessionPhase::Locked) => view()
-                        .w_full()
-                        .p(px(tokens::SPACE_4))
-                        .bg(move || tokens::surface())
-                        .border_1()
-                        .border_color(move || tokens::border())
-                        .border_l(px(tokens::ACCENT_BAR))
-                        .border_l_color(move || tokens::warning())
-                        .flex_col()
-                        .gap(px(tokens::SPACE_2))
-                        .child(wp::subtitle("硬盘已加密，请输入密码"))
-                        .child(wp::caption(
+                    Some(SessionPhase::Locked) => wp::alert()
+                        .warning()
+                        .child(wp::alert_title("硬盘已加密，请输入密码"))
+                        .child(wp::alert_description(
                             "这块 Mac 硬盘开启了密码保护，输入你在 Mac 上设置的密码即可查看和读写里面的文件。",
                         ))
                         .child(when(
@@ -879,7 +843,7 @@ fn mount_overview_tab(
                                 })
                             },
                             move || {
-                                wp::caption(move || {
+                                wp::alert_description(move || {
                                     let names: Vec<String> = entry_memo
                                         .with(|m| {
                                             m.as_ref()
@@ -923,60 +887,51 @@ fn mount_overview_tab(
                             .child(when(
                                 move || active_snap_memo.with(Option::is_some),
                                 move || {
-                                    view()
-                                        .w_full()
-                                        .p(px(tokens::SPACE_3))
-                                        .bg(move || tokens::surface())
-                                        .border_1()
-                                        .border_color(move || tokens::border())
-                                        .border_l(px(tokens::ACCENT_BAR))
-                                        .border_l_color(move || tokens::warning())
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(tokens::SPACE_2))
-                                        .child(wp::body(move || {
+                                    wp::alert()
+                                        .warning()
+                                        .child(wp::alert_title(move || {
                                             format!(
                                                 "当前处于快照只读模式: {}",
                                                 active_snap_memo.get().unwrap_or_default()
                                             )
                                         }))
                                         .child(
-                                            wp::button("切回实时可读写卷")
-                                                .small()
-                                                .primary()
-                                                .on_press(move || {
-                                                    let dev = entry_memo
-                                                        .get_untracked()
-                                                        .and_then(|e| {
-                                                            e.volumes.first().map(|v| v.dev.clone())
+                                            wp::alert_action().child(
+                                                wp::button("切回实时可读写卷")
+                                                    .small()
+                                                    .primary()
+                                                    .on_press(move || {
+                                                        let dev = entry_memo
+                                                            .get_untracked()
+                                                            .and_then(|e| {
+                                                                e.volumes
+                                                                    .first()
+                                                                    .map(|v| v.dev.clone())
+                                                            });
+                                                        spawn(async move {
+                                                            match store
+                                                                .api
+                                                                .post_snapshots_mount(
+                                                                    dev.as_deref(),
+                                                                    None,
+                                                                )
+                                                                .await
+                                                            {
+                                                                Ok(_) => {
+                                                                    store.show_success(
+                                                                        "正在切回实时可读写卷",
+                                                                    );
+                                                                    store.refresh_all();
+                                                                }
+                                                                Err(err) => {
+                                                                    store.show_error(
+                                                                        err.to_string(),
+                                                                    );
+                                                                }
+                                                            }
                                                         });
-                                                    spawn(async move {
-                                                        match store
-                                                            .api
-                                                            .post_snapshots_mount(
-                                                                dev.as_deref(),
-                                                                None,
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok(_) => {
-                                                                store.show_toast(
-                                                                    "正在切回实时可读写卷",
-                                                                    false,
-                                                                );
-                                                                store.refresh_all();
-                                                            }
-                                                            Err(err) => {
-                                                                store.show_toast(
-                                                                    err.to_string(),
-                                                                    true,
-                                                                );
-                                                            }
-                                                        }
-                                                    });
-                                                }),
+                                                    }),
+                                            ),
                                         )
                                 },
                             ))
@@ -995,83 +950,82 @@ fn mount_overview_tab(
                             .child(when(
                                 move || volumes_memo.with(Vec::is_empty),
                                 move || {
-                                    view()
+                                    wp::surface()
+                                        .level(wp::SurfaceLevel::Surface)
+                                        .bordered(true)
                                         .w_full()
-                                        .p(px(tokens::SPACE_4))
-                                        .bg(move || tokens::surface())
-                                        .border_1()
-                                        .border_color(move || tokens::border())
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(tokens::SPACE_2))
                                         .child(
                                             view()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(wp::caption("挂载路径"))
-                                                .child(
-                                                    text(move || {
-                                                        entry_memo
-                                                            .with(|m| {
-                                                                m.as_ref()
-                                                                    .map(|e| e.mount_point.clone())
-                                                            })
-                                                            .unwrap_or_default()
-                                                    })
-                                                    .font_family(tokens::font_mono())
-                                                    .text_size(px(13.0)),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
+                                                .w_full()
                                                 .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
                                                 .gap(px(tokens::SPACE_2))
                                                 .child(
-                                                    wp::button("复制路径")
-                                                        .secondary()
-                                                        .small()
-                                                        .on_press(move || {
-                                                            if let Some(e) =
-                                                                entry_memo.get_untracked()
-                                                            {
-                                                                store.copy_text(
-                                                                    e.mount_point,
-                                                                    "挂载路径",
-                                                                );
-                                                            }
-                                                        }),
+                                                    view()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(wp::caption("挂载路径"))
+                                                        .child(wp::code(move || {
+                                                            entry_memo
+                                                                .with(|m| {
+                                                                    m.as_ref().map(|e| {
+                                                                        e.mount_point.clone()
+                                                                    })
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })),
                                                 )
-                                                .child(when(
-                                                    move || {
-                                                        store.is_desktop_native()
-                                                            || store
-                                                                .status
-                                                                .with_untracked(|s| s.desktop_gui)
-                                                    },
-                                                    move || {
-                                                        wp::button("打开文件夹")
-                                                            .small()
-                                                            .primary()
-                                                            .on_press(move || {
-                                                                if let Some(e) =
-                                                                    entry_memo.get_untracked()
-                                                                {
-                                                                    let mid_opt = (!e
-                                                                        .mount_id
-                                                                        .trim()
-                                                                        .is_empty())
-                                                                        .then_some(e.mount_id);
-                                                                    store.open_host_folder(
-                                                                        None,
-                                                                        mid_opt,
-                                                                        Some(e.mount_point),
-                                                                    );
-                                                                }
-                                                            })
-                                                    },
-                                                )),
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .gap(px(tokens::SPACE_2))
+                                                        .child(
+                                                            wp::button("复制路径")
+                                                                .secondary()
+                                                                .small()
+                                                                .on_press(move || {
+                                                                    if let Some(e) =
+                                                                        entry_memo.get_untracked()
+                                                                    {
+                                                                        store.copy_text(
+                                                                            e.mount_point,
+                                                                            "挂载路径",
+                                                                        );
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .child(when(
+                                                            move || {
+                                                                store.is_desktop_native()
+                                                                    || store.status.with_untracked(
+                                                                        |s| s.desktop_gui,
+                                                                    )
+                                                            },
+                                                            move || {
+                                                                wp::button("打开文件夹")
+                                                                    .small()
+                                                                    .primary()
+                                                                    .on_press(move || {
+                                                                        if let Some(e) = entry_memo
+                                                                            .get_untracked()
+                                                                        {
+                                                                            let mid_opt = (!e
+                                                                                .mount_id
+                                                                                .trim()
+                                                                                .is_empty())
+                                                                            .then_some(e.mount_id);
+                                                                            store.open_host_folder(
+                                                                                None,
+                                                                                mid_opt,
+                                                                                Some(e.mount_point),
+                                                                            );
+                                                                        }
+                                                                    })
+                                                            },
+                                                        )),
+                                                ),
                                         )
                                 },
                             ))
@@ -1102,27 +1056,28 @@ fn disk_capacity_summary_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> Any
             .unwrap_or_default()
     });
 
-    view()
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
         .w_full()
-        .p(px(tokens::SPACE_4))
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_col()
-        .gap(px(tokens::SPACE_3))
         .child(
             view()
                 .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(tokens::SPACE_2))
+                .flex_col()
+                .gap(px(tokens::SPACE_3))
                 .child(
-                    text("存储空间")
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(tokens::SPACE_2))
+                        .child(
+                            text("存储空间")
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
                 .child(
                     text(move || {
                         let (total, used, free) = totals.get();
@@ -1220,7 +1175,8 @@ fn disk_capacity_summary_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> Any
                 );
             }
             legend.into_element()
-        }))
+        })),
+        )
         .into_element()
 }
 
@@ -1235,141 +1191,131 @@ fn compact_volume_list_card(
     });
     let show_open = store.is_desktop_native() || store.status.with_untracked(|s| s.desktop_gui);
 
-    view()
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
         .w_full()
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_col()
         .child(
-            view()
-                .w_full()
-                .px(px(tokens::SPACE_4))
-                .py(px(tokens::SPACE_2))
-                .bg(move || tokens::inset())
-                .border_b_1()
-                .border_color(move || tokens::border())
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(tokens::SPACE_3))
-                .child(view().flex_1().min_w(px(120.0)).child(wp::caption("分区")))
-                .child(view().w(px(86.0)).flex_shrink_0().child(wp::caption("格式")))
-                .child(view().w(px(150.0)).flex_shrink_0().child(wp::caption("已用 / 容量")))
-                .child(when(
-                    move || show_open,
-                    || view().w(px(64.0)).flex_shrink_0().child(wp::caption("操作")),
-                )),
-        )
-        .child(dynamic(move || {
-            let vols = volumes.get();
-            let mut list = view().w_full().flex_col();
-            for (idx, v) in vols.into_iter().enumerate() {
-                let vkey = volume_key(&v);
-                let vkey_sel = vkey.clone();
-                let color_idx = idx;
-                let v_open = v.clone();
-                let is_ro = v.read_only
-                    || entry_memo.with(|m| m.as_ref().is_some_and(|e| e.read_only));
-                let vol_name = if v.name.trim().is_empty() {
-                    v.dev.clone()
-                } else {
-                    v.name.clone()
-                };
-                let fs_badge = format_volume_fs_badge(&v.fs_type);
-                let cap_text = if v.capacity_bytes > 0 {
-                    let used = v.capacity_bytes.saturating_sub(v.free_bytes);
-                    format!("{} / {}", format_bytes(used), format_bytes(v.capacity_bytes))
-                } else {
-                    "-".to_owned()
-                };
-                let row = view()
-                    .w_full()
-                    .px(px(tokens::SPACE_4))
-                    .py(px(8.0))
-                    .cursor_pointer()
-                    .border_t_1()
-                    .border_color(move || tokens::border())
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(tokens::SPACE_3))
-                    .on_press(move || {
-                        if let Some(e) = entry_memo.get_untracked() {
-                            store.select_volume(e.mount_id, vkey_sel.clone());
-                        }
-                    })
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::SPACE_2))
-                            .overflow_hidden()
+            wp::table()
+                .accessibility_label("已挂载分区列表")
+                .child(
+                    wp::table_header().child(
+                        wp::table_row()
+                            .child(wp::table_head().title("分区"))
+                            .child(wp::table_head().title("格式").width(Some(86.0)))
                             .child(
-                                view()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .flex_shrink_0()
-                                    .bg(move || volume_segment_color(color_idx)),
-                            )
-                            .child(
-                                text(vol_name)
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .number_of_lines(1),
+                                wp::table_head()
+                                    .title("已用 / 容量")
+                                    .width(Some(156.0))
+                                    .numeric(true),
                             )
                             .child(when(
-                                move || v.encrypted,
-                                || wp::badge("已加密").variant(BadgeVariant::Warning),
-                            ))
-                            .child(when(
-                                move || is_ro,
-                                || wp::badge("只读").variant(BadgeVariant::Warning),
+                                move || show_open,
+                                || wp::table_head().title("操作").width(Some(72.0)),
                             )),
-                    )
-                    .child(
-                        view()
-                            .w(px(86.0))
-                            .flex_shrink_0()
-                            .child(wp::caption(fs_badge)),
-                    )
-                    .child(
-                        view().w(px(150.0)).flex_shrink_0().child(
-                            text(cap_text)
-                                .font_family(tokens::font_mono())
-                                .tabular_nums()
-                                .text_size(px(tokens::TYPE_CAPTION))
-                                .text_color(move || tokens::subtle()),
-                        ),
-                    )
-                    .child(when(
-                        move || show_open,
-                        move || {
-                            let v_o = v_open.clone();
-                            view().w(px(64.0)).flex_shrink_0().child(
-                                wp::button("打开").primary().small().on_press(move || {
-                                    if let Some(e) = entry_memo.get_untracked() {
-                                        let path = resolve_volume_display_path(&v_o, &e.mount_point);
-                                        let mid_opt =
-                                            (!e.mount_id.trim().is_empty()).then_some(e.mount_id);
-                                        store.open_host_folder(
-                                            v_o.finder_path
-                                                .clone()
-                                                .filter(|s| !s.trim().is_empty()),
-                                            mid_opt,
-                                            Some(path),
-                                        );
-                                    }
-                                }),
+                    ),
+                )
+                .child(wp::table_body().child(each(
+                    move || {
+                        volumes
+                            .get()
+                            .into_iter()
+                            .enumerate()
+                            .collect::<Vec<(usize, MountedVolumeStatus)>>()
+                    },
+                    |(_, v): &(usize, MountedVolumeStatus)| volume_key(v),
+                    move |row_sig, _| {
+                        let (color_idx, v_init) = row_sig.get_untracked();
+                        let vkey_sel = volume_key(&v_init);
+                        let v_open = v_init.clone();
+                        let is_ro = v_init.read_only
+                            || entry_memo.with(|m| m.as_ref().is_some_and(|e| e.read_only));
+                        let vol_name = if v_init.name.trim().is_empty() {
+                            v_init.dev.clone()
+                        } else {
+                            v_init.name.clone()
+                        };
+                        let fs_badge = format_volume_fs_badge(&v_init.fs_type);
+                        let cap_text = computed(move || {
+                            let (_, v) = row_sig.get();
+                            if v.capacity_bytes > 0 {
+                                let used = v.capacity_bytes.saturating_sub(v.free_bytes);
+                                format!("{} / {}", format_bytes(used), format_bytes(v.capacity_bytes))
+                            } else {
+                                "-".to_owned()
+                            }
+                        });
+                        wp::table_row()
+                            .accessibility_label(vol_name.clone())
+                            .on_press(move || {
+                                if let Some(e) = entry_memo.get_untracked() {
+                                    store.select_volume(e.mount_id, vkey_sel.clone());
+                                }
+                            })
+                            .child(
+                                wp::table_cell().child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_2))
+                                        .overflow_hidden()
+                                        .child(
+                                            view()
+                                                .w(px(8.0))
+                                                .h(px(8.0))
+                                                .flex_shrink_0()
+                                                .bg(move || volume_segment_color(color_idx)),
+                                        )
+                                        .child(
+                                            text(vol_name)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1),
+                                        )
+                                        .child(when(
+                                            move || row_sig.get().1.encrypted,
+                                            || wp::badge("已加密").variant(BadgeVariant::Warning),
+                                        ))
+                                        .child(when(
+                                            move || is_ro,
+                                            || wp::badge("只读").variant(BadgeVariant::Warning),
+                                        )),
+                                ),
                             )
-                        },
-                    ));
-                list = list.child(row);
-            }
-            list.into_element()
-        }))
+                            .child(wp::table_cell().width(Some(86.0)).text(Some(fs_badge.into())))
+                            .child(
+                                wp::table_cell()
+                                    .width(Some(156.0))
+                                    .numeric(true)
+                                    .text(move || Some(SharedString::from(cap_text.get()))),
+                            )
+                            .child(when(
+                                move || show_open,
+                                move || {
+                                    let v_o = v_open.clone();
+                                    wp::table_cell().width(Some(72.0)).child(
+                                        wp::button("打开").primary().small().on_press(move || {
+                                            if let Some(e) = entry_memo.get_untracked() {
+                                                let path =
+                                                    resolve_volume_display_path(&v_o, &e.mount_point);
+                                                let mid_opt = (!e.mount_id.trim().is_empty())
+                                                    .then_some(e.mount_id);
+                                                store.open_host_folder(
+                                                    v_o.finder_path
+                                                        .clone()
+                                                        .filter(|s| !s.trim().is_empty()),
+                                                    mid_opt,
+                                                    Some(path),
+                                                );
+                                            }
+                                        }),
+                                    )
+                                },
+                            ))
+                    },
+                ))),
+        )
         .into_element()
 }
 
@@ -1391,43 +1337,45 @@ fn info_grid_cell(label: &'static str, value: impl Fn() -> String + 'static) -> 
 }
 
 fn disk_info_grid_card(entry_memo: Memo<Option<MountedDiskEntry>>) -> AnyElement {
-    view()
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
         .w_full()
-        .p(px(tokens::SPACE_4))
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_row()
-        .flex_wrap()
-        .gap(px(tokens::SPACE_3))
-        .child(info_grid_cell("挂载位置", move || {
-            entry_memo
-                .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
-                .unwrap_or_default()
-        }))
-        .child(info_grid_cell("设备路径", move || {
-            entry_memo
-                .with(|m| m.as_ref().map(|e| e.target.clone()))
-                .unwrap_or_default()
-        }))
-        .child(info_grid_cell("分区数量", move || {
-            entry_memo
-                .with(|m| m.as_ref().map(|e| format!("{} 个", e.volumes.len())))
-                .unwrap_or_default()
-        }))
-        .child(info_grid_cell("读写权限", move || {
-            entry_memo
-                .with(|m| {
-                    m.as_ref().map(|e| {
-                        if e.read_only {
-                            "只读".to_owned()
-                        } else {
-                            "可读写".to_owned()
-                        }
-                    })
-                })
-                .unwrap_or_default()
-        }))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(tokens::SPACE_3))
+                .child(info_grid_cell("挂载位置", move || {
+                    entry_memo
+                        .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
+                        .unwrap_or_default()
+                }))
+                .child(info_grid_cell("设备路径", move || {
+                    entry_memo
+                        .with(|m| m.as_ref().map(|e| e.target.clone()))
+                        .unwrap_or_default()
+                }))
+                .child(info_grid_cell("分区数量", move || {
+                    entry_memo
+                        .with(|m| m.as_ref().map(|e| format!("{} 个", e.volumes.len())))
+                        .unwrap_or_default()
+                }))
+                .child(info_grid_cell("读写权限", move || {
+                    entry_memo
+                        .with(|m| {
+                            m.as_ref().map(|e| {
+                                if e.read_only {
+                                    "只读".to_owned()
+                                } else {
+                                    "可读写".to_owned()
+                                }
+                            })
+                        })
+                        .unwrap_or_default()
+                })),
+        )
         .into_element()
 }
 
@@ -1616,111 +1564,121 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                             .p(px(tokens::SPACE_6))
                             .gap(px(tokens::SPACE_4))
                             .child(
-                                view()
+                                wp::surface()
+                                    .level(wp::SurfaceLevel::Surface)
+                                    .bordered(true)
                                     .w_full()
-                                    .p(px(tokens::SPACE_4))
-                                    .bg(move || tokens::surface())
-                                    .border_1()
-                                    .border_color(move || tokens::border())
-                                    .flex_col()
-                                    .gap(px(tokens::SPACE_3))
                                     .child(
                                         view()
                                             .w_full()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(tokens::SPACE_2))
+                                            .flex_col()
+                                            .gap(px(tokens::SPACE_3))
                                             .child(
-                                                text(move || {
-                                                    let v = vol_sig.get();
-                                                    if v.capacity_bytes > 0 {
-                                                        format!(
-                                                            "已用 {} / {}",
-                                                            format_bytes(
-                                                                v.capacity_bytes
-                                                                    .saturating_sub(v.free_bytes)
-                                                            ),
-                                                            format_bytes(v.capacity_bytes)
-                                                        )
-                                                    } else {
-                                                        "容量未知".to_owned()
-                                                    }
-                                                })
-                                                .text_size(px(16.0))
-                                                .font_weight(FontWeight::SEMIBOLD),
+                                                view()
+                                                    .w_full()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(tokens::SPACE_2))
+                                                    .child(
+                                                        text(move || {
+                                                            let v = vol_sig.get();
+                                                            if v.capacity_bytes > 0 {
+                                                                format!(
+                                                                    "已用 {} / {}",
+                                                                    format_bytes(
+                                                                        v.capacity_bytes
+                                                                            .saturating_sub(
+                                                                                v.free_bytes
+                                                                            )
+                                                                    ),
+                                                                    format_bytes(v.capacity_bytes)
+                                                                )
+                                                            } else {
+                                                                "容量未知".to_owned()
+                                                            }
+                                                        })
+                                                        .text_size(px(16.0))
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            let v = vol_sig.get();
+                                                            if v.capacity_bytes > 0 {
+                                                                format!(
+                                                                    "可用 {}",
+                                                                    format_bytes(v.free_bytes)
+                                                                )
+                                                            } else {
+                                                                String::new()
+                                                            }
+                                                        })
+                                                        .text_size(px(tokens::TYPE_CAPTION))
+                                                        .font_family(tokens::font_mono())
+                                                        .tabular_nums()
+                                                        .text_color(move || tokens::subtle()),
+                                                    ),
                                             )
-                                            .child(
-                                                text(move || {
-                                                    let v = vol_sig.get();
-                                                    if v.capacity_bytes > 0 {
-                                                        format!("可用 {}", format_bytes(v.free_bytes))
-                                                    } else {
-                                                        String::new()
-                                                    }
-                                                })
-                                                .text_size(px(tokens::TYPE_CAPTION))
-                                                .font_family(tokens::font_mono())
-                                                .tabular_nums()
-                                                .text_color(move || tokens::subtle()),
-                                            ),
-                                    )
-                                    .child(wp::progress(0.0).value(move || pct_memo.get())),
+                                            .child(wp::progress(0.0).value(move || pct_memo.get())),
+                                    ),
                             )
                             .child(
-                                view()
+                                wp::surface()
+                                    .level(wp::SurfaceLevel::Surface)
+                                    .bordered(true)
                                     .w_full()
-                                    .p(px(tokens::SPACE_4))
-                                    .bg(move || tokens::surface())
-                                    .border_1()
-                                    .border_color(move || tokens::border())
-                                    .flex_col()
-                                    .gap(px(tokens::SPACE_3))
                                     .child(
                                         view()
                                             .w_full()
-                                            .px(px(tokens::SPACE_3))
-                                            .py(px(tokens::SPACE_2))
-                                            .bg(move || tokens::inset())
-                                            .border_1()
-                                            .border_color(move || tokens::border())
-                                            .child(
-                                                text(move || display_path_memo.get())
-                                                    .text_size(px(tokens::TYPE_CAPTION))
-                                                    .font_family(tokens::font_mono()),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .flex_row()
-                                            .flex_wrap()
+                                            .flex_col()
                                             .gap(px(tokens::SPACE_3))
-                                            .child(info_grid_cell("文件系统", move || {
-                                                format_volume_fs_badge(&vol_sig.get().fs_type)
-                                            }))
-                                            .child(info_grid_cell("读写权限", move || {
-                                                if is_ro_memo.get() {
-                                                    "只读".to_owned()
-                                                } else {
-                                                    "可读写".to_owned()
-                                                }
-                                            }))
-                                            .child(info_grid_cell("加密保护", move || {
-                                                if vol_sig.get().encrypted {
-                                                    "已开启密码保护".to_owned()
-                                                } else {
-                                                    "未加密".to_owned()
-                                                }
-                                            }))
-                                            .child(info_grid_cell("所在硬盘", move || {
-                                                entry_memo
-                                                    .with(|m| {
-                                                        m.as_ref().map(|e| e.display_name.clone())
-                                                    })
-                                                    .unwrap_or_default()
-                                            })),
+                                            .child(
+                                                view()
+                                                    .w_full()
+                                                    .px(px(tokens::SPACE_3))
+                                                    .py(px(tokens::SPACE_2))
+                                                    .bg(move || tokens::inset())
+                                                    .border_1()
+                                                    .border_color(move || tokens::border())
+                                                    .child(wp::code(move || {
+                                                        display_path_memo.get()
+                                                    })),
+                                            )
+                                            .child(
+                                                view()
+                                                    .w_full()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap(px(tokens::SPACE_3))
+                                                    .child(info_grid_cell("文件系统", move || {
+                                                        format_volume_fs_badge(
+                                                            &vol_sig.get().fs_type,
+                                                        )
+                                                    }))
+                                                    .child(info_grid_cell("读写权限", move || {
+                                                        if is_ro_memo.get() {
+                                                            "只读".to_owned()
+                                                        } else {
+                                                            "可读写".to_owned()
+                                                        }
+                                                    }))
+                                                    .child(info_grid_cell("加密保护", move || {
+                                                        if vol_sig.get().encrypted {
+                                                            "已开启密码保护".to_owned()
+                                                        } else {
+                                                            "未加密".to_owned()
+                                                        }
+                                                    }))
+                                                    .child(info_grid_cell("所在硬盘", move || {
+                                                        entry_memo
+                                                            .with(|m| {
+                                                                m.as_ref()
+                                                                    .map(|e| e.display_name.clone())
+                                                            })
+                                                            .unwrap_or_default()
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(apfs_snapshots_panel(store, vol_sig, is_ro_memo)),
@@ -1759,7 +1717,7 @@ fn apfs_snapshots_panel(
                         snaps_loaded.set(true);
                     }
                 }
-                Err(err) => store.show_toast(err.to_string(), true),
+                Err(err) => store.show_error(err.to_string()),
             }
             if snaps_busy.try_get().is_some() {
                 snaps_busy.set(false);
@@ -1772,14 +1730,14 @@ fn apfs_snapshots_panel(
         let raw = new_snap_name.get_untracked().to_string();
         let name = raw.trim().to_owned();
         if name.is_empty() || name.contains('/') {
-            store.show_toast("快照名称无效", true);
+            store.show_error("快照名称无效");
             return;
         }
         snaps_busy.set(true);
         spawn(async move {
             match store.api.post_snapshots_create(Some(&dev), &name).await {
                 Ok(resp) => {
-                    store.show_toast(format!("已创建快照 {}", resp.snapshot_name), false);
+                    store.show_success(format!("已创建快照 {}", resp.snapshot_name));
                     new_snap_name.set(SharedString::default());
                     if let Ok(list) = store.api.get_snapshots(Some(&dev)).await {
                         snaps.set(list.snapshots);
@@ -1787,7 +1745,7 @@ fn apfs_snapshots_panel(
                     }
                 }
                 Err(err) => {
-                    store.show_toast(err.to_string(), true);
+                    store.show_error(err.to_string());
                 }
             }
             snaps_busy.set(false);
@@ -1797,167 +1755,163 @@ fn apfs_snapshots_panel(
     when(
         move || has_snap_dev.get(),
         move || {
-            view()
+            wp::surface()
+                .level(wp::SurfaceLevel::Surface)
+                .bordered(true)
                 .w_full()
-                .p(px(tokens::SPACE_4))
-                .bg(move || tokens::surface())
-                .border_1()
-                .border_color(move || tokens::border())
-                .flex_col()
-                .gap(px(tokens::SPACE_2))
                 .child(
-                    view().flex_row().items_center().justify_between().child(
-                        wp::button(move || {
-                            if snaps_open.get() {
+                    wp::collapsible()
+                        .open(move || Some(snaps_open.get()))
+                        .on_open_change(move |open: &bool| {
+                            snaps_open.set(*open);
+                            if *open && !snaps_loaded.get_untracked() {
+                                load_snaps();
+                            }
+                        })
+                        .child(wp::collapsible_trigger().label(move || {
+                            Some(SharedString::from(if snaps_open.get() {
                                 "收起 APFS 快照"
                             } else {
                                 "APFS 快照"
-                            }
-                        })
-                        .ghost()
-                        .preserve_case(true)
-                        .small()
-                        .on_press(move || {
-                            let next = !snaps_open.get_untracked();
-                            snaps_open.set(next);
-                            if next && !snaps_loaded.get_untracked() {
-                                load_snaps();
-                            }
-                        }),
-                    ),
-                )
-                .child(when(
-                    move || snaps_open.get(),
-                    move || {
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(tokens::SPACE_2))
-                            .child(
+                            }))
+                        }))
+                        .child(
+                            wp::collapsible_content().child(
                                 view()
                                     .w_full()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
+                                    .flex_col()
                                     .gap(px(tokens::SPACE_2))
                                     .child(
-                                        wp::button("刷新")
-                                            .secondary()
-                                            .small()
-                                            .disabled(move || snaps_busy.get())
-                                            .on_press(load_snaps),
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(tokens::SPACE_2))
+                                            .child(
+                                                wp::button("刷新")
+                                                    .secondary()
+                                                    .small()
+                                                    .disabled(move || snaps_busy.get())
+                                                    .on_press(load_snaps),
+                                            )
+                                            .child(
+                                                view().flex_1().min_w(px(160.0)).child(
+                                                    wp::input()
+                                                        .small()
+                                                        .placeholder("新快照名称")
+                                                        .value(move || Some(new_snap_name.get()))
+                                                        .on_change(move |v: &SharedString| {
+                                                            new_snap_name.set(v.clone())
+                                                        })
+                                                        .on_submit(move |_: &SharedString| {
+                                                            if !snaps_busy.get_untracked()
+                                                                && !is_ro_memo.get_untracked()
+                                                                && !new_snap_name.with_untracked(
+                                                                    |n| n.trim().is_empty(),
+                                                                )
+                                                            {
+                                                                submit_create_snap();
+                                                            }
+                                                        }),
+                                                ),
+                                            )
+                                            .child(
+                                                wp::button("创建快照")
+                                                    .secondary()
+                                                    .small()
+                                                    .disabled(move || {
+                                                        snaps_busy.get()
+                                                            || is_ro_memo.get()
+                                                            || new_snap_name
+                                                                .with(|n| n.trim().is_empty())
+                                                    })
+                                                    .on_press(submit_create_snap),
+                                            ),
                                     )
-                                    .child(
-                                        view().flex_1().min_w(px(160.0)).child(
-                                            wp::input()
-                                                .small()
-                                                .placeholder("新快照名称")
-                                                .value(move || Some(new_snap_name.get()))
-                                                .on_change(move |v: &SharedString| {
-                                                    new_snap_name.set(v.clone())
-                                                })
-                                                .on_submit(move |_: &SharedString| {
-                                                    if !snaps_busy.get_untracked()
-                                                        && !is_ro_memo.get_untracked()
-                                                        && !new_snap_name
-                                                            .with_untracked(|n| n.trim().is_empty())
-                                                    {
-                                                        submit_create_snap();
-                                                    }
-                                                }),
-                                        ),
-                                    )
-                                    .child(
-                                        wp::button("创建快照")
-                                            .secondary()
-                                            .small()
-                                            .disabled(move || {
-                                                snaps_busy.get()
-                                                    || is_ro_memo.get()
-                                                    || new_snap_name.with(|n| n.trim().is_empty())
-                                            })
-                                            .on_press(submit_create_snap),
-                                    ),
-                            )
-                            .child(when(
-                                move || snaps_loaded.get() && snaps.with(Vec::is_empty),
-                                || wp::caption("该分区暂无本地快照。"),
-                            ))
-                            .child(each(
-                                move || snaps.get(),
-                                |s: &ApfsSnapshotInfo| format!("{}:{}", s.uuid, s.name),
-                                move |snap_sig, _| {
-                                    view()
-                                        .w_full()
-                                        .px(px(tokens::SPACE_3))
-                                        .py(px(tokens::SPACE_2))
-                                        .bg(move || tokens::background())
-                                        .border_1()
-                                        .border_color(move || tokens::border())
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(tokens::SPACE_2))
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(wp::body(move || snap_sig.get().name))
-                                                .child(wp::caption(move || {
-                                                    let info = snap_sig.get();
-                                                    format!(
-                                                        "XID: {} · {}",
-                                                        info.xid.map_or(
-                                                            "-".to_owned(),
-                                                            |x| x.to_string()
-                                                        ),
-                                                        info.uuid
-                                                    )
-                                                })),
-                                        )
-                                        .child(
-                                            wp::button("只读挂载")
-                                                .secondary()
-                                                .small()
-                                                .disabled(move || snaps_busy.get())
-                                                .on_press(move || {
-                                                    let dev = vol_sig.get_untracked().dev;
-                                                    let name = snap_sig.get_untracked().name;
-                                                    snaps_busy.set(true);
-                                                    spawn(async move {
-                                                        match store
-                                                            .api
-                                                            .post_snapshots_mount(
-                                                                Some(&dev),
-                                                                Some(&name),
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok(_) => {
-                                                                store.show_toast(
+                                    .child(when(
+                                        move || snaps_loaded.get() && snaps.with(Vec::is_empty),
+                                        || wp::caption("该分区暂无本地快照。"),
+                                    ))
+                                    .child(each(
+                                        move || snaps.get(),
+                                        |s: &ApfsSnapshotInfo| format!("{}:{}", s.uuid, s.name),
+                                        move |snap_sig, _| {
+                                            wp::surface()
+                                                .level(wp::SurfaceLevel::Background)
+                                                .bordered(true)
+                                                .w_full()
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(tokens::SPACE_2))
+                                                        .child(
+                                                            view()
+                                                                .flex_col()
+                                                                .gap(px(2.0))
+                                                                .child(wp::body(move || {
+                                                                    snap_sig.get().name
+                                                                }))
+                                                                .child(wp::caption(move || {
+                                                                    let info = snap_sig.get();
                                                                     format!(
-                                                                        "已以快照 {name} 只读挂载"
-                                                                    ),
-                                                                    false,
-                                                                );
-                                                                store.refresh_all();
-                                                            }
-                                                            Err(err) => {
-                                                                store.show_toast(
-                                                                    err.to_string(),
-                                                                    true,
-                                                                );
-                                                            }
-                                                        }
-                                                        snaps_busy.set(false);
-                                                    });
-                                                }),
-                                        )
-                                },
-                            ))
-                    },
-                ))
+                                                                        "XID: {} · {}",
+                                                                        info.xid.map_or(
+                                                                            "-".to_owned(),
+                                                                            |x| x.to_string()
+                                                                        ),
+                                                                        info.uuid
+                                                                    )
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            wp::button("只读挂载")
+                                                                .secondary()
+                                                                .small()
+                                                                .disabled(move || snaps_busy.get())
+                                                                .on_press(move || {
+                                                                    let dev = vol_sig
+                                                                        .get_untracked()
+                                                                        .dev;
+                                                                    let name = snap_sig
+                                                                        .get_untracked()
+                                                                        .name;
+                                                                    snaps_busy.set(true);
+                                                                    spawn(async move {
+                                                                        match store
+                                                                            .api
+                                                                            .post_snapshots_mount(
+                                                                                Some(&dev),
+                                                                                Some(&name),
+                                                                            )
+                                                                            .await
+                                                                        {
+                                                                            Ok(_) => {
+                                                                                store.show_success(format!(
+                                                                                    "已以快照 {name} 只读挂载"
+                                                                                ));
+                                                                                store.refresh_all();
+                                                                            }
+                                                                            Err(err) => {
+                                                                                store.show_error(
+                                                                                    err.to_string(),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        snaps_busy.set(false);
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                        },
+                                    )),
+                            ),
+                        ),
+                )
         },
     )
     .into_element()
@@ -2030,23 +1984,10 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || unsupported_reason_memo.with(Option::is_some),
                     move || {
-                        view()
-                            .w_full()
-                            .p(px(tokens::SPACE_3))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::danger())
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                text("暂不支持挂载此格式")
-                                    .text_size(px(tokens::TYPE_BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || tokens::danger()),
-                            )
-                            .child(wp::caption(move || {
+                        wp::alert()
+                            .danger()
+                            .child(wp::alert_title("暂不支持挂载此格式"))
+                            .child(wp::alert_description(move || {
                                 unsupported_reason_memo.get().unwrap_or_default()
                             }))
                     },
@@ -2054,15 +1995,9 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || readonly_lock_memo.with(Option::is_some),
                     move || {
-                        view()
-                            .w_full()
-                            .p(px(tokens::SPACE_3))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::warning())
-                            .child(wp::caption(move || {
+                        wp::alert()
+                            .warning()
+                            .child(wp::alert_description(move || {
                                 readonly_lock_memo.get().unwrap_or_default()
                             }))
                     },
@@ -2070,38 +2005,18 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || access_denied_memo.get(),
                     move || {
-                        view()
-                            .w_full()
-                            .p(px(tokens::SPACE_3))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::warning())
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(tokens::SPACE_3))
+                        wp::alert()
+                            .warning()
+                            .child(wp::alert_description(move || {
+                                let p = disk_memo
+                                    .with(|d| d.as_ref().map(|x| x.path.clone()))
+                                    .unwrap_or_default();
+                                format!(
+                                    "当前以普通用户运行，无权直接读写物理块设备 {p}（已通过系统设备信息识别分区）。挂载物理移动硬盘需要管理员权限。"
+                                )
+                            }))
                             .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(220.0))
-                                    .child(wp::caption(move || {
-                                        let p = disk_memo
-                                            .with(|d| d.as_ref().map(|x| x.path.clone()))
-                                            .unwrap_or_default();
-                                        format!(
-                                            "当前以普通用户运行，无权直接读写物理块设备 {p}（已通过系统设备信息识别分区）。挂载物理移动硬盘需要管理员权限。"
-                                        )
-                                    })),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(tokens::SPACE_2))
+                                wp::alert_action()
                                     .child(when(
                                         move || can_elevate_memo.get(),
                                         move || {
@@ -2135,17 +2050,9 @@ fn host_disk_overview_tab(
                         })
                     },
                     move || {
-                        view()
-                            .w_full()
-                            .p(px(tokens::SPACE_3))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::accent())
-                            .child(wp::caption(
-                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
-                            ))
+                        wp::alert().info().child(wp::alert_description(
+                            "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
+                        ))
                     },
                 ))
                 .child(when(
@@ -2160,20 +2067,9 @@ fn host_disk_overview_tab(
                         })
                     },
                     move || {
-                        view()
-                            .w_full()
-                            .p(px(tokens::SPACE_3))
-                            .bg(move || tokens::surface())
-                            .border_1()
-                            .border_color(move || tokens::border())
-                            .border_l(px(tokens::ACCENT_BAR))
-                            .border_l_color(move || tokens::danger())
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(tokens::SPACE_3))
-                            .child(wp::caption(move || {
+                        wp::alert()
+                            .danger()
+                            .child(wp::alert_description(move || {
                                 disk_memo.with(|opt| match opt.as_ref() {
                                     Some(x) if x.is_system_disk => {
                                         "此磁盘为系统内置磁盘，默认已锁定以防误操作。".to_owned()
@@ -2184,112 +2080,119 @@ fn host_disk_overview_tab(
                                     _ => "此磁盘未检测到 Apple (APFS/HFS+) 分区，默认已锁定以防误操作。".to_owned(),
                                 })
                             }))
-                            .child(crate::views::compact_toggle(
+                            .child(wp::alert_action().child(crate::views::compact_toggle(
                                 "解除保护锁",
                                 move || store.system_disks_unlocked.get(),
                                 false,
                                 "已解锁",
                                 "已锁定",
                                 move |v| store.system_disks_unlocked.set(v),
-                            ))
+                            )))
                     },
                 ))
                 .child(
-                    view()
+                    wp::surface()
+                        .level(wp::SurfaceLevel::Surface)
+                        .bordered(true)
                         .w_full()
-                        .bg(move || tokens::surface())
-                        .border_1()
-                        .border_color(move || tokens::border())
-                        .flex_col()
                         .child(
-                            view()
-                                .w_full()
-                                .px(px(tokens::SPACE_4))
-                                .py(px(tokens::SPACE_2))
-                                .bg(move || tokens::inset())
-                                .border_b_1()
-                                .border_color(move || tokens::border())
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(tokens::SPACE_3))
-                                .child(view().flex_1().min_w(px(120.0)).child(wp::caption("分区名称")))
-                                .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption("文件系统")))
-                                .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption("容量")))
-                                .child(view().w(px(80.0)).flex_shrink_0().child(wp::caption("加密"))),
-                        )
-                        .child(when(
-                            move || partitions_memo.with(Vec::is_empty),
-                            || {
-                                view()
-                                    .p(px(tokens::SPACE_4))
-                                    .child(wp::caption("未读取到分区表信息。"))
-                            },
-                        ))
-                        .child(each(
-                            move || partitions_memo.get(),
-                            |p: &HostPartitionInfo| format!("{}:{}", p.index, p.start_lba),
-                            move |part_sig, _| {
-                                view()
-                                    .w_full()
-                                    .px(px(tokens::SPACE_4))
-                                    .py(px(tokens::SPACE_3))
-                                    .border_t_1()
-                                    .border_color(move || tokens::border())
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(tokens::SPACE_3))
-                                    .child(
-                                        view().flex_1().min_w(px(120.0)).child(
-                                            text(move || {
-                                                let p = part_sig.get();
-                                                if p.name.trim().is_empty() {
-                                                    format!("分区 {}", p.index)
-                                                } else {
-                                                    p.name
-                                                }
-                                            })
-                                            .text_size(px(tokens::TYPE_BODY))
-                                            .text_color(move || tokens::foreground())
-                                            .number_of_lines(1),
-                                        ),
-                                    )
-                                    .child(view().w(px(100.0)).flex_shrink_0().child(wp::caption(move || {
-                                        let p = part_sig.get();
-                                        if p.fs_type.trim().is_empty() {
-                                            "未知".to_owned()
-                                        } else {
-                                            format_volume_fs_badge(&p.fs_type)
-                                        }
-                                    })))
-                                    .child(
-                                        view().w(px(100.0)).flex_shrink_0().child(
-                                            text(move || {
-                                                format_disk_size_decimal(part_sig.get().size_bytes)
-                                            })
-                                            .font_family(tokens::font_mono())
-                                            .tabular_nums()
-                                            .text_size(px(tokens::TYPE_CAPTION)),
-                                        ),
-                                    )
-                                    .child(
-                                        view()
-                                            .w(px(80.0))
-                                            .flex_shrink_0()
-                                            .flex_row()
-                                            .items_center()
-                                            .child(when(
-                                                move || part_sig.get().encrypted,
-                                                || wp::badge("已加密").variant(BadgeVariant::Warning),
-                                            ))
-                                            .child(when(
-                                                move || !part_sig.get().encrypted,
-                                                || wp::caption("-"),
-                                            )),
-                                    )
-                            },
-                        )),
+                            wp::table()
+                                .accessibility_label("磁盘分区表")
+                                .child(
+                                    wp::table_header().child(
+                                        wp::table_row()
+                                            .child(wp::table_head().title("分区名称"))
+                                            .child(
+                                                wp::table_head()
+                                                    .title("文件系统")
+                                                    .width(Some(100.0)),
+                                            )
+                                            .child(
+                                                wp::table_head()
+                                                    .title("容量")
+                                                    .width(Some(108.0))
+                                                    .numeric(true),
+                                            )
+                                            .child(
+                                                wp::table_head().title("加密").width(Some(86.0)),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    wp::table_body()
+                                        .child(when(
+                                            move || partitions_memo.with(Vec::is_empty),
+                                            || {
+                                                view()
+                                                    .p(px(tokens::SPACE_4))
+                                                    .child(wp::caption("未读取到分区表信息。"))
+                                            },
+                                        ))
+                                        .child(each(
+                                            move || partitions_memo.get(),
+                                            |p: &HostPartitionInfo| {
+                                                format!("{}:{}", p.index, p.start_lba)
+                                            },
+                                            move |part_sig, _| {
+                                                wp::table_row()
+                                                    .child(wp::table_cell().text(move || {
+                                                        let p = part_sig.get();
+                                                        Some(SharedString::from(
+                                                            if p.name.trim().is_empty() {
+                                                                format!("分区 {}", p.index)
+                                                            } else {
+                                                                p.name
+                                                            },
+                                                        ))
+                                                    }))
+                                                    .child(
+                                                        wp::table_cell()
+                                                            .width(Some(100.0))
+                                                            .text(move || {
+                                                                let p = part_sig.get();
+                                                                Some(SharedString::from(
+                                                                    if p.fs_type.trim().is_empty() {
+                                                                        "未知".to_owned()
+                                                                    } else {
+                                                                        format_volume_fs_badge(
+                                                                            &p.fs_type,
+                                                                        )
+                                                                    },
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        wp::table_cell()
+                                                            .width(Some(108.0))
+                                                            .numeric(true)
+                                                            .text(move || {
+                                                                Some(SharedString::from(
+                                                                    format_disk_size_decimal(
+                                                                        part_sig.get().size_bytes,
+                                                                    ),
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        wp::table_cell()
+                                                            .width(Some(86.0))
+                                                            .child(when(
+                                                                move || part_sig.get().encrypted,
+                                                                || {
+                                                                    wp::badge("已加密").variant(
+                                                                        BadgeVariant::Warning,
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .child(when(
+                                                                move || !part_sig.get().encrypted,
+                                                                || wp::caption("-"),
+                                                            )),
+                                                    )
+                                            },
+                                        )),
+                                ),
+                        ),
                 ),
         )
         .into_element()
@@ -2427,25 +2330,21 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                         })),
                 )
                 .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(tokens::SPACE_2))
-                        .p(px(tokens::SPACE_2))
-                        .bg(move || tokens::inset())
-                        .border_1()
-                        .border_color(move || tokens::border())
+                    wp::table()
+                        .accessibility_label("宿主机冲突分区列表")
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .justify_between()
-                                .gap(px(tokens::SPACE_3))
-                                .child(wp::caption("设备"))
-                                .child(wp::caption("挂载点"))
-                                .child(wp::caption("格式 / 模式")),
+                            wp::table_header().child(
+                                wp::table_row()
+                                    .child(wp::table_head().title("设备").width(Some(100.0)))
+                                    .child(wp::table_head().title("挂载点"))
+                                    .child(
+                                        wp::table_head()
+                                            .title("格式 / 模式")
+                                            .width(Some(108.0)),
+                                    ),
+                            ),
                         )
-                        .child(each(
+                        .child(wp::table_body().child(each(
                             move || {
                                 store
                                     .host_conflict_modal
@@ -2455,31 +2354,25 @@ pub fn host_conflict_dialog(store: AppStore) -> AnyElement {
                             },
                             |c| format!("{}:{}", c.source, c.mount_point),
                             move |item_sig, _| {
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .justify_between()
-                                    .gap(px(tokens::SPACE_3))
-                                    .border_t_1()
-                                    .border_color(move || tokens::border())
-                                    .pt(px(tokens::SPACE_1))
+                                wp::table_row()
                                     .child(
-                                        text(move || item_sig.get().source)
-                                            .font_family(tokens::font_mono())
-                                            .text_size(px(tokens::TYPE_CAPTION)),
+                                        wp::table_cell()
+                                            .width(Some(100.0))
+                                            .child(wp::code(move || item_sig.get().source)),
                                     )
                                     .child(
-                                        text(move || item_sig.get().mount_point)
-                                            .font_family(tokens::font_mono())
-                                            .text_size(px(tokens::TYPE_CAPTION)),
+                                        wp::table_cell()
+                                            .child(wp::code(move || item_sig.get().mount_point)),
                                     )
-                                    .child(wp::caption(move || {
-                                        let c = item_sig.get();
-                                        let mode = if c.read_only { "只读" } else { "读写" };
-                                        format!("{} / {mode}", c.fstype)
-                                    }))
+                                    .child(
+                                        wp::table_cell().width(Some(108.0)).text(move || {
+                                            let c = item_sig.get();
+                                            let mode = if c.read_only { "只读" } else { "读写" };
+                                            Some(SharedString::from(format!("{} / {mode}", c.fstype)))
+                                        }),
+                                    )
                             },
-                        )),
+                        ))),
                 )
                 .child(when(
                     move || !can_auto.get() && blocked_reason.with(Option::is_some),
@@ -2547,24 +2440,22 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                         })),
                 )
                 .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(tokens::SPACE_2))
-                        .p(px(tokens::SPACE_2))
-                        .bg(move || tokens::inset())
-                        .border_1()
-                        .border_color(move || tokens::border())
+                    wp::table()
+                        .accessibility_label("占用进程列表")
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .justify_between()
-                                .child(wp::caption("PID"))
-                                .child(wp::caption("进程名"))
-                                .child(wp::caption("用户")),
+                            wp::table_header().child(
+                                wp::table_row()
+                                    .child(
+                                        wp::table_head()
+                                            .title("PID")
+                                            .width(Some(84.0))
+                                            .numeric(true),
+                                    )
+                                    .child(wp::table_head().title("进程名"))
+                                    .child(wp::table_head().title("用户").width(Some(100.0))),
+                            ),
                         )
-                        .child(each(
+                        .child(wp::table_body().child(each(
                             move || {
                                 store
                                     .busy_modal
@@ -2574,29 +2465,28 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                             },
                             |p| format!("{}-{}", p.pid, p.kind),
                             move |proc_sig, _| {
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .justify_between()
-                                    .gap(px(tokens::SPACE_3))
-                                    .border_t_1()
-                                    .border_color(move || tokens::border())
-                                    .pt(px(tokens::SPACE_1))
+                                wp::table_row()
                                     .child(
-                                        text(move || proc_sig.get().pid.to_string())
-                                            .font_family(tokens::font_mono())
-                                            .tabular_nums()
-                                            .text_size(px(tokens::TYPE_CAPTION)),
+                                        wp::table_cell()
+                                            .width(Some(84.0))
+                                            .numeric(true)
+                                            .text(move || {
+                                                Some(SharedString::from(
+                                                    proc_sig.get().pid.to_string(),
+                                                ))
+                                            }),
                                     )
-                                    .child(wp::body(move || proc_sig.get().comm))
-                                    .child(wp::caption(move || {
-                                        proc_sig
-                                            .get()
-                                            .user
-                                            .unwrap_or_else(|| "-".to_owned())
+                                    .child(wp::table_cell().text(move || Some(proc_sig.get().comm.into())))
+                                    .child(wp::table_cell().width(Some(100.0)).text(move || {
+                                        Some(SharedString::from(
+                                            proc_sig
+                                                .get()
+                                                .user
+                                                .unwrap_or_else(|| "-".to_owned()),
+                                        ))
                                     }))
                             },
-                        )),
+                        ))),
                 )
                 .child(
                     wp::dialog_footer()
@@ -2653,7 +2543,7 @@ pub fn confirm_action_dialog(store: AppStore) -> AnyElement {
             .with(|m| m.as_ref().is_some_and(|x| x.danger))
     });
 
-    wp::dialog()
+    wp::alert_dialog()
         .open(move || Some(store.confirm_modal.with(Option::is_some)))
         .on_open_change(move |open: &bool| {
             if !*open {
@@ -2661,17 +2551,17 @@ pub fn confirm_action_dialog(store: AppStore) -> AnyElement {
             }
         })
         .child(
-            wp::dialog_content()
+            wp::alert_dialog_content()
                 .child(
-                    wp::dialog_header()
-                        .child(wp::dialog_title().text(move || {
+                    wp::alert_dialog_header()
+                        .child(wp::alert_dialog_title().text(move || {
                             store
                                 .confirm_modal
                                 .get()
                                 .map(|m| m.title)
                                 .unwrap_or_default()
                         }))
-                        .child(wp::dialog_description().text(move || {
+                        .child(wp::alert_dialog_description().text(move || {
                             store
                                 .confirm_modal
                                 .get()
@@ -2680,28 +2570,29 @@ pub fn confirm_action_dialog(store: AppStore) -> AnyElement {
                         })),
                 )
                 .child(
-                    wp::dialog_footer()
+                    wp::alert_dialog_footer()
                         .child(
-                            wp::button(move || {
-                                store
-                                    .confirm_modal
-                                    .get()
-                                    .map(|m| m.confirm_label)
-                                    .unwrap_or_else(|| "确认".to_owned())
-                            })
-                            .variant(move || {
-                                if is_danger.get() {
-                                    ButtonVariant::Danger
-                                } else {
-                                    ButtonVariant::Primary
-                                }
-                            })
-                            .disabled(move || store.action_busy.get())
-                            .on_press(move || store.confirm_pending_action()),
+                            wp::alert_dialog_action()
+                                .label(move || {
+                                    store
+                                        .confirm_modal
+                                        .get()
+                                        .map(|m| m.confirm_label)
+                                        .unwrap_or_else(|| "确认".to_owned())
+                                })
+                                .variant(move || {
+                                    Some(if is_danger.get() {
+                                        ButtonVariant::Danger
+                                    } else {
+                                        ButtonVariant::Primary
+                                    })
+                                })
+                                .disabled(move || store.action_busy.get())
+                                .on_press(move || store.confirm_pending_action()),
                         )
                         .child(
-                            wp::button("取消")
-                                .secondary()
+                            wp::alert_dialog_cancel()
+                                .label("取消")
                                 .on_press(move || store.dismiss_confirm_modal()),
                         ),
                 ),

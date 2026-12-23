@@ -91,6 +91,11 @@ pub fn install_desktop_tray(store: AppStore) {
     });
 }
 
+pub fn notify_desktop(id: &str, title: &str, body: &str) {
+    let note = Notification::new(id.to_owned(), title.to_owned(), body.to_owned());
+    let _ = show_notification(note);
+}
+
 pub fn notify_hotplug(
     ev: &HotplugPromptEvent,
     main_open: bool,
@@ -107,12 +112,11 @@ pub fn notify_hotplug(
     } else {
         ev.fs_summary.as_str()
     };
-    let note = Notification::new(
-        format!("anymacfs-hotplug-{}", ev.seq),
+    notify_desktop(
+        &format!("anymacfs-hotplug-{}", ev.seq),
         "检测到新插入磁盘",
-        format!("{model} ({size} · {fs})"),
+        &format!("{model} ({size} · {fs})"),
     );
-    let _ = show_notification(note);
     if !main_open {
         tray_popup_open.set(true);
     }
@@ -146,6 +150,28 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
         .border_color(move || tokens::border())
         .text_color(move || tokens::foreground())
         .child(tray_header(store))
+        .child(when(
+            move || store.tray_notice.with(Option::is_some),
+            move || {
+                wp::error_bar(move || {
+                    store
+                        .tray_notice
+                        .get()
+                        .map(|n| n.message)
+                        .unwrap_or_default()
+                })
+                .open(move || Some(store.tray_notice.with(Option::is_some)))
+                .tone(move || {
+                    store
+                        .tray_notice
+                        .get()
+                        .map(|n| n.tone)
+                        .unwrap_or(wp::ErrorBarTone::Info)
+                })
+                .close_label("关闭")
+                .on_close(move || store.dismiss_tray_notice())
+            },
+        ))
         .child(tray_hotplug_card(store))
         .child(
             scroll()
@@ -161,16 +187,9 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
                         .child(when(
                             move || active_mounts.with(Vec::is_empty) && ext_disks.with(Vec::is_empty),
                             || {
-                                view()
-                                    .w_full()
-                                    .p(px(tokens::SPACE_4))
-                                    .bg(move || tokens::surface())
-                                    .border_1()
-                                    .border_color(move || tokens::border())
-                                    .flex_col()
-                                    .gap(px(tokens::SPACE_1))
-                                    .child(wp::body("未检测到外置磁盘"))
-                                    .child(wp::caption("插入 Mac 移动硬盘或挂载磁盘镜像。"))
+                                wp::empty_state("未检测到外置磁盘")
+                                    .icon(IconName::Disk)
+                                    .description("插入 Mac 移动硬盘或挂载磁盘镜像。")
                             },
                         ))
                         .child(each(
@@ -251,10 +270,9 @@ fn tray_header(store: AppStore) -> AnyElement {
                         }),
                 )
                 .child(
-                    wp::button("关闭")
+                    wp::icon_button(IconName::Close, "关闭快捷小窗")
                         .ghost()
                         .small()
-                        .accessibility_label("关闭快捷小窗")
                         .on_press(move || store.tray_popup_open.set(false)),
                 ),
         )
@@ -268,72 +286,62 @@ fn tray_hotplug_card(store: AppStore) -> AnyElement {
             let ev_sig = computed(move || store.active_hotplug_event());
             view()
                 .w_full()
-                .p(px(tokens::SPACE_3))
-                .bg(move || tokens::surface())
                 .border_b_1()
                 .border_color(move || tokens::border())
-                .border_l(px(tokens::ACCENT_BAR))
-                .border_l_color(move || tokens::accent())
-                .flex_col()
-                .gap(px(tokens::SPACE_2))
                 .child(
-                    text(move || {
-                        if let Some(ev) = ev_sig.get() {
-                            let model = if ev.model.trim().is_empty() {
-                                ev.device
+                    wp::alert()
+                        .info()
+                        .child(wp::alert_title(move || {
+                            if let Some(ev) = ev_sig.get() {
+                                let model = if ev.model.trim().is_empty() {
+                                    ev.device
+                                } else {
+                                    ev.model
+                                };
+                                format!(
+                                    "新插入: {model} ({})",
+                                    format_disk_size_decimal(ev.size_bytes)
+                                )
                             } else {
-                                ev.model
-                            };
-                            format!(
-                                "新插入: {model} ({})",
-                                format_disk_size_decimal(ev.size_bytes)
-                            )
-                        } else {
-                            String::new()
-                        }
-                    })
-                    .text_size(px(tokens::TYPE_CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || tokens::foreground()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens::SPACE_2))
+                                String::new()
+                            }
+                        }))
                         .child(
-                            wp::button("立即挂载")
-                                .primary()
-                                .small()
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                        store.mount_target(ev.device, false);
-                                    }
-                                }),
-                        )
-                        .child(
-                            wp::button("只读")
-                                .secondary()
-                                .small()
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                        store.mount_target(ev.device, true);
-                                    }
-                                }),
-                        )
-                        .child(
-                            wp::button("忽略")
-                                .ghost()
-                                .small()
-                                .on_press(move || {
-                                    if let Some(ev) = ev_sig.get_untracked() {
-                                        store.dismiss_hotplug(ev.seq);
-                                    }
-                                }),
+                            wp::alert_action()
+                                .child(
+                                    wp::button("立即挂载")
+                                        .primary()
+                                        .small()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                                store.mount_target(ev.device, false);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    wp::button("只读")
+                                        .secondary()
+                                        .small()
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                                store.mount_target(ev.device, true);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    wp::button("忽略")
+                                        .ghost()
+                                        .small()
+                                        .on_press(move || {
+                                            if let Some(ev) = ev_sig.get_untracked() {
+                                                store.dismiss_hotplug(ev.seq);
+                                            }
+                                        }),
+                                ),
                         ),
                 )
         },
@@ -349,13 +357,11 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
     let init = entry_sig.get_untracked();
     let mount_id_err = init.mount_id.clone();
 
-    view()
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
         .w_full()
         .p(px(tokens::SPACE_3))
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_col()
         .gap(px(tokens::SPACE_2))
         .child(
             view()
@@ -782,68 +788,71 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
 }
 
 fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> AnyElement {
-    view()
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
         .w_full()
         .p(px(tokens::SPACE_3))
-        .bg(move || tokens::surface())
-        .border_1()
-        .border_color(move || tokens::border())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(tokens::SPACE_2))
         .child(
             view()
+                .w_full()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap(px(tokens::SPACE_2))
-                .min_w_0()
-                .flex_1()
-                .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
-                    if disk_sig.with(|d| d.has_apple_fs) {
-                        tokens::accent_light()
-                    } else {
-                        tokens::dim()
-                    }
-                }))
                 .child(
                     view()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
                         .min_w_0()
+                        .flex_1()
+                        .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
+                            if disk_sig.with(|d| d.has_apple_fs) {
+                                tokens::accent_light()
+                            } else {
+                                tokens::dim()
+                            }
+                        }))
                         .child(
-                            text(move || {
-                                let d = disk_sig.get();
-                                if d.model.trim().is_empty() {
-                                    d.path
-                                } else {
-                                    d.model
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .number_of_lines(1),
-                        )
-                        .child(
-                            text(move || {
-                                let d = disk_sig.get();
-                                let fs = crate::views::detail::host_disk_fs_summary(&d);
-                                format!("{} · {fs}", format_disk_size_decimal(d.size_bytes))
-                            })
-                            .text_size(px(11.0))
-                            .text_color(move || tokens::subtle())
-                            .number_of_lines(1),
+                            view()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    text(move || {
+                                        let d = disk_sig.get();
+                                        if d.model.trim().is_empty() {
+                                            d.path
+                                        } else {
+                                            d.model
+                                        }
+                                    })
+                                    .text_size(px(13.0))
+                                    .number_of_lines(1),
+                                )
+                                .child(
+                                    text(move || {
+                                        let d = disk_sig.get();
+                                        let fs = crate::views::detail::host_disk_fs_summary(&d);
+                                        format!("{} · {fs}", format_disk_size_decimal(d.size_bytes))
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(move || tokens::subtle())
+                                    .number_of_lines(1),
+                                ),
                         ),
+                )
+                .child(
+                    wp::button("挂载")
+                        .primary()
+                        .small()
+                        .disabled(move || store.action_busy.get())
+                        .on_press(move || {
+                            let d = disk_sig.get_untracked();
+                            let ro = store.is_ro_preferred(&d.path, d.read_only);
+                            store.mount_target(d.path, ro);
+                        }),
                 ),
-        )
-        .child(
-            wp::button("挂载")
-                .primary()
-                .small()
-                .disabled(move || store.action_busy.get())
-                .on_press(move || {
-                    let d = disk_sig.get_untracked();
-                    let ro = store.is_ro_preferred(&d.path, d.read_only);
-                    store.mount_target(d.path, ro);
-                }),
         )
         .into_element()
 }
