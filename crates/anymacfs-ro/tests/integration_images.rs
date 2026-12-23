@@ -496,13 +496,34 @@ fn apfs_multivol_routing_and_volume_filter() {
     assert!(!single_vfs.is_multi_volume());
 }
 
+fn find_basesystem_artifact(filename: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cache_dir) = std::env::var("CACHE_DIR") {
+        if !cache_dir.trim().is_empty() {
+            candidates.push(PathBuf::from(cache_dir).join("sequoia").join(filename));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".cache/anymacfs/sequoia")
+                    .join(filename),
+            );
+        }
+    }
+    candidates.push(repo_root().join(".tmp/cache-sudo/sequoia").join(filename));
+    candidates.push(repo_root().join(".tmp/m1-cache/sequoia").join(filename));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 #[test]
 fn dmg_image_opens_read_only_if_present() {
-    let dmg = PathBuf::from("/home/xxnuo/.cache/anymacfs/sequoia/BaseSystem.dmg");
-    if !dmg.exists() {
-        eprintln!("skipping: {} not found", dmg.display());
+    let Some(dmg) = find_basesystem_artifact("BaseSystem.dmg") else {
+        eprintln!("skipping: no BaseSystem.dmg found in candidate paths");
         return;
-    }
+    };
+    eprintln!("testing real BaseSystem.dmg: {}", dmg.display());
     let session = RoDiskSession::open(&dmg, &RoOpenOptions::default()).expect("open BaseSystem.dmg");
     assert!(session.is_dmg());
     let vfs = session
@@ -510,4 +531,137 @@ fn dmg_image_opens_read_only_if_present() {
         .expect("build_vfs BaseSystem.dmg");
     let entries = vfs.readdir(FUSE_ROOT_ID, 0, 128).expect("readdir DMG root");
     assert!(entries.iter().any(|e| e.name == "System"));
+
+    let plist_ino = resolve_path(&vfs, "/System/Library/CoreServices/SystemVersion.plist");
+    let plist_bytes = read_all(&vfs, plist_ino);
+    assert!(
+        plist_bytes.starts_with(b"<?xml") || plist_bytes.starts_with(b"bplist"),
+        "unexpected SystemVersion.plist header: {:?}",
+        &plist_bytes[..plist_bytes.len().min(16)]
+    );
+    let plist_text = String::from_utf8_lossy(&plist_bytes);
+    assert!(
+        plist_text.contains("15."),
+        "expected Sequoia 15.x in SystemVersion.plist, got: {plist_text}"
+    );
+
+    let mount_ino = resolve_path(&vfs, "/sbin/mount");
+    let mount_bytes = read_all(&vfs, mount_ino);
+    assert!(
+        mount_bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]),
+        "expected MH_MAGIC_64 for /sbin/mount"
+    );
+
+    if let Some(raw) = find_basesystem_artifact("BaseSystem.raw") {
+        let raw_session =
+            RoDiskSession::open(&raw, &RoOpenOptions::default()).expect("open BaseSystem.raw");
+        assert!(!raw_session.is_dmg());
+        let raw_vfs = raw_session
+            .build_vfs(None, RoVfsOptions::default())
+            .expect("build_vfs BaseSystem.raw");
+        let raw_plist = read_all(
+            &raw_vfs,
+            resolve_path(&raw_vfs, "/System/Library/CoreServices/SystemVersion.plist"),
+        );
+        let raw_mount = read_all(&raw_vfs, resolve_path(&raw_vfs, "/sbin/mount"));
+        assert_eq!(
+            sha256_hex(&plist_bytes),
+            sha256_hex(&raw_plist),
+            "DMG vs RAW SystemVersion.plist SHA-256 mismatch"
+        );
+        assert_eq!(
+            sha256_hex(&mount_bytes),
+            sha256_hex(&raw_mount),
+            "DMG vs RAW /sbin/mount SHA-256 mismatch"
+        );
+        eprintln!("DMG vs RAW cross-check passed for SystemVersion.plist and /sbin/mount");
+    }
+}
+
+#[test]
+fn bare_partition_without_gpt_opens_read_only() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let img = repo_root().join(".tmp/test-disks/apfs_plain.img");
+    if !img.exists() {
+        eprintln!("skipping: {} not found", img.display());
+        return;
+    }
+
+    // Open GPT image first to read expected files and partition geometry.
+    let gpt_src = atlas_fs_core::io::file::FileSource::open(&img).expect("FileSource::open");
+    let map = atlas_partition::read(&gpt_src)
+        .expect("read GPT")
+        .expect("GPT present");
+    let part = map
+        .partitions
+        .iter()
+        .find(|p| p.hint == atlas_partition::TypeHint::Apfs)
+        .expect("APFS partition");
+
+    let tmp_dir = repo_root().join(format!(".tmp/ro-bare-part-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let bare_path = tmp_dir.join("bare_apfs.img");
+
+    // Copy partition slice sparsely (skip all-zero chunks so it stays tiny on disk).
+    let copy_res = (|| {
+        let mut src = fs::File::open(&img).unwrap();
+        let mut dst = fs::File::create(&bare_path).unwrap();
+        src.seek(SeekFrom::Start(part.start)).unwrap();
+        dst.set_len(part.len).unwrap();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut rem = part.len;
+        let mut off = 0u64;
+        while rem > 0 {
+            let n = rem.min(buf.len() as u64) as usize;
+            src.read_exact(&mut buf[..n]).unwrap();
+            if buf[..n].iter().any(|&b| b != 0) {
+                dst.seek(SeekFrom::Start(off)).unwrap();
+                dst.write_all(&buf[..n]).unwrap();
+            }
+            off += n as u64;
+            rem -= n as u64;
+        }
+        dst.flush().unwrap();
+
+        let gpt_session =
+            RoDiskSession::open(&img, &RoOpenOptions::default()).expect("open GPT apfs_plain");
+        let gpt_vfs = gpt_session.build_vfs(None, RoVfsOptions::default()).unwrap();
+
+        let bare_session =
+            RoDiskSession::open(&bare_path, &RoOpenOptions::default()).expect("open bare APFS");
+        assert_eq!(bare_session.partition_scheme(), Some("raw"));
+        let bare_vfs = bare_session.build_vfs(None, RoVfsOptions::default()).unwrap();
+
+        let mut checked = 0usize;
+        let mut stack = vec![(FUSE_ROOT_ID, String::new())];
+        while let Some((dir_ino, prefix)) = stack.pop() {
+            for ent in gpt_vfs.readdir(dir_ino, 0, 256).unwrap() {
+                let rel = if prefix.is_empty() {
+                    format!("/{}", ent.name)
+                } else {
+                    format!("{prefix}/{}", ent.name)
+                };
+                match ent.kind {
+                    RoFileKind::Directory => stack.push((ent.ino, rel)),
+                    RoFileKind::RegularFile => {
+                        let bare_ino = resolve_path(&bare_vfs, &rel);
+                        assert_eq!(
+                            sha256_hex(&read_all(&gpt_vfs, ent.ino)),
+                            sha256_hex(&read_all(&bare_vfs, bare_ino)),
+                            "bare vs GPT SHA-256 mismatch for {rel}"
+                        );
+                        checked += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(checked > 0, "expected >=1 file verified on bare APFS partition");
+        eprintln!("bare APFS partition verified: scheme=raw files={checked}");
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    copy_res
 }

@@ -59,6 +59,7 @@ build_web() {
     echo "[build-ui] Building web bundle via nsh..."
     rm -rf "$WEB_TMP_OUT"
     mkdir -p "$WEB_TMP_OUT"
+    rm -rf "$UI_DIR/target/wasm32-unknown-unknown/web" "$UI_DIR/.nsh/rust-describe/web-runtime/nsh-rust-browser.wasm"
     (cd "$UI_DIR" && nsh package --target web --out "$WEB_TMP_OUT")
 
     local index_html web_src_dir

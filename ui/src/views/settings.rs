@@ -140,9 +140,27 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
             .get()
             .unwrap_or_else(|| store.status.with(|s| s.idle_timeout_secs))
     });
+    let has_native_only = computed(move || {
+        store.status.with(|s| {
+            let vm_running = s.resources.vm_running;
+            if vm_running {
+                return false;
+            }
+            let mut mounted = s
+                .mounts
+                .iter()
+                .filter(|m| m.phase == crate::types::SessionPhase::Mounted)
+                .peekable();
+            mounted.peek().is_some()
+                && mounted.all(|m| crate::types::is_native_engine(m.engine.as_deref()))
+        })
+    });
     let vm_state = computed(move || {
         let lang = store.lang.get();
-        if store.mounted_count() > 0 {
+        let vm_running = store.status.with(|s| s.resources.vm_running);
+        if has_native_only.get() {
+            lang.pick("未启动（仅原生只读挂载）", "Not running (Native RO only)")
+        } else if vm_running || store.mounted_count() > 0 {
             lang.pick("运行中（有活动挂载）", "Running (active mounts)")
         } else if store.status.with(|s| s.auto_slept) {
             lang.pick("已休眠 · 内存已释放", "Sleeping · RAM freed")
@@ -218,7 +236,12 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                                 wp::badge(move || vm_state.get())
                                     .preserve_case(true)
                                     .variant(move || {
-                                        if store.mounted_count() > 0 {
+                                        let vm_running = store
+                                            .status
+                                            .with(|s| s.resources.vm_running);
+                                        if !has_native_only.get()
+                                            && (vm_running || store.mounted_count() > 0)
+                                        {
                                             BadgeVariant::Success
                                         } else {
                                             BadgeVariant::Info

@@ -1595,12 +1595,13 @@ mod tests {
                         Some(libc::EROFS)
                     );
                     assert_eq!(
-                        OpenOptions::new()
-                            .read(true)
-                            .truncate(true)
-                            .open(&p)
-                            .unwrap_err()
-                            .raw_os_error(),
+                        std::os::unix::fs::OpenOptionsExt::custom_flags(
+                            OpenOptions::new().read(true),
+                            libc::O_TRUNC,
+                        )
+                        .open(&p)
+                        .unwrap_err()
+                        .raw_os_error(),
                         Some(libc::EROFS)
                     );
                     assert_eq!(
@@ -1927,6 +1928,99 @@ mod tests {
 
         let stats = guard.handle.as_ref().unwrap().stats();
         assert!(stats.ops_total > 0);
+        assert_eq!(stats.write_bytes, 0);
+
+        guard.unmount().await;
+    }
+
+    fn find_basesystem_dmg() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(cache_dir) = std::env::var("CACHE_DIR") {
+            if !cache_dir.trim().is_empty() {
+                candidates.push(PathBuf::from(cache_dir).join("sequoia/BaseSystem.dmg"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                candidates.push(PathBuf::from(home).join(".cache/anymacfs/sequoia/BaseSystem.dmg"));
+            }
+        }
+        candidates.push(fixture_path(".tmp/cache-sudo/sequoia/BaseSystem.dmg"));
+        candidates.push(fixture_path(".tmp/m1-cache/sequoia/BaseSystem.dmg"));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_fuse_basesystem_dmg() {
+        if !can_mount_fuse() {
+            eprintln!("skipping live_fuse_basesystem_dmg: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        let Some(dmg) = find_basesystem_dmg() else {
+            eprintln!("skipping live_fuse_basesystem_dmg: no BaseSystem.dmg found");
+            return;
+        };
+        let session = RoDiskSession::open(&dmg, &RoOpenOptions::default())
+            .expect("open BaseSystem.dmg via atlas-dmg");
+        assert!(session.is_dmg());
+        let vfs = Arc::new(
+            session
+                .build_vfs(
+                    None,
+                    RoVfsOptions {
+                        ignore_permissions: true,
+                        puid: unsafe { libc::geteuid() },
+                        pgid: unsafe { libc::getegid() },
+                        max_open_handles: 0,
+                    },
+                )
+                .expect("build DMG vfs"),
+        );
+
+        let mp = fixture_path(".tmp/fuse-ro-tests/basesystem_dmg");
+        let cfg = FuseMountConfig {
+            mount_point: mp.clone(),
+            read_only: false,
+            ignore_permissions: true,
+            puid: unsafe { libc::geteuid() },
+            pgid: unsafe { libc::getegid() },
+            worker_count: 8,
+            fast_disk_bus: false,
+        };
+        let handle = mount_and_serve_ro(cfg, vfs, &[])
+            .await
+            .expect("mount BaseSystem.dmg");
+        let guard = RoMountGuard {
+            handle: Some(handle),
+            mount_point: mp.clone(),
+        };
+
+        let mp_verify = mp.clone();
+        tokio::task::spawn_blocking(move || {
+            let plist = fs::read(mp_verify.join("System/Library/CoreServices/SystemVersion.plist"))
+                .expect("read SystemVersion.plist from DMG mount");
+            assert!(
+                plist.starts_with(b"<?xml") || plist.starts_with(b"bplist"),
+                "unexpected plist header"
+            );
+            assert!(
+                String::from_utf8_lossy(&plist).contains("15."),
+                "expected macOS 15.x in SystemVersion.plist"
+            );
+            let mount_bin =
+                fs::read(mp_verify.join("sbin/mount")).expect("read /sbin/mount from DMG mount");
+            assert!(
+                mount_bin.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]),
+                "expected MH_MAGIC_64 for /sbin/mount"
+            );
+            verify_write_erofs(&mp_verify);
+        })
+        .await
+        .expect("DMG FUSE verify task panicked");
+
+        let stats = guard.handle.as_ref().unwrap().stats();
+        assert!(stats.ops_total > 0);
+        assert!(stats.read_bytes > 0);
         assert_eq!(stats.write_bytes, 0);
 
         guard.unmount().await;
