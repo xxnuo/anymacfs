@@ -1076,7 +1076,7 @@ pub(crate) fn selection_for_disk_id(
     let hfs_volumes = disk
         .partitions
         .iter()
-        .filter(|p| matches!(p.fs_type.as_str(), "hfs" | "exfat" | "msdos" | "ntfs"))
+        .filter(|p| lifecycle::is_mountable_non_apfs_fs(&p.fs_type))
         .cloned()
         .collect();
     Some(TargetDiskSelection {
@@ -1084,6 +1084,13 @@ pub(crate) fn selection_for_disk_id(
         containers,
         hfs_volumes,
     })
+}
+
+pub(crate) fn is_read_only_volume_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type.trim().to_ascii_lowercase().as_str(),
+        "ntfs" | "cd9660" | "iso9660" | "udf"
+    )
 }
 
 fn format_lifecycle_error(err: &LifecycleError) -> String {
@@ -2980,7 +2987,7 @@ impl MountController for LiveWebController {
                     } else {
                         host_mp.join(subpath.trim_start_matches('/'))
                     };
-                    let vol_ro = effective_ro || v.fs_type.eq_ignore_ascii_case("ntfs");
+                    let vol_ro = effective_ro || is_read_only_volume_fs(&v.fs_type);
                     MountedVolumeStatus {
                         vol_id: v.vol_id,
                         mount_id: Some(mount_id.clone()),
@@ -3977,6 +3984,66 @@ mod tests {
         assert_eq!(sel.containers.len(), 1);
         assert_eq!(sel.containers[0].container_dev, "disk37");
         assert!(collect_locked_target_volumes(&sel, None).is_empty());
+
+        let optical_list = ListDisksResponse {
+            disks: vec![DiskInfo {
+                dev_id: "disk5".into(),
+                size_bytes: 16 * 1024 * 1024,
+                sector_size: 2048,
+                protocol: "PCI".into(),
+                media_name: "Optical".into(),
+                removable: true,
+                internal: false,
+                ejectable: true,
+                partitions: vec![
+                    VolumeInfo {
+                        dev_id: "disk5".into(),
+                        name: "ISO".into(),
+                        uuid: String::new(),
+                        fs_type: "cd9660".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 8 * 1024 * 1024,
+                        free_bytes: 0,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk5s1".into(),
+                        name: "ISO9660".into(),
+                        uuid: String::new(),
+                        fs_type: "iso9660".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 4 * 1024 * 1024,
+                        free_bytes: 0,
+                    },
+                    VolumeInfo {
+                        dev_id: "disk5s2".into(),
+                        name: "UDF".into(),
+                        uuid: String::new(),
+                        fs_type: "UDF".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 4 * 1024 * 1024,
+                        free_bytes: 0,
+                    },
+                ],
+            }],
+            containers: vec![],
+        };
+        let optical_sel = selection_for_disk_id(&optical_list, "disk5").expect("must find disk5");
+        assert_eq!(optical_sel.hfs_volumes.len(), 3);
+        assert!(is_read_only_volume_fs("ntfs"));
+        assert!(is_read_only_volume_fs("cd9660"));
+        assert!(is_read_only_volume_fs("iso9660"));
+        assert!(is_read_only_volume_fs("UDF"));
+        assert!(!is_read_only_volume_fs("apfs"));
+        assert!(!is_read_only_volume_fs("exfat"));
 
         let err = LifecycleError::Rpc(RpcError::RemoteErrno {
             opcode: anymacfs_proto::Opcode::MountVolumes,

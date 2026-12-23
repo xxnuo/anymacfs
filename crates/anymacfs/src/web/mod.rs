@@ -1594,6 +1594,8 @@ pub(crate) fn build_hotplug_fs_summary(disk: &HostDiskInfo) -> String {
             "exfat" => "exFAT".to_string(),
             "fat32" | "vfat" => "FAT32".to_string(),
             "ntfs" => "NTFS".to_string(),
+            "cd9660" | "iso9660" => "ISO 9660".to_string(),
+            "udf" => "UDF".to_string(),
             "ext4" => "ext4".to_string(),
             _ => raw.to_string(),
         };
@@ -3050,6 +3052,38 @@ mod tests {
         let apple_usb = make_disk("/dev/sdb", false, false, false, true, true);
         assert!(is_hotplug_prompt_eligible(&apple_usb, &mounted));
         assert_eq!(build_hotplug_fs_summary(&apple_usb), "EFI, APFS (FileVault)");
+
+        let mut optical = make_disk("/dev/sr0", false, false, true, true, false);
+        optical.partitions = vec![
+            HostPartitionInfo {
+                index: 1,
+                name: "ISO".to_string(),
+                type_guid: String::new(),
+                fs_type: "cd9660".to_string(),
+                start_lba: 0,
+                size_bytes: 16 * 1024 * 1024,
+                encrypted: false,
+            },
+            HostPartitionInfo {
+                index: 2,
+                name: "ISO9660".to_string(),
+                type_guid: String::new(),
+                fs_type: "ISO9660".to_string(),
+                start_lba: 0,
+                size_bytes: 16 * 1024 * 1024,
+                encrypted: false,
+            },
+            HostPartitionInfo {
+                index: 3,
+                name: "UDF".to_string(),
+                type_guid: String::new(),
+                fs_type: "udf".to_string(),
+                start_lba: 0,
+                size_bytes: 16 * 1024 * 1024,
+                encrypted: false,
+            },
+        ];
+        assert_eq!(build_hotplug_fs_summary(&optical), "ISO 9660, UDF");
 
         let sys_disk = make_disk("/dev/sda", true, false, true, true, true);
         assert!(!is_hotplug_prompt_eligible(&sys_disk, &mounted));

@@ -15,7 +15,8 @@ use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::ensure_recovery_dmg;
 use anymacfs_proto::control::{
     ApfsContainerInfo, DiskInfo, ListDisksResponse, MountSnapshotRequest, MountVolumesRequest,
-    MountedVolume, UnlockVolumeRequest, UnmountAllRequest, UnmountAllResponse, VolumeInfo,
+    MountedVolume, ProbeDiskSlotRequest, ProbeDiskSlotResponse, UnlockVolumeRequest,
+    UnmountAllRequest, UnmountAllResponse, VolumeInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -82,7 +83,10 @@ pub enum LifecycleError {
     Dmg(#[from] anymacfs_dmg::DmgError),
 
     #[error("QEMU 虚拟机启动或运行失败: {0}")]
-    Qemu(#[from] crate::qemu::QemuError),
+    Qemu(crate::qemu::QemuError),
+
+    #[error("{0}")]
+    UnsupportedDiskFormat(String),
 
     #[error("Agent RPC 通信失败: {0}")]
     Rpc(#[from] RpcError),
@@ -107,6 +111,17 @@ pub enum LifecycleError {
 
     #[error("I/O 错误: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<crate::qemu::QemuError> for LifecycleError {
+    fn from(err: crate::qemu::QemuError) -> Self {
+        match err {
+            crate::qemu::QemuError::UnsupportedDiskFormat(reason) => {
+                Self::UnsupportedDiskFormat(reason)
+            }
+            other => Self::Qemu(other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +548,36 @@ pub async fn await_all_apfs_containers_synthesized(
     }
 }
 
+pub(crate) fn is_mountable_non_apfs_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type.trim().to_ascii_lowercase().as_str(),
+        "hfs" | "exfat" | "msdos" | "ntfs" | "cd9660" | "iso9660" | "udf"
+    )
+}
+
+fn selection_from_probe_response(
+    probe_resp: ProbeDiskSlotResponse,
+    slot_serial: &str,
+    expected_size: Option<u64>,
+) -> Result<TargetDiskSelection, LifecycleError> {
+    if probe_resp.has_corestorage
+        && probe_resp.containers.is_empty()
+        && probe_resp.hfs_volumes.is_empty()
+    {
+        return Err(LifecycleError::CoreStorageUnsupported);
+    }
+    let Some(disk) = probe_resp.disk else {
+        return Err(LifecycleError::TargetDiskNotFound {
+            detail: format!("未在虚拟机内发现槽位 {slot_serial} 对应的目标磁盘"),
+        });
+    };
+    let list = ListDisksResponse {
+        disks: vec![disk],
+        containers: probe_resp.containers,
+    };
+    select_target_disk(&list, expected_size)
+}
+
 pub fn select_target_disk(
     list: &ListDisksResponse,
     expected_size_bytes: Option<u64>,
@@ -567,7 +612,7 @@ pub fn select_target_disk(
         let hfs_volumes: Vec<VolumeInfo> = disk
             .partitions
             .iter()
-            .filter(|p| matches!(p.fs_type.as_str(), "hfs" | "exfat" | "msdos" | "ntfs"))
+            .filter(|p| is_mountable_non_apfs_fs(&p.fs_type))
             .cloned()
             .collect();
 
@@ -2288,9 +2333,7 @@ where
         let reason = detected_fmt
             .unsupported_reason
             .unwrap_or_else(|| format!("不支持的镜像格式: {}", target_path.display()));
-        return Err(LifecycleError::Qemu(
-            crate::qemu::QemuError::UnsupportedDiskFormat(reason),
-        ));
+        return Err(LifecycleError::UnsupportedDiskFormat(reason));
     }
 
     // M3 Safety Gates BEFORE starting QEMU or touching ctrl.sock:
@@ -2447,7 +2490,7 @@ where
                 }
                 drop(ctrl_sock);
                 drop(lock_guard);
-                return Err(LifecycleError::Qemu(e));
+                return Err(LifecycleError::from(e));
             }
         };
         if used_snapshot {
@@ -2480,7 +2523,7 @@ where
                 }
                 drop(ctrl_sock);
                 drop(lock_guard);
-                return Err(LifecycleError::Qemu(e));
+                return Err(LifecycleError::from(e));
             }
         };
         (Some(vm), COLD_BOOT_RETRY_TIMEOUT)
@@ -2539,7 +2582,7 @@ where
                         }
                         drop(ctrl_sock);
                         drop(lock_guard);
-                        return Err(LifecycleError::Qemu(e));
+                        return Err(LifecycleError::from(e));
                     }
                 }
             }
@@ -2572,7 +2615,7 @@ where
                 obs.on_status_changed(coordinator.snapshot_status());
             }
             let _ = session.graceful_shutdown().await;
-            return Err(LifecycleError::Qemu(err));
+            return Err(LifecycleError::from(err));
         }
         None => {
             let _ = session.graceful_shutdown().await;
@@ -2597,36 +2640,44 @@ where
         None
     };
 
-    let selection = loop {
-        let disk_list = match pool.list_disks().await {
-            Ok(d) => d,
-            Err(e) => {
-                coordinator.set_error(e.to_string());
+    let initial_slot = match session.vm.as_ref() {
+        Some(vm) => vm.take_initial_attached_slot().await,
+        None => None,
+    };
+
+    let selection = if let Some(slot) = initial_slot {
+        let slot_serial = slot.serial_tag.clone();
+        info!(
+            serial = %slot_serial,
+            bus = %slot.bus.as_str(),
+            "FAST_BOOT 槽位热挂载完成，正在调用 probe_disk_slot 触发 guest 分区重探测"
+        );
+        let probe_req = ProbeDiskSlotRequest {
+            serial_tag: slot_serial.clone(),
+            clear_after_detach: false,
+        };
+        let probe_res = tokio::select! {
+            res = pool.probe_disk_slot(&probe_req) => Some(res),
+            _ = coordinator.wait_shutdown_requested() => None,
+        };
+        let probe_resp = match probe_res {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
+                let err = LifecycleError::Rpc(e);
+                coordinator.set_error(err.to_string());
                 if let Some(ref obs) = opts.observer {
                     obs.on_status_changed(coordinator.snapshot_status());
                 }
                 let _ = session.graceful_shutdown().await;
-                return Err(LifecycleError::Rpc(e));
+                return Err(err);
+            }
+            None => {
+                let _ = session.graceful_shutdown().await;
+                return Err(LifecycleError::Interrupted);
             }
         };
-
-        match select_target_disk(&disk_list, expected_size) {
-            Ok(sel) => break sel,
-            Err(LifecycleError::TargetDiskNotFound { .. })
-                if hotplug_deadline
-                    .map(|dl| {
-                        tokio::time::Instant::now() < dl && !coordinator.is_shutdown_requested()
-                    })
-                    .unwrap_or(false) =>
-            {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    _ = coordinator.wait_shutdown_requested() => {
-                        let _ = session.graceful_shutdown().await;
-                        return Err(LifecycleError::Interrupted);
-                    }
-                }
-            }
+        match selection_from_probe_response(probe_resp, &slot_serial, expected_size) {
+            Ok(sel) => sel,
             Err(e) => {
                 coordinator.set_error(e.to_string());
                 if let Some(ref obs) = opts.observer {
@@ -2634,6 +2685,47 @@ where
                 }
                 let _ = session.graceful_shutdown().await;
                 return Err(e);
+            }
+        }
+    } else {
+        loop {
+            let disk_list = match pool.list_disks().await {
+                Ok(d) => d,
+                Err(e) => {
+                    coordinator.set_error(e.to_string());
+                    if let Some(ref obs) = opts.observer {
+                        obs.on_status_changed(coordinator.snapshot_status());
+                    }
+                    let _ = session.graceful_shutdown().await;
+                    return Err(LifecycleError::Rpc(e));
+                }
+            };
+
+            match select_target_disk(&disk_list, expected_size) {
+                Ok(sel) => break sel,
+                Err(LifecycleError::TargetDiskNotFound { .. })
+                    if hotplug_deadline
+                        .map(|dl| {
+                            tokio::time::Instant::now() < dl && !coordinator.is_shutdown_requested()
+                        })
+                        .unwrap_or(false) =>
+                {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        _ = coordinator.wait_shutdown_requested() => {
+                            let _ = session.graceful_shutdown().await;
+                            return Err(LifecycleError::Interrupted);
+                        }
+                    }
+                }
+                Err(e) => {
+                    coordinator.set_error(e.to_string());
+                    if let Some(ref obs) = opts.observer {
+                        obs.on_status_changed(coordinator.snapshot_status());
+                    }
+                    let _ = session.graceful_shutdown().await;
+                    return Err(e);
+                }
             }
         }
     };
@@ -3335,6 +3427,125 @@ mod tests {
 
         let err = select_target_disk(&cs_list, None).unwrap_err();
         assert!(matches!(err, LifecycleError::CoreStorageUnsupported));
+    }
+
+    #[test]
+    fn select_target_disk_matches_optical_fs_case_insensitively() {
+        for (fs, expected_fs) in [
+            ("cd9660", "cd9660"),
+            ("iso9660", "iso9660"),
+            ("udf", "udf"),
+            ("CD9660", "CD9660"),
+            ("UDF", "UDF"),
+        ] {
+            let list = ListDisksResponse {
+                disks: vec![
+                    make_boot_img_disk(),
+                    make_base_system_disk(),
+                    DiskInfo {
+                        dev_id: "disk2".into(),
+                        media_name: "ANYMACFS-S00".into(),
+                        size_bytes: 16 * 1024 * 1024,
+                        sector_size: 2048,
+                        protocol: "PCI-Express".into(),
+                        removable: true,
+                        internal: false,
+                        ejectable: true,
+                        partitions: vec![VolumeInfo {
+                            dev_id: "disk2".into(),
+                            name: "OpticalVol".into(),
+                            uuid: String::new(),
+                            fs_type: fs.into(),
+                            role: "None".into(),
+                            encrypted: false,
+                            locked: false,
+                            mount_point: None,
+                            capacity_bytes: 16 * 1024 * 1024,
+                            free_bytes: 0,
+                        }],
+                    },
+                ],
+                containers: vec![],
+            };
+            let sel = select_target_disk(&list, Some(16 * 1024 * 1024)).unwrap();
+            assert_eq!(sel.disk.dev_id, "disk2");
+            assert_eq!(sel.hfs_volumes.len(), 1);
+            assert_eq!(sel.hfs_volumes[0].fs_type, expected_fs);
+        }
+    }
+
+    #[test]
+    fn selection_from_probe_response_handles_optical_missing_disk_and_corestorage() {
+        let missing = selection_from_probe_response(ProbeDiskSlotResponse::default(), "ANYMACFS-S00", None)
+            .unwrap_err();
+        match missing {
+            LifecycleError::TargetDiskNotFound { detail } => {
+                assert!(detail.contains("ANYMACFS-S00"));
+            }
+            other => panic!("unexpected err: {other}"),
+        }
+
+        let cs = selection_from_probe_response(
+            ProbeDiskSlotResponse {
+                has_corestorage: true,
+                ..Default::default()
+            },
+            "ANYMACFS-S00",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(cs, LifecycleError::CoreStorageUnsupported));
+
+        let optical = selection_from_probe_response(
+            ProbeDiskSlotResponse {
+                disk_id: Some("disk2".into()),
+                reprobed: true,
+                disk: Some(DiskInfo {
+                    dev_id: "disk2".into(),
+                    media_name: "ANYMACFS-S00".into(),
+                    size_bytes: 16 * 1024 * 1024,
+                    sector_size: 2048,
+                    protocol: "PCI-Express".into(),
+                    removable: true,
+                    internal: false,
+                    ejectable: true,
+                    partitions: vec![VolumeInfo {
+                        dev_id: "disk2".into(),
+                        name: "TestISO".into(),
+                        uuid: String::new(),
+                        fs_type: "cd9660".into(),
+                        role: "None".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_point: None,
+                        capacity_bytes: 16 * 1024 * 1024,
+                        free_bytes: 0,
+                    }],
+                }),
+                containers: vec![],
+                hfs_volumes: vec![],
+                has_corestorage: false,
+            },
+            "ANYMACFS-S00",
+            Some(16 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(optical.disk.dev_id, "disk2");
+        assert_eq!(optical.hfs_volumes.len(), 1);
+        assert_eq!(optical.hfs_volumes[0].fs_type, "cd9660");
+    }
+
+    #[test]
+    fn unsupported_disk_format_error_does_not_repeat_reason_or_qemu_prefix() {
+        let reason = "检测到 VirtualBox VDI 镜像；请先转换";
+        let err = LifecycleError::from(crate::qemu::QemuError::UnsupportedDiskFormat(
+            reason.to_string(),
+        ));
+        assert!(matches!(err, LifecycleError::UnsupportedDiskFormat(_)));
+        let rendered = format!("{:#}", anyhow::Error::from(err));
+        assert_eq!(rendered, reason);
+        assert_eq!(rendered.matches(reason).count(), 1);
+        assert!(!rendered.contains("QEMU 虚拟机启动或运行失败"));
     }
 
     #[test]
