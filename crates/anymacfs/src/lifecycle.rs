@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::RuntimeConfig;
+use crate::config::{MountEngine, RuntimeConfig};
 use crate::net::{AgentEndpoint, AgentPool, RpcError};
 use crate::qemu::QemuVm;
 
@@ -59,6 +59,12 @@ pub enum LifecycleError {
 
     #[error("{0}")]
     Unsupported(String),
+
+    #[error("{0}")]
+    RoUnsupported(String),
+
+    #[error("原生只读引擎错误: {0}")]
+    Ro(String),
 
     #[error("需要加密卷密码: 请设置 KEY_FILE、PASSPHRASE 或使用 -it 交互输入")]
     PassphraseRequired { dev_id: String },
@@ -178,6 +184,8 @@ pub struct MountedDiskEntry {
     #[serde(default)]
     pub slot_serial: Option<String>,
     #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
     pub disk_bus: Option<String>,
     pub phase: SessionPhase,
     pub target: String,
@@ -217,6 +225,8 @@ pub struct CtrlStatusResponse {
     pub puid: u32,
     pub pgid: u32,
     pub macos_version: String,
+    #[serde(default)]
+    pub engine: Option<String>,
     pub disk_bus: String,
     pub network_mode: String,
     pub mtu: u32,
@@ -364,6 +374,51 @@ impl FuseHandleLike for LinuxFuseUnmountHandle {
         &mut self,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
         Box::pin(async move { unmount_fuse_mountpoint(&self.mount_point).await })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveEngineChoice {
+    NativeOnly,
+    AutoNativeThenVm,
+    VmOnly,
+}
+
+/// Decides how CLI and Web API should route a mount request between the pure-Rust
+/// read-only engine and the macOS microVM.
+pub fn decide_engine_route(engine: MountEngine, effective_ro: bool) -> EffectiveEngineChoice {
+    match engine {
+        MountEngine::Native => EffectiveEngineChoice::NativeOnly,
+        MountEngine::Vm => EffectiveEngineChoice::VmOnly,
+        MountEngine::Auto => {
+            if effective_ro {
+                EffectiveEngineChoice::AutoNativeThenVm
+            } else {
+                EffectiveEngineChoice::VmOnly
+            }
+        }
+    }
+}
+
+/// Summarizes actual running engines across non-errored mount entries.
+pub fn summarize_engines(mounts: &[MountedDiskEntry]) -> Option<String> {
+    let mut has_native = false;
+    let mut has_vm = false;
+    for m in mounts {
+        if m.phase == SessionPhase::Error {
+            continue;
+        }
+        match m.engine.as_deref() {
+            Some("native") => has_native = true,
+            Some("vm") => has_vm = true,
+            _ => {}
+        }
+    }
+    match (has_native, has_vm) {
+        (true, true) => Some("mixed".to_string()),
+        (true, false) => Some("native".to_string()),
+        (false, true) => Some("vm".to_string()),
+        (false, false) => None,
     }
 }
 
@@ -1400,6 +1455,7 @@ impl ShutdownCoordinator {
             puid: cfg.puid,
             pgid: cfg.pgid,
             macos_version: cfg.macos_version.as_str().to_string(),
+            engine: None,
             disk_bus: cfg.disk_bus.resolve_effective().as_str().to_string(),
             network_mode: "initializing".to_string(),
             mtu: cfg.agent_mtu,
@@ -1519,6 +1575,11 @@ impl ShutdownCoordinator {
         guard.disk_bus = bus.into();
     }
 
+    pub fn set_engine(&self, engine: impl Into<String>) {
+        let mut guard = self.status.write().expect("status lock poisoned");
+        guard.engine = Some(engine.into());
+    }
+
     pub fn set_read_only(&self, read_only: bool) {
         let mut guard = self.status.write().expect("status lock poisoned");
         guard.read_only = read_only;
@@ -1531,6 +1592,7 @@ impl ShutdownCoordinator {
 
     pub fn set_mounts(&self, mounts: Vec<MountedDiskEntry>) {
         let mut guard = self.status.write().expect("status lock poisoned");
+        guard.engine = summarize_engines(&mounts);
         guard.mounts = mounts;
     }
 
@@ -1551,6 +1613,7 @@ impl ShutdownCoordinator {
         guard.mount_point = mount_point;
         guard.read_only = read_only;
         guard.volumes = volumes;
+        guard.engine = summarize_engines(&mounts);
         guard.mounts = mounts;
         guard.stats = stats;
         guard.error = error;
@@ -2012,6 +2075,8 @@ pub trait LifecycleObserver: Send + Sync {
     fn on_status_changed(&self, _status: CtrlStatusResponse) {}
     fn on_agent_pool_ready(&self, _pool: Arc<AgentPool>) {}
     fn on_agent_pool_closed(&self) {}
+    fn on_ro_session_ready(&self, _session: Arc<anymacfs_ro::RoDiskSession>) {}
+    fn on_ro_session_closed(&self) {}
 }
 
 pub struct MountFlowOptions {
@@ -2321,6 +2386,665 @@ pub(crate) fn probe_expected_raw_target_size(path: &Path) -> Option<u64> {
         return None;
     }
     detected.virtual_size_hint
+}
+
+/// Maps `anymacfs_ro::RoError` into `LifecycleError`, preserving `RoUnsupported`
+/// distinctly so `MountEngine::Auto` falls back to QEMU/VM strictly for unsupported formats/features.
+pub fn map_ro_error(err: anymacfs_ro::RoError) -> LifecycleError {
+    match err {
+        anymacfs_ro::RoError::Unsupported(reason) => LifecycleError::RoUnsupported(reason),
+        anymacfs_ro::RoError::WrongPassword => LifecycleError::UnlockAuthFailed {
+            dev_id: "FileVault".to_string(),
+            reason: "密码错误，加密卷解锁失败".to_string(),
+        },
+        anymacfs_ro::RoError::Locked { volume } => {
+            LifecycleError::PassphraseRequired { dev_id: volume }
+        }
+        anymacfs_ro::RoError::Io(e) => LifecycleError::Io(e),
+        other => LifecycleError::Ro(other.to_string()),
+    }
+}
+
+/// Builds `RoOpenOptions` from `RuntimeConfig`, validating `KEY_FILE` via `load_key_file_secret`.
+pub fn build_ro_open_options(
+    cfg: &RuntimeConfig,
+) -> Result<anymacfs_ro::RoOpenOptions, LifecycleError> {
+    let mut opts = anymacfs_ro::RoOpenOptions {
+        passphrase: None,
+        key_file: None,
+        volume_filter: cfg
+            .volume
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        snapshot: cfg
+            .snapshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        cache_bytes: None,
+    };
+
+    if let Some(ref pass) = cfg.passphrase {
+        if !pass.is_empty() {
+            opts.passphrase = Some(pass.expose().to_string());
+        }
+    } else if let Some(ref kf) = cfg.key_file {
+        let secret = load_key_file_secret(kf)?;
+        if let Ok(s) = std::str::from_utf8(&secret) {
+            opts.passphrase = Some(s.to_string());
+        } else {
+            opts.key_file = Some(kf.clone());
+        }
+    }
+
+    Ok(opts)
+}
+
+pub fn ro_vfs_options_from_cfg(cfg: &RuntimeConfig) -> anymacfs_ro::RoVfsOptions {
+    anymacfs_ro::RoVfsOptions {
+        ignore_permissions: cfg.ignore_permissions,
+        puid: cfg.puid,
+        pgid: cfg.pgid,
+        max_open_handles: 0,
+    }
+}
+
+pub fn ro_volume_matches_filter(vol: &anymacfs_ro::RoVolumeInfo, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    let f_norm = normalize_dev_id(f);
+    vol.name == f
+        || vol.name.eq_ignore_ascii_case(f)
+        || (!vol.uuid.is_empty() && vol.uuid.eq_ignore_ascii_case(f))
+        || vol.dev_id.eq_ignore_ascii_case(&f_norm)
+        || f.parse::<u32>().ok() == Some(vol.vol_id)
+}
+
+pub fn collect_locked_ro_volumes<'a>(
+    volumes: &'a [anymacfs_ro::RoVolumeInfo],
+    volume_filter: Option<&str>,
+) -> Vec<&'a anymacfs_ro::RoVolumeInfo> {
+    let filter = volume_filter.map(str::trim).filter(|s| !s.is_empty());
+    volumes
+        .iter()
+        .filter(|v| v.locked)
+        .filter(|v| match filter {
+            Some(f) => ro_volume_matches_filter(v, f),
+            None => !is_system_apfs_role(&v.role),
+        })
+        .collect()
+}
+
+pub fn ro_volume_to_mounted_volume(v: &anymacfs_ro::RoVolumeInfo) -> MountedVolume {
+    MountedVolume {
+        vol_id: v.vol_id,
+        name: v.name.clone(),
+        uuid: v.uuid.clone(),
+        fs_type: v.fs_type.clone(),
+        role: v.role.clone(),
+        dev_id: v.dev_id.clone(),
+        guest_mount_path: String::new(),
+        capacity_bytes: v.capacity_bytes,
+        free_bytes: v.free_bytes,
+        block_size: v.block_size,
+        read_only: true,
+    }
+}
+
+struct RoFuseHandleAdapter {
+    handle: crate::fuse::FuseSessionHandle,
+}
+
+impl FuseHandleLike for RoFuseHandleAdapter {
+    fn set_shutting_down(&self, val: bool) {
+        self.handle.set_shutting_down(val);
+    }
+
+    fn unmount(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), LifecycleError>> + Send + '_>> {
+        Box::pin(async move {
+            self.handle
+                .unmount()
+                .await
+                .map_err(|e| LifecycleError::FuseUnmount(e.to_string()))
+        })
+    }
+
+    fn stats(&self) -> IoStatsSnapshot {
+        let s = self.handle.stats();
+        IoStatsSnapshot {
+            read_bytes: s.read_bytes,
+            write_bytes: s.write_bytes,
+            ops_total: s.ops_total,
+        }
+    }
+
+    fn stats_reader(&self) -> Option<Arc<dyn Fn() -> IoStatsSnapshot + Send + Sync>> {
+        let counters = Arc::clone(self.handle.counters());
+        Some(Arc::new(move || {
+            let s = counters.snapshot();
+            IoStatsSnapshot {
+                read_bytes: s.read_bytes,
+                write_bytes: s.write_bytes,
+                ops_total: s.ops_total,
+            }
+        }))
+    }
+
+    fn routed_subpaths(&self) -> Vec<(u32, String)> {
+        self.handle
+            .routed_volumes
+            .iter()
+            .map(|v| (v.vol_id, v.mount_subpath.clone()))
+            .collect()
+    }
+}
+
+/// Pure-Rust VM-free read-only CLI mount flow.
+/// Never downloads Apple Recovery DMGs and never launches QEMU.
+pub async fn run_native_ro_mount_flow(
+    cfg: &RuntimeConfig,
+    opts: MountFlowOptions,
+) -> Result<(), LifecycleError> {
+    let Some(ref target_str) = cfg.target else {
+        return Err(LifecycleError::MissingTarget);
+    };
+    let target_path = PathBuf::from(target_str);
+    if !target_path.exists() {
+        return Err(LifecycleError::TargetNotFound(target_path));
+    }
+
+    // Acquire read-only flock before probing so we never race a live RW mount.
+    // Dropped immediately if `RoDiskSession::open` returns `RoError::Unsupported`
+    // so `MountEngine::Auto` can seamlessly fall back to the VM flow.
+    let lock_guard = crate::disk::acquire_target_lock(
+        &cfg.cache_dir,
+        target_str,
+        true,
+        cfg.allow_shared_ro,
+    )?;
+
+    let ro_open_opts = build_ro_open_options(cfg)?;
+    let has_inline_secret =
+        ro_open_opts.passphrase.is_some() || ro_open_opts.key_file.is_some();
+    let open_path = target_path.clone();
+    let ro_session = match tokio::task::spawn_blocking(move || {
+        anymacfs_ro::RoDiskSession::open(&open_path, &ro_open_opts)
+    })
+    .await
+    .map_err(|e| LifecycleError::Ro(format!("打开原生只读引擎任务异常: {e}")))?
+    {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            drop(lock_guard);
+            return Err(map_ro_error(err));
+        }
+    };
+
+    // Host partition conflict check (strictly read-only).
+    let conflict_report =
+        crate::disk::inspect_host_mount_conflicts(target_str, true, cfg.allow_shared_ro)?;
+    if !conflict_report.conflicts.is_empty() {
+        let should_unmount = if cfg.auto_unmount_host {
+            true
+        } else if conflict_report.can_auto_unmount && is_stdin_tty() {
+            eprintln!("检测到目标磁盘 {} 的关联分区已在宿主机挂载:", target_str);
+            for item in &conflict_report.conflicts {
+                let mode = if item.read_only { "只读" } else { "读写" };
+                eprintln!(
+                    "  - {} -> {} ({}, {})",
+                    item.source, item.mount_point, item.fstype, mode
+                );
+            }
+            eprint!("是否自动安全卸载上述分区并继续挂载？[y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        } else {
+            false
+        };
+
+        if should_unmount {
+            let _ = crate::disk::resolve_host_mount_conflicts(
+                target_str,
+                true,
+                cfg.allow_shared_ro,
+            )?;
+        } else {
+            crate::disk::check_host_mount_conflicts(target_str, true, cfg.allow_shared_ro)
+                .map_err(|err| {
+                    if conflict_report.can_auto_unmount {
+                        crate::disk::DiskSafetyError::HostMountConflict {
+                            target: target_str.clone(),
+                            mount_point: conflict_report.conflicts[0].mount_point.clone(),
+                            detail: format!(
+                                "{err}（如确认安全卸载上述分区，可添加 --auto-unmount-host 参数重试）"
+                            ),
+                        }
+                    } else {
+                        err
+                    }
+                })?;
+        }
+    }
+
+    crate::disk::cleanup_stale_fuse_mount(&cfg.mount_point)?;
+
+    let coordinator = ShutdownCoordinator::new(cfg);
+    coordinator.set_engine("native");
+    coordinator.set_disk_bus("native-ro");
+    coordinator.set_network_info("native-ro", 0);
+    coordinator.set_read_only(true);
+    if let Some(ref obs) = opts.observer {
+        obs.on_coordinator(Arc::clone(&coordinator));
+        obs.on_ro_session_ready(Arc::clone(&ro_session));
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
+
+    let sock_path = ctrl_sock_path(cfg);
+    let mut ctrl_sock = CtrlSockServer::bind(&sock_path, Arc::clone(&coordinator))?;
+    let signal_task = if opts.install_signal_handlers {
+        Some(spawn_signal_handlers(Arc::clone(&coordinator)))
+    } else {
+        None
+    };
+
+    coordinator.set_stage("probing_disk", "正在使用原生只读引擎识别分区与卷...", 45);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
+
+    let all_vols = ro_session.volumes();
+    let locked_vols: Vec<anymacfs_ro::RoVolumeInfo> =
+        collect_locked_ro_volumes(&all_vols, cfg.volume.as_deref())
+            .into_iter()
+            .cloned()
+            .collect();
+
+    if !locked_vols.is_empty() {
+        if has_inline_secret {
+            let err = LifecycleError::UnlockAuthFailed {
+                dev_id: locked_vols[0].dev_id.clone(),
+                reason: "密码错误或未能解锁全部目标加密卷".to_string(),
+            };
+            coordinator.set_error(err.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_ro_session_closed();
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
+            if let Some(task) = signal_task {
+                task.abort();
+            }
+            ctrl_sock.shutdown();
+            drop(lock_guard);
+            return Err(err);
+        }
+
+        coordinator.set_phase(SessionPhase::Locked);
+        coordinator.set_stage("waiting_unlock", "这块硬盘已加密，请输入密码解锁", 65);
+        let locked_statuses: Vec<MountedVolumeStatus> = locked_vols
+            .iter()
+            .map(|v| MountedVolumeStatus {
+                vol_id: v.vol_id,
+                mount_id: None,
+                target: cfg.target.clone(),
+                mount_point: Some(cfg.mount_point.clone()),
+                finder_path: None,
+                read_only: true,
+                name: v.name.clone(),
+                uuid: v.uuid.clone(),
+                dev: v.dev_id.clone(),
+                fs_type: v.fs_type.clone(),
+                role: v.role.clone(),
+                encrypted: v.encrypted,
+                locked: v.locked,
+                mount_subpath: "/".to_string(),
+                capacity_bytes: v.capacity_bytes,
+                free_bytes: v.free_bytes,
+            })
+            .collect();
+        coordinator.set_mounted_volumes(locked_statuses);
+        if let Some(ref obs) = opts.observer {
+            obs.on_status_changed(coordinator.snapshot_status());
+        }
+
+        if opts.wait_for_web_unlock {
+            let unlock_notify = opts
+                .unlock_notify
+                .clone()
+                .unwrap_or_else(|| Arc::new(Notify::new()));
+            loop {
+                tokio::select! {
+                    _ = unlock_notify.notified() => {
+                        let latest = ro_session.volumes();
+                        if collect_locked_ro_volumes(&latest, cfg.volume.as_deref()).is_empty() {
+                            break;
+                        }
+                    }
+                    _ = coordinator.wait_shutdown_requested() => {
+                        if let Some(ref obs) = opts.observer {
+                            obs.on_ro_session_closed();
+                        }
+                        if let Some(task) = signal_task {
+                            task.abort();
+                        }
+                        ctrl_sock.shutdown();
+                        drop(lock_guard);
+                        return Err(LifecycleError::Interrupted);
+                    }
+                }
+            }
+        } else if is_stdin_tty() {
+            for locked in &locked_vols {
+                let mut unlocked = false;
+                for attempt in 1..=MAX_UNLOCK_ATTEMPTS {
+                    let pass = match read_passphrase_tty(
+                        &locked.dev_id,
+                        coordinator.cancel_tty_flag(),
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            coordinator.set_error(e.to_string());
+                            if let Some(ref obs) = opts.observer {
+                                obs.on_ro_session_closed();
+                                obs.on_status_changed(coordinator.snapshot_status());
+                            }
+                            if let Some(task) = signal_task {
+                                task.abort();
+                            }
+                            ctrl_sock.shutdown();
+                            drop(lock_guard);
+                            return Err(e);
+                        }
+                    };
+                    let pass_str = match std::str::from_utf8(&pass) {
+                        Ok(s) => Zeroizing::new(s.to_string()),
+                        Err(_) => {
+                            eprintln!("密码必须是有效的 UTF-8 字符串");
+                            continue;
+                        }
+                    };
+                    let sess_bg = Arc::clone(&ro_session);
+                    let dev_bg = locked.dev_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        sess_bg.unlock(&dev_bg, pass_str.as_str())
+                    })
+                    .await
+                    .map_err(|e| LifecycleError::Ro(format!("解锁任务异常: {e}")))?;
+                    match res {
+                        Ok(_) => {
+                            unlocked = true;
+                            break;
+                        }
+                        Err(anymacfs_ro::RoError::WrongPassword) => {
+                            eprintln!(
+                                "密码错误 ({attempt}/{MAX_UNLOCK_ATTEMPTS}): {}",
+                                locked.dev_id
+                            );
+                        }
+                        Err(e) => {
+                            let le = map_ro_error(e);
+                            coordinator.set_error(le.to_string());
+                            if let Some(ref obs) = opts.observer {
+                                obs.on_ro_session_closed();
+                                obs.on_status_changed(coordinator.snapshot_status());
+                            }
+                            if let Some(task) = signal_task {
+                                task.abort();
+                            }
+                            ctrl_sock.shutdown();
+                            drop(lock_guard);
+                            return Err(le);
+                        }
+                    }
+                }
+                if !unlocked {
+                    let le = LifecycleError::UnlockAuthFailed {
+                        dev_id: locked.dev_id.clone(),
+                        reason: format!("连续 {MAX_UNLOCK_ATTEMPTS} 次密码错误"),
+                    };
+                    coordinator.set_error(le.to_string());
+                    if let Some(ref obs) = opts.observer {
+                        obs.on_ro_session_closed();
+                        obs.on_status_changed(coordinator.snapshot_status());
+                    }
+                    if let Some(task) = signal_task {
+                        task.abort();
+                    }
+                    ctrl_sock.shutdown();
+                    drop(lock_guard);
+                    return Err(le);
+                }
+            }
+        } else {
+            let err = LifecycleError::PassphraseRequired {
+                dev_id: locked_vols[0].dev_id.clone(),
+            };
+            coordinator.set_error(err.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_ro_session_closed();
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
+            if let Some(task) = signal_task {
+                task.abort();
+            }
+            ctrl_sock.shutdown();
+            drop(lock_guard);
+            return Err(err);
+        }
+    }
+
+    coordinator.set_stage("starting_fuse", "正在挂载原生只读 FUSE 文件系统...", 85);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
+
+    let vfs_opts = ro_vfs_options_from_cfg(cfg);
+    let vol_filter = cfg
+        .volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sess_build = Arc::clone(&ro_session);
+    let vfs = match tokio::task::spawn_blocking(move || {
+        sess_build.build_vfs(vol_filter.as_deref(), vfs_opts)
+    })
+    .await
+    .map_err(|e| LifecycleError::Ro(format!("构建只读 VFS 任务异常: {e}")))?
+    {
+        Ok(v) => Arc::new(v),
+        Err(e) => {
+            let le = map_ro_error(e);
+            coordinator.set_error(le.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_ro_session_closed();
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
+            if let Some(task) = signal_task {
+                task.abort();
+            }
+            ctrl_sock.shutdown();
+            drop(lock_guard);
+            return Err(le);
+        }
+    };
+
+    let mounted_volumes: Vec<MountedVolume> = vfs
+        .volumes()
+        .iter()
+        .map(ro_volume_to_mounted_volume)
+        .collect();
+    let mut effective_fuse_cfg = cfg.clone();
+    effective_fuse_cfg.read_only = true;
+    let fuse_cfg = crate::fuse::FuseMountConfig::from_runtime_config(&effective_fuse_cfg);
+    let handle = match crate::fuse::mount_and_serve_ro(
+        fuse_cfg,
+        Arc::clone(&vfs),
+        &mounted_volumes,
+    )
+    .await
+    {
+        Ok(h) => RoFuseHandleAdapter { handle: h },
+        Err(e) => {
+            let le = LifecycleError::FuseMount(e.to_string());
+            coordinator.set_error(le.to_string());
+            if let Some(ref obs) = opts.observer {
+                obs.on_ro_session_closed();
+                obs.on_status_changed(coordinator.snapshot_status());
+            }
+            if let Some(task) = signal_task {
+                task.abort();
+            }
+            ctrl_sock.shutdown();
+            drop(lock_guard);
+            return Err(le);
+        }
+    };
+
+    let stats_reader = handle.stats_reader();
+    if let Some(ref reader) = stats_reader {
+        coordinator.set_stats_provider(Arc::clone(reader));
+    }
+    let routed = handle.routed_subpaths();
+    let vol_statuses: Vec<MountedVolumeStatus> = mounted_volumes
+        .iter()
+        .map(|v| {
+            let subpath = routed
+                .iter()
+                .find(|(id, _)| *id == v.vol_id)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| {
+                    if mounted_volumes.len() == 1 {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", v.name)
+                    }
+                });
+            MountedVolumeStatus {
+                vol_id: v.vol_id,
+                mount_id: None,
+                target: cfg.target.clone(),
+                mount_point: Some(cfg.mount_point.clone()),
+                finder_path: Some(subpath.clone()),
+                read_only: true,
+                name: v.name.clone(),
+                uuid: v.uuid.clone(),
+                dev: v.dev_id.clone(),
+                fs_type: v.fs_type.clone(),
+                role: v.role.clone(),
+                encrypted: false,
+                locked: false,
+                mount_subpath: subpath,
+                capacity_bytes: v.capacity_bytes,
+                free_bytes: v.free_bytes,
+            }
+        })
+        .collect();
+    coordinator.set_mounted_volumes(vol_statuses);
+    coordinator.set_phase(SessionPhase::Mounted);
+    if let Some(ref obs) = opts.observer {
+        obs.on_status_changed(coordinator.snapshot_status());
+    }
+
+    let mut session = MountSession {
+        cfg: effective_fuse_cfg,
+        vm: None,
+        pool: None,
+        target_disk: None,
+        volumes: Vec::new(),
+        fuse_handle: Some(Box::new(handle)),
+        coordinator: Arc::clone(&coordinator),
+        target_lock: Some(lock_guard),
+        observer: opts.observer.clone(),
+        ctrl_sock: Some(ctrl_sock),
+        signal_task,
+        stats_sync_task: None,
+        idle_ram_task: None,
+        idle_unmount_task: None,
+        completed_report: Arc::new(Mutex::new(None)),
+    };
+
+    if let Some(ref obs) = opts.observer {
+        let obs_bg = Arc::clone(obs);
+        let coord_bg = Arc::clone(&coordinator);
+        session.stats_sync_task = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if coord_bg.is_shutdown_requested() {
+                    break;
+                }
+                obs_bg.on_status_changed(coord_bg.snapshot_status());
+            }
+        }));
+    }
+
+    if opts.install_signal_handlers && cfg.idle_timeout_secs > 0 {
+        let coord_idle_unmount = Arc::clone(&coordinator);
+        let reader_idle_unmount = stats_reader;
+        let timeout_secs = cfg.idle_timeout_secs;
+        session.idle_unmount_task = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            let mut last_ops = reader_idle_unmount
+                .as_ref()
+                .map(|r| r().ops_total)
+                .unwrap_or(0);
+            let mut last_activity = Instant::now();
+
+            loop {
+                ticker.tick().await;
+                if coord_idle_unmount.is_shutdown_requested() {
+                    break;
+                }
+                let cur_ops = reader_idle_unmount
+                    .as_ref()
+                    .map(|r| r().ops_total)
+                    .unwrap_or(last_ops);
+                if cur_ops != last_ops {
+                    last_ops = cur_ops;
+                    last_activity = Instant::now();
+                } else if last_activity.elapsed() >= Duration::from_secs(timeout_secs) {
+                    info!(
+                        idle_timeout_secs = timeout_secs,
+                        "原生只读模式空闲超时，触发自动安全卸载"
+                    );
+                    coord_idle_unmount.request_shutdown("空闲超时自动安全卸载");
+                    break;
+                }
+            }
+        }));
+    }
+
+    info!(
+        target = %target_str,
+        mount_point = %cfg.mount_point.display(),
+        engine = "native",
+        volumes = mounted_volumes.len(),
+        snapshot = ?cfg.snapshot,
+        "原生只读挂载完成（免虚拟机），等待退出信号或 anymacfs unmount 指令"
+    );
+
+    coordinator.wait_shutdown_requested().await;
+    if let Some(ref obs) = opts.observer {
+        obs.on_ro_session_closed();
+    }
+    session.graceful_shutdown().await?;
+    drop(vfs);
+    drop(ro_session);
+    Ok(())
 }
 
 /// Full end-to-end mount lifecycle:
@@ -3235,6 +3959,7 @@ mod tests {
             puid: 1000,
             pgid: 1000,
             ignore_permissions: true,
+            engine: MountEngine::Auto,
             read_only: false,
             passphrase: None,
             key_file: None,
@@ -4467,5 +5192,75 @@ mod tests {
             message: Some("CoreStorage I/O error".to_string()),
         });
         assert!(matches!(other_errno, LifecycleError::Rpc(_)));
+    }
+
+    #[test]
+    fn decide_engine_route_and_summarize_engines_work() {
+        assert_eq!(
+            decide_engine_route(MountEngine::Native, false),
+            EffectiveEngineChoice::NativeOnly
+        );
+        assert_eq!(
+            decide_engine_route(MountEngine::Native, true),
+            EffectiveEngineChoice::NativeOnly
+        );
+        assert_eq!(
+            decide_engine_route(MountEngine::Vm, false),
+            EffectiveEngineChoice::VmOnly
+        );
+        assert_eq!(
+            decide_engine_route(MountEngine::Vm, true),
+            EffectiveEngineChoice::VmOnly
+        );
+        assert_eq!(
+            decide_engine_route(MountEngine::Auto, true),
+            EffectiveEngineChoice::AutoNativeThenVm
+        );
+        assert_eq!(
+            decide_engine_route(MountEngine::Auto, false),
+            EffectiveEngineChoice::VmOnly
+        );
+
+        let mk = |phase: SessionPhase, engine: Option<&str>| MountedDiskEntry {
+            mount_id: "m-1".into(),
+            canon_target: "/dev/null".into(),
+            slot_serial: None,
+            engine: engine.map(str::to_string),
+            disk_bus: None,
+            phase,
+            target: "/dev/null".into(),
+            display_name: "Test".into(),
+            mount_point: PathBuf::from(".tmp/mnt"),
+            finder_root: "/Test".into(),
+            host_usage_hint: None,
+            read_only: true,
+            ignore_permissions: true,
+            active_snapshot: None,
+            locked_devices: Vec::new(),
+            stage: None,
+            stage_detail: None,
+            stage_pct: None,
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        };
+
+        assert_eq!(summarize_engines(&[]), None);
+        assert_eq!(summarize_engines(&[mk(SessionPhase::Mounted, Some("native"))]), Some("native".into()));
+        assert_eq!(summarize_engines(&[mk(SessionPhase::Mounted, Some("vm"))]), Some("vm".into()));
+        assert_eq!(
+            summarize_engines(&[
+                mk(SessionPhase::Mounted, Some("native")),
+                mk(SessionPhase::Mounted, Some("vm")),
+            ]),
+            Some("mixed".into())
+        );
+        assert_eq!(
+            summarize_engines(&[
+                mk(SessionPhase::Mounted, Some("native")),
+                mk(SessionPhase::Error, Some("vm")),
+            ]),
+            Some("native".into())
+        );
     }
 }

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod fs;
+pub mod ro;
 pub mod session;
 
 #[cfg(test)]
@@ -17,6 +18,8 @@ use thiserror::Error;
 pub use cache::{InodeTable, MetadataCache, NodeIdentity, SyntheticVolumeEntry};
 #[allow(unused_imports)]
 pub use fs::AnymacFs;
+#[allow(unused_imports)]
+pub use ro::mount_and_serve_ro;
 #[allow(unused_imports)]
 pub use session::{heal_stale_mount, mount_and_serve, unmount_path, FuseSessionHandle};
 

@@ -288,8 +288,8 @@ const _: () = {
 };
 
 /// Wrapper around a `/dev/fuse` file descriptor so it can be wrapped in `AsyncFd`.
-struct FuseDevFd {
-    fd: OwnedFd,
+pub(crate) struct FuseDevFd {
+    pub(crate) fd: OwnedFd,
 }
 
 impl AsRawFd for FuseDevFd {
@@ -313,7 +313,7 @@ pub struct FuseSessionHandle {
     uring_thread: Option<std::thread::JoinHandle<()>>,
     _master_fd: Option<Arc<AsyncFd<FuseDevFd>>>,
     unmounted: bool,
-    fs: Arc<AnymacFs>,
+    fs: Option<Arc<AnymacFs>>,
     active_tasks: Arc<ActiveTasks>,
 }
 
@@ -373,28 +373,28 @@ const MAX_INFLIGHT_REQUESTS: usize = 256;
 const MAX_FREE_CONTEXTS: usize = 48;
 
 /// Reusable per-request buffers (request, response and RPC scratch).
-struct ReqCtx {
-    req_buf: Vec<u8>,
-    resp_buf: Vec<u8>,
-    rpc_scratch: Vec<u8>,
+pub(crate) struct ReqCtx {
+    pub(crate) req_buf: Vec<u8>,
+    pub(crate) resp_buf: Vec<u8>,
+    pub(crate) rpc_scratch: Vec<u8>,
 }
 
 /// Free-list of `ReqCtx`: the big buffers are zero-allocated lazily by the OS once and then
 /// recycled, instead of being re-created for every `/dev/fuse` read.
-struct CtxPool {
+pub(crate) struct CtxPool {
     free: std::sync::Mutex<Vec<ReqCtx>>,
     buf_len: usize,
 }
 
 impl CtxPool {
-    fn new(buf_len: usize) -> Self {
+    pub(crate) fn new(buf_len: usize) -> Self {
         Self {
             free: std::sync::Mutex::new(Vec::new()),
             buf_len,
         }
     }
 
-    fn take(&self) -> ReqCtx {
+    pub(crate) fn take(&self) -> ReqCtx {
         if let Some(ctx) = self.free.lock().unwrap().pop() {
             return ctx;
         }
@@ -405,7 +405,7 @@ impl CtxPool {
         }
     }
 
-    fn put(&self, mut ctx: ReqCtx) {
+    pub(crate) fn put(&self, mut ctx: ReqCtx) {
         ctx.resp_buf.clear();
         ctx.rpc_scratch.clear();
         let mut free = self.free.lock().unwrap();
@@ -417,6 +417,35 @@ impl CtxPool {
 
 #[allow(dead_code)]
 impl FuseSessionHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_ro(
+        mount_point: PathBuf,
+        capabilities: FuseCapabilitiesInfo,
+        routed_volumes: Vec<MountedVolumeRoute>,
+        counters: Arc<FuseCounters>,
+        shutting_down: Arc<AtomicBool>,
+        stop_tx: watch::Sender<bool>,
+        workers: Vec<JoinHandle<()>>,
+        master_fd: Arc<AsyncFd<FuseDevFd>>,
+        active_tasks: Arc<ActiveTasks>,
+    ) -> Self {
+        Self {
+            mount_point,
+            io_uring_active: false,
+            capabilities,
+            routed_volumes,
+            counters,
+            shutting_down,
+            stop_tx,
+            workers,
+            uring_thread: None,
+            _master_fd: Some(master_fd),
+            unmounted: false,
+            fs: None,
+            active_tasks,
+        }
+    }
+
     pub fn counters(&self) -> &Arc<FuseCounters> {
         &self.counters
     }
@@ -428,7 +457,9 @@ impl FuseSessionHandle {
     pub fn set_shutting_down(&self, val: bool) {
         self.shutting_down.store(val, Ordering::Release);
         if val {
-            self.fs.bdi_tuner().notify_shutdown();
+            if let Some(fs) = &self.fs {
+                fs.bdi_tuner().notify_shutdown();
+            }
         }
     }
 
@@ -497,9 +528,11 @@ impl FuseSessionHandle {
         if tasks_left > 0 {
             warn!(pending = tasks_left, "timed out waiting for in-flight FUSE requests to finish");
         }
-        let left = self.fs.drain_closes(Duration::from_secs(15)).await;
-        if left > 0 {
-            warn!(pending = left, "timed out waiting for asynchronous guest closes");
+        if let Some(fs) = &self.fs {
+            let left = fs.drain_closes(Duration::from_secs(15)).await;
+            if left > 0 {
+                warn!(pending = left, "timed out waiting for asynchronous guest closes");
+            }
         }
     }
 }
@@ -508,7 +541,9 @@ impl Drop for FuseSessionHandle {
     fn drop(&mut self) {
         if !self.unmounted {
             self.shutting_down.store(true, Ordering::Release);
-            self.fs.bdi_tuner().notify_shutdown();
+            if let Some(fs) = &self.fs {
+                fs.bdi_tuner().notify_shutdown();
+            }
             let _ = self.stop_tx.send(true);
             for w in &self.workers {
                 w.abort();
@@ -935,7 +970,7 @@ pub async fn mount_and_serve(
                         uring_thread: Some(uring_thread),
                         _master_fd: Some(master_async),
                         unmounted: false,
-                        fs: Arc::clone(&fs),
+                        fs: Some(Arc::clone(&fs)),
                         active_tasks: Arc::clone(&active_tasks),
                     });
                 }
@@ -1049,7 +1084,7 @@ pub async fn mount_and_serve(
         uring_thread: None,
         _master_fd: Some(master_async),
         unmounted: false,
-        fs,
+        fs: Some(fs),
         active_tasks,
     })
 }
@@ -1069,7 +1104,7 @@ fn build_direct_mount_opts(
     opts
 }
 
-fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
+pub(crate) fn open_and_mount_fuse(cfg: &FuseMountConfig) -> Result<OwnedFd, FuseError> {
     fs::create_dir_all(&cfg.mount_point).map_err(|source| FuseError::MountPointIo {
         path: cfg.mount_point.clone(),
         source,
@@ -1680,11 +1715,10 @@ fn tune_bdi(
     }
 }
 
-fn perform_fuse_init(
+pub(crate) fn read_fuse_init_request(
     fuse_fd: &OwnedFd,
-    fs: &AnymacFs,
     mount_point: &Path,
-) -> Result<(FuseCapabilitiesInfo, FuseIoUringPlan), FuseError> {
+) -> Result<(u64, FuseInitIn), FuseError> {
     let mut buf = vec![0u8; FUSE_DEV_BUF_SIZE];
     let n = loop {
         let rc = unsafe {
@@ -1735,6 +1769,16 @@ fn perform_fuse_init(
         }
     })?;
 
+    Ok((hdr.unique, init_in))
+}
+
+fn perform_fuse_init(
+    fuse_fd: &OwnedFd,
+    fs: &AnymacFs,
+    mount_point: &Path,
+) -> Result<(FuseCapabilitiesInfo, FuseIoUringPlan), FuseError> {
+    let (unique, init_in) = read_fuse_init_request(fuse_fd, mount_point)?;
+
     match fs.negotiate_init(&init_in) {
         Ok((mut init_out, caps)) => {
             let allow_uring = is_fuse_io_uring_forced_by_env();
@@ -1747,12 +1791,12 @@ fn perform_fuse_init(
             if allow_uring && !plan.enabled {
                 log_uring_unavailable(&init_in);
             }
-            write_fuse_reply_sync(fuse_fd.as_raw_fd(), hdr.unique, 0, as_bytes(&init_out))
+            write_fuse_reply_sync(fuse_fd.as_raw_fd(), unique, 0, as_bytes(&init_out))
                 .map_err(|e| FuseError::InitFailed(format!("writing FUSE_INIT reply failed: {e}")))?;
             Ok((caps, plan))
         }
         Err(errno) => {
-            let _ = write_fuse_reply_sync(fuse_fd.as_raw_fd(), hdr.unique, -errno, &[]);
+            let _ = write_fuse_reply_sync(fuse_fd.as_raw_fd(), unique, -errno, &[]);
             Err(FuseError::InitFailed(format!(
                 "kernel FUSE version {}.{} incompatible (errno={errno})",
                 init_in.major, init_in.minor
@@ -1761,7 +1805,7 @@ fn perform_fuse_init(
     }
 }
 
-fn try_clone_fuse_dev(master_raw: RawFd) -> Result<OwnedFd, std::io::Error> {
+pub(crate) fn try_clone_fuse_dev(master_raw: RawFd) -> Result<OwnedFd, std::io::Error> {
     let dev_cstr = CString::new("/dev/fuse").unwrap();
     let new_raw = unsafe { libc::open(dev_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if new_raw < 0 {
@@ -1777,7 +1821,7 @@ fn try_clone_fuse_dev(master_raw: RawFd) -> Result<OwnedFd, std::io::Error> {
     Ok(new_fd)
 }
 
-fn set_nonblocking(fd: RawFd) -> Result<(), std::io::Error> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> Result<(), std::io::Error> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(std::io::Error::last_os_error());
@@ -1954,7 +1998,7 @@ async fn fuse_worker_loop(
     }
 }
 
-fn write_fuse_reply_sync(
+pub(crate) fn write_fuse_reply_sync(
     fd: RawFd,
     unique: u64,
     error: i32,
@@ -1992,7 +2036,7 @@ fn write_fuse_reply_sync(
     Ok(())
 }
 
-fn path_to_cstring(p: &Path) -> Option<CString> {
+pub(crate) fn path_to_cstring(p: &Path) -> Option<CString> {
     CString::new(p.as_os_str().as_bytes()).ok()
 }
 

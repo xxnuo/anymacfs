@@ -177,7 +177,17 @@ pub async fn post_mount(
         }
     }
     let format_force_ro = format_check.as_ref().is_some_and(|f| f.force_read_only);
-    if format_force_ro {
+    let requested_engine = match params.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match <crate::config::MountEngine as std::str::FromStr>::from_str(s) {
+            Ok(e) => e,
+            Err(err) => {
+                return err_response(StatusCode::BAD_REQUEST, "bad_request", err.to_string());
+            }
+        },
+        None => state.config.engine,
+    };
+    let engine_force_ro = requested_engine == crate::config::MountEngine::Native;
+    if format_force_ro || engine_force_ro {
         params.read_only = Some(true);
     }
 
@@ -190,9 +200,12 @@ pub async fn post_mount(
 
     let effective_ro = params
         .read_only
-        .map(|ro| ro || active_snapshot.is_some() || format_force_ro)
+        .map(|ro| ro || active_snapshot.is_some() || format_force_ro || engine_force_ro)
         .unwrap_or_else(|| {
-            state.config.read_only || active_snapshot.is_some() || format_force_ro
+            state.config.read_only
+                || active_snapshot.is_some()
+                || format_force_ro
+                || engine_force_ro
         });
     let allow_shared_ro = state.config.allow_shared_ro;
     let auto_unmount_confirmed = params.auto_unmount_host_conflicts;
@@ -331,9 +344,12 @@ pub async fn post_mount(
             .unwrap_or_else(|| state.config.mount_point.clone());
         let entry_ro = params
             .read_only
-            .map(|ro| ro || active_snapshot.is_some() || format_force_ro)
+            .map(|ro| ro || active_snapshot.is_some() || format_force_ro || engine_force_ro)
             .unwrap_or_else(|| {
-                state.config.read_only || active_snapshot.is_some() || format_force_ro
+                state.config.read_only
+                    || active_snapshot.is_some()
+                    || format_force_ro
+                    || engine_force_ro
             });
         let entry_ignore_perms = params
             .ignore_permissions
@@ -348,6 +364,7 @@ pub async fn post_mount(
             mount_id: mount_id.clone(),
             canon_target,
             slot_serial: None,
+            engine: None,
             disk_bus: Some(entry_bus),
             phase: SessionPhase::Booting,
             target: target.clone(),
@@ -1145,10 +1162,18 @@ pub async fn post_snapshots_mount(
     })
     .await
     .unwrap_or(false);
+    let remount_engine = remount_params
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| <crate::config::MountEngine as std::str::FromStr>::from_str(s).ok())
+        .unwrap_or(state.config.engine);
+    let remount_force_ro = force_ro || remount_engine == crate::config::MountEngine::Native;
     if snap_opt.is_none() {
-        // Returning to live mount; keep inherent read-only formats locked to RO.
-        remount_params.read_only = Some(force_ro);
-    } else if force_ro {
+        // Returning to live mount; keep inherent read-only formats or native engine locked to RO.
+        remount_params.read_only = Some(remount_force_ro);
+    } else if remount_force_ro {
         remount_params.read_only = Some(true);
     }
 
@@ -1232,6 +1257,7 @@ pub async fn post_snapshots_mount(
             .clone()
             .unwrap_or_else(|| state.config.mount_point.clone());
         let entry_ro = snap_opt.is_some()
+            || remount_force_ro
             || remount_params
                 .read_only
                 .unwrap_or(state.config.read_only);
@@ -1244,6 +1270,7 @@ pub async fn post_snapshots_mount(
             mount_id: new_mount_id.clone(),
             canon_target,
             slot_serial: None,
+            engine: None,
             disk_bus: Some(entry_bus),
             phase: SessionPhase::Booting,
             target: target.clone(),
@@ -1544,7 +1571,15 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
             }
         }
         let force_ro = format_check.as_ref().is_some_and(|f| f.force_read_only);
-        if force_ro {
+        let wake_engine = params
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| <crate::config::MountEngine as std::str::FromStr>::from_str(s).ok())
+            .unwrap_or(state.config.engine);
+        let wake_force_ro = force_ro || wake_engine == crate::config::MountEngine::Native;
+        if wake_force_ro {
             params.read_only = Some(true);
         }
 
@@ -1586,6 +1621,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
                 mount_id: mount_id.clone(),
                 canon_target: canon_target.clone(),
                 slot_serial: None,
+                engine: None,
                 disk_bus: Some(entry_bus),
                 phase: SessionPhase::Booting,
                 target: target.clone(),

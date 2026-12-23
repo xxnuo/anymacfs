@@ -173,6 +173,8 @@ pub struct MountParams {
     #[serde(default)]
     pub macos_version: Option<String>,
     #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
     pub disk_bus: Option<String>,
     #[serde(default)]
     pub auto_unmount_host_conflicts: bool,
@@ -203,6 +205,7 @@ impl fmt::Debug for MountParams {
             .field("key_file", &self.key_file)
             .field("fast_boot", &self.fast_boot)
             .field("macos_version", &self.macos_version)
+            .field("engine", &self.engine)
             .field("disk_bus", &self.disk_bus)
             .field(
                 "auto_unmount_host_conflicts",
@@ -458,6 +461,10 @@ pub struct WebSessionSnapshot {
     pub puid: u32,
     pub pgid: u32,
     pub macos_version: String,
+    #[serde(default)]
+    pub default_engine: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
     pub disk_bus: String,
     pub network_mode: String,
     pub mtu: u32,
@@ -533,6 +540,8 @@ impl WebSessionSnapshot {
             puid: cfg.puid,
             pgid: cfg.pgid,
             macos_version: cfg.macos_version.as_str().to_string(),
+            default_engine: Some(cfg.engine.as_str().to_string()),
+            engine: None,
             disk_bus: cfg.disk_bus.resolve_effective().as_str().to_string(),
             network_mode: if initial_phase == SessionPhase::Idle {
                 "idle".to_string()
@@ -588,6 +597,7 @@ impl WebSessionSnapshot {
         self.puid = st.puid;
         self.pgid = st.pgid;
         self.macos_version = st.macos_version;
+        self.engine = st.engine;
         self.disk_bus = st.disk_bus;
         self.network_mode = st.network_mode;
         self.mtu = st.mtu;
@@ -668,6 +678,7 @@ impl WebSessionSnapshot {
         }
         self.volumes = agg_vols;
         self.stats = agg_stats;
+        self.engine = crate::lifecycle::summarize_engines(&self.mounts);
 
         if self.mounts.len() == 1 {
             let m = &self.mounts[0];
@@ -745,6 +756,8 @@ impl WebSessionSnapshot {
         self.puid = cfg.puid;
         self.pgid = cfg.pgid;
         self.macos_version = cfg.macos_version.as_str().to_string();
+        self.default_engine = Some(cfg.engine.as_str().to_string());
+        self.engine = None;
         self.disk_bus = cfg.disk_bus.resolve_effective().as_str().to_string();
         self.network_mode = "idle".to_string();
         self.mtu = cfg.agent_mtu;
@@ -1073,6 +1086,7 @@ impl WebAppState {
                     key_file: self.config.key_file.clone(),
                     fast_boot: Some(snap.fast_boot),
                     macos_version: Some(snap.macos_version.clone()),
+                    engine: m.engine.clone().or_else(|| snap.default_engine.clone()),
                     disk_bus: m.disk_bus.clone().or_else(|| Some(snap.disk_bus.clone())),
                     auto_unmount_host_conflicts: false,
                 });
@@ -1127,6 +1141,7 @@ impl WebAppState {
             key_file: self.config.key_file.clone(),
             fast_boot: Some(snap.fast_boot),
             macos_version: Some(snap.macos_version),
+            engine: snap.default_engine,
             disk_bus: Some(snap.disk_bus),
             auto_unmount_host_conflicts: false,
         })
@@ -1995,6 +2010,7 @@ mod tests {
             puid: 1000,
             pgid: 1000,
             ignore_permissions: true,
+            engine: crate::config::MountEngine::Auto,
             read_only: false,
             passphrase: None,
             key_file: None,
@@ -2129,6 +2145,7 @@ mod tests {
                 let hint = format_host_usage_hint(&g.runtime_mode, &mp);
                 if let Some(entry) = g.mounts.iter_mut().find(|m| m.mount_id == mount_id) {
                     entry.phase = SessionPhase::Mounted;
+                    entry.engine = params.engine.clone().or_else(|| Some("vm".into()));
                     entry.mount_point = mp;
                     entry.host_usage_hint = Some(hint);
                     entry.read_only = ro;
@@ -2143,6 +2160,7 @@ mod tests {
                         mount_id,
                         canon_target: target.clone(),
                         slot_serial: None,
+                        engine: params.engine.clone().or_else(|| Some("vm".into())),
                         disk_bus: Some("virtio-blk".into()),
                         phase: SessionPhase::Mounted,
                         target,
@@ -3336,5 +3354,71 @@ mod tests {
         snap.mounts.clear();
         snap.recompute_aggregate_from_mounts(&cfg);
         assert_eq!(snap.disk_topology_seq, 7);
+    }
+
+    #[tokio::test]
+    async fn engine_json_contract_backcompat_and_validation() {
+        // Legacy JSON without `engine` deserializes cleanly.
+        let legacy: MountParams = serde_json::from_str(r#"{"target":"/dev/sdb"}"#).unwrap();
+        assert_eq!(legacy.engine, None);
+
+        let explicit: MountParams =
+            serde_json::from_str(r#"{"target":"/dev/sdb","engine":"native"}"#).unwrap();
+        assert_eq!(explicit.engine.as_deref(), Some("native"));
+
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, true);
+        let (addr, _state, _ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Status exposes default_engine="auto" and engine=null while idle.
+        let st_raw = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let st_json: serde_json::Value = serde_json::from_slice(&st_raw).unwrap();
+        assert_eq!(st_json["default_engine"], "auto");
+        assert!(st_json["engine"].is_null());
+
+        // Invalid engine returns 400 bad_request.
+        let bad = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"target":"/dev/sdb","engine":"bogus"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let bad_json: serde_json::Value =
+            serde_json::from_slice(&bad.bytes().await.unwrap()).unwrap();
+        assert_eq!(bad_json["error"], "bad_request");
+
+        // `engine: "native"` forces read_only=true and propagates engine to mount entry.
+        let ok = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"target":"/dev/sdb","engine":"native","read_only":false}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st_after_raw = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let st_after: serde_json::Value = serde_json::from_slice(&st_after_raw).unwrap();
+        assert_eq!(st_after["read_only"], true);
+        assert_eq!(st_after["engine"], "native");
+        assert_eq!(st_after["mounts"][0]["read_only"], true);
+        assert_eq!(st_after["mounts"][0]["engine"], "native");
     }
 }

@@ -1,0 +1,27 @@
+[package]
+name = "anymacfs-ro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust VM-less read-only Apple filesystem engine (APFS, HFS+/HFSX, CoreStorage, DMG)"
+
+[dependencies]
+atlas-fs-core = "26.1.1-a"
+atlas-partition = "26.1.1-a"
+atlas-apfs = "26.1.1-a"
+atlas-hfsplus = "26.1.1-a"
+atlas-dmg = "26.1.1-a"
+atlas-corestorage = "26.1.1-a"
+thiserror.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+unicode-normalization = "0.1"
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sha2.workspace = true

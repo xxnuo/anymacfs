@@ -641,11 +641,11 @@ pub fn push_pod<T: Copy>(dst: &mut Vec<u8>, val: &T) {
 }
 
 #[inline]
-const fn dirent_align(x: usize) -> usize {
+pub(crate) const fn dirent_align(x: usize) -> usize {
     (x + 7) & !7
 }
 
-fn parse_cstr(bytes: &[u8]) -> Result<(&str, &[u8]), i32> {
+pub(crate) fn parse_cstr(bytes: &[u8]) -> Result<(&str, &[u8]), i32> {
     let nul = bytes.iter().position(|&b| b == 0).ok_or(libc::EINVAL)?;
     let s = std::str::from_utf8(&bytes[..nul]).map_err(|_| libc::EINVAL)?;
     Ok((s, &bytes[nul + 1..]))
@@ -7285,7 +7285,7 @@ fn dir_cache_enabled() -> bool {
 }
 
 /// Reads the kernel's `fs.fuse.max_pages_limit` (default 256 pages = 1 MiB per request).
-fn kernel_max_pages_limit() -> u32 {
+pub(crate) fn kernel_max_pages_limit() -> u32 {
     std::fs::read_to_string("/proc/sys/fs/fuse/max_pages_limit")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())

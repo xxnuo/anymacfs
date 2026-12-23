@@ -80,6 +80,47 @@ impl FromStr for SecretString {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountEngine {
+    #[default]
+    Auto,
+    Native,
+    Vm,
+}
+
+impl MountEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Vm => "vm",
+        }
+    }
+}
+
+impl fmt::Display for MountEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MountEngine {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "native" => Ok(Self::Native),
+            "vm" => Ok(Self::Vm),
+            other => Err(ConfigError::InvalidValue {
+                key: "ENGINE",
+                reason: format!("unsupported mount engine '{other}' (expected auto|native|vm)"),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiskBus {
@@ -245,6 +286,10 @@ pub struct MountArgs {
     /// Linux FUSE3 mount point (default: ~/MacDrives or /mnt/apfs)
     pub mount_point: Option<PathBuf>,
 
+    /// Mount engine: auto (try native read-only then fall back to VM), native (pure Rust RO, no VM), or vm (macOS microVM) (env: ENGINE)
+    #[arg(long, value_enum)]
+    pub engine: Option<MountEngine>,
+
     /// Mount strictly read-only across QEMU, macOS guest, and Linux FUSE3
     #[arg(long)]
     pub read_only: bool,
@@ -335,6 +380,7 @@ pub struct RuntimeConfig {
     pub puid: u32,
     pub pgid: u32,
     pub ignore_permissions: bool,
+    pub engine: MountEngine,
     pub read_only: bool,
     pub passphrase: Option<SecretString>,
     pub key_file: Option<PathBuf>,
@@ -412,7 +458,16 @@ impl RuntimeConfig {
 
         let ignore_permissions = parse_env_bool("IGNORE_PERMISSIONS", true)?;
 
-        let read_only = mount.read_only || parse_env_bool("READ_ONLY", false)?;
+        let engine = match mount.engine {
+            Some(e) => e,
+            None => match env_nonempty("ENGINE") {
+                Some(s) => <MountEngine as FromStr>::from_str(&s)?,
+                None => MountEngine::Auto,
+            },
+        };
+
+        let read_only =
+            mount.read_only || parse_env_bool("READ_ONLY", false)? || engine == MountEngine::Native;
 
         let key_file = mount
             .key_file
@@ -525,6 +580,7 @@ impl RuntimeConfig {
             puid,
             pgid,
             ignore_permissions,
+            engine,
             read_only,
             passphrase,
             key_file,
@@ -1531,5 +1587,67 @@ mod tests {
         let cli_zero = Cli::try_parse_from(["anymacfs", "web", "--idle-timeout", "0"]).unwrap();
         let cfg_zero = RuntimeConfig::from_env_and_cli(&cli_zero, None).unwrap();
         assert_eq!(cfg_zero.idle_timeout_secs, 0);
+    }
+
+    #[test]
+    fn mount_engine_parsing_and_native_forces_read_only() {
+        assert_eq!(MountEngine::default(), MountEngine::Auto);
+        assert_eq!(<MountEngine as FromStr>::from_str("auto").unwrap(), MountEngine::Auto);
+        assert_eq!(<MountEngine as FromStr>::from_str("NATIVE").unwrap(), MountEngine::Native);
+        assert_eq!(<MountEngine as FromStr>::from_str(" vm ").unwrap(), MountEngine::Vm);
+        assert!(<MountEngine as FromStr>::from_str("qemu").is_err());
+
+        assert_eq!(serde_json::to_string(&MountEngine::Auto).unwrap(), "\"auto\"");
+        assert_eq!(serde_json::to_string(&MountEngine::Native).unwrap(), "\"native\"");
+        assert_eq!(serde_json::to_string(&MountEngine::Vm).unwrap(), "\"vm\"");
+
+        let cli_native = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--engine",
+            "native",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m_native)) = cli_native.command else {
+            panic!("expected mount");
+        };
+        let cfg_native = RuntimeConfig::from_env_and_cli(&cli_native, Some(m_native)).unwrap();
+        assert_eq!(cfg_native.engine, MountEngine::Native);
+        assert!(cfg_native.read_only);
+
+        let cli_vm = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--engine",
+            "vm",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m_vm)) = cli_vm.command else {
+            panic!("expected mount");
+        };
+        let cfg_vm = RuntimeConfig::from_env_and_cli(&cli_vm, Some(m_vm)).unwrap();
+        assert_eq!(cfg_vm.engine, MountEngine::Vm);
+        if env_nonempty("READ_ONLY").is_none() {
+            assert!(!cfg_vm.read_only);
+        }
+
+        let cli_auto = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--engine",
+            "auto",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m_auto)) = cli_auto.command else {
+            panic!("expected mount");
+        };
+        let cfg_auto = RuntimeConfig::from_env_and_cli(&cli_auto, Some(m_auto)).unwrap();
+        assert_eq!(cfg_auto.engine, MountEngine::Auto);
     }
 }

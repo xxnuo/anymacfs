@@ -54,19 +54,21 @@ use zeroize::Zeroize;
 
 use config::{
     probe_kvm_rw, CacheAction, Cli, Command, DiskBus,
-    InternalZstdArgs, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
+    InternalZstdArgs, MountEngine, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
 };
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
-use fuse::{mount_and_serve, FuseMountConfig, FuseSessionHandle};
+use fuse::{mount_and_serve, mount_and_serve_ro, FuseMountConfig, FuseSessionHandle};
 use lifecycle::{
-    collect_locked_target_volumes, collect_unlocked_target_volumes, ctrl_sock_path,
-    mount_target_snapshot, mount_target_volumes,
-    query_status_via_sock, resolve_existing_ctrl_sock, run_mount_flow_with_options, trigger_unmount_via_sock,
-    unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse, CtrlUnmountResponse,
-    FuseHandleLike, IoStatsSnapshot, LifecycleError, LifecycleObserver, MountFlowOptions,
-    MountedDiskEntry, MountedVolumeStatus, SessionPhase, ShutdownCoordinator,
-    TargetDiskSelection, AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT, GUEST_SYNC_TIMEOUT,
-    GUEST_UNMOUNT_TIMEOUT,
+    build_ro_open_options, collect_locked_ro_volumes, collect_locked_target_volumes,
+    collect_unlocked_target_volumes, ctrl_sock_path, decide_engine_route, map_ro_error,
+    mount_target_snapshot, mount_target_volumes, query_status_via_sock,
+    resolve_existing_ctrl_sock, ro_vfs_options_from_cfg, ro_volume_matches_filter,
+    ro_volume_to_mounted_volume, run_mount_flow_with_options, run_native_ro_mount_flow,
+    trigger_unmount_via_sock, unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse,
+    CtrlUnmountResponse, EffectiveEngineChoice, FuseHandleLike, IoStatsSnapshot, LifecycleError,
+    LifecycleObserver, MountFlowOptions, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
+    ShutdownCoordinator, TargetDiskSelection, AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT,
+    GUEST_SYNC_TIMEOUT, GUEST_UNMOUNT_TIMEOUT,
 };
 use net::{AgentPool, RpcError};
 use qemu::{AttachedDiskSlot, QemuVm};
@@ -919,6 +921,7 @@ struct ManagedDiskSession {
     slot: AsyncMutex<Option<AttachedDiskSlot>>,
     disk_id: RwLock<Option<String>>,
     vol_ids: RwLock<Vec<u32>>,
+    ro_session: RwLock<Option<Arc<anymacfs_ro::RoDiskSession>>>,
     fuse_handle: AsyncMutex<Option<Box<dyn FuseHandleLike>>>,
     target_lock: AsyncMutex<Option<crate::disk::TargetLockGuard>>,
     auto_created_subdir: AsyncMutex<Option<PathBuf>>,
@@ -944,6 +947,7 @@ struct LiveWebController {
     // Legacy single-disk companion WebUI handles (used only by CLI `anymacfs mount`).
     coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
     pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+    cli_ro_session: Arc<RwLock<Option<Arc<anymacfs_ro::RoDiskSession>>>>,
     unlock_notify: Arc<Notify>,
     session_gen: Arc<AtomicU64>,
     next_mount_seq: Arc<AtomicU64>,
@@ -1130,6 +1134,7 @@ impl LiveWebController {
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             coordinator: Arc::new(RwLock::new(None)),
             pool: Arc::new(RwLock::new(None)),
+            cli_ro_session: Arc::new(RwLock::new(None)),
             unlock_notify: Arc::new(Notify::new()),
             session_gen: Arc::new(AtomicU64::new(0)),
             next_mount_seq: Arc::new(AtomicU64::new(1)),
@@ -1173,6 +1178,7 @@ impl LiveWebController {
             web_state: self.web_state.get().cloned(),
             coordinator: Arc::clone(&self.coordinator),
             pool: Arc::clone(&self.pool),
+            ro_session: Arc::clone(&self.cli_ro_session),
             session_gen: Arc::clone(&self.session_gen),
             expected_gen: gen,
         })
@@ -1246,6 +1252,17 @@ impl LiveWebController {
                     WebControllerError::BadRequest(format!("无效的磁盘总线 '{trimmed}': {e}"))
                 })?;
             }
+        }
+        if let Some(ref eng) = params.engine {
+            let trimmed = eng.trim();
+            if !trimmed.is_empty() {
+                cfg.engine = <MountEngine as FromStr>::from_str(trimmed).map_err(|e| {
+                    WebControllerError::BadRequest(format!("无效的挂载引擎 '{trimmed}': {e}"))
+                })?;
+            }
+        }
+        if cfg.engine == MountEngine::Native {
+            cfg.read_only = true;
         }
 
         Ok(cfg)
@@ -1637,6 +1654,17 @@ impl LiveWebController {
             selection,
             mounted_volumes,
         );
+        self.allocate_unique_mount_point_for_slug(session, requested_mp, &base_slug)
+            .await
+    }
+
+    async fn allocate_unique_mount_point_for_slug(
+        &self,
+        session: &ManagedDiskSession,
+        requested_mp: &Path,
+        base_slug: &str,
+    ) -> Result<(PathBuf, String, String, Option<PathBuf>), WebControllerError> {
+        let base_slug = base_slug.to_string();
         let used_roots: HashSet<String> = self
             .sessions
             .read()
@@ -1770,6 +1798,7 @@ impl LiveWebController {
             fh.set_shutting_down(true);
             let _ = fh.unmount().await;
         }
+        *session.ro_session.write().unwrap_or_else(|e| e.into_inner()) = None;
         let disk_id = session
             .disk_id
             .read()
@@ -1831,6 +1860,436 @@ impl LiveWebController {
         session.cleaned_up.store(true, Ordering::SeqCst);
         session.cleanup_done.notify_waiters();
         self.maybe_shutdown_shared_vm_if_empty(true).await;
+    }
+
+    fn find_native_ro_session_for_device(
+        &self,
+        dev_id: &str,
+    ) -> Option<Arc<anymacfs_ro::RoDiskSession>> {
+        let trimmed = dev_id.trim();
+        let sessions: Vec<Arc<ManagedDiskSession>> = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut fallback = None;
+        for sess in sessions {
+            let Some(ro) = sess
+                .ro_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                continue;
+            };
+            if trimmed.is_empty() {
+                if fallback.is_none() {
+                    fallback = Some(ro);
+                }
+            } else if ro
+                .volumes()
+                .iter()
+                .any(|v| ro_volume_matches_filter(v, trimmed))
+            {
+                return Some(ro);
+            }
+        }
+        if let Some(ro) = self
+            .cli_ro_session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            if trimmed.is_empty()
+                || ro
+                    .volumes()
+                    .iter()
+                    .any(|v| ro_volume_matches_filter(v, trimmed))
+            {
+                return Some(ro);
+            }
+        }
+        if trimmed.is_empty() {
+            fallback
+        } else {
+            None
+        }
+    }
+
+    /// Attempts to mount `session` using the pure-Rust VM-free read-only engine.
+    /// Returns `Ok(None)` strictly when `allow_vm_fallback` is true and the engine
+    /// returns `RoError::Unsupported` so `MountEngine::Auto` falls back seamlessly to VM.
+    async fn try_mount_native_ro(
+        &self,
+        session: &Arc<ManagedDiskSession>,
+        mount_cfg: &RuntimeConfig,
+        target_str: &str,
+        target_path: &Path,
+        allow_vm_fallback: bool,
+    ) -> Result<Option<()>, WebControllerError> {
+        let mount_id = session.mount_id.clone();
+        let runtime_mode = self.runtime_mode_label();
+
+        {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            e.engine = Some("native".to_string());
+            e.disk_bus = Some("native-ro".to_string());
+            e.read_only = true;
+            e.stage = Some("probing_disk".to_string());
+            e.stage_detail = Some("正在使用原生只读引擎识别分区与卷（免虚拟机）...".to_string());
+            e.stage_pct = Some(30);
+        }
+        self.sync_snapshot_from_sessions().await;
+
+        let ro_open_opts = build_ro_open_options(mount_cfg)
+            .map_err(|e| WebControllerError::BadRequest(e.to_string()))?;
+        let has_inline_secret =
+            ro_open_opts.passphrase.is_some() || ro_open_opts.key_file.is_some();
+        let open_path = target_path.to_path_buf();
+        let open_res = tokio::task::spawn_blocking(move || {
+            anymacfs_ro::RoDiskSession::open(&open_path, &ro_open_opts)
+        })
+        .await
+        .map_err(|e| WebControllerError::Internal(format!("原生只读引擎任务异常: {e}")))?;
+
+        let ro_session = match open_res {
+            Ok(s) => Arc::new(s),
+            Err(anymacfs_ro::RoError::Unsupported(reason)) if allow_vm_fallback => {
+                let msg = format!(
+                    "原生只读引擎不支持当前镜像/特性 ({reason})，正在自动回退到 macOS 虚拟机"
+                );
+                warn!(mount_id = %mount_id, target = %target_str, reason = %reason, "{msg}");
+                if let Some(state) = self.web_state.get() {
+                    state.push_log(msg).await;
+                }
+                return Ok(None);
+            }
+            Err(anymacfs_ro::RoError::Unsupported(reason)) => {
+                return Err(WebControllerError::BadRequest(reason));
+            }
+            Err(anymacfs_ro::RoError::WrongPassword) => {
+                return Err(WebControllerError::Unauthorized(
+                    "密码错误，加密卷解锁失败".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(WebControllerError::Internal(map_ro_error(e).to_string()));
+            }
+        };
+
+        *session.ro_session.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::clone(&ro_session));
+
+        if session.cancel_flag.load(Ordering::SeqCst) {
+            self.rollback_session(session, None, true).await;
+            return Ok(Some(()));
+        }
+
+        // Handle locked FileVault volumes in native RO mode (never boots QEMU).
+        let mut skip_locked_volumes = false;
+        let all_vols = ro_session.volumes();
+        let locked_vols: Vec<anymacfs_ro::RoVolumeInfo> =
+            collect_locked_ro_volumes(&all_vols, mount_cfg.volume.as_deref())
+                .into_iter()
+                .cloned()
+                .collect();
+        if !locked_vols.is_empty() {
+            if has_inline_secret {
+                return Err(WebControllerError::Unauthorized(format!(
+                    "FileVault 加密卷 ({}) 解锁失败：密码错误或未能解锁",
+                    locked_vols[0].dev_id
+                )));
+            }
+
+            let build_preview = |vols: &[anymacfs_ro::RoVolumeInfo]| -> (Vec<String>, Vec<MountedVolumeStatus>) {
+                let locked_now: Vec<&anymacfs_ro::RoVolumeInfo> =
+                    collect_locked_ro_volumes(vols, mount_cfg.volume.as_deref());
+                let locked_devs: Vec<String> =
+                    locked_now.iter().map(|v| v.dev_id.clone()).collect();
+                let filter = mount_cfg
+                    .volume
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut statuses: Vec<MountedVolumeStatus> = vols
+                    .iter()
+                    .filter(|v| match filter {
+                        Some(f) => ro_volume_matches_filter(v, f),
+                        None => !lifecycle::is_system_apfs_role(&v.role),
+                    })
+                    .map(|v| MountedVolumeStatus {
+                        vol_id: v.vol_id,
+                        mount_id: Some(mount_id.clone()),
+                        target: Some(target_str.to_string()),
+                        mount_point: Some(mount_cfg.mount_point.clone()),
+                        finder_path: None,
+                        read_only: true,
+                        name: v.name.clone(),
+                        uuid: v.uuid.clone(),
+                        dev: v.dev_id.clone(),
+                        fs_type: v.fs_type.clone(),
+                        role: v.role.clone(),
+                        encrypted: v.encrypted,
+                        locked: v.locked,
+                        mount_subpath: "/".to_string(),
+                        capacity_bytes: v.capacity_bytes,
+                        free_bytes: v.free_bytes,
+                    })
+                    .collect();
+                statuses.sort_by_key(|v| (!v.locked, v.dev.clone()));
+                (locked_devs, statuses)
+            };
+
+            let (locked_devs, preview_statuses) = build_preview(&all_vols);
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.phase = SessionPhase::Locked;
+                e.locked_devices = locked_devs;
+                e.volumes = preview_statuses;
+                e.stage = Some("waiting_unlock".to_string());
+                e.stage_detail = Some("这块硬盘已加密，请输入密码解锁（原生只读模式）".to_string());
+                e.stage_pct = Some(60);
+            }
+            self.sync_snapshot_from_sessions().await;
+
+            loop {
+                let notified = session.unlock_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if session.cancel_flag.load(Ordering::SeqCst) {
+                    self.rollback_session(session, None, true).await;
+                    return Ok(Some(()));
+                }
+                if session.skip_locked_flag.load(Ordering::SeqCst) {
+                    let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                    e.phase = SessionPhase::Booting;
+                    e.locked_devices.clear();
+                    e.volumes.clear();
+                    skip_locked_volumes = true;
+                    break;
+                }
+                notified.await;
+                if session.cancel_flag.load(Ordering::SeqCst) {
+                    self.rollback_session(session, None, true).await;
+                    return Ok(Some(()));
+                }
+                if session.skip_locked_flag.load(Ordering::SeqCst) {
+                    let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                    e.phase = SessionPhase::Booting;
+                    e.locked_devices.clear();
+                    e.volumes.clear();
+                    skip_locked_volumes = true;
+                    break;
+                }
+                let latest = ro_session.volumes();
+                if collect_locked_ro_volumes(&latest, mount_cfg.volume.as_deref()).is_empty() {
+                    let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                    e.phase = SessionPhase::Booting;
+                    e.locked_devices.clear();
+                    e.volumes.clear();
+                    break;
+                }
+                let (locked_devs, preview_statuses) = build_preview(&latest);
+                {
+                    let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                    e.locked_devices = locked_devs;
+                    e.volumes = preview_statuses;
+                }
+                self.sync_snapshot_from_sessions().await;
+            }
+        }
+
+        if session.cancel_flag.load(Ordering::SeqCst) {
+            self.rollback_session(session, None, true).await;
+            return Ok(Some(()));
+        }
+
+        let vfs_opts = ro_vfs_options_from_cfg(mount_cfg);
+        let vol_filter = mount_cfg
+            .volume
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if skip_locked_volumes
+            && !ro_session.volumes().iter().any(|v| {
+                !v.locked
+                    && vol_filter
+                        .as_deref()
+                        .is_none_or(|f| ro_volume_matches_filter(v, f))
+            })
+        {
+            return Err(WebControllerError::BadRequest(
+                "这块硬盘全部内容均已加密，请输入密码解锁，或取消连接".to_string(),
+            ));
+        }
+
+        self.set_session_stage(
+            session,
+            "starting_fuse",
+            "正在挂载原生只读 FUSE 文件系统...",
+            85,
+        )
+        .await;
+
+        let sess_build = Arc::clone(&ro_session);
+        let vfs = tokio::task::spawn_blocking(move || {
+            sess_build.build_vfs(vol_filter.as_deref(), vfs_opts)
+        })
+        .await
+        .map_err(|e| WebControllerError::Internal(format!("构建只读 VFS 任务异常: {e}")))?
+        .map_err(|e| WebControllerError::Internal(map_ro_error(e).to_string()))?;
+        let vfs = Arc::new(vfs);
+
+        let mounted_volumes: Vec<anymacfs_proto::control::MountedVolume> = vfs
+            .volumes()
+            .iter()
+            .map(ro_volume_to_mounted_volume)
+            .collect();
+
+        let base_slug = if mounted_volumes.len() == 1 && !mounted_volumes[0].name.trim().is_empty()
+        {
+            sanitize_mount_slug(&mounted_volumes[0].name)
+        } else if target_path.extension().is_some() {
+            target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(sanitize_mount_slug)
+                .unwrap_or_else(|| sanitize_mount_slug(&derive_target_display_name(target_str)))
+        } else {
+            resolve_host_block_display_name(target_str)
+                .map(|s| sanitize_mount_slug(&s))
+                .unwrap_or_else(|| sanitize_mount_slug(&derive_target_display_name(target_str)))
+        };
+
+        let (host_mp, finder_root, display_name, created_subdir) = self
+            .allocate_unique_mount_point_for_slug(session, &mount_cfg.mount_point, &base_slug)
+            .await?;
+        *session.auto_created_subdir.lock().await = created_subdir;
+
+        let mut effective_fuse_cfg = mount_cfg.clone();
+        effective_fuse_cfg.mount_point = host_mp.clone();
+        effective_fuse_cfg.read_only = true;
+        let fuse_cfg = FuseMountConfig::from_runtime_config(&effective_fuse_cfg);
+        let handle = mount_and_serve_ro(fuse_cfg, Arc::clone(&vfs), &mounted_volumes)
+            .await
+            .map_err(|e| WebControllerError::Internal(format!("挂载原生只读 FUSE 失败: {e}")))?;
+
+        let adapter = FuseSessionAdapter {
+            handle,
+            ctx_shutting_down: Arc::new(AtomicBool::new(false)),
+        };
+        let stats_reader = adapter.stats_reader();
+        let routed = adapter.routed_subpaths();
+        let vol_statuses: Vec<MountedVolumeStatus> = mounted_volumes
+            .iter()
+            .map(|v| {
+                let subpath = routed
+                    .iter()
+                    .find(|(id, _)| *id == v.vol_id)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_else(|| {
+                        if mounted_volumes.len() == 1 {
+                            "/".to_string()
+                        } else {
+                            format!("/{}", v.name)
+                        }
+                    });
+                let finder_path = if mounted_volumes.len() == 1 || subpath == "/" {
+                    finder_root.clone()
+                } else {
+                    format!("{finder_root}/{}", subpath.trim_start_matches('/'))
+                };
+                let vol_mount_point = if mounted_volumes.len() == 1 || subpath == "/" {
+                    host_mp.clone()
+                } else {
+                    host_mp.join(subpath.trim_start_matches('/'))
+                };
+                MountedVolumeStatus {
+                    vol_id: v.vol_id,
+                    mount_id: Some(mount_id.clone()),
+                    target: Some(target_str.to_string()),
+                    mount_point: Some(vol_mount_point),
+                    finder_path: Some(finder_path),
+                    read_only: true,
+                    name: v.name.clone(),
+                    uuid: v.uuid.clone(),
+                    dev: v.dev_id.clone(),
+                    fs_type: v.fs_type.clone(),
+                    role: v.role.clone(),
+                    encrypted: false,
+                    locked: false,
+                    mount_subpath: subpath,
+                    capacity_bytes: v.capacity_bytes,
+                    free_bytes: v.free_bytes,
+                }
+            })
+            .collect();
+
+        *session.fuse_handle.lock().await = Some(Box::new(adapter));
+
+        {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            e.phase = SessionPhase::Mounted;
+            e.engine = Some("native".to_string());
+            e.disk_bus = Some("native-ro".to_string());
+            e.display_name = display_name;
+            e.mount_point = host_mp.clone();
+            e.finder_root = finder_root.clone();
+            e.host_usage_hint = Some(format_host_usage_hint(runtime_mode, &host_mp));
+            e.read_only = true;
+            e.locked_devices.clear();
+            e.stage = None;
+            e.stage_detail = None;
+            e.stage_pct = None;
+            e.error = None;
+            e.volumes = vol_statuses;
+        }
+        self.sync_snapshot_from_sessions().await;
+
+        if let Some(reader) = stats_reader {
+            let weak_ctrl = self.self_weak.get().cloned().unwrap_or_default();
+            let sess_bg = Arc::clone(session);
+            let task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if sess_bg.cleaned_up.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let st = reader();
+                    {
+                        let mut e = sess_bg.entry.write().unwrap_or_else(|e| e.into_inner());
+                        if e.phase != SessionPhase::Mounted {
+                            break;
+                        }
+                        e.stats = st;
+                    }
+                    if let Some(ctrl) = weak_ctrl.upgrade() {
+                        ctrl.sync_snapshot_from_sessions().await;
+                    } else {
+                        break;
+                    }
+                }
+            });
+            *session.stats_task.lock().await = Some(task);
+        }
+
+        info!(
+            mount_id = %mount_id,
+            target = %target_str,
+            mount_point = %host_mp.display(),
+            finder_root = %finder_root,
+            engine = "native",
+            volumes = mounted_volumes.len(),
+            snapshot = ?mount_cfg.snapshot,
+            "原生只读挂载完成（免虚拟机）"
+        );
+        Ok(Some(()))
     }
 
     async fn unmount_one_session(
@@ -2020,7 +2479,8 @@ impl LiveWebController {
             }
         }
 
-        // 5. Release target flock and remove auto-created empty mount subdir.
+        // 5. Release native RO session, target flock, and auto-created empty mount subdir.
+        *session.ro_session.write().unwrap_or_else(|e| e.into_inner()) = None;
         drop(session.target_lock.lock().await.take());
         if let Some(subdir) = session.auto_created_subdir.lock().await.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -2072,6 +2532,7 @@ struct WebLifecycleObserver {
     web_state: Option<WebAppState>,
     coordinator: Arc<RwLock<Option<Arc<ShutdownCoordinator>>>>,
     pool: Arc<RwLock<Option<Arc<AgentPool>>>>,
+    ro_session: Arc<RwLock<Option<Arc<anymacfs_ro::RoDiskSession>>>>,
     session_gen: Arc<AtomicU64>,
     expected_gen: u64,
 }
@@ -2135,6 +2596,17 @@ impl LifecycleObserver for WebLifecycleObserver {
             .coordinator
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn on_ro_session_ready(&self, session: Arc<anymacfs_ro::RoDiskSession>) {
+        if self.session_gen.load(Ordering::SeqCst) != self.expected_gen {
+            return;
+        }
+        *self.ro_session.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    }
+
+    fn on_ro_session_closed(&self) {
+        *self.ro_session.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -2439,6 +2911,7 @@ impl MountController for LiveWebController {
                 slot: AsyncMutex::new(None),
                 disk_id: RwLock::new(None),
                 vol_ids: RwLock::new(Vec::new()),
+                ro_session: RwLock::new(None),
                 fuse_handle: AsyncMutex::new(None),
                 target_lock: AsyncMutex::new(None),
                 auto_created_subdir: AsyncMutex::new(None),
@@ -2453,6 +2926,7 @@ impl MountController for LiveWebController {
                     mount_id: mount_id.clone(),
                     canon_target: canon_target.clone(),
                     slot_serial: None,
+                    engine: None,
                     disk_bus: Some(mount_cfg.disk_bus.resolve_effective().as_str().to_string()),
                     phase: SessionPhase::Booting,
                     target: target_str.clone(),
@@ -2573,6 +3047,42 @@ impl MountController for LiveWebController {
                 self.rollback_session(&session, None, true).await;
                 return Ok(());
             }
+
+            // Route between pure-Rust VM-free read-only engine and macOS microVM.
+            let engine_route = decide_engine_route(mount_cfg.engine, effective_ro);
+            if matches!(
+                engine_route,
+                EffectiveEngineChoice::NativeOnly | EffectiveEngineChoice::AutoNativeThenVm
+            ) {
+                let allow_fallback = engine_route == EffectiveEngineChoice::AutoNativeThenVm;
+                match self
+                    .try_mount_native_ro(
+                        &session,
+                        &mount_cfg,
+                        &target_str,
+                        &target_path,
+                        allow_fallback,
+                    )
+                    .await
+                {
+                    Ok(Some(())) => return Ok(()),
+                    Ok(None) => {
+                        // Seamless fallback to VM requested by `auto` mode.
+                    }
+                    Err(e) => {
+                        self.rollback_session(&session, Some(e.to_string()), false)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.engine = Some("vm".to_string());
+                e.disk_bus = Some(mount_cfg.disk_bus.resolve_effective().as_str().to_string());
+            }
+            self.sync_snapshot_from_sessions().await;
 
             // Step 2: Ensure shared QEMU VM is running (0ms reuse if already booted).
             let (vm_arc, pool, _net_label, _net_mtu) =
@@ -3082,21 +3592,13 @@ impl MountController for LiveWebController {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let pool = if let Some(p) = legacy_pool.clone() {
-                p
-            } else {
-                self.shared_pool
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .ok_or_else(|| {
-                        WebControllerError::ServiceUnavailable(
-                            "当前没有等待解锁的运行中虚拟机".to_string(),
-                        )
-                    })?
-            };
+            let cli_ro = self
+                .cli_ro_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
 
-            let target_session = if legacy_pool.is_none() {
+            let target_session = if legacy_pool.is_none() && cli_ro.is_none() {
                 let sessions: Vec<Arc<ManagedDiskSession>> = self
                     .sessions
                     .read()
@@ -3140,6 +3642,79 @@ impl MountController for LiveWebController {
                 }
             } else {
                 None
+            };
+
+            let target_ro = target_session
+                .as_ref()
+                .and_then(|s| s.ro_session.read().unwrap_or_else(|e| e.into_inner()).clone())
+                .or(cli_ro);
+
+            if let Some(ro_sess) = target_ro {
+                if params.skip_locked {
+                    let sess = target_session.ok_or_else(|| {
+                        WebControllerError::BadRequest("当前没有等待解锁的磁盘会话".to_string())
+                    })?;
+                    let has_unlocked = {
+                        let e = sess.entry.read().unwrap_or_else(|e| e.into_inner());
+                        e.phase == SessionPhase::Locked && e.volumes.iter().any(|v| !v.locked)
+                    };
+                    if !has_unlocked {
+                        return Err(WebControllerError::BadRequest(
+                            "该硬盘没有可直接挂载的未加密卷，请输入密码解锁或取消挂载".to_string(),
+                        ));
+                    }
+                    sess.skip_locked_flag.store(true, Ordering::SeqCst);
+                    sess.unlock_notify.notify_waiters();
+                    return Ok(UnlockVolumeResponse {
+                        dev_id: String::new(),
+                        unlocked: true,
+                        message: Some("已跳过加密卷，正在挂载未加密卷".to_string()),
+                    });
+                }
+
+                let secret = params.take_passphrase_zeroizing();
+                let dev_id = params.device.clone();
+                let dev_bg = dev_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    ro_sess.unlock(&dev_bg, secret.as_str())
+                })
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("解锁任务异常: {e}")))?;
+
+                return match res {
+                    Ok(info) => {
+                        if let Some(sess) = target_session {
+                            sess.unlock_notify.notify_waiters();
+                        } else {
+                            self.unlock_notify.notify_waiters();
+                        }
+                        Ok(UnlockVolumeResponse {
+                            dev_id: info.dev_id,
+                            unlocked: true,
+                            message: Some("密码正确，正在挂载只读文件系统...".to_string()),
+                        })
+                    }
+                    Err(anymacfs_ro::RoError::WrongPassword) => Ok(UnlockVolumeResponse {
+                        dev_id,
+                        unlocked: false,
+                        message: Some("密码错误，加密卷解锁失败".to_string()),
+                    }),
+                    Err(e) => Err(WebControllerError::BadRequest(map_ro_error(e).to_string())),
+                };
+            }
+
+            let pool = if let Some(p) = legacy_pool.clone() {
+                p
+            } else {
+                self.shared_pool
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        WebControllerError::ServiceUnavailable(
+                            "当前没有等待解锁的运行中会话".to_string(),
+                        )
+                    })?
             };
 
             if params.skip_locked {
@@ -3317,6 +3892,24 @@ impl MountController for LiveWebController {
         dev_id: String,
     ) -> BoxFuture<'_, Result<ListSnapshotsResponse, WebControllerError>> {
         Box::pin(async move {
+            if let Some(ro_sess) = self.find_native_ro_session_for_device(&dev_id) {
+                let dev_bg = dev_id.clone();
+                let snaps = tokio::task::spawn_blocking(move || ro_sess.list_snapshots(&dev_bg))
+                    .await
+                    .map_err(|e| WebControllerError::Internal(format!("查询快照任务异常: {e}")))?
+                    .map_err(|e| WebControllerError::BadRequest(map_ro_error(e).to_string()))?;
+                let snapshots = snaps
+                    .into_iter()
+                    .map(|s| anymacfs_proto::control::ApfsSnapshotInfo {
+                        name: s.name,
+                        uuid: String::new(),
+                        xid: None,
+                        purgeable: None,
+                    })
+                    .collect();
+                return Ok(ListSnapshotsResponse { dev_id, snapshots });
+            }
+
             let pool = self.current_pool().ok_or_else(|| {
                 WebControllerError::ServiceUnavailable(
                     "macOS Recovery 虚拟机未运行，无法查询 APFS 快照".to_string(),
@@ -3343,11 +3936,19 @@ impl MountController for LiveWebController {
         snapshot_name: String,
     ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
         Box::pin(async move {
-            let pool = self.current_pool().ok_or_else(|| {
-                WebControllerError::ServiceUnavailable(
-                    "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
-                )
-            })?;
+            let pool = match self.current_pool() {
+                Some(p) => p,
+                None => {
+                    if self.find_native_ro_session_for_device(&dev_id).is_some() {
+                        return Err(WebControllerError::BadRequest(
+                            "当前挂载使用原生只读引擎，不支持创建快照；如需创建快照请切换至 macOS 虚拟机读写模式".to_string(),
+                        ));
+                    }
+                    return Err(WebControllerError::ServiceUnavailable(
+                        "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
+                    ));
+                }
+            };
 
             // Best-effort flush guest UBC before snapping.
             let _ = pool.sync_all().await;
@@ -3437,6 +4038,7 @@ impl MountController for LiveWebController {
                                 key_file: self.base_cfg.key_file.clone(),
                                 fast_boot: Some(snap.fast_boot),
                                 macos_version: Some(snap.macos_version.clone()),
+                                engine: entry.engine.clone().or_else(|| snap.default_engine.clone()),
                                 disk_bus: entry
                                     .disk_bus
                                     .clone()
@@ -3686,6 +4288,7 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
     }
 
     let mut web_task = None;
+    let mut companion_ctrl = None;
     let mut opts = MountFlowOptions::default();
 
     if cfg.web_enable {
@@ -3702,6 +4305,7 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
                 controller.bind_web_state(state.clone());
                 opts.observer = Some(controller.build_observer());
                 opts.unlock_notify = Some(Arc::clone(&controller.unlock_notify));
+                companion_ctrl = Some(controller);
                 web_task = Some(tokio::spawn(async move {
                     if let Err(e) = serve_web_with_listener(listener, state).await {
                         warn!(error = %e, "伴随 WebUI 服务异常结束");
@@ -3718,7 +4322,40 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
         }
     }
 
-    let res = run_mount_flow_with_options(cfg, opts, start_fuse_adapter).await;
+    let format_force_ro = disk::format::probe_image_format(Path::new(target))
+        .ok()
+        .is_some_and(|f| f.force_read_only);
+    let effective_ro = cfg.read_only || cfg.snapshot.is_some() || format_force_ro;
+    let route = decide_engine_route(cfg.engine, effective_ro);
+
+    let res = match route {
+        EffectiveEngineChoice::NativeOnly => run_native_ro_mount_flow(cfg, opts).await,
+        EffectiveEngineChoice::AutoNativeThenVm => {
+            match run_native_ro_mount_flow(cfg, opts).await {
+                Ok(()) => Ok(()),
+                Err(LifecycleError::RoUnsupported(reason)) => {
+                    warn!(
+                        target = %target,
+                        reason = %reason,
+                        "原生只读引擎不支持当前镜像/特性，自动回退到 macOS 虚拟机"
+                    );
+                    eprintln!(
+                        "原生只读引擎不支持当前镜像/特性 ({reason})，正在自动回退到 macOS 虚拟机..."
+                    );
+                    let mut vm_opts = MountFlowOptions::default();
+                    if let Some(ref ctrl) = companion_ctrl {
+                        vm_opts.observer = Some(ctrl.build_observer());
+                        vm_opts.unlock_notify = Some(Arc::clone(&ctrl.unlock_notify));
+                    }
+                    run_mount_flow_with_options(cfg, vm_opts, start_fuse_adapter).await
+                }
+                Err(other) => Err(other),
+            }
+        }
+        EffectiveEngineChoice::VmOnly => {
+            run_mount_flow_with_options(cfg, opts, start_fuse_adapter).await
+        }
+    };
     if let Some(task) = web_task {
         task.abort();
     }
@@ -3775,8 +4412,13 @@ async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
         st.pgid
     );
     println!(
-        "  虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
-        st.macos_version, st.disk_bus, st.network_mode, st.mtu, st.fast_boot
+        "  挂载引擎: {} | 虚拟机: macOS {} | 磁盘总线: {} | 网络: {} (MTU={}) | FAST_BOOT={}",
+        st.engine.as_deref().unwrap_or("-"),
+        st.macos_version,
+        st.disk_bus,
+        st.network_mode,
+        st.mtu,
+        st.fast_boot
     );
     if let Some(ref snap) = st.active_snapshot {
         println!("  当前快照: {snap} (只读)");
@@ -4260,6 +4902,119 @@ mod tests {
         client.shutdown().expect("ipc shutdown");
         let server_res = server_thread.join().expect("server thread join");
         assert!(server_res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_web_controller_native_ro_never_boots_vm_and_supports_unlock_and_snapshots() {
+        let test_dir = PathBuf::from(format!(".tmp/integrator-ro-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        let cli = Cli::try_parse_from(["anymacfs", "web"]).unwrap();
+        let mut cfg = RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = test_dir.join("cache");
+        cfg.run_dir = test_dir.join("run");
+        cfg.mount_point = test_dir.join("mnt");
+        cfg.engine = MountEngine::Native;
+        cfg.read_only = true;
+        let ctrl = LiveWebController::new(cfg.clone(), true);
+
+        // 1. Unsupported blank image with engine=native returns BadRequest and never starts VM.
+        let blank = test_dir.join("blank.img");
+        fs::write(&blank, vec![0u8; 1024 * 1024]).unwrap();
+        let mut mp = MountParams::default();
+        mp.target = blank.to_string_lossy().into_owned();
+        mp.engine = Some("native".into());
+        mp.read_only = Some(false);
+        let res = ctrl.mount(mp).await;
+        assert!(
+            matches!(res, Err(WebControllerError::BadRequest(_))),
+            "expected BadRequest for unsupported blank image in native mode, got {res:?}"
+        );
+        assert!(ctrl.shared_vm.lock().await.is_none());
+        assert!(ctrl.shared_pool.read().unwrap().is_none());
+
+        // 2. Native RO snapshots list without VM & create_snapshot rejected clearly.
+        let snap_img = Path::new(".tmp/verify-r3/disk_r3.img");
+        if snap_img.is_file() {
+            let ro_snap = Arc::new(
+                anymacfs_ro::RoDiskSession::open(snap_img, &anymacfs_ro::RoOpenOptions::default())
+                    .expect("open disk_r3.img"),
+            );
+            let vol = ro_snap
+                .volumes()
+                .into_iter()
+                .find(|v| !v.locked && v.fs_type == "apfs")
+                .expect("ready apfs volume in disk_r3.img");
+            *ctrl.cli_ro_session.write().unwrap() = Some(ro_snap);
+
+            let listed = ctrl
+                .list_snapshots(vol.dev_id.clone())
+                .await
+                .expect("list_snapshots via native ro");
+            assert!(listed.snapshots.iter().any(|s| s.name == "r3_snap_1"));
+            assert!(ctrl.find_native_ro_session_for_device(&vol.dev_id).is_some());
+            assert!(ctrl.find_native_ro_session_for_device("").is_some());
+            // Non-matching device (e.g. a VM-mounted disk in mixed mode) must NOT fall back to native RO.
+            assert!(ctrl.find_native_ro_session_for_device("disk4s1").is_none());
+            let miss_err = ctrl
+                .list_snapshots("disk4s1".into())
+                .await
+                .expect_err("non-matching dev_id must fall through to VM pool check");
+            assert!(matches!(miss_err, WebControllerError::ServiceUnavailable(_)));
+
+            let create_err = ctrl
+                .create_snapshot(vol.dev_id, "nope".into())
+                .await
+                .expect_err("native ro must reject create_snapshot");
+            assert!(matches!(create_err, WebControllerError::BadRequest(_)));
+            assert!(ctrl.shared_vm.lock().await.is_none());
+            *ctrl.cli_ro_session.write().unwrap() = None;
+        }
+
+        // 3. Native RO unlock rejects wrong passphrase and accepts valid keyfile passphrase.
+        let fv_img = Path::new(".tmp/ro-smoke-test/fixtures/rich_apfs_fv.img");
+        let kf = Path::new(".tmp/test-disks/fv.keyfile");
+        if fv_img.is_file() && kf.is_file() {
+            let ro_fv = Arc::new(
+                anymacfs_ro::RoDiskSession::open(fv_img, &anymacfs_ro::RoOpenOptions::default())
+                    .expect("open rich_apfs_fv.img"),
+            );
+            let locked_vol = ro_fv
+                .volumes()
+                .into_iter()
+                .find(|v| v.locked)
+                .expect("locked volume in rich_apfs_fv.img");
+            *ctrl.cli_ro_session.write().unwrap() = Some(ro_fv);
+
+            let wrong = ctrl
+                .unlock(UnlockParams {
+                    mount_id: None,
+                    device: locked_vol.dev_id.clone(),
+                    passphrase: "definitely-wrong-passphrase".into(),
+                    skip_locked: false,
+                })
+                .await
+                .expect("wrong unlock call should return Ok(unlocked=false)");
+            assert!(!wrong.unlocked);
+
+            let key_bytes = lifecycle::load_key_file_secret(kf).expect("read fv keyfile");
+            let key_str = std::str::from_utf8(&key_bytes).expect("utf8 keyfile");
+            let ok = ctrl
+                .unlock(UnlockParams {
+                    mount_id: None,
+                    device: locked_vol.dev_id,
+                    passphrase: key_str.to_string(),
+                    skip_locked: false,
+                })
+                .await
+                .expect("valid unlock call");
+            assert!(ok.unlocked);
+            assert!(ctrl.shared_vm.lock().await.is_none());
+            *ctrl.cli_ro_session.write().unwrap() = None;
+        }
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 
 }

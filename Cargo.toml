@@ -2,6 +2,7 @@
 members = [
     "crates/anymacfs-proto",
     "crates/anymacfs-dmg",
+    "crates/anymacfs-ro",
     "crates/anymacfs-agent",
     "crates/anymacfs",
 ]
@@ -16,6 +17,7 @@ authors = ["anymacfs contributors"]
 [workspace.dependencies]
 anymacfs-proto = { path = "crates/anymacfs-proto" }
 anymacfs-dmg = { path = "crates/anymacfs-dmg" }
+anymacfs-ro = { path = "crates/anymacfs-ro" }
 
 tokio = { version = "1", features = [
     "rt-multi-thread",
@@ -61,3 +63,6 @@ codegen-units = 1
 strip = true
 opt-level = 3
 panic = "abort"
+
+[patch.crates-io]
+atlas-apfs = { path = "thirdparty/atlas-apfs" }

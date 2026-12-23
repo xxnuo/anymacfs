@@ -9,6 +9,7 @@ description = "Headless Linux orchestrator CLI, QEMU/KVM launcher, TAP/TCP pool,
 [dependencies]
 anymacfs-proto.workspace = true
 anymacfs-dmg.workspace = true
+anymacfs-ro.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true

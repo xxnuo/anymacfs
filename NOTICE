@@ -1,0 +1,31 @@
+anymacfs
+Copyright (c) anymacfs contributors
+
+This project is primarily licensed under the Apache License, Version 2.0.
+See LICENSE for the full text of the Apache License, Version 2.0.
+
+Third-Party Components
+======================
+
+The pure-Rust read-only engine (`crates/anymacfs-ro`) uses the following
+third-party crates:
+
+1. Mozilla Public License, Version 2.0 (MPL-2.0)
+   - `atlas-apfs` 26.1.1-a (vendored and minimally patched in `thirdparty/atlas-apfs/`)
+     Upstream: https://github.com/05Narwhal/atlas-apfs
+     License text: `thirdparty/atlas-apfs/LICENSE`
+     Local modifications: see `thirdparty/atlas-apfs/PATCHES.md`
+   - `atlas-hfsplus` 26.1.1-a
+     Upstream: https://github.com/05Narwhal/atlas-hfsplus
+   - `atlas-dmg` 26.1.1-a
+     Upstream: https://github.com/05Narwhal/atlas-dmg
+
+   In accordance with MPL-2.0 Section 3.2, modifications to MPL-2.0 Covered
+   Software (specifically `thirdparty/atlas-apfs/src/volume.rs`) remain licensed
+   under MPL-2.0 and their source code is provided in this repository.
+
+2. MIT OR Apache-2.0
+   - `atlas-fs-core` 26.1.1-a (https://github.com/05Narwhal/atlas-fs-core)
+   - `atlas-partition` 26.1.1-a (https://github.com/05Narwhal/atlas-partition)
+   - `atlas-corestorage` 26.1.1-a (https://github.com/05Narwhal/atlas-corestorage)
+   - `atlas-luks` 26.1.1-a (https://github.com/05Narwhal/atlas-luks)
