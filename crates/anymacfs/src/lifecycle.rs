@@ -2774,7 +2774,7 @@ where
         coordinator.set_phase(SessionPhase::Locked);
         coordinator.set_stage(
             "waiting_unlock",
-            "检测到 FileVault 加密保护，请输入密码解锁",
+            "这块硬盘已加密，请输入密码解锁",
             80,
         );
         let locked_statuses: Vec<MountedVolumeStatus> = locked_vols

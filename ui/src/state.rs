@@ -4,14 +4,14 @@ use std::{
 };
 
 use nsh_core::{platform::Os, prelude::*};
-use nsh_wpui::ThemeMode;
+use nsh_wpui::{self as wp, ThemeMode};
 
 use crate::{
     api::{ApiClient, ApiError},
     types::{
         BusyProcessInfo, DiskListResult, HostDiskInfo, HostMountConflictItem, HotplugPromptEvent,
-        MountRequest, MountedDiskEntry, ResourceUsageSnapshot, SessionPhase, UnmountRequest,
-        WebSessionSnapshot,
+        MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
+        UnmountRequest, WebSessionSnapshot,
     },
 };
 
@@ -43,14 +43,55 @@ impl ThemePreference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedItem {
     Mount(String),
+    Volume { mount_id: String, vol_key: String },
     HostDisk(String),
 }
 
+pub fn volume_key(v: &MountedVolumeStatus) -> String {
+    if !v.dev.trim().is_empty() {
+        v.dev.trim().to_owned()
+    } else if !v.uuid.trim().is_empty() {
+        v.uuid.trim().to_owned()
+    } else if !v.name.trim().is_empty() {
+        v.name.trim().to_owned()
+    } else {
+        format!("vol-{}", v.vol_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToastMessage {
-    pub id: u64,
+pub enum ConfirmAction {
+    UnmountDisk {
+        mount_id: String,
+        display_name: String,
+    },
+    UnmountAll,
+    CancelMount {
+        mount_id: String,
+        display_name: String,
+    },
+    ForceUnmount {
+        mount_id: Option<String>,
+        target: Option<String>,
+        all: bool,
+        display_name: String,
+    },
+    MountProtectedDisk {
+        target: String,
+        display_name: String,
+        read_only: bool,
+        is_system_disk: bool,
+    },
+    SleepNow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmModalState {
+    pub action: ConfirmAction,
+    pub title: String,
     pub message: String,
-    pub is_error: bool,
+    pub confirm_label: String,
+    pub danger: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,8 +187,7 @@ pub struct AppStore {
     pub last_notified_hotplug_seq: Signal<u64>,
     pub theme_pref: Signal<ThemePreference>,
     pub theme_mode: Signal<ThemeMode>,
-    pub toast: Signal<Option<ToastMessage>>,
-    pub toast_seq: Signal<u64>,
+    pub confirm_modal: Signal<Option<ConfirmModalState>>,
     pub busy_modal: Signal<Option<BusyModalState>>,
     pub host_conflict_modal: Signal<Option<HostConflictModalState>>,
     pub pending_unplug_notices: Signal<Vec<UnplugNotice>>,
@@ -194,8 +234,7 @@ impl AppStore {
             } else {
                 ThemeMode::Light
             }),
-            toast: signal(None),
-            toast_seq: signal(0),
+            confirm_modal: signal(None),
             busy_modal: signal(None),
             host_conflict_modal: signal(None),
             pending_unplug_notices: signal(Vec::new()),
@@ -282,30 +321,16 @@ impl AppStore {
 
     pub fn show_toast(self, message: impl Into<String>, is_error: bool) {
         let msg = message.into();
-        let next_id = self.toast_seq.with_untracked(|n| n.wrapping_add(1));
-        self.toast_seq.set(next_id);
-        self.toast.set(Some(ToastMessage {
-            id: next_id,
-            message: msg,
-            is_error,
-        }));
-        let toast = self.toast;
-        self.root_owner.run(move || {
-            set_timeout(
-                Duration::from_millis(if is_error { 5200 } else { 3600 }),
-                move || {
-                    let matches =
-                        toast.with_untracked(|t| t.as_ref().is_some_and(|x| x.id == next_id));
-                    if matches {
-                        toast.set(None);
-                    }
-                },
-            );
-        });
+        let t = if is_error {
+            wp::Toast::new(msg).error()
+        } else {
+            wp::Toast::new(msg).info()
+        };
+        let _ = wp::toast_with(t);
     }
 
     pub fn dismiss_toast(self) {
-        self.toast.set(None);
+        wp::dismiss_all_toasts();
     }
 
     pub fn toggle_theme(self) {
@@ -326,6 +351,12 @@ impl AppStore {
         self.show_settings.set(false);
     }
 
+    pub fn select_volume(self, mount_id: String, vol_key: String) {
+        self.selected_item
+            .set(Some(SelectedItem::Volume { mount_id, vol_key }));
+        self.show_settings.set(false);
+    }
+
     pub fn select_host_disk(self, path: String) {
         self.selected_item.set(Some(SelectedItem::HostDisk(path)));
         self.show_settings.set(false);
@@ -339,6 +370,16 @@ impl AppStore {
             match &sel {
                 SelectedItem::Mount(id) if mounts.iter().any(|m| m.mount_id == *id) => {
                     return Some(sel);
+                }
+                SelectedItem::Volume { mount_id, vol_key } => {
+                    if let Some(entry) = mounts.iter().find(|m| m.mount_id == *mount_id) {
+                        if entry.phase == SessionPhase::Mounted
+                            && entry.volumes.iter().any(|v| volume_key(v) == *vol_key)
+                        {
+                            return Some(sel);
+                        }
+                        return Some(SelectedItem::Mount(mount_id.clone()));
+                    }
                 }
                 SelectedItem::HostDisk(p) if disks.iter().any(|d| d.path.trim() == p.trim()) => {
                     return Some(sel);
@@ -525,6 +566,166 @@ impl AppStore {
 
     pub fn dismiss_busy_modal(self) {
         self.busy_modal.set(None);
+    }
+
+    pub fn dismiss_confirm_modal(self) {
+        self.confirm_modal.set(None);
+    }
+
+    pub fn request_unmount_disk(self, mount_id: String, display_name: String) {
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: "确认安全弹出硬盘？".to_owned(),
+            message: format!(
+                "即将安全断开“{display_name}”。请先确保没有正在复制或未保存的文件。"
+            ),
+            confirm_label: "确认弹出".to_owned(),
+            danger: true,
+            action: ConfirmAction::UnmountDisk {
+                mount_id,
+                display_name,
+            },
+        }));
+    }
+
+    pub fn request_unmount_all(self) {
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: "确认弹出全部硬盘？".to_owned(),
+            message: "即将安全断开所有已连接的硬盘和镜像。请先确保所有文件已保存。".to_owned(),
+            confirm_label: "全部弹出".to_owned(),
+            danger: true,
+            action: ConfirmAction::UnmountAll,
+        }));
+    }
+
+    pub fn request_cancel_mount(self, mount_id: String, display_name: String) {
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: "确认取消连接？".to_owned(),
+            message: format!("将停止连接“{display_name}”，不会修改硬盘中的任何数据。"),
+            confirm_label: "确认取消".to_owned(),
+            danger: false,
+            action: ConfirmAction::CancelMount {
+                mount_id,
+                display_name,
+            },
+        }));
+    }
+
+    pub fn request_force_unmount(
+        self,
+        mount_id: Option<String>,
+        target: Option<String>,
+        all: bool,
+        display_name: String,
+    ) {
+        self.busy_modal.set(None);
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: "确认强制弹出？".to_owned(),
+            message: format!(
+                "仍有程序正在使用“{display_name}”。强制弹出可能导致未保存的文件损坏或丢失，确定继续吗？"
+            ),
+            confirm_label: "仍然强制弹出".to_owned(),
+            danger: true,
+            action: ConfirmAction::ForceUnmount {
+                mount_id,
+                target,
+                all,
+                display_name,
+            },
+        }));
+    }
+
+    pub fn request_mount_protected_disk(
+        self,
+        target: String,
+        display_name: String,
+        read_only: bool,
+        is_system_disk: bool,
+    ) {
+        let (title, message) = if is_system_disk {
+            (
+                "确认挂载系统硬盘？".to_owned(),
+                format!(
+                    "“{display_name}”是电脑的系统内置硬盘，直接挂载存在极高风险。如果只是查看文件，强烈建议保持“只读保护”。确定继续吗？"
+                ),
+            )
+        } else {
+            (
+                "高风险操作确认".to_owned(),
+                format!(
+                    "“{display_name}”不是常规 Mac 外置硬盘，可能正由系统使用。强行接管可能影响系统或数据，建议保持“只读保护”。确定继续吗？"
+                ),
+            )
+        };
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title,
+            message,
+            confirm_label: "确认挂载".to_owned(),
+            danger: true,
+            action: ConfirmAction::MountProtectedDisk {
+                target,
+                display_name,
+                read_only,
+                is_system_disk,
+            },
+        }));
+    }
+
+    pub fn request_sleep_now(self) {
+        if self.mounted_count() == 0 {
+            self.sleep_now();
+            return;
+        }
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: "确认休眠并释放内存？".to_owned(),
+            message: "这将先安全断开当前已打开的硬盘并释放后台占用的内存；之后可随时一键唤醒恢复。".to_owned(),
+            confirm_label: "确认释放内存".to_owned(),
+            danger: false,
+            action: ConfirmAction::SleepNow,
+        }));
+    }
+
+    pub fn confirm_pending_action(self) {
+        let Some(modal) = self.confirm_modal.get_untracked() else {
+            return;
+        };
+        self.confirm_modal.set(None);
+        match modal.action {
+            ConfirmAction::UnmountDisk {
+                mount_id,
+                display_name,
+            } => self.unmount_disk(mount_id, display_name, false),
+            ConfirmAction::UnmountAll => self.unmount_all(false),
+            ConfirmAction::CancelMount {
+                mount_id,
+                display_name,
+            } => self.cancel_mount(mount_id, display_name),
+            ConfirmAction::ForceUnmount {
+                mount_id,
+                target,
+                all,
+                display_name,
+            } => {
+                let store = self;
+                store.action_busy.set(true);
+                store.spawn_root(async move {
+                    let req = UnmountRequest {
+                        mount_id: mount_id.clone(),
+                        target: target.clone(),
+                        all,
+                        force: true,
+                        stop_vm: true,
+                    };
+                    store
+                        .handle_unmount_result(req, display_name, mount_id, target, all, true)
+                        .await;
+                    store.action_busy.set(false);
+                });
+            }
+            ConfirmAction::MountProtectedDisk {
+                target, read_only, ..
+            } => self.mount_target(target, read_only),
+            ConfirmAction::SleepNow => self.sleep_now(),
+        }
     }
 
     pub fn dismiss_host_conflict_modal(self) {
@@ -750,9 +951,11 @@ impl AppStore {
             };
             match store.api.post_mount(&req).await {
                 Ok(resp) => {
-                    let mode_label = if read_only { "只读" } else { "可读写" };
-                    let msg = if resp.message.trim().is_empty() {
-                        format!("已发起{mode_label}挂载: {trimmed}")
+                    let msg = if resp.message.trim().is_empty()
+                        || resp.message.contains("/api/")
+                        || resp.message.contains("轮询")
+                    {
+                        "正在连接硬盘，请稍候...".to_owned()
                     } else {
                         resp.message
                     };
@@ -813,7 +1016,7 @@ impl AppStore {
         if passphrase.is_empty() {
             let key = mount_id.clone().unwrap_or_else(|| device.clone());
             self.unlock_errors.update(|m| {
-                m.insert(key, "请输入 FileVault 密码".to_owned());
+                m.insert(key, "请输入磁盘密码".to_owned());
             });
             return;
         }
@@ -835,12 +1038,12 @@ impl AppStore {
             };
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
-                    store.show_toast("FileVault 加密卷解锁成功，正在完成挂载", false);
+                    store.show_toast("密码正确，正在打开硬盘...", false);
                     store.poll_once(false).await;
                 }
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty() {
-                        "密码错误，加密卷解锁失败".to_owned()
+                        "密码不正确，请重试".to_owned()
                     } else {
                         resp.message
                     };
@@ -884,7 +1087,7 @@ impl AppStore {
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
                     let msg = if resp.message.trim().is_empty() {
-                        "已跳过加密卷，正在挂载未加密卷".to_owned()
+                        "已跳过加密分区，正在打开未加密分区".to_owned()
                     } else {
                         resp.message
                     };
@@ -893,7 +1096,7 @@ impl AppStore {
                 }
                 Ok(resp) => {
                     let msg = if resp.message.trim().is_empty() {
-                        "无法跳过加密卷".to_owned()
+                        "暂时无法跳过加密分区".to_owned()
                     } else {
                         resp.message
                     };
@@ -1019,7 +1222,7 @@ impl AppStore {
                     if show_unplug_notice {
                         format!("{display_name} 已安全弹出，可安全拔出硬盘")
                     } else {
-                        "已取消挂载".to_owned()
+                        "已取消连接".to_owned()
                     }
                 } else {
                     resp.message
@@ -1072,8 +1275,11 @@ impl AppStore {
         store.spawn_root(async move {
             match store.api.post_wake().await {
                 Ok(resp) => {
-                    let msg = if resp.message.trim().is_empty() {
-                        "已发起热唤醒，正在恢复挂载".to_owned()
+                    let msg = if resp.message.trim().is_empty()
+                        || resp.message.contains("/api/")
+                        || resp.message.contains("轮询")
+                    {
+                        "正在唤醒并重新连接硬盘，请稍候...".to_owned()
                     } else {
                         resp.message
                     };

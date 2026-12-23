@@ -2745,7 +2745,7 @@ impl MountController for LiveWebController {
                         e.volumes = preview_statuses;
                         e.stage = Some("waiting_unlock".to_string());
                         e.stage_detail =
-                            Some("检测到 FileVault 加密保护，请输入密码解锁".to_string());
+                            Some("这块硬盘已加密，请输入密码解锁".to_string());
                         e.stage_pct = Some(72);
                     }
                     self.sync_snapshot_from_sessions().await;
@@ -2874,7 +2874,7 @@ impl MountController for LiveWebController {
                         .map(|v| v.dev_id.clone())
                         .collect();
                 if unlocked_devs.is_empty() {
-                    let msg = "该硬盘没有可直接挂载的未加密卷，请输入密码解锁或取消挂载".to_string();
+                    let msg = "这块硬盘全部内容均已加密，请输入密码解锁，或取消连接".to_string();
                     self.rollback_session(&session, Some(msg.clone()), false)
                         .await;
                     return Err(WebControllerError::BadRequest(msg));

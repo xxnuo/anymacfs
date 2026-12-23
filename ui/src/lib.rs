@@ -168,7 +168,8 @@ pub fn main_shell(store: AppStore) -> AnyElement {
         .child(views::detail::image_mount_modal(store))
         .child(views::detail::host_conflict_dialog(store))
         .child(views::detail::busy_process_dialog(store))
-        .child(toast_banner(store))
+        .child(views::detail::confirm_action_dialog(store))
+        .child(wp::toaster())
         .into_element()
 }
 
@@ -229,7 +230,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                             .danger()
                             .small()
                             .disabled(move || store.action_busy.get())
-                            .on_press(move || store.unmount_all(false))
+                            .on_press(move || store.request_unmount_all())
                     },
                 ))
                 .child(
@@ -496,48 +497,6 @@ fn unplug_notices_strip(store: AppStore) -> AnyElement {
     .into_element()
 }
 
-fn toast_banner(store: AppStore) -> AnyElement {
-    when(
-        move || store.toast.with(Option::is_some),
-        move || {
-            let is_err =
-                computed(move || store.toast.with(|t| t.as_ref().is_some_and(|x| x.is_error)));
-            view()
-                .absolute()
-                .bottom(px(16.0))
-                .right(px(16.0))
-                .max_w(px(420.0))
-                .px(px(tokens::SPACE_4))
-                .py(px(8.0))
-                .border_1()
-                .border_color(move || tokens::border())
-                .bg(move || {
-                    if is_err.get() {
-                        tokens::danger()
-                    } else {
-                        tokens::accent()
-                    }
-                })
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(tokens::SPACE_3))
-                .child(
-                    text(move || store.toast.get().map(|t| t.message).unwrap_or_default())
-                        .text_size(px(tokens::TYPE_CAPTION))
-                        .text_color(move || tokens::on_accent()),
-                )
-                .child(
-                    wp::button("关闭")
-                        .secondary()
-                        .small()
-                        .on_press(move || store.dismiss_toast()),
-                )
-        },
-    )
-    .into_element()
-}
-
 fn disk_sidebar(store: AppStore) -> AnyElement {
     let mounted_devs = computed(move || store.mounted_devices());
     let mounted_imgs = computed(move || store.mounted_images());
@@ -546,7 +505,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
     let selection = computed(move || store.effective_selection());
 
     view()
-        .w(px(252.0))
+        .w(px(260.0))
         .h_full()
         .flex_shrink_0()
         .flex_col()
@@ -581,7 +540,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             .child(each(
                                 mounted_devs,
                                 |m: &MountedDiskEntry| format!("md:{}", m.mount_id),
-                                move |sig, _| sidebar_mount_row(store, sig, selection),
+                                move |sig, _| sidebar_mount_tree(store, sig, selection),
                             ))
                             .child(each(
                                 ext_disks,
@@ -633,7 +592,7 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                             .child(each(
                                 mounted_imgs,
                                 |m: &MountedDiskEntry| format!("mi:{}", m.mount_id),
-                                move |sig, _| sidebar_mount_row(store, sig, selection),
+                                move |sig, _| sidebar_mount_tree(store, sig, selection),
                             ))
                             .child(
                                 view().pt(px(2.0)).items_start().child(
@@ -899,7 +858,7 @@ fn sidebar_group_header(label: &'static str) -> AnyElement {
         .into_element()
 }
 
-fn sidebar_mount_row(
+fn sidebar_mount_tree(
     store: AppStore,
     sig: ReadSignal<MountedDiskEntry>,
     selection: Memo<Option<SelectedItem>>,
@@ -907,6 +866,7 @@ fn sidebar_mount_row(
     let init = sig.get_untracked();
     let mid = init.mount_id.clone();
     let mid_sel = mid.clone();
+    let mid_vols = mid.clone();
     let mid_eject = mid.clone();
     let name_eject = init.display_name.clone();
     let is_selected = computed(move || {
@@ -914,121 +874,250 @@ fn sidebar_mount_row(
             && selection.get() == Some(SelectedItem::Mount(mid_sel.clone()))
     });
     let phase = computed(move || sig.get().phase);
+    let volumes = computed(move || {
+        let e = sig.get();
+        if e.phase == SessionPhase::Mounted {
+            e.volumes
+        } else {
+            Vec::new()
+        }
+    });
     let subtitle = computed(move || {
         let e = sig.get();
         let total: u64 = e.volumes.iter().map(|v| v.capacity_bytes).sum();
-        let fs = views::detail::mount_fs_summary(&e);
-        if total > 0 {
-            format!("{} · {fs}", format_disk_size_decimal(total))
+        if e.phase == SessionPhase::Mounted && !e.volumes.is_empty() {
+            if total > 0 {
+                format!(
+                    "{} · {} 个分区",
+                    format_disk_size_decimal(total),
+                    e.volumes.len()
+                )
+            } else {
+                format!("{} 个分区", e.volumes.len())
+            }
         } else {
-            fs
+            let fs = views::detail::mount_fs_summary(&e);
+            if total > 0 {
+                format!("{} · {fs}", format_disk_size_decimal(total))
+            } else {
+                fs
+            }
         }
     });
 
     view()
         .w_full()
-        .px(px(tokens::SPACE_2))
-        .py(px(8.0))
-        .cursor_pointer()
-        .bg(move || {
-            if is_selected.get() {
-                tokens::selected_fill()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .border_l(px(tokens::ACCENT_BAR))
-        .border_l_color(move || {
-            if is_selected.get() {
-                tokens::accent()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(tokens::SPACE_2))
-        .on_press(move || store.select_mount(mid.clone()))
+        .flex_col()
+        .gap(px(1.0))
         .child(
             view()
+                .w_full()
+                .px(px(tokens::SPACE_2))
+                .py(px(6.0))
+                .cursor_pointer()
+                .bg(move || {
+                    if is_selected.get() {
+                        tokens::selected_fill()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .border_l(px(tokens::ACCENT_BAR))
+                .border_l_color(move || {
+                    if is_selected.get() {
+                        tokens::accent()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap(px(tokens::SPACE_2))
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
-                    match phase.get() {
-                        SessionPhase::Mounted => tokens::success(),
-                        SessionPhase::Locked | SessionPhase::Booting | SessionPhase::Unmounting => {
-                            tokens::warning()
-                        }
-                        SessionPhase::Error => tokens::danger(),
-                        _ => tokens::dim(),
-                    }
-                }))
+                .on_press(move || store.select_mount(mid.clone()))
                 .child(
                     view()
-                        .flex_col()
-                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
                         .min_w_0()
+                        .flex_1()
                         .overflow_hidden()
+                        .child(view().w(px(7.0)).h(px(7.0)).flex_shrink_0().bg(move || {
+                            match phase.get() {
+                                SessionPhase::Mounted => tokens::success(),
+                                SessionPhase::Locked
+                                | SessionPhase::Booting
+                                | SessionPhase::Unmounting => tokens::warning(),
+                                SessionPhase::Error => tokens::danger(),
+                                _ => tokens::dim(),
+                            }
+                        }))
                         .child(
-                            text(move || sig.get().display_name)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .number_of_lines(1)
-                                .text_color(move || tokens::foreground()),
-                        )
-                        .child(
-                            text(move || subtitle.get())
-                                .text_size(px(tokens::TYPE_CAPTION))
-                                .number_of_lines(1)
-                                .text_color(move || tokens::subtle()),
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    text(move || sig.get().display_name)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(move || tokens::foreground()),
+                                )
+                                .child(
+                                    text(move || subtitle.get())
+                                        .text_size(px(11.0))
+                                        .number_of_lines(1)
+                                        .text_color(move || tokens::subtle()),
+                                ),
                         ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .child(when(
+                            move || phase.get() == SessionPhase::Mounted,
+                            {
+                                let mid_eject = mid_eject.clone();
+                                let name_eject = name_eject.clone();
+                                move || {
+                                    let mid_e = mid_eject.clone();
+                                    let name_e = name_eject.clone();
+                                    wp::button("弹出")
+                                        .ghost()
+                                        .small()
+                                        .accessibility_label(format!("安全弹出 {name_e}"))
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            store.request_unmount_disk(mid_e.clone(), name_e.clone())
+                                        })
+                                }
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                matches!(phase.get(), SessionPhase::Booting | SessionPhase::Locked)
+                            },
+                            {
+                                let mid_c = mid_eject.clone();
+                                let name_c = name_eject.clone();
+                                move || {
+                                    let mid_c = mid_c.clone();
+                                    let name_c = name_c.clone();
+                                    wp::button("取消")
+                                        .ghost()
+                                        .small()
+                                        .accessibility_label(format!("取消连接 {name_c}"))
+                                        .disabled(move || store.action_busy.get())
+                                        .on_press(move || {
+                                            store.request_cancel_mount(mid_c.clone(), name_c.clone())
+                                        })
+                                }
+                            },
+                        )),
                 ),
         )
-        .child(
-            view()
-                .flex_shrink_0()
-                .child(when(
-                    move || phase.get() == SessionPhase::Mounted,
-                    {
-                        let mid_eject = mid_eject.clone();
-                        let name_eject = name_eject.clone();
-                        move || {
-                            let mid_e = mid_eject.clone();
-                            let name_e = name_eject.clone();
-                            wp::button("弹出")
-                                .ghost()
-                                .small()
-                                .accessibility_label(format!("安全弹出 {name_e}"))
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || {
-                                    store.unmount_disk(mid_e.clone(), name_e.clone(), false)
+        .child(when(
+            move || !volumes.with(Vec::is_empty),
+            move || {
+                let mid_parent = mid_vols.clone();
+                view()
+                    .w_full()
+                    .pl(px(18.0))
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(each(
+                        volumes,
+                        |v: &types::MountedVolumeStatus| state::volume_key(v),
+                        move |vol_sig, _| {
+                            let vinit = vol_sig.get_untracked();
+                            let vkey = state::volume_key(&vinit);
+                            let mid_sel_v = mid_parent.clone();
+                            let mid_cmp = mid_parent.clone();
+                            let vkey_sel = vkey.clone();
+                            let vkey_cmp = vkey.clone();
+                            let is_vol_selected = computed(move || {
+                                !store.show_settings.get()
+                                    && selection.get()
+                                        == Some(SelectedItem::Volume {
+                                            mount_id: mid_cmp.clone(),
+                                            vol_key: vkey_cmp.clone(),
+                                        })
+                            });
+                            view()
+                                .w_full()
+                                .pl(px(8.0))
+                                .pr(px(tokens::SPACE_2))
+                                .py(px(5.0))
+                                .cursor_pointer()
+                                .border_l_1()
+                                .border_l_color(move || {
+                                    if is_vol_selected.get() {
+                                        tokens::accent()
+                                    } else {
+                                        tokens::border()
+                                    }
                                 })
-                        }
-                    },
-                ))
-                .child(when(
-                    move || matches!(phase.get(), SessionPhase::Booting | SessionPhase::Locked),
-                    {
-                        let mid_c = mid_eject.clone();
-                        let name_c = name_eject.clone();
-                        move || {
-                            let mid_c = mid_c.clone();
-                            let name_c = name_c.clone();
-                            wp::button("取消")
-                                .ghost()
-                                .small()
-                                .accessibility_label(format!("取消挂载 {name_c}"))
-                                .disabled(move || store.action_busy.get())
-                                .on_press(move || store.cancel_mount(mid_c.clone(), name_c.clone()))
-                        }
-                    },
-                )),
-        )
+                                .bg(move || {
+                                    if is_vol_selected.get() {
+                                        tokens::selected_fill()
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(tokens::SPACE_2))
+                                .on_press(move || {
+                                    store.select_volume(mid_sel_v.clone(), vkey_sel.clone())
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(
+                                            wp::wp_icon(if vinit.encrypted {
+                                                IconName::Lock
+                                            } else {
+                                                IconName::Disk
+                                            })
+                                            .size(12.0),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let v = vol_sig.get();
+                                                if v.name.trim().is_empty() {
+                                                    v.dev
+                                                } else {
+                                                    v.name
+                                                }
+                                            })
+                                            .text_size(px(12.0))
+                                            .number_of_lines(1)
+                                            .text_color(move || tokens::foreground()),
+                                        ),
+                                )
+                                .child(
+                                    text(move || {
+                                        views::detail::format_volume_fs_badge(
+                                            &vol_sig.get().fs_type,
+                                        )
+                                    })
+                                    .text_size(px(10.0))
+                                    .text_color(move || tokens::subtle())
+                                    .flex_shrink_0(),
+                                )
+                        },
+                    ))
+            },
+        ))
         .into_element()
 }
 
@@ -1271,6 +1360,9 @@ mod tests {
         app.wait_for("text:立即挂载").unwrap();
         app.wait_for("text:只读挂载").unwrap();
         app.wait_for("text:Macintosh HD").unwrap();
+        app.wait_for_gone("text:系统文件夹", std::time::Duration::from_millis(50))
+            .unwrap();
+        app.press("text:Macintosh HD >> nth=0").unwrap();
         app.wait_for("text:APFS 快照").unwrap();
         app.wait_for("text:其他非 Mac 磁盘 (1)").unwrap();
         app.wait_for_gone("text:System NVMe", std::time::Duration::from_millis(50))
@@ -1439,6 +1531,7 @@ mod tests {
 
     #[test]
     fn direct_native_backend_handles_sleep_without_fetch() {
+        wp::dismiss_all_toasts();
         let _guard = NativeBackendGuard;
         let called = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(MockBackend {
@@ -1447,6 +1540,8 @@ mod tests {
         let mut app = start_headless::<DirectBackendSleepHarness>(Viewport::new(px(1060.0), px(680.0)));
         app.wait_for("text:立即释放内存").unwrap();
         app.press("text:立即释放内存").unwrap();
+        app.wait_for("text:确认休眠并释放内存？").unwrap();
+        app.press("text:确认释放内存").unwrap();
         app.wait_for("text:slept").unwrap();
         assert!(called.load(Ordering::SeqCst), "expected POST /api/v1/idle/sleep via NativeBackend");
     }
@@ -1654,20 +1749,24 @@ mod tests {
 
         let mut app = start_headless::<StabilityHarness>(Viewport::new(px(1060.0), px(680.0)));
 
-        // Expand APFS snapshots and trigger refreshes changing stats/free_bytes; panel must stay expanded.
+        // Select Data volume from sidebar tree, expand APFS snapshots and trigger refreshes; panel must stay expanded.
+        app.press("text:Data >> nth=0").unwrap();
+        app.wait_for("text:APFS 快照").unwrap();
         app.press("text:APFS 快照").unwrap();
         app.wait_for("text:收起 APFS 快照").unwrap();
         for i in 1..=3u64 {
             *status_body.lock().unwrap() = make_status_json(i * 10, 500 - i);
             app.press("text:刷新 >> nth=0").unwrap();
-            app.wait_for(&format!("text:已用 {} B / 1000 B · 可用 {} B", 500 + i, 500 - i))
+            app.wait_for(&format!("text:已用 {} B / 1000 B", 500 + i))
                 .unwrap();
+            app.wait_for(&format!("text:可用 {} B", 500 - i)).unwrap();
         }
         app.wait_for("text:收起 APFS 快照").unwrap();
     }
 
     #[test]
     fn sleep_busy_dialog_and_access_denied_banner_work() {
+        wp::dismiss_all_toasts();
         let _guard = NativeBackendGuard;
         let force_unmount = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(StatefulUiBackend {
@@ -1730,13 +1829,17 @@ mod tests {
         app.wait_for("text:提权重启").unwrap();
         app.wait_for("text:复制 sudo 命令").unwrap();
 
-        // Trigger sleep -> returns 409 mount_busy -> opens busy process modal -> force unmount.
+        // Trigger sleep -> confirm -> returns 409 mount_busy -> busy modal -> force unmount -> confirm.
         app.press("text:设置与日志").unwrap();
         app.wait_for("text:立即释放内存").unwrap();
         app.press("text:立即释放内存").unwrap();
+        app.wait_for("text:确认休眠并释放内存？").unwrap();
+        app.press("text:确认释放内存").unwrap();
         app.wait_for("text:硬盘正被程序占用").unwrap();
         app.wait_for("text:4242").unwrap();
         app.press("text:强制弹出").unwrap();
+        app.wait_for("text:确认强制弹出？").unwrap();
+        app.press("text:仍然强制弹出").unwrap();
         app.wait_for("text:ejected").unwrap();
         assert!(force_unmount.load(Ordering::SeqCst));
     }
@@ -2279,8 +2382,17 @@ mod tests {
             main_shell(store)
         }
 
+        wp::dismiss_all_toasts();
         let mut app = start_headless::<LockedHarness>(Viewport::new(px(1060.0), px(680.0)));
-        app.wait_for("text:等待 FileVault 解锁").unwrap();
+        app.wait_for("text:硬盘已加密，请输入密码").unwrap();
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("FileVault")),
+            "locked screen must use plain wording without FileVault jargon, got {:?}",
+            app.screen().texts()
+        );
         assert!(
             app.screen()
                 .texts()
@@ -2289,10 +2401,10 @@ mod tests {
             "expected PlainVol listed on screen, got {:?}",
             app.screen().texts()
         );
-        app.wait_for("text:仅挂载未加密卷").unwrap();
-        app.wait_for("text:取消挂载").unwrap();
+        app.wait_for("text:跳过加密分区").unwrap();
+        app.wait_for("text:取消连接").unwrap();
 
-        app.press("text:仅挂载未加密卷").unwrap();
+        app.press("text:跳过加密分区").unwrap();
         app.wait_for("text:已跳过加密卷，正在挂载未加密卷").unwrap();
         {
             let calls = unlock_bodies.lock().unwrap();
@@ -2301,7 +2413,9 @@ mod tests {
             assert_eq!(calls[0].get("mount_id").and_then(|v| v.as_str()), Some("m-lock"));
         }
 
-        app.press("text:取消挂载").unwrap();
+        app.press("text:取消连接").unwrap();
+        app.wait_for("text:确认取消连接？").unwrap();
+        app.press("text:确认取消").unwrap();
         app.wait_for("text:已取消挂载").unwrap();
         assert!(unmount_called.load(Ordering::SeqCst));
     }
@@ -2358,28 +2472,53 @@ mod tests {
         }
 
         let mut app = start_headless::<MultiVolHarness>(Viewport::new(px(1060.0), px(680.0)));
+        // Disk overview shows segmented storage summary, compact volume list, NO 系统文件夹 button, NO VIRTIO-BLK.
+        app.wait_for("text:存储空间").unwrap();
         app.wait_for("text:APFS_PLAIN").unwrap();
         app.wait_for("text:UNIXNU_XFER").unwrap();
-        let texts = app.screen().texts();
+        app.wait_for_gone("text:系统文件夹", std::time::Duration::from_millis(50))
+            .unwrap();
+        let overview_texts = app.screen().texts();
         assert!(
-            texts.iter().any(|t| *t == "/mnt/MacSSD/APFS_PLAIN"),
-            "missing APFS subpath, got {texts:?}"
+            overview_texts.iter().any(|t| t.eq_ignore_ascii_case("exFAT")),
+            "missing exFAT badge, got {overview_texts:?}"
         );
         assert!(
-            texts.iter().any(|t| *t == "/mnt/MacSSD/UNIXNU_XFER"),
-            "missing exFAT subpath, got {texts:?}"
+            overview_texts.iter().any(|t| *t == "弹出"),
+            "missing eject button on long-named sidebar row, got {overview_texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.eq_ignore_ascii_case("exFAT")),
-            "missing exFAT badge, got {texts:?}"
+            overview_texts.iter().any(|t| t.contains("2 个分区")),
+            "missing partition count summary, got {overview_texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("APFS") && t.contains("exFAT")),
-            "missing combined APFS / exFAT summary, got {texts:?}"
+            !overview_texts.iter().any(|t| t.contains("VIRTIO")),
+            "overview subtitle must hide VIRTIO bus jargon, got {overview_texts:?}"
         );
+
+        // Clicking indented sidebar volume opens single-volume detail with exact path and 打开文件夹.
+        app.press("text:APFS_PLAIN >> nth=0").unwrap();
+        app.wait_for("text:打开文件夹").unwrap();
+        app.wait_for("text:APFS 快照").unwrap();
         assert!(
-            texts.iter().any(|t| *t == "弹出"),
-            "missing eject button on long-named sidebar row, got {texts:?}"
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "/mnt/MacSSD/APFS_PLAIN"),
+            "missing APFS subpath, got {:?}",
+            app.screen().texts()
+        );
+
+        app.press("text:UNIXNU_XFER >> nth=0").unwrap();
+        app.wait_for_gone("text:APFS 快照", std::time::Duration::from_millis(50))
+            .unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "/mnt/MacSSD/UNIXNU_XFER"),
+            "missing exFAT subpath, got {:?}",
+            app.screen().texts()
         );
     }
 
@@ -2738,5 +2877,179 @@ mod tests {
         app.wait_for("text:主题: 跟随系统").unwrap();
         let _ = app.settle();
         assert_eq!(snap(), (ThemePreference::System, ThemeMode::Light, ThemeMode::Light));
+    }
+
+    #[test]
+    fn tray_popup_shows_volumes_and_inline_eject_confirmation() {
+        wp::dismiss_all_toasts();
+        let unmount_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct TrayEjectMock {
+            unmount_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl NativeBackend for TrayEjectMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/unmount" {
+                    self.unmount_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: r#"{"ok":true,"message":"已弹出"}"#.as_bytes().to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"idle","mounts":[],"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(TrayEjectMock {
+            unmount_calls: Arc::clone(&unmount_calls),
+        }));
+
+        #[component]
+        fn TrayTreeHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m1".to_owned(),
+                    display_name: "MySSD".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/MySSD".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            name: "APFS_PLAIN".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            capacity_bytes: 100_000_000_000,
+                            free_bytes: 80_000_000_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            name: "EXFAT_DATA".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            capacity_bytes: 200_000_000_000,
+                            free_bytes: 150_000_000_000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            tray::tray_popup_content(store)
+        }
+
+        let mut app = start_headless::<TrayTreeHarness>(Viewport::new(px(380.0), px(480.0)));
+        app.wait_for("text:MySSD").unwrap();
+        app.wait_for("text:APFS_PLAIN").unwrap();
+        app.wait_for("text:EXFAT_DATA").unwrap();
+        app.wait_for("text:打开").unwrap();
+
+        // First click on 弹出 reveals inline confirmation without calling API.
+        app.press("text:弹出").unwrap();
+        app.wait_for("text:确认").unwrap();
+        assert_eq!(unmount_calls.load(Ordering::SeqCst), 0);
+
+        app.press("text:取消").unwrap();
+        app.wait_for_gone("text:确认", std::time::Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(unmount_calls.load(Ordering::SeqCst), 0);
+
+        app.press("text:弹出").unwrap();
+        app.press("text:确认").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while unmount_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(unmount_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn protected_disk_mount_requires_confirmation_and_toast_hides_api_jargon() {
+        wp::dismiss_all_toasts();
+        let mount_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct MountJargonMock {
+            mount_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl NativeBackend for MountJargonMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/mount" {
+                    self.mount_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(BackendReply {
+                        status: 202,
+                        content_type: "application/json".to_owned(),
+                        body: r#"{"ok":true,"mount_id":"m-9","message":"已开始挂载流程，请通过 GET /api/v1/status 轮询状态"}"#.as_bytes().to_vec(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: br#"{"phase":"idle","mounts":[],"disks":[]}"#.to_vec(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(MountJargonMock {
+            mount_calls: Arc::clone(&mount_calls),
+        }));
+
+        #[component]
+        fn ProtectedDiskHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.system_disks_unlocked.set(true);
+            store.disks.set(types::DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/nvme0n1".to_owned(),
+                    model: "System NVMe".to_owned(),
+                    size_bytes: 1_000_000_000_000,
+                    is_system_disk: true,
+                    mounted_on_host: true,
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            store.selected_item.set(Some(SelectedItem::HostDisk("/dev/nvme0n1".to_owned())));
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<ProtectedDiskHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:System NVMe").unwrap();
+        app.press("text:挂载硬盘").unwrap();
+        app.wait_for("text:确认挂载系统硬盘？").unwrap();
+        assert_eq!(mount_calls.load(Ordering::SeqCst), 0);
+
+        app.press("text:确认挂载").unwrap();
+        app.wait_for("text:正在连接硬盘，请稍候...").unwrap();
+        assert_eq!(mount_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("/api/") || t.contains("轮询")),
+            "toast must not expose API jargon, got {:?}",
+            app.screen().texts()
+        );
     }
 }

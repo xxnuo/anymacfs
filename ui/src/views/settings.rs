@@ -182,7 +182,7 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                             || store.has_transitional_activity()
                             || store.mounted_count() == 0
                     })
-                    .on_press(move || store.sleep_now()),
+                    .on_press(move || store.request_sleep_now()),
             ),
     )
     .child(presets_row)
@@ -214,21 +214,25 @@ fn logs_section(store: AppStore) -> AnyElement {
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive_cleanup = std::sync::Arc::clone(&alive);
     cleanup(move || alive_cleanup.store(false, std::sync::atomic::Ordering::Relaxed));
-    let refresh = move || {
-        let _ = loading.try_set(true);
-        spawn(async move {
-            match store.api.get_logs(300).await {
-                Ok(resp) => {
-                    let _ = lines.try_set(resp.lines);
-                }
-                Err(err) => {
-                    if store.toast.try_get().is_some() {
-                        store.show_toast(err.to_string(), true);
+    let refresh = {
+        let alive = std::sync::Arc::clone(&alive);
+        move || {
+            let alive_req = std::sync::Arc::clone(&alive);
+            let _ = loading.try_set(true);
+            spawn(async move {
+                match store.api.get_logs(300).await {
+                    Ok(resp) => {
+                        let _ = lines.try_set(resp.lines);
+                    }
+                    Err(err) => {
+                        if alive_req.load(std::sync::atomic::Ordering::Relaxed) {
+                            store.show_toast(err.to_string(), true);
+                        }
                     }
                 }
-            }
-            let _ = loading.try_set(false);
-        });
+                let _ = loading.try_set(false);
+            });
+        }
     };
     refresh();
     spawn(async move {

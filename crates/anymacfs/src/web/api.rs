@@ -422,7 +422,7 @@ pub async fn post_mount(
             "ok": true,
             "mount_id": mount_id,
             "state": "booting",
-            "message": "已开始挂载流程，请通过 GET /api/v1/status 轮询状态",
+            "message": "正在连接硬盘，请稍候...",
         })),
     )
         .into_response()
@@ -446,7 +446,7 @@ pub async fn post_unlock(
                         "unlocked": true,
                         "skipped": true,
                         "device": "",
-                        "message": resp.message.unwrap_or_else(|| "已跳过加密卷，正在挂载未加密卷".to_string()),
+                        "message": resp.message.unwrap_or_else(|| "已跳过加密分区，正在打开未加密分区".to_string()),
                     })),
                 )
                     .into_response()
@@ -483,7 +483,7 @@ pub async fn post_unlock(
                     "ok": true,
                     "unlocked": true,
                     "device": resp.dev_id,
-                    "message": resp.message.unwrap_or_else(|| "加密卷解锁成功".to_string()),
+                    "message": resp.message.unwrap_or_else(|| "密码正确，正在打开硬盘...".to_string()),
                 })),
             )
                 .into_response()
@@ -1644,7 +1644,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
             "state": "booting",
             "target": first_target,
             "targets": targets,
-            "message": "正在热唤醒并恢复挂载，请通过 GET /api/v1/status 轮询状态",
+            "message": "正在唤醒并重新连接硬盘，请稍候...",
         })),
     )
         .into_response()
