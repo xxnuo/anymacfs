@@ -10,7 +10,8 @@ use crate::{
     api::{ApiClient, ApiError},
     types::{
         BusyProcessInfo, DiskListResult, HostDiskInfo, HostMountConflictItem, HotplugPromptEvent,
-        MountRequest, MountedDiskEntry, SessionPhase, UnmountRequest, WebSessionSnapshot,
+        MountRequest, MountedDiskEntry, ResourceUsageSnapshot, SessionPhase, UnmountRequest,
+        WebSessionSnapshot,
     },
 };
 
@@ -95,6 +96,7 @@ pub struct AppStore {
     pub root_owner: Owner,
     pub api: ApiClient,
     pub status: Signal<WebSessionSnapshot>,
+    pub resources: Signal<ResourceUsageSnapshot>,
     pub disks: Signal<DiskListResult>,
     pub connected: Signal<bool>,
     pub conn_error: Signal<Option<SharedString>>,
@@ -136,6 +138,7 @@ impl AppStore {
             root_owner: Owner::current(),
             api,
             status: signal(WebSessionSnapshot::default()),
+            resources: signal(ResourceUsageSnapshot::default()),
             disks: signal(DiskListResult::default()),
             connected: signal(false),
             conn_error: signal(None),
@@ -647,7 +650,15 @@ impl AppStore {
                     }
                 }
 
-                self.status.set(snap);
+                let mut status_snap = snap;
+                let resources = status_snap.resources;
+                status_snap.resources = ResourceUsageSnapshot::default();
+                if self.resources.get_untracked() != resources {
+                    self.resources.set(resources);
+                }
+                if self.status.get_untracked() != status_snap {
+                    self.status.set(status_snap);
+                }
                 self.connected.set(true);
                 self.auth_unauthorized.set(false);
                 self.conn_error.set(None);

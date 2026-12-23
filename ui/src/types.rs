@@ -40,6 +40,18 @@ pub struct IoStatsSnapshot {
     pub ops_total: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceUsageSnapshot {
+    pub cpu_pct_x10: u16,
+    pub memory_rss_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub io_read_bytes_per_sec: u64,
+    pub io_write_bytes_per_sec: u64,
+    pub process_count: u32,
+    pub vm_running: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MountedVolumeStatus {
@@ -132,6 +144,8 @@ pub struct WebSessionSnapshot {
     pub volumes: Vec<MountedVolumeStatus>,
     pub mounts: Vec<MountedDiskEntry>,
     pub stats: IoStatsSnapshot,
+    #[serde(default)]
+    pub resources: ResourceUsageSnapshot,
     pub error: Option<String>,
     pub auth_required: bool,
     pub web_mode: bool,
@@ -466,6 +480,29 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+pub fn format_io_rate(bytes_per_sec: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    if bytes_per_sec == 0 {
+        return "0 B/s".to_owned();
+    }
+    let b = bytes_per_sec as f64;
+    if b >= GIB {
+        format!("{:.1} GiB/s", b / GIB)
+    } else if b >= 100.0 * MIB {
+        format!("{:.0} MiB/s", b / MIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB/s", b / MIB)
+    } else if b >= 100.0 * KIB {
+        format!("{:.0} KiB/s", b / KIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB/s", b / KIB)
+    } else {
+        format!("{bytes_per_sec} B/s")
     }
 }
 

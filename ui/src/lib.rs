@@ -14,7 +14,10 @@ use nsh_core::{
 use nsh_wpui::{self as wp, BadgeVariant, IconName, ThemeMode, WpAccent, tokens};
 
 pub use state::{AppStore, SelectedItem};
-use types::{HostDiskInfo, MountedDiskEntry, SessionPhase, format_disk_size_decimal};
+use types::{
+    HostDiskInfo, MountedDiskEntry, SessionPhase, format_bytes, format_disk_size_decimal,
+    format_io_rate,
+};
 
 #[component]
 pub fn AnymacfsApp() -> impl IntoElement {
@@ -626,6 +629,190 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                     ))
             },
         ))
+        .child(sidebar_resource_panel(store))
+        .into_element()
+}
+
+fn sidebar_resource_panel(store: AppStore) -> AnyElement {
+    let connected = computed(move || store.connected.get());
+    let res = computed(move || store.resources.get());
+    let cpu_pct = computed(move || {
+        if !connected.get() {
+            0.0_f32
+        } else {
+            (res.get().cpu_pct_x10 as f32 / 10.0).clamp(0.0, 100.0)
+        }
+    });
+    let mem_pct = computed(move || {
+        if !connected.get() {
+            return 0.0_f32;
+        }
+        let r = res.get();
+        if r.memory_total_bytes == 0 {
+            0.0_f32
+        } else {
+            ((r.memory_rss_bytes as f64 / r.memory_total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        }
+    });
+    let io_active = computed(move || {
+        if !connected.get() {
+            return false;
+        }
+        let r = res.get();
+        r.io_read_bytes_per_sec > 0 || r.io_write_bytes_per_sec > 0
+    });
+
+    view()
+        .w_full()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(move || tokens::border())
+        .px(px(tokens::SPACE_3))
+        .py(px(tokens::SPACE_2))
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("资源占用")
+                        .text_size(px(tokens::TYPE_CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || tokens::subtle()),
+                )
+                .child(
+                    text(move || {
+                        if !connected.get() {
+                            "离线"
+                        } else if res.get().vm_running {
+                            "VM 运行中"
+                        } else {
+                            "待机"
+                        }
+                    })
+                    .text_size(px(11.0))
+                    .text_color(move || {
+                        if !connected.get() {
+                            tokens::dim()
+                        } else if res.get().vm_running {
+                            tokens::success()
+                        } else {
+                            tokens::subtle()
+                        }
+                    }),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(wp::caption("CPU"))
+                        .child(
+                            text(move || {
+                                if !connected.get() {
+                                    "--".to_owned()
+                                } else {
+                                    format!("{:.1}%", res.get().cpu_pct_x10 as f64 / 10.0)
+                                }
+                            })
+                            .text_size(px(tokens::TYPE_CAPTION))
+                            .font_family(tokens::font_mono())
+                            .tabular_nums()
+                            .text_color(move || {
+                                if connected.get() {
+                                    tokens::foreground()
+                                } else {
+                                    tokens::dim()
+                                }
+                            }),
+                        ),
+                )
+                .child(wp::progress(0.0).value(move || cpu_pct.get())),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(wp::caption("内存"))
+                        .child(
+                            text(move || {
+                                if !connected.get() {
+                                    return "--".to_owned();
+                                }
+                                let rss = res.get().memory_rss_bytes;
+                                if rss == 0 {
+                                    "--".to_owned()
+                                } else {
+                                    format_bytes(rss)
+                                }
+                            })
+                            .text_size(px(tokens::TYPE_CAPTION))
+                            .font_family(tokens::font_mono())
+                            .tabular_nums()
+                            .text_color(move || {
+                                if connected.get() {
+                                    tokens::foreground()
+                                } else {
+                                    tokens::dim()
+                                }
+                            }),
+                        ),
+                )
+                .child(wp::progress(0.0).value(move || mem_pct.get())),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens::SPACE_2))
+                .child(wp::caption("IO"))
+                .child(
+                    text(move || {
+                        if !connected.get() {
+                            return "--".to_owned();
+                        }
+                        let r = res.get();
+                        format!(
+                            "R {} · W {}",
+                            format_io_rate(r.io_read_bytes_per_sec),
+                            format_io_rate(r.io_write_bytes_per_sec)
+                        )
+                    })
+                    .text_size(px(11.0))
+                    .font_family(tokens::font_mono())
+                    .tabular_nums()
+                    .number_of_lines(1)
+                    .text_color(move || {
+                        if !connected.get() {
+                            tokens::dim()
+                        } else if io_active.get() {
+                            tokens::foreground()
+                        } else {
+                            tokens::subtle()
+                        }
+                    }),
+                ),
+        )
         .into_element()
 }
 
@@ -2053,5 +2240,76 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(disk_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn sidebar_resource_panel_renders_cpu_memory_io_and_vm_state() {
+        assert_eq!(format_io_rate(0), "0 B/s");
+        assert_eq!(format_io_rate(512), "512 B/s");
+        assert_eq!(format_io_rate(4300), "4.2 KiB/s");
+        assert_eq!(format_io_rate(512 * 1024), "512 KiB/s");
+        assert_eq!(format_io_rate(12_997_632), "12.4 MiB/s");
+        assert_eq!(format_io_rate(294 * 1024 * 1024), "294 MiB/s");
+        assert_eq!(format_io_rate(6_227_702_579), "5.8 GiB/s");
+
+        let _guard = NativeBackendGuard;
+        let vm_running = Arc::new(AtomicBool::new(true));
+        struct ResourceMockBackend {
+            vm_running: Arc<AtomicBool>,
+        }
+        impl NativeBackend for ResourceMockBackend {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                _body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "GET" && path_and_query == "/api/v1/status" {
+                    let body = if self.vm_running.load(Ordering::SeqCst) {
+                        br#"{"phase":"mounted","idle_timeout_secs":300,"resources":{"cpu_pct_x10":125,"memory_rss_bytes":1207959552,"memory_total_bytes":17179869184,"io_read_bytes_per_sec":308281344,"io_write_bytes_per_sec":0,"process_count":3,"vm_running":true}}"#.to_vec()
+                    } else {
+                        br#"{"phase":"idle","idle_timeout_secs":300,"resources":{"cpu_pct_x10":2,"memory_rss_bytes":50331648,"memory_total_bytes":17179869184,"io_read_bytes_per_sec":0,"io_write_bytes_per_sec":0,"process_count":2,"vm_running":false}}"#.to_vec()
+                    };
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body,
+                    });
+                }
+                if method == "GET" && path_and_query == "/api/v1/disks" {
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"disks":[]}"#.to_vec(),
+                    });
+                }
+                Err(format!("unexpected: {method} {path_and_query}"))
+            }
+        }
+        register_native_backend(Arc::new(ResourceMockBackend {
+            vm_running: Arc::clone(&vm_running),
+        }));
+
+        #[component]
+        fn ResourceHarness() -> impl IntoElement {
+            wp::init_with(ThemeMode::Dark, WpAccent::Cobalt);
+            let store = AppStore::create();
+            store.start_polling();
+            main_shell(store)
+        }
+
+        let mut app = start_headless::<ResourceHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:资源占用").unwrap();
+        app.wait_for("text:VM 运行中").unwrap();
+        app.wait_for("text:12.5%").unwrap();
+        app.wait_for("text:1.12 GiB").unwrap();
+        app.wait_for("text:R 294 MiB/s · W 0 B/s").unwrap();
+
+        vm_running.store(false, Ordering::SeqCst);
+        app.press("text:刷新 >> nth=0").unwrap();
+        app.wait_for("text:待机").unwrap();
+        app.wait_for("text:0.2%").unwrap();
+        app.wait_for("text:48.0 MiB").unwrap();
+        app.wait_for("text:R 0 B/s · W 0 B/s").unwrap();
     }
 }

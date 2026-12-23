@@ -467,6 +467,20 @@ mod native_glue {
                 sjson.get("idle_timeout_secs").and_then(|v| v.as_u64()),
                 Some(300)
             );
+            assert!(
+                sjson
+                    .pointer("/resources/memory_rss_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    > 0
+            );
+            assert!(
+                sjson
+                    .pointer("/resources/process_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    >= 1
+            );
 
             backend.shutdown();
             backend.shutdown();

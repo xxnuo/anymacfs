@@ -131,7 +131,12 @@ pub async fn get_health(State(state): State<WebAppState>) -> impl IntoResponse {
 }
 
 pub async fn get_status(State(state): State<WebAppState>) -> impl IntoResponse {
-    let snap = state.snapshot.read().await.clone();
+    let mut snap = state.snapshot.read().await.clone();
+    snap.resources = state
+        .resource_sampler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sample_for_snapshot(&snap);
     Json(snap)
 }
 

@@ -1,5 +1,8 @@
 pub mod api;
 pub mod assets;
+pub mod resources;
+
+pub use resources::{ResourceSampler, ResourceUsageSnapshot};
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -481,6 +484,8 @@ pub struct WebSessionSnapshot {
     #[serde(default)]
     pub mounts: Vec<MountedDiskEntry>,
     pub stats: IoStatsSnapshot,
+    #[serde(default)]
+    pub resources: ResourceUsageSnapshot,
     pub error: Option<String>,
     pub auth_required: bool,
     pub web_mode: bool,
@@ -544,6 +549,7 @@ impl WebSessionSnapshot {
             volumes: Vec::new(),
             mounts: Vec::new(),
             stats: IoStatsSnapshot::default(),
+            resources: ResourceUsageSnapshot::default(),
             error: None,
             auth_required,
             web_mode,
@@ -851,6 +857,7 @@ pub struct WebAppState {
     pub idle_setting_epoch: Arc<AtomicU64>,
     pub idle_reset_at: Arc<RwLock<Instant>>,
     pub next_mount_seq: Arc<AtomicU64>,
+    pub resource_sampler: Arc<std::sync::Mutex<ResourceSampler>>,
 }
 
 impl fmt::Debug for WebAppState {
@@ -991,6 +998,7 @@ impl WebAppState {
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
             next_mount_seq: Arc::new(AtomicU64::new(1)),
+            resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
         }
     }
 
@@ -2234,6 +2242,7 @@ mod tests {
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
             next_mount_seq: Arc::new(AtomicU64::new(1)),
+            resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
