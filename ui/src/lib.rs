@@ -7,7 +7,6 @@ pub mod views;
 
 use nsh_core::{
     Size as WindowSize,
-    desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::window as app_window,
     prelude::*,
 };
@@ -87,15 +86,6 @@ pub fn AnymacfsApp() -> impl IntoElement {
                 .id("main")
                 .title("AnyMacFS")
                 .default_size(WindowSize::new(px(1060.0), px(680.0)))
-                .attributes({
-                    let mut bar = TitleBarOptions::default();
-                    bar.style = TitleBarStyle::Hidden;
-                    bar.height = Some(px(48.0));
-                    bar.controls = TitleBarControls::System;
-                    let mut attrs = WindowAttributes::default();
-                    attrs.title_bar = Some(bar);
-                    attrs
-                })
                 .open(move || store.main_window_open.get())
                 .on_open_change(move |e| {
                     store.main_window_open.set(e.open);
@@ -139,6 +129,7 @@ pub fn main_shell(store: AppStore) -> AnyElement {
                     },
                 )),
         )
+        .child(view().w_full().flex_shrink_0().child(wp::toaster_outlet()))
         .child(hotplug_banner(store))
         .child(status_alerts_strip(store))
         .child(
@@ -168,7 +159,6 @@ pub fn main_shell(store: AppStore) -> AnyElement {
         .child(views::detail::host_conflict_dialog(store))
         .child(views::detail::busy_process_dialog(store))
         .child(views::detail::confirm_action_dialog(store))
-        .child(wp::toaster())
         .into_element()
 }
 
@@ -188,8 +178,18 @@ fn top_toolbar(store: AppStore) -> AnyElement {
         }
     });
 
-    wp::title_bar()
+    view()
+        .w_full()
         .h(px(48.0))
+        .px(px(tokens::SPACE_4))
+        .bg(move || tokens::chrome())
+        .text_color(move || tokens::foreground())
+        .border_b_1()
+        .border_color(move || tokens::border())
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(tokens::SPACE_3))
         .child(
             view()
                 .flex_row()
