@@ -32,8 +32,7 @@ pub(crate) fn compact_toggle(
 
 pub(crate) fn engine_mode_selector(store: crate::state::AppStore, compact: bool) -> AnyElement {
     let active = computed(move || store.effective_engine_mode());
-    let mut group = wp::toggle_group()
-        .small()
+    let mut group = wp::radio_group()
         .horizontal()
         .accessibility_label(move || {
             Some(SharedString::from(
@@ -43,17 +42,15 @@ pub(crate) fn engine_mode_selector(store: crate::state::AppStore, compact: bool)
                     .pick("挂载引擎模式", "Mount engine mode"),
             ))
         })
-        .value(move || Some(vec![SharedString::from(active.get().as_api_str())]))
-        .on_change(move |vals: &Vec<SharedString>| {
-            if let Some(raw) = vals.first() {
-                let next = crate::types::EngineMode::from_api_str(Some(raw.as_ref()));
-                if next != active.get_untracked() {
-                    store.set_engine_mode(next);
-                }
+        .value(move || Some(SharedString::from(active.get().as_api_str())))
+        .on_change(move |raw: &SharedString| {
+            let next = crate::types::EngineMode::from_api_str(Some(raw.as_ref()));
+            if next != active.get_untracked() {
+                store.set_engine_mode(next);
             }
         });
     for mode in crate::types::EngineMode::ALL {
-        group = group.child(wp::toggle_group_item(mode.as_api_str(), move || {
+        group = group.child(wp::radio().value(mode.as_api_str()).label(move || {
             let lang = store.lang.get();
             if compact {
                 mode.short_label(lang)
