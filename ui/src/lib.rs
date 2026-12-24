@@ -1361,13 +1361,11 @@ mod tests {
         app.press("text:设置与日志").unwrap();
         app.wait_for("text:常驻与内存释放").unwrap();
         app.wait_for("text:无活动超时时间").unwrap();
-        app.wait_for("text:不自动释放").unwrap();
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
         app.wait_for("text:1 分钟").unwrap();
         app.wait_for("text:5 分钟 (默认)").unwrap();
         app.wait_for("text:15 分钟").unwrap();
         app.wait_for("text:30 分钟").unwrap();
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
+        app.wait_for("text:不自动释放").unwrap();
         app.wait_for("text:立即释放内存").unwrap();
         app.wait_for("text:热插拔提示").unwrap();
         app.wait_for("text:运行日志").unwrap();
@@ -3339,16 +3337,13 @@ mod tests {
         let mut app =
             start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)));
         app.press("text:设置与日志").unwrap();
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
-        app.wait_for("text:15 分钟").unwrap();
-        app.press("text:15 分钟").unwrap();
+        app.wait_for("role:radio[15 分钟]").unwrap();
+        app.press("role:radio[15 分钟]").unwrap();
         app.wait_for("text:自动释放设置已更新: 15 分钟").unwrap();
         assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
 
         // Re-selecting the active item must not trigger a duplicate update.
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
-        app.wait_for("role:option[15 分钟]").unwrap();
-        app.press("role:option[15 分钟]").unwrap();
+        app.press("role:radio[15 分钟]").unwrap();
         let _ = app.settle();
         assert_eq!(*idle_calls.lock().unwrap(), vec![900]);
     }
@@ -3455,15 +3450,13 @@ mod tests {
             app.screen().texts()
         );
 
-        // Settings view reflects English including idle timeout list_picker presets.
+        // Settings view reflects English including idle timeout radio presets.
         app.press("text:Settings & Logs").unwrap();
         app.wait_for("text:Idle Memory Release").unwrap();
         app.wait_for("text:Idle timeout").unwrap();
-        app.wait_for("text:Never").unwrap();
-        app.press("role:combobox[Auto-release memory timeout]").unwrap();
         app.wait_for("text:5 min (Default)").unwrap();
         app.wait_for("text:15 min").unwrap();
-        app.press("role:combobox[Auto-release memory timeout]").unwrap();
+        app.wait_for("text:Never").unwrap();
         app.wait_for("text:Hotplug & Notifications").unwrap();
         app.wait_for("text:Runtime Logs").unwrap();
 
@@ -3483,10 +3476,8 @@ mod tests {
         app.press("text:Lang: EN").unwrap();
         app.wait_for("text:语言: 中文").unwrap();
         app.wait_for("text:常驻与内存释放").unwrap();
-        app.wait_for("text:不自动释放").unwrap();
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
         app.wait_for("text:5 分钟 (默认)").unwrap();
-        app.press("role:combobox[自动释放内存超时时间]").unwrap();
+        app.wait_for("text:不自动释放").unwrap();
         app.wait_for("text:运行日志").unwrap();
     }
 

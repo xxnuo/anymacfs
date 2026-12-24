@@ -169,35 +169,31 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
         }
     });
 
-    let idle_picker = wp::list_picker(move || {
-        let lang = store.lang.get();
-        IDLE_PRESETS
-            .into_iter()
-            .map(|secs| wp::SelectItem::new(secs.to_string(), idle_preset_label(secs, lang)))
-            .collect::<Vec<_>>()
-    })
-    .small()
-    .header(move || {
-        Some(SharedString::from(
-            store.lang.get().pick("无活动超时时间", "Idle timeout"),
-        ))
-    })
-    .accessibility_label(move || {
-        Some(SharedString::from(
-            store
-                .lang
-                .get()
-                .pick("自动释放内存超时时间", "Auto-release memory timeout"),
-        ))
-    })
-    .value(move || Some(SharedString::from(active_timeout.get().to_string())))
-    .on_change(move |val: &Option<SharedString>| {
-        if let Some(secs) = val.as_ref().and_then(|s| s.parse::<u64>().ok())
-            && secs != active_timeout.get_untracked()
-        {
-            store.save_idle_timeout(secs);
-        }
-    });
+    let mut idle_group = wp::radio_group()
+        .horizontal()
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                store
+                    .lang
+                    .get()
+                    .pick("自动释放内存超时时间", "Auto-release memory timeout"),
+            ))
+        })
+        .value(move || Some(SharedString::from(active_timeout.get().to_string())))
+        .on_change(move |val: &SharedString| {
+            if let Ok(secs) = val.parse::<u64>()
+                && secs != active_timeout.get_untracked()
+            {
+                store.save_idle_timeout(secs);
+            }
+        });
+    for secs in IDLE_PRESETS {
+        idle_group = idle_group.child(
+            wp::radio()
+                .value(secs.to_string())
+                .label(move || idle_preset_label(secs, store.lang.get())),
+        );
+    }
 
     section_card(
         move || {
@@ -274,9 +270,13 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
             )
             .child(
                 view()
-                    .w(px(280.0))
-                    .max_w(relative(1.0))
-                    .child(idle_picker),
+                    .w_full()
+                    .flex_col()
+                    .gap(px(tokens::SPACE_2))
+                    .child(wp::caption(move || {
+                        store.lang.get().pick("无活动超时时间", "Idle timeout")
+                    }))
+                    .child(idle_group),
             ),
     )
 }
