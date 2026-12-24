@@ -107,8 +107,16 @@ impl Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        if self.handle.take().is_some() {
-            let _ = crate::fuse::unmount_path(&self.mp);
+        if let Some(handle) = self.handle.take() {
+            // Unmount on an OS thread while FUSE workers are still alive so panic-unwinding on a
+            // Tokio worker thread cannot self-deadlock on the mountpoint, then drop the handle to
+            // close `/dev/fuse`.
+            let mp = self.mp.clone();
+            let _ = std::thread::spawn(move || {
+                let _ = crate::fuse::unmount_path(&mp);
+            })
+            .join();
+            drop(handle);
             let _ = fs::remove_dir(&self.mp);
         }
     }

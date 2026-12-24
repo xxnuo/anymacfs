@@ -1169,8 +1169,13 @@ mod tests {
 
     impl Drop for RoMountGuard {
         fn drop(&mut self) {
-            if self.handle.take().is_some() {
-                let _ = unmount_path(&self.mount_point);
+            if let Some(handle) = self.handle.take() {
+                let mp = self.mount_point.clone();
+                let _ = std::thread::spawn(move || {
+                    let _ = unmount_path(&mp);
+                })
+                .join();
+                drop(handle);
             }
             let _ = fs::remove_dir(&self.mount_point);
         }

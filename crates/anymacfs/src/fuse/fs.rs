@@ -2548,13 +2548,16 @@ impl AnymacFs {
 
     /// Synchronously materializes any deferred create and flushes any buffered small write (and
     /// pending mtime) on `file` via `Opcode::Write` (+ `Opcode::Setattr`), propagating any errno.
+    ///
+    /// Lock ordering invariant: `file.deferred_create` MUST always be acquired before
+    /// `file.pending_write` (matching `op_release`). We therefore materialize any deferred create
+    /// before taking `file.pending_write`.
     async fn flush_pending_write_for_handle(&self, file: &OpenFile) -> Result<(), i32> {
-        let guest_fh = if file.has_deferred_create.load(Ordering::Acquire) {
-            self.materialize_deferred_create(file).await?
-        } else {
-            file.guest_fh()
-        };
-        if guest_fh == 0 && file.released.load(Ordering::Acquire) {
+        let mut guest_fh = file.guest_fh();
+        if guest_fh == 0 {
+            guest_fh = self.materialize_deferred_create(file).await?;
+        }
+        if guest_fh == 0 {
             // `op_release` already took ownership of `deferred_create` + `pending_write` and
             // enqueued them into `CreateWriteCloseBatcher` under `inflight_write_closes`.
             return Ok(());
@@ -2566,16 +2569,6 @@ impl AnymacFs {
         let Some(pw) = pw_guard.take() else {
             self.clear_handle_pending_write_flag(file);
             return Ok(());
-        };
-        let guest_fh = if guest_fh != 0 {
-            guest_fh
-        } else {
-            let gfh = self.materialize_deferred_create(file).await?;
-            if gfh == 0 {
-                // Handle was released concurrently; put nothing back since release owns it.
-                return Ok(());
-            }
-            gfh
         };
 
         struct ClearPendingFlagGuard<'a> {
@@ -3635,7 +3628,10 @@ impl AnymacFs {
                         sv.ino
                     };
                     let now = Instant::now();
-                    if let Some(attr) = self.cache.read().unwrap().get_attr(sv_ino, now) {
+                    // Drop `cache` read guard before acquiring `inodes` write lock
+                    // (strict lock order: `dir_lookahead -> inodes -> cache`).
+                    let cached_attr = self.cache.read().unwrap().get_attr(sv_ino, now);
+                    if let Some(attr) = cached_attr {
                         self.counters.inc_ops();
                         self.counters.inc_cache_hits();
                         let gen = self.inodes.write().unwrap().inc_lookup(sv_ino).unwrap_or(1);
@@ -3645,8 +3641,17 @@ impl AnymacFs {
                     return None;
                 }
                 let now = Instant::now();
-                let cache = self.cache.read().unwrap();
-                if let Some((cached_ino, cached_attr)) = cache.get_dentry(hdr.nodeid, name, now) {
+                // Drop `cache` read guard before acquiring `inodes` write lock
+                // (strict lock order: `dir_lookahead -> inodes -> cache`).
+                let (dentry_hit, is_negative_hit) = {
+                    let cache = self.cache.read().unwrap();
+                    let hit = cache.get_dentry(hdr.nodeid, name, now);
+                    let neg = hit.is_none()
+                        && (cache.dir_lacks(hdr.nodeid, name, now)
+                            || cache.is_negative(hdr.nodeid, name, now));
+                    (hit, neg)
+                };
+                if let Some((cached_ino, cached_attr)) = dentry_hit {
                     if let Some(gen) = self.inodes.write().unwrap().inc_lookup(cached_ino) {
                         self.counters.inc_ops();
                         self.counters.inc_cache_hits();
@@ -3654,8 +3659,7 @@ impl AnymacFs {
                         return Some(InlineFuseReply::Ok);
                     }
                 }
-                if cache.dir_lacks(hdr.nodeid, name, now) || cache.is_negative(hdr.nodeid, name, now)
-                {
+                if is_negative_hit {
                     self.counters.inc_ops();
                     self.counters.inc_cache_hits();
                     self.push_negative_entry(resp_buf);
@@ -3680,7 +3684,8 @@ impl AnymacFs {
                     return Some(InlineFuseReply::Ok);
                 }
                 let now = Instant::now();
-                if let Some(attr) = self.cache.read().unwrap().get_attr(hdr.nodeid, now) {
+                let cached_attr = self.cache.read().unwrap().get_attr(hdr.nodeid, now);
+                if let Some(attr) = cached_attr {
                     self.counters.inc_ops();
                     self.counters.inc_cache_hits();
                     push_pod(resp_buf, &self.to_attr_out(hdr.nodeid, attr));
@@ -4104,7 +4109,10 @@ impl AnymacFs {
 
             // Fetch real root attributes of the volume (cached if warm).
             let now = Instant::now();
-            if let Some(attr) = self.cache.read().unwrap().get_attr(sv_ino, now) {
+            // Drop `cache` read guard before acquiring `inodes` write lock
+            // (strict lock order: `dir_lookahead -> inodes -> cache`).
+            let cached_attr = self.cache.read().unwrap().get_attr(sv_ino, now);
+            if let Some(attr) = cached_attr {
                 self.counters.inc_cache_hits();
                 let gen = self.inodes.write().unwrap().inc_lookup(sv_ino).unwrap_or(1);
                 push_pod(resp_buf, &self.to_entry_out(sv_ino, gen, attr));
@@ -4134,20 +4142,27 @@ impl AnymacFs {
         };
 
         let now = Instant::now();
-        {
+        // Drop `cache` read guard before acquiring `inodes` write lock
+        // (strict lock order: `dir_lookahead -> inodes -> cache`).
+        let (dentry_hit, is_negative_hit) = {
             let cache = self.cache.read().unwrap();
-            if let Some((cached_ino, cached_attr)) = cache.get_dentry(parent_ino, name, now) {
-                self.counters.inc_cache_hits();
-                if let Some(gen) = self.inodes.write().unwrap().inc_lookup(cached_ino) {
-                    push_pod(resp_buf, &self.to_entry_out(cached_ino, gen, cached_attr));
-                    return Ok(());
-                }
-            }
-            if cache.dir_lacks(parent_ino, name, now) || cache.is_negative(parent_ino, name, now) {
-                self.counters.inc_cache_hits();
-                self.push_negative_entry(resp_buf);
+            let hit = cache.get_dentry(parent_ino, name, now);
+            let neg = hit.is_none()
+                && (cache.dir_lacks(parent_ino, name, now)
+                    || cache.is_negative(parent_ino, name, now));
+            (hit, neg)
+        };
+        if let Some((cached_ino, cached_attr)) = dentry_hit {
+            self.counters.inc_cache_hits();
+            if let Some(gen) = self.inodes.write().unwrap().inc_lookup(cached_ino) {
+                push_pod(resp_buf, &self.to_entry_out(cached_ino, gen, cached_attr));
                 return Ok(());
             }
+        }
+        if is_negative_hit {
+            self.counters.inc_cache_hits();
+            self.push_negative_entry(resp_buf);
+            return Ok(());
         }
 
         self.flush_pending_dir_ops(parent_ino).await;
@@ -4205,7 +4220,8 @@ impl AnymacFs {
         }
 
         let now = Instant::now();
-        if let Some(attr) = self.cache.read().unwrap().get_attr(ino, now) {
+        let cached_attr = self.cache.read().unwrap().get_attr(ino, now);
+        if let Some(attr) = cached_attr {
             self.counters.inc_cache_hits();
             push_pod(resp_buf, &self.to_attr_out(ino, attr));
             return Ok(());
@@ -6020,37 +6036,43 @@ impl AnymacFs {
                 // Zero-RPC hot OPENDIR fast-path when `DirSnapshotCache` has a valid complete snapshot.
                 let cache_enabled = dir_cache_enabled();
                 let now = Instant::now();
-                if cache_enabled {
-                    if let Some((pf, token)) = self.cache.read().unwrap().get_dir_snapshot(ino, now)
-                    {
-                        self.counters.inc_cache_hits();
-                        let dh = self.next_local_dh.fetch_add(1, Ordering::Relaxed);
-                        self.open_dirs.lock().unwrap().insert(
-                            dh,
-                            OpenDir {
-                                vol_id,
-                                ino,
-                                guest_dh: 0,
-                                token,
-                                names: HashSet::new(),
-                                next_guest_off: 0,
-                                contiguous: true,
-                                eof_fuse_off: None,
-                                prefetch: Some(pf),
-                                needs_guest_release: false,
-                            },
-                        );
-                        self.maybe_spawn_sibling_dir_lookahead(vol_id, &rel_path, now);
-                        push_pod(
-                            resp_buf,
-                            &FuseOpenOut {
-                                fh: dh,
-                                open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
-                                backing_id: 0,
-                            },
-                        );
-                        return Ok(());
-                    }
+                // Extract the snapshot and drop `cache` read guard BEFORE taking `open_dirs` or
+                // calling `maybe_spawn_sibling_dir_lookahead` (which re-locks `inodes` and `cache`;
+                // holding `cache.read()` in an `if let` scrutinee causes a re-entrant RwLock
+                // self-deadlock under Linux's writer-preferring `std::sync::RwLock`).
+                let cached_snap = if cache_enabled {
+                    self.cache.read().unwrap().get_dir_snapshot(ino, now)
+                } else {
+                    None
+                };
+                if let Some((pf, token)) = cached_snap {
+                    self.counters.inc_cache_hits();
+                    let dh = self.next_local_dh.fetch_add(1, Ordering::Relaxed);
+                    self.open_dirs.lock().unwrap().insert(
+                        dh,
+                        OpenDir {
+                            vol_id,
+                            ino,
+                            guest_dh: 0,
+                            token,
+                            names: HashSet::new(),
+                            next_guest_off: 0,
+                            contiguous: true,
+                            eof_fuse_off: None,
+                            prefetch: Some(pf),
+                            needs_guest_release: false,
+                        },
+                    );
+                    self.maybe_spawn_sibling_dir_lookahead(vol_id, &rel_path, now);
+                    push_pod(
+                        resp_buf,
+                        &FuseOpenOut {
+                            fh: dh,
+                            open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
+                            backing_id: 0,
+                        },
+                    );
+                    return Ok(());
                 }
 
                 self.flush_pending_dir_ops(ino).await;
@@ -10568,5 +10590,286 @@ mod tests {
         assert_eq!(agent.count(Opcode::BatchUnlink), 1);
         assert_eq!(agent.batch_unlink_paths(), 1);
         assert_eq!(agent.file_data("work/Foo.txt"), None);
+    }
+
+    /// Regression test for the two RwLock deadlocks that wedged `r4_dir` / `apple_xattr`:
+    /// 1. `op_opendir` held `self.cache.read()` across `maybe_spawn_sibling_dir_lookahead` via an
+    ///    Edition-2021 `if let` scrutinee, causing a re-entrant `cache.read()` self-deadlock when
+    ///    any concurrent writer waited on `self.cache.write()`.
+    /// 2. `try_dispatch_inline(FUSE_LOOKUP)` and `op_lookup` held `self.cache.read()` while
+    ///    acquiring `self.inodes.write()`, inverting the canonical `inodes -> cache` lock order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_deadlock_cached_opendir_and_lookup_under_concurrent_cache_and_inode_writes() {
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            len: 0,
+            opcode,
+            unique,
+            nodeid,
+            uid: 501,
+            gid: 20,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        let agent = crate::fuse::mock_agent::spawn().await;
+        for i in 0..10 {
+            agent.seed(&format!("tree/d{i:02}/item.txt"), b"x");
+        }
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let fs = Arc::new(
+            AnymacFs::new(
+                Arc::new(pool),
+                FuseMountConfig {
+                    mount_point: PathBuf::from("/tmp/unused"),
+                    read_only: false,
+                    ignore_permissions: true,
+                    puid: 1000,
+                    pgid: 1000,
+                    worker_count: 4,
+                    fast_disk_bus: false,
+                },
+                &[test_volume()],
+                Arc::new(FuseCounters::new()),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap(),
+        );
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Warm `tree` + `tree/d00..d09` snapshots and `tree/d00/item.txt` dentry cache.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"tree\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let tree_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_OPENDIR, tree_ino, 2), &[], &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let mut dir_inos = Vec::new();
+        for i in 0..10 {
+            let name = format!("d{i:02}\0");
+            assert!(matches!(
+                fs.dispatch(&make_hdr(FUSE_LOOKUP, tree_ino, 10 + i), name.as_bytes(), &mut resp, &mut scratch)
+                    .await,
+                FuseReply::Ok
+            ));
+            let d_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+            assert!(matches!(
+                fs.dispatch(&make_hdr(FUSE_OPENDIR, d_ino, 30 + i), &[], &mut resp, &mut scratch)
+                    .await,
+                FuseReply::Ok
+            ));
+            dir_inos.push(d_ino);
+        }
+        let d0_ino = dir_inos[0];
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, d0_ino, 99), b"item.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+
+        let stress = async {
+            let fs1 = Arc::clone(&fs);
+            let dir_inos_c = dir_inos.clone();
+            let t_opendir = tokio::spawn(async move {
+                let mut r = Vec::new();
+                let mut s = Vec::new();
+                for iter in 0..300u64 {
+                    let ino = dir_inos_c[(iter as usize) % dir_inos_c.len()];
+                    r.clear();
+                    s.clear();
+                    let _ = fs1
+                        .dispatch(&make_hdr(FUSE_OPENDIR, ino, 1000 + iter), &[], &mut r, &mut s)
+                        .await;
+                }
+            });
+
+            let fs2 = Arc::clone(&fs);
+            let t_lookup = tokio::spawn(async move {
+                let mut r = Vec::new();
+                let mut s = Vec::new();
+                for iter in 0..600u64 {
+                    r.clear();
+                    let _ = fs2.try_dispatch_inline(
+                        &make_hdr(FUSE_LOOKUP, d0_ino, 2000 + iter),
+                        b"item.txt\0",
+                        &mut r,
+                    );
+                    r.clear();
+                    s.clear();
+                    let _ = fs2
+                        .dispatch(
+                            &make_hdr(FUSE_LOOKUP, d0_ino, 3000 + iter),
+                            b"item.txt\0",
+                            &mut r,
+                            &mut s,
+                        )
+                        .await;
+                }
+            });
+
+            let fs3 = Arc::clone(&fs);
+            let t_writer = tokio::spawn(async move {
+                for _ in 0..600 {
+                    // Canonical order: `inodes.write()` -> `cache.write()`.
+                    {
+                        let _inodes = fs3.inodes.write().unwrap();
+                        let mut cache = fs3.cache.write().unwrap();
+                        cache.invalidate_inode(d0_ino);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let (r1, r2, r3) = tokio::join!(t_opendir, t_lookup, t_writer);
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), stress)
+            .await
+            .expect("concurrent cached opendir + lookup + inodes/cache writes must never deadlock");
+        assert_eq!(fs.drain_closes(Duration::from_secs(2)).await, 0);
+    }
+
+    /// Regression test for the async Mutex AB-BA deadlock between `flush_pending_write_for_handle`
+    /// (`pending_write -> deferred_create`) and `op_release` (`deferred_create -> pending_write`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_deadlock_flush_pending_write_racing_with_deferred_create_release() {
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            len: 0,
+            opcode,
+            unique,
+            nodeid,
+            uid: 501,
+            gid: 20,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let fs = Arc::new(
+            AnymacFs::new(
+                Arc::new(pool),
+                FuseMountConfig {
+                    mount_point: PathBuf::from("/tmp/unused"),
+                    read_only: false,
+                    ignore_permissions: true,
+                    puid: 1000,
+                    pgid: 1000,
+                    worker_count: 4,
+                    fast_disk_bus: false,
+                },
+                &[test_volume()],
+                Arc::new(FuseCounters::new()),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap(),
+        );
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+        let mut mk_body = as_bytes(&FuseMkdirIn { mode: 0o755, umask: 0 }).to_vec();
+        mk_body.extend_from_slice(b"race\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_MKDIR, FUSE_ROOT_ID, 1), &mk_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let dir_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        let stress = async {
+            for round in 0..40u64 {
+                let mut c_body = as_bytes(&FuseCreateIn {
+                    flags: (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u32,
+                    mode: 0o100644,
+                    umask: 0,
+                    open_flags: 0,
+                })
+                .to_vec();
+                c_body.extend_from_slice(format!("f_{round}.txt\0").as_bytes());
+                let mut hdr = make_hdr(FUSE_CREATE, dir_ino, 100 + round * 10);
+                hdr.uid = 501;
+                hdr.gid = 20;
+                assert!(matches!(
+                    fs.dispatch(&hdr, &c_body, &mut resp, &mut scratch).await,
+                    FuseReply::Ok
+                ));
+                let entry = read_pod::<FuseEntryOut>(&resp).unwrap();
+                let open_out = read_pod::<FuseOpenOut>(&resp[size_of::<FuseEntryOut>()..]).unwrap();
+
+                let mut w_body = as_bytes(&FuseWriteIn {
+                    fh: open_out.fh,
+                    offset: 0,
+                    size: 5,
+                    ..Default::default()
+                })
+                .to_vec();
+                w_body.extend_from_slice(b"hello");
+                assert!(matches!(
+                    fs.dispatch(
+                        &make_hdr(FUSE_WRITE, entry.nodeid, 101 + round * 10),
+                        &w_body,
+                        &mut resp,
+                        &mut scratch,
+                    )
+                    .await,
+                    FuseReply::Ok
+                ));
+
+                let fs_flush = Arc::clone(&fs);
+                let fs_rel = Arc::clone(&fs);
+                let ino = entry.nodeid;
+                let fh = open_out.fh;
+                let t1 = tokio::spawn(async move {
+                    let _ = fs_flush.flush_pending_writes_for_inode(ino).await;
+                });
+                let t2 = tokio::spawn(async move {
+                    let mut r = Vec::new();
+                    let mut s = Vec::new();
+                    let _ = fs_rel
+                        .dispatch(
+                            &make_hdr(FUSE_RELEASE, ino, 102 + round * 10),
+                            as_bytes(&FuseReleaseIn {
+                                fh,
+                                ..Default::default()
+                            }),
+                            &mut r,
+                            &mut s,
+                        )
+                        .await;
+                });
+                let (r1, r2) = tokio::join!(t1, t2);
+                r1.unwrap();
+                r2.unwrap();
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), stress)
+            .await
+            .expect("flush_pending_writes_for_inode racing with deferred-create op_release must never deadlock");
+        assert_eq!(fs.drain_closes(Duration::from_secs(2)).await, 0);
     }
 }

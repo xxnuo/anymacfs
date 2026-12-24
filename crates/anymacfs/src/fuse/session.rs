@@ -514,9 +514,12 @@ impl FuseSessionHandle {
             .await;
         }
 
+        // Release our master `/dev/fuse` reference before draining guest closes so the kernel
+        // disconnects the FUSE queue as soon as in-flight request tasks finish replying.
+        self._master_fd = None;
+
         self.drain_pending().await;
 
-        self._master_fd = None;
         self.unmounted = true;
         unmount_res
     }
