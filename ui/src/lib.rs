@@ -139,7 +139,6 @@ pub fn main_shell(store: AppStore) -> AnyElement {
                     },
                 )),
         )
-        .child(view().w_full().flex_shrink_0().child(wp::toaster_outlet()))
         .child(hotplug_banner(store))
         .child(status_alerts_strip(store))
         .child(
@@ -164,6 +163,16 @@ pub fn main_shell(store: AppStore) -> AnyElement {
                             }
                         })),
                 ),
+        )
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .z_index(40)
+                .pointer_events(PointerEvents::BoxNone)
+                .child(wp::toaster_outlet()),
         )
         .child(views::detail::image_mount_modal(store))
         .child(views::detail::host_conflict_dialog(store))
@@ -3458,7 +3467,19 @@ mod tests {
         app.wait_for("text:Hotplug & Notifications").unwrap();
         app.wait_for("text:Runtime Logs").unwrap();
 
-        // Switch back to Chinese.
+        // Switch back to Chinese (dismiss any offline error toasts overlaid on the header first).
+        while app
+            .screen()
+            .matches("role:button[Dismiss notification]")
+            .unwrap_or(false)
+        {
+            app.press("role:button[Dismiss notification] >> nth=0")
+                .unwrap();
+            let _ = app.wait_for_gone(
+                "role:button[Dismiss notification]",
+                std::time::Duration::from_millis(500),
+            );
+        }
         app.press("text:Lang: EN").unwrap();
         app.wait_for("text:语言: 中文").unwrap();
         app.wait_for("text:常驻与内存释放").unwrap();
@@ -3782,6 +3803,12 @@ mod tests {
         assert_eq!(reqs[0].get("read_only").and_then(|v| v.as_bool()), Some(true));
         drop(reqs);
 
+        // Dismiss the mount-started toast overlaid on the header before opening settings.
+        app.wait_for("text:mounted").unwrap();
+        app.press("role:button[Dismiss notification]").unwrap();
+        app.wait_for_gone("text:mounted", std::time::Duration::from_millis(500))
+            .unwrap();
+
         // Settings view also reflects 原生只读 selection and hint.
         app.press("text:设置与日志").unwrap();
         app.wait_for("text:挂载引擎").unwrap();
@@ -4034,6 +4061,188 @@ mod tests {
         app.wait_for("text:外置与 Mac 磁盘").unwrap();
         app.wait_for_gone("text:后台操作完成", std::time::Duration::from_millis(100))
             .unwrap();
+        wp::dismiss_all_toasts();
+    }
+
+    #[test]
+    fn toast_floats_over_header_without_shifting_layout() {
+        wp::dismiss_all_toasts();
+        #[component]
+        fn FloatingToastHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            store.main_window_open.set(true);
+            view()
+                .size_full()
+                .flex_col()
+                .child(view().flex_1().min_h_0().w_full().child(main_shell(store)))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(wp::button("EmitFloatingToast").on_press(move || {
+                            store.show_success("悬浮标题区提示");
+                        })),
+                )
+        }
+
+        let mut app = start_headless::<FloatingToastHarness>(Viewport::new(px(1060.0), px(680.0)));
+        app.wait_for("text:外置与 Mac 磁盘").unwrap();
+        let _ = app.settle();
+
+        let header_before = app
+            .screen()
+            .layout("text:AnyMacFS")
+            .unwrap()
+            .expect("header title layout");
+        let sidebar_before = app
+            .screen()
+            .layout("text:外置与 Mac 磁盘")
+            .unwrap()
+            .expect("sidebar label layout before toast");
+
+        // Trigger toast and verify it overlays the header area without pushing content down.
+        app.press("text:EmitFloatingToast").unwrap();
+        app.wait_for("text:悬浮标题区提示").unwrap();
+        let _ = app.settle();
+
+        let toast_bar_layout = app
+            .screen()
+            .layout("role:alert")
+            .unwrap()
+            .or_else(|| app.screen().layout("text:悬浮标题区提示").unwrap())
+            .expect("toast layout");
+        let sidebar_during = app
+            .screen()
+            .layout("text:外置与 Mac 磁盘")
+            .unwrap()
+            .expect("sidebar label layout during toast");
+
+        assert!(
+            toast_bar_layout.bounds.origin.y.0 >= 0.0 && toast_bar_layout.bounds.origin.y.0 < 48.0,
+            "toast should float inside the 48px header band, got {:?}",
+            toast_bar_layout.bounds
+        );
+        assert!(
+            toast_bar_layout.bounds.origin.x.0.abs() < 1.0
+                && (toast_bar_layout.bounds.size.width.0 - 1060.0).abs() < 1.0,
+            "Windows Phone toast banner should span edge-to-edge across the 1060px header, got {:?}",
+            toast_bar_layout.bounds
+        );
+        assert!(
+            (sidebar_during.bounds.origin.y.0 - sidebar_before.bounds.origin.y.0).abs() < 0.5,
+            "toast must not push main layout down: before={:?}, during={:?}, header={:?}",
+            sidebar_before.bounds,
+            sidebar_during.bounds,
+            header_before.bounds
+        );
+
+        // Dismiss toast and verify layout stays stable and header controls become clickable again.
+        app.press("role:button[Dismiss notification]").unwrap();
+        app.wait_for_gone("text:悬浮标题区提示", std::time::Duration::from_millis(500))
+            .unwrap();
+        let _ = app.settle();
+
+        let sidebar_after = app
+            .screen()
+            .layout("text:外置与 Mac 磁盘")
+            .unwrap()
+            .expect("sidebar label layout after toast");
+        assert!(
+            (sidebar_after.bounds.origin.y.0 - sidebar_before.bounds.origin.y.0).abs() < 0.5,
+            "dismissing toast must not shift layout: before={:?}, after={:?}",
+            sidebar_before.bounds,
+            sidebar_after.bounds
+        );
+
+        app.press("text:主题: 跟随系统").unwrap();
+        app.wait_for("text:主题: 浅色").unwrap();
+        wp::dismiss_all_toasts();
+    }
+
+    #[test]
+    fn tray_notice_floats_over_header_without_shifting_layout() {
+        wp::dismiss_all_toasts();
+        #[component]
+        fn FloatingTrayNoticeHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            store.connected.set(true);
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(tray::tray_popup_content(store)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(wp::button("EmitTrayNotice").on_press(move || {
+                            store.show_success("托盘悬浮提示");
+                        })),
+                )
+        }
+
+        let mut app =
+            start_headless::<FloatingTrayNoticeHarness>(Viewport::new(px(360.0), px(520.0)));
+        app.wait_for("text:未检测到外置磁盘").unwrap();
+        let _ = app.settle();
+
+        let body_before = app
+            .screen()
+            .layout("text:未检测到外置磁盘")
+            .unwrap()
+            .expect("tray body layout before notice");
+
+        app.press("text:EmitTrayNotice").unwrap();
+        app.wait_for("text:托盘悬浮提示").unwrap();
+        let _ = app.settle();
+
+        let notice_layout = app
+            .screen()
+            .layout("text:托盘悬浮提示")
+            .unwrap()
+            .expect("tray notice layout");
+        let body_during = app
+            .screen()
+            .layout("text:未检测到外置磁盘")
+            .unwrap()
+            .expect("tray body layout during notice");
+
+        assert!(
+            notice_layout.bounds.origin.y.0 >= 0.0 && notice_layout.bounds.origin.y.0 < 54.0,
+            "tray notice should float over the 54px tray header, got {:?}",
+            notice_layout.bounds
+        );
+        assert!(
+            (body_during.bounds.origin.y.0 - body_before.bounds.origin.y.0).abs() < 0.5,
+            "tray notice must not push tray list down: before={:?}, during={:?}",
+            body_before.bounds,
+            body_during.bounds
+        );
+
+        app.press("text:关闭").unwrap();
+        app.wait_for_gone("text:托盘悬浮提示", std::time::Duration::from_millis(500))
+            .unwrap();
+        let _ = app.settle();
+
+        let body_after = app
+            .screen()
+            .layout("text:未检测到外置磁盘")
+            .unwrap()
+            .expect("tray body layout after notice");
+        assert!(
+            (body_after.bounds.origin.y.0 - body_before.bounds.origin.y.0).abs() < 0.5,
+            "dismissing tray notice must not shift layout: before={:?}, after={:?}",
+            body_before.bounds,
+            body_after.bounds
+        );
         wp::dismiss_all_toasts();
     }
 }

@@ -168,6 +168,7 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
     let auto_slept = computed(move || store.status.with(|s| s.auto_slept));
 
     view()
+        .relative()
         .size_full()
         .flex_col()
         .bg(move || tokens::background())
@@ -175,28 +176,6 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
         .border_color(move || tokens::border())
         .text_color(move || tokens::foreground())
         .child(tray_header(store))
-        .child(when(
-            move || store.tray_notice.with(Option::is_some),
-            move || {
-                wp::error_bar(move || {
-                    store
-                        .tray_notice
-                        .get()
-                        .map(|n| n.message)
-                        .unwrap_or_default()
-                })
-                .open(move || Some(store.tray_notice.with(Option::is_some)))
-                .tone(move || {
-                    store
-                        .tray_notice
-                        .get()
-                        .map(|n| n.tone)
-                        .unwrap_or(wp::ErrorBarTone::Info)
-                })
-                .close_label(move || store.lang.get().pick("关闭", "Close"))
-                .on_close(move || store.dismiss_tray_notice())
-            },
-        ))
         .child(tray_hotplug_card(store))
         .child(
             scroll()
@@ -240,6 +219,36 @@ pub fn tray_popup_content(store: AppStore) -> AnyElement {
                 ),
         )
         .child(tray_footer(store, mounted_count, auto_slept))
+        .child(when(
+            move || store.tray_notice.with(Option::is_some),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .z_index(40)
+                    .child(
+                        wp::error_bar(move || {
+                            store
+                                .tray_notice
+                                .get()
+                                .map(|n| n.message)
+                                .unwrap_or_default()
+                        })
+                        .open(move || Some(store.tray_notice.with(Option::is_some)))
+                        .tone(move || {
+                            store
+                                .tray_notice
+                                .get()
+                                .map(|n| n.tone)
+                                .unwrap_or(wp::ErrorBarTone::Info)
+                        })
+                        .close_label(move || store.lang.get().pick("关闭", "Close"))
+                        .on_close(move || store.dismiss_tray_notice()),
+                    )
+            },
+        ))
         .into_element()
 }
 
