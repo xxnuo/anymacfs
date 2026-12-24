@@ -15,8 +15,8 @@ use atlas_fs_core::io::block::{check_range, BlockSource};
 /// Default cache block size (`64 KiB`).
 pub const DEFAULT_CACHE_BLOCK_SIZE: usize = 64 * 1024;
 
-/// Default maximum LRU cache footprint (`64 MiB`).
-pub const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum LRU cache footprint (`32 MiB`).
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Requests at least this many cache blocks bypass the LRU cache to prevent
 /// large sequential reads from evicting hot metadata blocks.

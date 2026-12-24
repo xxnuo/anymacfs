@@ -14,7 +14,7 @@ const MAX_TREE_DEPTH: usize = 4;
 pub struct ResourceUsageSnapshot {
     /// Whole-machine CPU percentage in tenths of a percent (`0..=1000` => `0.0%..=100.0%`).
     pub cpu_pct_x10: u16,
-    /// Sum of VmRSS across tracked AnyMacFS and QEMU processes, in bytes.
+    /// Sum of PSS across tracked AnyMacFS and QEMU processes (falls back to VmRSS), in bytes.
     pub memory_rss_bytes: u64,
     /// Effective host/container memory limit (smaller positive value of MemTotal and cgroup v2 memory.max).
     pub memory_total_bytes: u64,
@@ -66,6 +66,20 @@ pub(crate) fn is_tracked_child_comm(comm: &str, root_comm: &str) -> bool {
     }
     let lower = c.to_ascii_lowercase();
     lower.starts_with("anymacfs") || lower.starts_with("qemu") || lower.starts_with("fusermount")
+}
+
+/// Parses Linux `/proc/<pid>/smaps_rollup`, returning `Pss` in bytes.
+pub(crate) fn parse_smaps_rollup_pss_bytes(content: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        let rest = line.strip_prefix("Pss:")?;
+        let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        Some(kib.saturating_mul(1024))
+    })
+}
+
+fn read_proc_pss_bytes(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_smaps_rollup_pss_bytes(&text).filter(|&b| b > 0)
 }
 
 fn read_page_size() -> u64 {
@@ -162,10 +176,11 @@ fn collect_live_procs(root_pid: u32, page_size: u64) -> Vec<ProcSample> {
         }
 
         let is_qemu = comm.to_ascii_lowercase().starts_with("qemu");
+        let fallback_rss = rss_pages.saturating_mul(page_size);
         out.push(ProcSample {
             pid,
             total_ticks,
-            rss_bytes: rss_pages.saturating_mul(page_size),
+            rss_bytes: read_proc_pss_bytes(pid).unwrap_or(fallback_rss),
             is_qemu,
         });
 
@@ -448,6 +463,35 @@ mod tests {
         assert_eq!(s2.io_write_bytes_per_sec, 0);
         assert_eq!(s2.process_count, 2);
         assert!(!s2.vm_running);
+    }
+
+    #[test]
+    fn parse_smaps_rollup_pss_bytes_parses_kib_and_ignores_invalid() {
+        let sample = "\
+56526b122000-7ffe7000f000 ---p 00000000 00:00 0 [rollup]
+Rss:              237692 kB
+Pss:              135928 kB
+Pss_Dirty:         66152 kB
+";
+        assert_eq!(parse_smaps_rollup_pss_bytes(sample), Some(135928 * 1024));
+        assert_eq!(parse_smaps_rollup_pss_bytes("Rss: 1024 kB\n"), None);
+        assert_eq!(parse_smaps_rollup_pss_bytes("Pss: bad kB\n"), None);
+    }
+
+    #[test]
+    fn live_proc_self_pss_is_positive_and_bounded_by_rss() {
+        let pid = std::process::id();
+        let page_size = read_page_size();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read self stat");
+        let (_, _, rss_pages) = parse_proc_stat(&stat).expect("parse self stat");
+        let stat_rss_bytes = rss_pages.saturating_mul(page_size);
+        if let Some(pss) = read_proc_pss_bytes(pid) {
+            assert!(pss > 0);
+            assert!(
+                pss <= stat_rss_bytes + 8 * 1024 * 1024,
+                "pss={pss} exceeded stat_rss={stat_rss_bytes} by >8 MiB"
+            );
+        }
     }
 
     #[test]

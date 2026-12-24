@@ -28,7 +28,7 @@ use crate::fuse::fs::{
     FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE, FUSE_ACCESS, FUSE_ASYNC_DIO, FUSE_ASYNC_READ,
     FUSE_AUTO_INVAL_DATA, FUSE_BATCH_FORGET, FUSE_CACHE_SYMLINKS, FUSE_CONGESTION_THRESHOLD,
     FUSE_COPY_FILE_RANGE, FUSE_COPY_FILE_RANGE_64, FUSE_CREATE, FUSE_DESIRED_MAX_PAGES,
-    FUSE_DESTROY, FUSE_DEV_BUF_SIZE, FUSE_DO_READDIRPLUS, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET,
+    FUSE_DESTROY, FUSE_DO_READDIRPLUS, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET,
     FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETATTR, FUSE_GETLK, FUSE_GETXATTR, FUSE_INIT_EXT,
     FUSE_INTERRUPT, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LINK, FUSE_LISTXATTR,
     FUSE_LOOKUP, FUSE_LSEEK, FUSE_MAX_BACKGROUND, FUSE_MAX_PAGES, FUSE_MAX_PAGES_VAL,
@@ -41,7 +41,7 @@ use crate::fuse::fs::{
 use crate::fuse::session::{
     heal_stale_mount, open_and_mount_fuse, path_to_cstring, read_fuse_init_request,
     set_nonblocking, try_clone_fuse_dev, unmount_path, write_fuse_reply_sync, ActiveTasks,
-    CtxPool, FuseDevFd, FuseSessionHandle, ReqCtx,
+    FuseDevFd, FuseSessionHandle,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, MountedVolumeRoute,
@@ -53,6 +53,54 @@ const MAX_RO_INFLIGHT_REQUESTS: usize = 256;
 const RO_GENERATION: u64 = 1;
 /// Hard cap on directory entries requested per `RoVfs::readdir` / `readdirplus` call.
 const MAX_READDIR_BATCH: usize = 4096;
+/// Read-only mounts reject all writes, so advertise a minimal `max_write` to shrink request buffers.
+const RO_FUSE_MAX_WRITE: u32 = 4096;
+/// Per-request `/dev/fuse` read buffer (`>= max(8192, RO_FUSE_MAX_WRITE + headers)`).
+const RO_FUSE_REQ_BUF_SIZE: usize = 16 * 1024;
+/// Initial capacity for metadata/readdir response buffers.
+const RO_FUSE_RESP_INIT_CAP: usize = 8 * 1024;
+/// Upper capacity retained on pooled response buffers to avoid pinning rare large replies.
+const RO_FUSE_RESP_MAX_RETAIN_CAP: usize = 128 * 1024;
+/// Max number of idle read-only request contexts retained in [`RoCtxPool`].
+const MAX_RO_FREE_CONTEXTS: usize = 24;
+
+struct RoReqCtx {
+    req_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+}
+
+struct RoCtxPool {
+    free: std::sync::Mutex<Vec<RoReqCtx>>,
+}
+
+impl RoCtxPool {
+    fn new() -> Self {
+        Self {
+            free: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> RoReqCtx {
+        if let Some(ctx) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return ctx;
+        }
+        RoReqCtx {
+            req_buf: vec![0u8; RO_FUSE_REQ_BUF_SIZE],
+            resp_buf: Vec::with_capacity(RO_FUSE_RESP_INIT_CAP),
+        }
+    }
+
+    fn put(&self, mut ctx: RoReqCtx) {
+        ctx.resp_buf.clear();
+        if ctx.resp_buf.capacity() > RO_FUSE_RESP_MAX_RETAIN_CAP {
+            ctx.resp_buf = Vec::with_capacity(RO_FUSE_RESP_INIT_CAP);
+        }
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < MAX_RO_FREE_CONTEXTS {
+            free.push(ctx);
+        }
+    }
+}
 
 enum RoReply {
     NoReply,
@@ -150,8 +198,7 @@ pub async fn mount_and_serve_ro(
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let buf_len = max_out_cap.saturating_add(4096).max(FUSE_DEV_BUF_SIZE);
-    let ctxs = Arc::new(CtxPool::new(buf_len));
+    let ctxs = Arc::new(RoCtxPool::new());
     let inflight = Arc::new(Semaphore::new(MAX_RO_INFLIGHT_REQUESTS));
     let worker_count = cfg.effective_workers();
     let mut workers = Vec::with_capacity(worker_count);
@@ -246,7 +293,10 @@ fn perform_ro_fuse_init(
             write_fuse_reply_sync(fuse_fd.as_raw_fd(), unique, 0, as_bytes(&init_out)).map_err(
                 |e| FuseError::InitFailed(format!("writing read-only FUSE_INIT reply failed: {e}")),
             )?;
-            Ok((caps, init_out.max_write as usize))
+            let max_out_cap = (init_out.max_pages as usize)
+                .saturating_mul(4096)
+                .max(64 * 1024);
+            Ok((caps, max_out_cap))
         }
         Err(errno) => {
             let _ = write_fuse_reply_sync(fuse_fd.as_raw_fd(), unique, -errno, &[]);
@@ -299,7 +349,7 @@ fn negotiate_ro_init_with_limit(
     out.flags = flags;
     out.max_background = FUSE_MAX_BACKGROUND;
     out.congestion_threshold = FUSE_CONGESTION_THRESHOLD;
-    out.max_write = pages * 4096;
+    out.max_write = RO_FUSE_MAX_WRITE;
     out.time_gran = 1;
     out.max_pages = pages as u16;
     if (init_in.flags & FUSE_INIT_EXT) != 0 {
@@ -383,7 +433,7 @@ async fn fuse_ro_worker_loop(
     counters: Arc<FuseCounters>,
     max_out_cap: usize,
     mut stop_rx: watch::Receiver<bool>,
-    ctxs: Arc<CtxPool>,
+    ctxs: Arc<RoCtxPool>,
     inflight: Arc<Semaphore>,
     active_tasks: Arc<ActiveTasks>,
 ) {
@@ -478,11 +528,7 @@ async fn fuse_ro_worker_loop(
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _task_guard = task_guard;
-            let ReqCtx {
-                req_buf,
-                resp_buf,
-                rpc_scratch: _,
-            } = &mut ctx;
+            let RoReqCtx { req_buf, resp_buf } = &mut ctx;
             let body: &[u8] = if end > hdr_len {
                 &req_buf[hdr_len..end]
             } else {
@@ -1179,7 +1225,37 @@ mod tests {
         assert!(caps.async_read);
         assert!(caps.readdirplus);
         assert_eq!(out.max_readahead, FUSE_MAX_READAHEAD);
-        assert_eq!(out.max_write, 512 * 4096);
+        assert_eq!(out.max_write, RO_FUSE_MAX_WRITE);
+        assert_eq!(caps.max_write, RO_FUSE_MAX_WRITE);
+        assert_eq!(out.max_pages, 512);
+    }
+
+    #[test]
+    fn ro_ctx_pool_reuses_and_shrinks_oversized_resp_buf() {
+        let pool = RoCtxPool::new();
+        let mut ctx = pool.take();
+        assert_eq!(ctx.req_buf.len(), RO_FUSE_REQ_BUF_SIZE);
+        assert!(ctx.resp_buf.capacity() >= RO_FUSE_RESP_INIT_CAP);
+
+        ctx.resp_buf.reserve(RO_FUSE_RESP_MAX_RETAIN_CAP * 2);
+        assert!(ctx.resp_buf.capacity() > RO_FUSE_RESP_MAX_RETAIN_CAP);
+        pool.put(ctx);
+
+        let reused = pool.take();
+        assert!(reused.resp_buf.is_empty());
+        assert_eq!(reused.resp_buf.capacity(), RO_FUSE_RESP_INIT_CAP);
+
+        let mut held = Vec::new();
+        for _ in 0..(MAX_RO_FREE_CONTEXTS + 8) {
+            held.push(pool.take());
+        }
+        for c in held {
+            pool.put(c);
+        }
+        assert_eq!(
+            pool.free.lock().unwrap().len(),
+            MAX_RO_FREE_CONTEXTS
+        );
     }
 
     #[test]

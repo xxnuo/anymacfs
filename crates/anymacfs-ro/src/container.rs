@@ -76,7 +76,7 @@ pub struct RoOpenOptions {
     pub volume_filter: Option<String>,
     /// Optional APFS local snapshot name to mount read-only.
     pub snapshot: Option<String>,
-    /// Override LRU block cache capacity in bytes (`None` = 64 MiB default).
+    /// Override LRU block cache capacity in bytes (`None` = 32 MiB default).
     pub cache_bytes: Option<usize>,
 }
 
