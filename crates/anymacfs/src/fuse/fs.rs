@@ -2001,6 +2001,17 @@ impl CloseTracker {
     }
 }
 
+/// Pure-Rust FUSE3 filesystem state machine backed by `AgentPool`.
+///
+/// # Lock Ordering Invariants (Deadlock Prevention — see `docs/engineering-history.md` §3.7)
+/// - Synchronous locks: `dir_lookahead -> inodes -> cache`. Never acquire `inodes` while holding
+///   `cache`, and never re-acquire `cache.read()` on a thread already holding `cache.read()`
+///   (Linux `std::sync::RwLock` is writer-preferring, so re-entrant `read()` self-deadlocks as
+///   soon as a concurrent `write()` waits).
+/// - Async per-file locks: `file.deferred_create -> file.pending_write` (then `inodes -> cache`).
+/// - Temporary guard hazard (Rust Edition 2021): never write `if let ... = self.cache.read()...`
+///   when the body acquires another lock or calls `self.*`; bind to a `let` first so the guard
+///   drops before the block executes.
 pub struct AnymacFs {
     pool: Arc<AgentPool>,
     config: FuseMountConfig,

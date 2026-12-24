@@ -63,6 +63,19 @@
    - 结论：维持 `4096 MiB` 虚拟内存配额，通过 `0444` 只读 `ram.bin` `MAP_PRIVATE` CoW + 流式 `16 MiB` `F_NOCACHE` 将真实私有脏内存 `RssAnon` 稳定控制在 `~0.9 ~ 1.1 GiB`。
 6. **Alpine `musl` 容器底座替换为标准 glibc Linux**
    - 实测结论：`anymacfs` 与内置 `qemu-system-x86_64` 均为零依赖静态二进制，I/O 通道直走宿主机内核 `kvm`/`fuse`/`vhost-vsock`，更换基础镜像性能差异 `< 1%`，无实质收益。
+7. **FUSE 锁序与卸载安全红线（防止死锁残留无响应挂载点卡死桌面服务，提交 `4810d08`）**
+   - 实测现象：`anymacfs` FUSE 端到端测试（`r4_dir` / `apple_xattr` / `r4_swb`）发生死锁后，若强杀（`SIGKILL`）测试进程，内核中处于 `request_wait_answer` 的线程会转入不可中断 `D` 态并继续持有 `/dev/fuse` fd；即便执行 `fusermount3 -u -z` 摘除路径，`/sys/fs/fuse/connections/<id>` 仍活跃无人消费，导致监听 `/proc/self/mountinfo` 的桌面服务（如 `gvfsd-trash`）探测挂载点时阻塞，进而级联卡死 `Thunar` 等文件管理器。
+   - 根因拆解：
+     - **Rust Edition 2021 `if let` 临时守卫重入自死锁**：`op_opendir` 使用 `if let Some(...) = self.cache.read().unwrap().get_dir_snapshot(...)` 将 `RwLockReadGuard` 持有至整个 `if let` 块结束，块内调用 `maybe_spawn_sibling_dir_lookahead()` 再次获取 `self.cache.read()`；在 Linux 写优先 `std::sync::RwLock` 下，只要并发存在 `cache.write()` 即触发自死锁。
+     - **`inodes` / `cache` AB-BA 锁序反转**：`try_dispatch_inline(FUSE_LOOKUP)` 与 `op_lookup` 在持有 `cache.read()` 时获取 `inodes.write()`，与全局 `inodes -> cache` 锁序相反。
+     - **`pending_write` / `deferred_create` 异步互斥锁 AB-BA 反转**：`flush_pending_write_for_handle` 曾先锁 `pending_write` 再调用 `materialize_deferred_create`（锁 `deferred_create`），与 `op_release` 的 `deferred_create -> pending_write` 锁序相反。
+     - **卸载与测试 `Drop` 隐患**：`FuseSessionHandle::unmount` 在 `drain_pending()` 之后才关闭 `_master_fd`；测试 `Drop` 在 `tokio-rt-worker` 线程上先取消 worker 再同步执行 `unmount_path`。
+   - **防回退硬规范**：
+     - **全局锁序不可违背**：`dir_lookahead -> inodes -> cache`；异步文件句柄锁 `file.deferred_create -> file.pending_write`（其后再接 `inodes -> cache`），**严禁任何反向持锁或同线程重入 `RwLock::read()`**。
+     - **禁止在 `if let` / `while let` / `match` 条件中直接持锁**：凡是块内会调用 `self.*` 或再获取任何锁的代码，必须先用独立 `let` 语句或短作用域 `{ ... }` 拷贝/取出数据并释放锁守卫。
+     - **卸载与测试清理**：`FuseSessionHandle::unmount` 必须在 worker 退出后、`drain_pending()` 前提前释放 `_master_fd`；所有真实挂载测试的 `Drop` 兜底必须在独立 OS 线程先执行 `unmount_path`，再丢弃 `FuseSessionHandle`。
+     - **回归门禁**：保留 `fuse::fs::tests::no_deadlock_cached_opendir_and_lookup_under_concurrent_cache_and_inode_writes` 与 `no_deadlock_flush_pending_write_racing_with_deferred_create_release`（5 秒超时）。
+     - **应急恢复**：若开发环境再次出现无响应 FUSE 连接（非 `io_uring` 模式），查看 `/sys/fs/fuse/connections/*/waiting` 并执行 `echo 1 > /sys/fs/fuse/connections/<id>/abort` 即可立刻唤醒所有卡死进程（用户可 abort 自己拥有的连接，无需重启）。
 
 ---
 
