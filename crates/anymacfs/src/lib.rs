@@ -705,11 +705,16 @@ pub fn spawn_sudo_ui_child(
         }
     }
 
+    let ui_stderr = if std::env::var_os(desktop::ELEVATE_READY_SOCK_ENV).is_some() {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
     let mut cmd = StdCommand::new(exe);
     cmd.args(ui_args)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(ui_stderr);
 
     for kv in desktop::collect_desktop_env_pairs() {
         if let Some((k, v)) = kv.split_once('=') {
@@ -873,6 +878,31 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for GlobalLogMakeWriter {
     }
 }
 
+struct BestEffortStderrWriter;
+
+impl std::io::Write for BestEffortStderrWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BestEffortStderrMakeWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BestEffortStderrMakeWriter {
+    type Writer = BestEffortStderrWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BestEffortStderrWriter
+    }
+}
+
 fn init_tracing(debug: bool) {
     use tracing_subscriber::fmt::writer::MakeWriterExt as _;
     let default_level = if debug {
@@ -887,7 +917,7 @@ fn init_tracing(debug: bool) {
         .with_env_filter(filter)
         .with_target(false)
         .with_ansi(false)
-        .with_writer(std::io::stderr.and(GlobalLogMakeWriter))
+        .with_writer(BestEffortStderrMakeWriter.and(GlobalLogMakeWriter))
         .try_init();
 }
 

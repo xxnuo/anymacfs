@@ -155,6 +155,21 @@ pub fn can_elevate_via_pkexec() -> bool {
     find_pkexec_bin().is_some()
 }
 
+fn redirect_pipe_fd_to_devnull(fd: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return false;
+    }
+    let Ok(devnull) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
+        return false;
+    };
+    unsafe { libc::dup2(devnull.as_raw_fd(), fd) >= 0 }
+}
+
 /// Signals the unprivileged parent process that this elevated instance has finished
 /// starting its engine (and user UI child, if split) and is ready to take over.
 pub fn notify_elevate_ready_from_env() {
@@ -168,6 +183,7 @@ pub fn notify_elevate_ready_from_env() {
     unsafe {
         env::remove_var(ELEVATE_READY_SOCK_ENV);
     }
+    let _ = redirect_pipe_fd_to_devnull(libc::STDERR_FILENO);
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
         let _ = stream.write_all(b"ok");
         let _ = stream.flush();
@@ -810,5 +826,39 @@ mod tests {
             ElevateOutcome::Failed(msg) => assert!(msg.contains("boom"), "got: {msg}"),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn redirect_pipe_fd_to_devnull_heals_broken_pipe_and_ignores_regular_file() {
+        use std::os::fd::AsRawFd;
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        unsafe { libc::close(read_fd) };
+
+        let rc = unsafe { libc::write(write_fd, b"x".as_ptr().cast(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        assert!(redirect_pipe_fd_to_devnull(write_fd));
+        let rc_after = unsafe { libc::write(write_fd, b"x".as_ptr().cast(), 1) };
+        assert_eq!(rc_after, 1);
+        unsafe { libc::close(write_fd) };
+
+        let tmp = Path::new(".tmp/te-devnull-test");
+        let _ = std::fs::create_dir_all(".tmp");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(tmp)
+            .unwrap();
+        assert!(!redirect_pipe_fd_to_devnull(file.as_raw_fd()));
+        drop(file);
+        let _ = std::fs::remove_file(tmp);
     }
 }
