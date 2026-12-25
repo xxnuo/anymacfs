@@ -2,8 +2,14 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -21,9 +27,20 @@ const AMFSBNDL_VERSION: u32 = 1;
 #[allow(dead_code)]
 const MAX_ARCHIVE_ENTRIES: u32 = 100_000;
 
+#[cfg(not(target_os = "windows"))]
 #[allow(dead_code)]
 const REQUIRED_RUNTIME_FILES: &[&str] = &[
     "bin/qemu-system-x86_64",
+    "ovmf/OVMF_CODE.fd",
+    "ovmf/OVMF_VARS.fd",
+    "opencore/EFI/OC/OpenCore.efi",
+    "guest/anymacfs-agent",
+];
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+const REQUIRED_RUNTIME_FILES: &[&str] = &[
+    "bin/qemu-system-x86_64.exe",
     "ovmf/OVMF_CODE.fd",
     "ovmf/OVMF_VARS.fd",
     "opencore/EFI/OC/OpenCore.efi",
@@ -234,7 +251,8 @@ pub fn unpack_amfsbndl_zst(zst_bytes: &[u8], dest_dir: &Path) -> Result<(), Embe
             )));
         }
         out_file.flush()?;
-        fs::set_permissions(&target_path, fs::Permissions::from_mode(effective_mode))?;
+        drop(out_file);
+        set_file_mode(&target_path, effective_mode)?;
     }
 
     let mut trailing = [0u8; 1];
@@ -257,13 +275,66 @@ fn is_extracted_ready(target_dir: &Path) -> bool {
         .all(|rel| target_dir.join(rel).is_file())
 }
 
-#[allow(dead_code)]
-struct FlockGuard {
-    file: File,
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+        if fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(err)
 }
 
 #[allow(dead_code)]
-impl FlockGuard {
+struct FileLockGuard {
+    file: File,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl FileLockGuard {
     fn acquire_exclusive(path: &Path) -> Result<Self, EmbeddedError> {
         let file = OpenOptions::new()
             .create(true)
@@ -284,10 +355,63 @@ impl FlockGuard {
     }
 }
 
-impl Drop for FlockGuard {
+#[cfg(unix)]
+impl Drop for FileLockGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl FileLockGuard {
+    fn acquire_exclusive(path: &Path) -> Result<Self, EmbeddedError> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as HANDLE,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            Ok(Self { file })
+        } else {
+            Err(EmbeddedError::Io(io::Error::last_os_error()))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = UnlockFileEx(
+                self.file.as_raw_handle() as HANDLE,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
         }
     }
 }
@@ -330,8 +454,8 @@ fn write_file_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Embe
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, path)?;
+    set_file_mode(&tmp, mode)?;
+    replace_file(&tmp, path)?;
     Ok(())
 }
 
@@ -355,7 +479,7 @@ pub fn ensure_bundle_extracted_from_bytes(
 
     fs::create_dir_all(&runtime_root)?;
     let lock_path = runtime_root.join(format!(".{bundle_id}.lock"));
-    let _lock = FlockGuard::acquire_exclusive(&lock_path)?;
+    let _lock = FileLockGuard::acquire_exclusive(&lock_path)?;
 
     // Double-check after acquiring lock in case another process finished extraction.
     if is_extracted_ready(&target_dir) {
@@ -497,8 +621,12 @@ mod tests {
     }
 
     fn sample_runtime_entries() -> Vec<(&'static str, u32, &'static [u8])> {
+        #[cfg(not(target_os = "windows"))]
+        let qemu_bin = "bin/qemu-system-x86_64";
+        #[cfg(target_os = "windows")]
+        let qemu_bin = "bin/qemu-system-x86_64.exe";
         vec![
-            ("bin/qemu-system-x86_64", 0o755, b"ELF_QEMU_BINARY"),
+            (qemu_bin, 0o755, b"ELF_QEMU_BINARY"),
             ("share/qemu/bios-256k.bin", 0o644, b"BIOS_DATA"),
             ("ovmf/OVMF_CODE.fd", 0o644, b"OVMF_CODE_DATA"),
             ("ovmf/OVMF_VARS.fd", 0o644, b"OVMF_VARS_DATA"),
@@ -521,8 +649,13 @@ mod tests {
             let p = dest.join(rel);
             assert!(p.is_file(), "missing {rel}");
             assert_eq!(fs::read(&p).unwrap(), expected_bytes);
-            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, expected_mode, "wrong mode for {rel}");
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, expected_mode, "wrong mode for {rel}");
+            }
+            #[cfg(not(unix))]
+            let _ = expected_mode;
         }
 
         let _ = fs::remove_dir_all(&tmp);
@@ -575,7 +708,7 @@ mod tests {
         let first = ensure_bundle_extracted_from_bytes(&tmp, "deadbeef01", &zst).unwrap();
         assert_eq!(first.root, tmp.join("runtime/deadbeef01"));
         assert!(first.root.join(".ready").is_file());
-        assert!(first.root.join("bin/qemu-system-x86_64").is_file());
+        assert!(first.root.join(REQUIRED_RUNTIME_FILES[0]).is_file());
 
         // Fast path must return immediately based on .ready + required files without reading zst bytes.
         let second =
@@ -616,11 +749,13 @@ mod tests {
         if LAUNCH_SH.is_some() {
             let p = dir.join("launch.sh");
             assert!(p.is_file());
+            #[cfg(unix)]
             assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o755);
         }
         if CONFIG_PLIST_TMPL.is_some() {
             let p = dir.join("config.plist.tmpl");
             assert!(p.is_file());
+            #[cfg(unix)]
             assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
         }
         let _ = fs::remove_dir_all(&tmp);

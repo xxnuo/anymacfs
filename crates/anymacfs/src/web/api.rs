@@ -1687,7 +1687,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
 }
 
 pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::desktop::is_privileged_user() {
         return (
             StatusCode::OK,
             Json(serde_json::json!({

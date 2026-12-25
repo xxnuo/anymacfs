@@ -1,9 +1,13 @@
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -15,8 +19,11 @@ use tracing::{debug, info, warn};
 use crate::config::{DiskBus, RecoveryBus};
 use crate::net::NetMode;
 
+#[cfg(target_os = "linux")]
 const BLKSSZGET: libc::Ioctl = 0x1268;
+#[cfg(target_os = "linux")]
 const BLKPBSZGET: libc::Ioctl = 0x127B;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
@@ -238,7 +245,7 @@ pub fn probe_host(ram_mib: u64) -> HostProbes {
     let io_uring_allowed = probe_io_uring_setup();
     let linux_aio_allowed = probe_linux_aio_setup();
     let (hugepages_free_mib, hugepages_available) = probe_hugepages(ram_mib);
-    let cpu = probe_proc_cpuinfo();
+    let cpu = detect_host_cpu();
 
     if let Some(false) = ignore_msrs {
         info!(
@@ -270,65 +277,102 @@ pub fn probe_host(ram_mib: u64) -> HostProbes {
 }
 
 pub fn probe_ignore_msrs() -> Option<bool> {
-    let raw = fs::read_to_string("/sys/module/kvm/parameters/ignore_msrs").ok()?;
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "Y" | "1" | "TRUE" => Some(true),
-        "N" | "0" | "FALSE" => Some(false),
-        _ => None,
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/sys/module/kvm/parameters/ignore_msrs").ok()?;
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "Y" | "1" | "TRUE" => Some(true),
+            "N" | "0" | "FALSE" => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
 pub fn probe_clocksource() -> Option<String> {
-    let raw = fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
-        .ok()?;
-    Some(raw.trim().to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let raw =
+            fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
+                .ok()?;
+        Some(raw.trim().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Probes whether `io_uring_setup(2)` is permitted by kernel & container seccomp policy.
 pub fn probe_io_uring_setup() -> bool {
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_io_uring_setup,
-            0 as libc::c_uint,
-            std::ptr::null_mut::<libc::c_void>(),
-        )
-    };
-    if ret >= 0 {
-        unsafe { libc::close(ret as libc::c_int) };
-        return true;
+    #[cfg(target_os = "linux")]
+    {
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_setup,
+                0 as libc::c_uint,
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
+        if ret >= 0 {
+            unsafe { libc::close(ret as libc::c_int) };
+            return true;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // EINVAL / EFAULT means the syscall reached io_uring_setup (not blocked by seccomp EPERM or ENOSYS).
+        let allowed = !matches!(errno, libc::EPERM | libc::ENOSYS);
+        debug!(errno, allowed, "probed io_uring_setup syscall");
+        allowed
     }
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    // EINVAL / EFAULT means the syscall reached io_uring_setup (not blocked by seccomp EPERM or ENOSYS).
-    let allowed = !matches!(errno, libc::EPERM | libc::ENOSYS);
-    debug!(errno, allowed, "probed io_uring_setup syscall");
-    allowed
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Probes whether Linux kernel `io_setup(2)` / `io_destroy(2)` (libaio / QEMU `aio=native`)
 /// is permitted by kernel & container seccomp policy.
 pub fn probe_linux_aio_setup() -> bool {
-    let mut ctx: libc::c_ulong = 0;
-    let ret = unsafe { libc::syscall(libc::SYS_io_setup, 1usize, &mut ctx as *mut libc::c_ulong) };
-    if ret == 0 {
-        let _ = unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
-        debug!("probed io_setup syscall: allowed");
-        return true;
+    #[cfg(target_os = "linux")]
+    {
+        let mut ctx: libc::c_ulong = 0;
+        let ret = unsafe { libc::syscall(libc::SYS_io_setup, 1usize, &mut ctx as *mut libc::c_ulong) };
+        if ret == 0 {
+            let _ = unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
+            debug!("probed io_setup syscall: allowed");
+            return true;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        debug!(errno, "probed io_setup syscall: unavailable");
+        false
     }
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    debug!(errno, "probed io_setup syscall: unavailable");
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Probes whether `O_DIRECT` is supported on `path` (e.g., fails on `tmpfs`).
 pub fn probe_o_direct(path: &Path) -> bool {
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) };
-    if fd >= 0 {
-        unsafe { libc::close(fd) };
-        true
-    } else {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) };
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
         false
     }
 }
@@ -362,37 +406,53 @@ pub fn select_aio_and_cache_with_probes(
     path: &Path,
     probes: &HostProbes,
 ) -> (AioBackend, &'static str) {
-    let o_direct = probe_o_direct(path);
-    if !o_direct {
-        warn!(
-            path = %path.display(),
-            "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
-        );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, probes);
+        return (AioBackend::Threads, "writeback");
     }
-    select_aio_and_cache_inner(
-        o_direct,
-        probes.linux_aio_allowed,
-        probes.io_uring_allowed,
-        AioPreference::from_env(),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        let o_direct = probe_o_direct(path);
+        if !o_direct {
+            warn!(
+                path = %path.display(),
+                "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
+            );
+        }
+        select_aio_and_cache_inner(
+            o_direct,
+            probes.linux_aio_allowed,
+            probes.io_uring_allowed,
+            AioPreference::from_env(),
+        )
+    }
 }
 
 #[allow(dead_code)]
 pub fn select_aio_and_cache(path: &Path, io_uring_allowed: bool) -> (AioBackend, &'static str) {
-    let o_direct = probe_o_direct(path);
-    if !o_direct {
-        warn!(
-            path = %path.display(),
-            "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
-        );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, io_uring_allowed);
+        return (AioBackend::Threads, "writeback");
     }
-    let linux_aio_allowed = probe_linux_aio_setup();
-    select_aio_and_cache_inner(
-        o_direct,
-        linux_aio_allowed,
-        io_uring_allowed,
-        AioPreference::from_env(),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        let o_direct = probe_o_direct(path);
+        if !o_direct {
+            warn!(
+                path = %path.display(),
+                "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
+            );
+        }
+        let linux_aio_allowed = probe_linux_aio_setup();
+        select_aio_and_cache_inner(
+            o_direct,
+            linux_aio_allowed,
+            io_uring_allowed,
+            AioPreference::from_env(),
+        )
+    }
 }
 
 /// Pure selection logic for target disk `(aio, cache_str, cache_direct)`.
@@ -445,75 +505,92 @@ pub fn select_target_aio_and_cache_with_probes(
     read_only: bool,
     probes: &HostProbes,
 ) -> (AioBackend, &'static str, bool) {
-    let is_blk = is_block_device(path);
-    let cache_pref = CachePreference::from_env();
-    let aio_pref = AioPreference::from_env();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, read_only, probes);
+        return (AioBackend::Threads, "writeback", false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let is_blk = is_block_device(path);
+        let cache_pref = CachePreference::from_env();
+        let aio_pref = AioPreference::from_env();
 
-    let needs_o_direct_probe = match cache_pref {
-        CachePreference::None => true,
-        CachePreference::Writeback => false,
-        CachePreference::Auto => is_blk || read_only,
-    };
+        let needs_o_direct_probe = match cache_pref {
+            CachePreference::None => true,
+            CachePreference::Writeback => false,
+            CachePreference::Auto => is_blk || read_only,
+        };
 
-    let o_direct = if needs_o_direct_probe {
-        let ok = probe_o_direct(path);
-        if !ok {
-            warn!(
-                path = %path.display(),
-                "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
-            );
-        }
-        ok
-    } else {
-        false
-    };
+        let o_direct = if needs_o_direct_probe {
+            let ok = probe_o_direct(path);
+            if !ok {
+                warn!(
+                    path = %path.display(),
+                    "O_DIRECT not supported on backing filesystem (e.g., tmpfs); falling back to cache=writeback,aio=threads"
+                );
+            }
+            ok
+        } else {
+            false
+        };
 
-    let (aio, cache_str, cache_direct) = select_target_aio_and_cache_inner(
-        is_blk,
-        read_only,
-        o_direct,
-        probes.linux_aio_allowed,
-        probes.io_uring_allowed,
-        aio_pref,
-        cache_pref,
-    );
-    debug!(
-        path = %path.display(),
-        is_block_device = is_blk,
-        read_only,
-        aio = aio.as_str(),
-        cache = cache_str,
-        cache_direct,
-        "selected QEMU target disk AIO and cache mode"
-    );
-    (aio, cache_str, cache_direct)
+        let (aio, cache_str, cache_direct) = select_target_aio_and_cache_inner(
+            is_blk,
+            read_only,
+            o_direct,
+            probes.linux_aio_allowed,
+            probes.io_uring_allowed,
+            aio_pref,
+            cache_pref,
+        );
+        debug!(
+            path = %path.display(),
+            is_block_device = is_blk,
+            read_only,
+            aio = aio.as_str(),
+            cache = cache_str,
+            cache_direct,
+            "selected QEMU target disk AIO and cache mode"
+        );
+        (aio, cache_str, cache_direct)
+    }
 }
 
 pub fn probe_hugepages(required_ram_mib: u64) -> (u64, bool) {
-    let hugepages_dir = Path::new("/dev/hugepages");
-    if !hugepages_dir.is_dir() {
-        return (0, false);
-    }
-    let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
-        return (0, false);
-    };
-    let (free_pages, page_size_kib) = parse_hugepages_meminfo(&meminfo);
-    let free_mib = (free_pages.saturating_mul(page_size_kib)) / 1024;
-    let writable = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(hugepages_dir.join(format!(".anymacfs-hp-{}", std::process::id())))
-        .map(|_| {
-            let _ = fs::remove_file(
-                hugepages_dir.join(format!(".anymacfs-hp-{}", std::process::id())),
-            );
-            true
-        })
-        .unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    {
+        let hugepages_dir = Path::new("/dev/hugepages");
+        if !hugepages_dir.is_dir() {
+            return (0, false);
+        }
+        let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
+            return (0, false);
+        };
+        let (free_pages, page_size_kib) = parse_hugepages_meminfo(&meminfo);
+        let free_mib = (free_pages.saturating_mul(page_size_kib)) / 1024;
+        let writable = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(hugepages_dir.join(format!(".anymacfs-hp-{}", std::process::id())))
+            .map(|_| {
+                let _ = fs::remove_file(
+                    hugepages_dir.join(format!(".anymacfs-hp-{}", std::process::id())),
+                );
+                true
+            })
+            .unwrap_or(false);
 
-    (free_mib, writable && free_mib >= required_ram_mib)
+        (free_mib, writable && free_mib >= required_ram_mib)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = required_ram_mib;
+        (0, false)
+    }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_hugepages_meminfo(meminfo: &str) -> (u64, u64) {
     let mut free_pages = 0u64;
     let mut page_kib = 2048u64;
@@ -529,52 +606,242 @@ fn parse_hugepages_meminfo(meminfo: &str) -> (u64, u64) {
     (free_pages, page_kib)
 }
 
-pub fn probe_block_sector_sizes(path: &Path) -> Option<SectorSizes> {
-    let meta = fs::metadata(path).ok()?;
-    if (meta.mode() & libc::S_IFMT) != libc::S_IFBLK {
+#[cfg(target_os = "windows")]
+fn open_windows_block_device_ro(path: &Path) -> Option<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
         return None;
     }
+    Some(unsafe { File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+}
 
-    let file = File::open(path).ok()?;
-    let fd = file.as_raw_fd();
-    let mut logical: libc::c_int = 0;
-    let mut physical: libc::c_uint = 0;
+pub fn probe_block_sector_sizes(path: &Path) -> Option<SectorSizes> {
+    #[cfg(target_os = "linux")]
+    {
+        let meta = fs::metadata(path).ok()?;
+        if (meta.mode() & libc::S_IFMT) != libc::S_IFBLK {
+            return None;
+        }
 
-    let rc_ssz = unsafe { libc::ioctl(fd, BLKSSZGET, &mut logical) };
-    let rc_pbsz = unsafe { libc::ioctl(fd, BLKPBSZGET, &mut physical) };
+        let file = File::open(path).ok()?;
+        let fd = file.as_raw_fd();
+        let mut logical: libc::c_int = 0;
+        let mut physical: libc::c_uint = 0;
 
-    if rc_ssz == 0 && logical > 0 {
-        let pbsz = if rc_pbsz == 0 && physical >= logical as u32 {
-            physical
+        let rc_ssz = unsafe { libc::ioctl(fd, BLKSSZGET, &mut logical) };
+        let rc_pbsz = unsafe { libc::ioctl(fd, BLKPBSZGET, &mut physical) };
+
+        if rc_ssz == 0 && logical > 0 {
+            let pbsz = if rc_pbsz == 0 && physical >= logical as u32 {
+                physical
+            } else {
+                logical as u32
+            };
+            Some(SectorSizes {
+                logical: logical as u32,
+                physical: pbsz,
+            })
         } else {
-            logical as u32
+            None
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{
+            DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_QUERY_PROPERTY,
+            PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+            StorageAccessAlignmentProperty,
         };
-        Some(SectorSizes {
-            logical: logical as u32,
-            physical: pbsz,
-        })
-    } else {
+
+        if !is_block_device(path) {
+            return None;
+        }
+        let file = open_windows_block_device_ro(path)?;
+        let handle = file.as_raw_handle() as HANDLE;
+
+        let mut buf = [0u8; 256];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<DISK_GEOMETRY_EX>() {
+            return None;
+        }
+        let geom = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+        let logical = geom.Geometry.BytesPerSector;
+        if logical == 0 {
+            return None;
+        }
+
+        // Best-effort query physical sector size via StorageAccessAlignmentProperty.
+        let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
+        query.PropertyId = StorageAccessAlignmentProperty;
+        query.QueryType = PropertyStandardQuery;
+        let mut align: STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let mut align_ret: u32 = 0;
+        let align_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                (&mut align as *mut STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR).cast(),
+                std::mem::size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() as u32,
+                &mut align_ret,
+                std::ptr::null_mut(),
+            )
+        };
+        let physical = if align_ok != 0
+            && (align_ret as usize) >= std::mem::size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>()
+            && align.BytesPerPhysicalSector >= logical
+        {
+            align.BytesPerPhysicalSector
+        } else {
+            logical
+        };
+
+        Some(SectorSizes { logical, physical })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
         None
     }
 }
 
-/// Probes total byte size of a target image file or Linux block device.
+/// Probes total byte size of a block device (`\\.\PhysicalDrive*` on Windows, `S_IFBLK` on Linux).
+#[allow(dead_code)]
+pub fn probe_block_size(path: &Path) -> Option<u64> {
+    if !is_block_device(path) {
+        return None;
+    }
+    probe_target_size_bytes(path)
+}
+
+/// Probes total byte size of a target image file or block device.
 #[allow(dead_code)]
 pub fn probe_target_size_bytes(path: &Path) -> Option<u64> {
-    let meta = fs::metadata(path).ok()?;
-    if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
-        let file = File::open(path).ok()?;
-        let mut size: u64 = 0;
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut size) };
-        if rc == 0 && size > 0 {
-            Some(size)
+    #[cfg(target_os = "linux")]
+    {
+        let meta = fs::metadata(path).ok()?;
+        if (meta.mode() & libc::S_IFMT) == libc::S_IFBLK {
+            let file = File::open(path).ok()?;
+            let mut size: u64 = 0;
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut size) };
+            if rc == 0 && size > 0 {
+                Some(size)
+            } else {
+                None
+            }
+        } else if meta.is_file() {
+            Some(meta.len())
         } else {
             None
         }
-    } else if meta.is_file() {
-        Some(meta.len())
-    } else {
-        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{
+            DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            IOCTL_DISK_GET_LENGTH_INFO,
+        };
+
+        if is_block_device(path) {
+            let file = open_windows_block_device_ro(path)?;
+            let handle = file.as_raw_handle() as HANDLE;
+
+            let mut info = GET_LENGTH_INFORMATION { Length: 0 };
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_DISK_GET_LENGTH_INFO,
+                    std::ptr::null(),
+                    0,
+                    (&mut info as *mut GET_LENGTH_INFORMATION).cast(),
+                    std::mem::size_of::<GET_LENGTH_INFORMATION>() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 && info.Length > 0 {
+                return Some(info.Length as u64);
+            }
+
+            let mut buf = [0u8; 256];
+            let mut geom_ret: u32 = 0;
+            let geom_ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                    std::ptr::null(),
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut geom_ret,
+                    std::ptr::null_mut(),
+                )
+            };
+            if geom_ok != 0 && (geom_ret as usize) >= std::mem::size_of::<DISK_GEOMETRY_EX>() {
+                let geom = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+                if geom.DiskSize > 0 {
+                    return Some(geom.DiskSize as u64);
+                }
+            }
+            return None;
+        }
+        let meta = fs::metadata(path).ok()?;
+        if meta.is_file() {
+            Some(meta.len())
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        if meta.is_file() {
+            Some(meta.len())
+        } else {
+            None
+        }
     }
 }
 
@@ -617,16 +884,66 @@ pub fn probe_disk_virtual_size_bytes(path: &Path, format: &str) -> Option<u64> {
     probe_target_size_bytes(path)
 }
 
-pub fn probe_proc_cpuinfo() -> HostCpuInfo {
-    let Ok(raw) = fs::read_to_string("/proc/cpuinfo") else {
-        return HostCpuInfo {
+/// Detects host CPU vendor and feature flags (`/proc/cpuinfo` on Linux,
+/// `PROCESSOR_IDENTIFIER` environment profile on Windows).
+pub fn detect_host_cpu() -> HostCpuInfo {
+    #[cfg(target_os = "linux")]
+    {
+        probe_proc_cpuinfo()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let proc_id = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+        let lower = proc_id.to_ascii_lowercase();
+        let vendor = if lower.contains("intel") {
+            CpuVendor::Intel
+        } else if lower.contains("amd") {
+            CpuVendor::Amd
+        } else {
+            CpuVendor::Intel
+        };
+        let flags: HashSet<String> = [
+            "ssse3",
+            "sse4_2",
+            "popcnt",
+            "avx",
+            "avx2",
+            "aes",
+            "xsave",
+            "xsaveopt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        HostCpuInfo { vendor, flags }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        HostCpuInfo {
             vendor: CpuVendor::Other,
             flags: HashSet::new(),
-        };
-    };
-    parse_proc_cpuinfo(&raw)
+        }
+    }
 }
 
+pub fn probe_proc_cpuinfo() -> HostCpuInfo {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = fs::read_to_string("/proc/cpuinfo") else {
+            return HostCpuInfo {
+                vendor: CpuVendor::Other,
+                flags: HashSet::new(),
+            };
+        };
+        parse_proc_cpuinfo(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        detect_host_cpu()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_cpuinfo(raw: &str) -> HostCpuInfo {
     let mut vendor = CpuVendor::Other;
     let mut flags = HashSet::new();
@@ -653,6 +970,7 @@ fn parse_proc_cpuinfo(raw: &str) -> HostCpuInfo {
     HostCpuInfo { vendor, flags }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn host_has_qemu_flag(host: &HostCpuInfo, qemu_flag: &str) -> bool {
     let cpuinfo_name = match qemu_flag {
         "invtsc" => "nonstop_tsc",
@@ -666,7 +984,12 @@ fn host_has_qemu_flag(host: &HostCpuInfo, qemu_flag: &str) -> bool {
     host.flags.contains(cpuinfo_name)
 }
 
-/// Builds the `-cpu ...` argument string based on `/proc/cpuinfo`, KVM availability, and macOS version.
+/// Golden `-cpu` flag string verified on Windows 11 WHPX + QEMU 11.1.0 with macOS Sequoia 15
+/// (omits `+invtsc` and `,check` so WHPX never rejects guest startup).
+#[cfg(any(target_os = "windows", test))]
+pub const WINDOWS_WHPX_CPU_ARG: &str = "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-hle,-rtm";
+
+/// Builds the `-cpu ...` argument string based on host CPU info, accelerator availability, and macOS version.
 pub fn build_cpu_arg(
     cpu: &HostCpuInfo,
     macos_version: MacOsVersion,
@@ -681,107 +1004,116 @@ fn build_cpu_arg_with_migratable(
     kvm_available: bool,
     migratable: bool,
 ) -> String {
-    if !cpu.flags.contains("avx2") {
-        warn!("host CPU lacks AVX2; macOS 14+ may require Haswell/Skylake-compatible CPUID");
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (cpu, macos_version, kvm_available, migratable);
+        return WINDOWS_WHPX_CPU_ARG.to_string();
     }
 
-    let mut parts = Vec::new();
-    match (cpu.vendor, kvm_available) {
-        (CpuVendor::Intel, true) => {
-            let model = if cpu.flags.contains("avx2") {
-                "Skylake-Client-v4"
-            } else {
-                "Haswell-noTSX"
-            };
-            parts.push(model.to_string());
-            parts.push("vendor=GenuineIntel".to_string());
-            parts.push("vmx=off".to_string());
-            parts.push("vmware-cpuid-freq=on".to_string());
-            parts.push("-pdpe1gb".to_string());
-            parts.push("-hle".to_string());
-            parts.push("-rtm".to_string());
-
-            for f in [
-                "invtsc",
-                "aes",
-                "pclmulqdq",
-                "avx",
-                "avx2",
-                "fma",
-                "bmi1",
-                "bmi2",
-                "ssse3",
-                "sse4.2",
-                "popcnt",
-                "xsave",
-                "xsaveopt",
-                "xgetbv1",
-                "movbe",
-                "rdrand",
-            ] {
-                if f == "invtsc" && migratable {
-                    continue;
-                }
-                if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
-                    parts.push(format!("+{f}"));
-                } else {
-                    debug!(flag = f, "host CPU missing flag; omitting +{f}");
-                }
-            }
-            parts.push("check".to_string());
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !cpu.flags.contains("avx2") {
+            warn!("host CPU lacks AVX2; macOS 14+ may require Haswell/Skylake-compatible CPUID");
         }
-        _ => {
-            // AMD host or non-KVM fallback (mirrors dockur-macos/src/cpu.sh).
-            let model = match macos_version {
-                MacOsVersion::Ventura => "Haswell-noTSX",
-                MacOsVersion::Sequoia | MacOsVersion::Sonoma => {
-                    if cpu.flags.contains("avx2") || cpu.flags.is_empty() {
-                        "Skylake-Client-v4"
+
+        let mut parts = Vec::new();
+        match (cpu.vendor, kvm_available) {
+            (CpuVendor::Intel, true) => {
+                let model = if cpu.flags.contains("avx2") {
+                    "Skylake-Client-v4"
+                } else {
+                    "Haswell-noTSX"
+                };
+                parts.push(model.to_string());
+                parts.push("vendor=GenuineIntel".to_string());
+                parts.push("vmx=off".to_string());
+                parts.push("vmware-cpuid-freq=on".to_string());
+                parts.push("-pdpe1gb".to_string());
+                parts.push("-hle".to_string());
+                parts.push("-rtm".to_string());
+
+                for f in [
+                    "invtsc",
+                    "aes",
+                    "pclmulqdq",
+                    "avx",
+                    "avx2",
+                    "fma",
+                    "bmi1",
+                    "bmi2",
+                    "ssse3",
+                    "sse4.2",
+                    "popcnt",
+                    "xsave",
+                    "xsaveopt",
+                    "xgetbv1",
+                    "movbe",
+                    "rdrand",
+                ] {
+                    if f == "invtsc" && migratable {
+                        continue;
+                    }
+                    if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
+                        parts.push(format!("+{f}"));
                     } else {
-                        "Haswell-noTSX"
+                        debug!(flag = f, "host CPU missing flag; omitting +{f}");
                     }
                 }
-            };
-            parts.push(model.to_string());
-            parts.push("vendor=GenuineIntel".to_string());
-            parts.push("vmx=off".to_string());
-            parts.push("vmware-cpuid-freq=on".to_string());
-            parts.push("-pdpe1gb".to_string());
-            parts.push("-hle".to_string());
-            parts.push("-rtm".to_string());
-
-            if model == "Skylake-Client-v4" {
-                if kvm_available && host_has_qemu_flag(cpu, "spec-ctrl") {
-                    parts.push("+spec-ctrl".to_string());
-                } else {
-                    parts.push("-spec-ctrl".to_string());
-                }
+                parts.push("check".to_string());
             }
+            _ => {
+                // AMD host or non-KVM fallback (mirrors dockur-macos/src/cpu.sh).
+                let model = match macos_version {
+                    MacOsVersion::Ventura => "Haswell-noTSX",
+                    MacOsVersion::Sequoia | MacOsVersion::Sonoma => {
+                        if cpu.flags.contains("avx2") || cpu.flags.is_empty() {
+                            "Skylake-Client-v4"
+                        } else {
+                            "Haswell-noTSX"
+                        }
+                    }
+                };
+                parts.push(model.to_string());
+                parts.push("vendor=GenuineIntel".to_string());
+                parts.push("vmx=off".to_string());
+                parts.push("vmware-cpuid-freq=on".to_string());
+                parts.push("-pdpe1gb".to_string());
+                parts.push("-hle".to_string());
+                parts.push("-rtm".to_string());
 
-            for f in ["pcid", "invpcid", "tsc-deadline", "xsavec", "xsaves"] {
-                if kvm_available && host_has_qemu_flag(cpu, f) {
-                    parts.push(format!("+{f}"));
-                } else {
-                    parts.push(format!("-{f}"));
+                if model == "Skylake-Client-v4" {
+                    if kvm_available && host_has_qemu_flag(cpu, "spec-ctrl") {
+                        parts.push("+spec-ctrl".to_string());
+                    } else {
+                        parts.push("-spec-ctrl".to_string());
+                    }
                 }
-            }
 
-            for f in [
-                "ssse3", "sse4.2", "popcnt", "avx", "avx2", "aes", "fma", "bmi1", "bmi2", "smep",
-                "xsave", "xsaveopt", "xgetbv1", "movbe", "rdrand",
-            ] {
-                if f == "invtsc" && migratable {
-                    continue;
+                for f in ["pcid", "invpcid", "tsc-deadline", "xsavec", "xsaves"] {
+                    if kvm_available && host_has_qemu_flag(cpu, f) {
+                        parts.push(format!("+{f}"));
+                    } else {
+                        parts.push(format!("-{f}"));
+                    }
                 }
-                if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
-                    parts.push(format!("+{f}"));
+
+                for f in [
+                    "ssse3", "sse4.2", "popcnt", "avx", "avx2", "aes", "fma", "bmi1", "bmi2",
+                    "smep", "xsave", "xsaveopt", "xgetbv1", "movbe", "rdrand",
+                ] {
+                    if f == "invtsc" && migratable {
+                        continue;
+                    }
+                    if cpu.flags.is_empty() || host_has_qemu_flag(cpu, f) {
+                        parts.push(format!("+{f}"));
+                    }
                 }
+                parts.push("check".to_string());
             }
-            parts.push("check".to_string());
         }
-    }
 
-    parts.join(",")
+        parts.join(",")
+    }
 }
 
 /// Normalizes CPU core counts to macOS-friendly topologies (from `dockur-macos/src/cpu.sh`).
@@ -806,43 +1138,75 @@ pub fn build_smp_arg(requested: u32) -> Result<String, QemuArgsError> {
     if cores == 0 || cores > 64 {
         return Err(QemuArgsError::InvalidCpuCount(cores));
     }
-    let (sockets, per_socket_cores) = match cores {
-        1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 => (1, cores),
-        n => {
-            let per_socket = 1u32 << n.trailing_zeros();
-            let sockets = n / per_socket;
-            (sockets, per_socket)
-        }
-    };
-    debug_assert_eq!(sockets * per_socket_cores, cores);
-    Ok(format!(
-        "{cores},sockets={sockets},dies=1,cores={per_socket_cores},threads=1"
-    ))
+    #[cfg(target_os = "windows")]
+    {
+        // WHPX corrupts multi-core CPUID 0x0B topology, causing XNU `cpu_thread_alloc` div-by-zero
+        // unless every vCPU is exposed as its own single-core socket.
+        Ok(format!("{cores},sockets={cores},cores=1,threads=1"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (sockets, per_socket_cores) = match cores {
+            1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 => (1, cores),
+            n => {
+                let per_socket = 1u32 << n.trailing_zeros();
+                let sockets = n / per_socket;
+                (sockets, per_socket)
+            }
+        };
+        debug_assert_eq!(sockets * per_socket_cores, cores);
+        Ok(format!(
+            "{cores},sockets={sockets},dies=1,cores={per_socket_cores},threads=1"
+        ))
+    }
 }
 
 pub fn find_ovmf_pair(assets_dir: &Path) -> Result<OvmfPair, QemuArgsError> {
-    let candidates = [
-        (
-            assets_dir.join("ovmf/OVMF_CODE.fd"),
-            assets_dir.join("ovmf/OVMF_VARS.fd"),
-        ),
-        (
-            PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
-            PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
-        ),
-        (
-            PathBuf::from("/usr/share/OVMF/OVMF_CODE.4m.fd"),
-            PathBuf::from("/usr/share/OVMF/OVMF_VARS.4m.fd"),
-        ),
-        (
-            PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
-            PathBuf::from("/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
-        ),
-        (
-            PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd"),
-            PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
-        ),
-    ];
+    let mut candidates = vec![(
+        assets_dir.join("ovmf/OVMF_CODE.fd"),
+        assets_dir.join("ovmf/OVMF_VARS.fd"),
+    )];
+
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push((
+            assets_dir.join("ovmf/edk2-x86_64-code.fd"),
+            assets_dir.join("ovmf/edk2-i386-vars.fd"),
+        ));
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let share = PathBuf::from(pf).join("qemu").join("share");
+            candidates.push((
+                share.join("edk2-x86_64-code.fd"),
+                share.join("edk2-i386-vars.fd"),
+            ));
+        }
+        candidates.push((
+            PathBuf::from(r"C:\Program Files\qemu\share\edk2-x86_64-code.fd"),
+            PathBuf::from(r"C:\Program Files\qemu\share\edk2-i386-vars.fd"),
+        ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidates.extend([
+            (
+                PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+                PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
+            ),
+            (
+                PathBuf::from("/usr/share/OVMF/OVMF_CODE.4m.fd"),
+                PathBuf::from("/usr/share/OVMF/OVMF_VARS.4m.fd"),
+            ),
+            (
+                PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+                PathBuf::from("/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+            ),
+            (
+                PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd"),
+                PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
+            ),
+        ]);
+    }
 
     let mut searched = Vec::new();
     for (code, vars) in candidates {
@@ -1025,11 +1389,11 @@ pub fn create_ephemeral_ro_qcow2_overlay(
         fs::create_dir_all(parent)?;
     }
     let _ = fs::remove_file(ovl_path);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(ovl_path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    open_opts.mode(0o600);
+    let mut file = open_opts.open(ovl_path)?;
 
     let mut hdr = [0u8; QCOW2_V3_HEADER_LEN as usize];
     hdr[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
@@ -1106,9 +1470,32 @@ pub const HOTPLUG_USB_DEVICE_ID: &str = "target_usb";
 pub const HOTPLUG_USB_BUS: &str = "xhci.0";
 
 pub fn is_block_device(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| (m.mode() & libc::S_IFMT) == libc::S_IFBLK)
-        .unwrap_or(false)
+    #[cfg(target_os = "linux")]
+    {
+        fs::metadata(path)
+            .map(|m| (m.mode() & libc::S_IFMT) == libc::S_IFBLK)
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::disk::format::is_windows_raw_device_path(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Escapes commas for QEMU `QemuOpts` option values (`file=`, `path=`, `mem-path=`).
+/// Commas are doubled (`,,`); ordinary Windows paths like `C:\...` pass through unchanged.
+pub fn escape_qemu_opt_value(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.contains(',') {
+        raw.replace(',', ",,")
+    } else {
+        raw
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1498,11 +1885,24 @@ pub fn build_qemu_args(
     }
 
     // Base machine & headless settings
-    let accel = if probes.kvm_available { "kvm" } else { "tcg" };
-    let mut machine_arg = if probes.kvm_available {
-        "q35,accel=kvm,kernel-irqchip=on".to_string()
-    } else {
-        format!("q35,accel={accel}")
+    let mut machine_arg = {
+        #[cfg(target_os = "windows")]
+        {
+            if probes.kvm_available {
+                "q35,accel=whpx,kernel-irqchip=on".to_string()
+            } else {
+                "q35,accel=tcg".to_string()
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let accel = if probes.kvm_available { "kvm" } else { "tcg" };
+            if probes.kvm_available {
+                "q35,accel=kvm,kernel-irqchip=on".to_string()
+            } else {
+                format!("q35,accel={accel}")
+            }
+        }
     };
     if spec.ram_file.is_some() {
         machine_arg.push_str(",memory-backend=pc.ram");
@@ -1556,7 +1956,7 @@ pub fn build_qemu_args(
                 args.push(format!(
                     "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=on",
                     spec.ram_mib,
-                    path.display()
+                    escape_qemu_opt_value(path)
                 ));
             }
             RamBackendSpec::FileCow(path) => {
@@ -1565,7 +1965,7 @@ pub fn build_qemu_args(
                 args.push(format!(
                     "memory-backend-file,id=pc.ram,size={}M,mem-path={},share=off,readonly=on,rom=off",
                     spec.ram_mib,
-                    path.display()
+                    escape_qemu_opt_value(path)
                 ));
             }
         }
@@ -1586,12 +1986,12 @@ pub fn build_qemu_args(
     args.push("-drive".into());
     args.push(format!(
         "if=pflash,format=raw,readonly=on,file={}",
-        spec.ovmf_code.display()
+        escape_qemu_opt_value(&spec.ovmf_code)
     ));
     args.push("-drive".into());
     args.push(format!(
         "if=pflash,format=raw,file={}",
-        spec.ovmf_vars.display()
+        escape_qemu_opt_value(&spec.ovmf_vars)
     ));
 
     // Boot image (OpenCore ESP) + BaseSystem.{raw,dmg} (Recovery)
@@ -1600,13 +2000,13 @@ pub fn build_qemu_args(
         let (rec_aio, rec_cache) = select_aio_and_cache_with_probes(raw_path, probes);
         format!(
             "id=recovery,if=none,file={},format=raw,cache={rec_cache},aio={},readonly=on",
-            raw_path.display(),
+            escape_qemu_opt_value(raw_path),
             rec_aio.as_str()
         )
     } else {
         format!(
             "id=recovery,if=none,file={},format=dmg,readonly=on",
-            spec.recovery_dmg.display()
+            escape_qemu_opt_value(&spec.recovery_dmg)
         )
     };
     match spec.recovery_bus {
@@ -1614,7 +2014,7 @@ pub fn build_qemu_args(
             args.push("-drive".into());
             args.push(format!(
                 "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={},readonly=on",
-                spec.boot_img.display(),
+                escape_qemu_opt_value(&spec.boot_img),
                 boot_aio.as_str()
             ));
             args.push("-device".into());
@@ -1632,7 +2032,7 @@ pub fn build_qemu_args(
             args.push("-drive".into());
             args.push(format!(
                 "id=opencore,if=none,file={},format=raw,cache={boot_cache},aio={},readonly=on",
-                spec.boot_img.display(),
+                escape_qemu_opt_value(&spec.boot_img),
                 boot_aio.as_str()
             ));
             args.push("-device".into());
@@ -1664,7 +2064,7 @@ pub fn build_qemu_args(
                     select_target_aio_and_cache_with_probes(&target.path, effective_ro, probes);
                 let mut drive_arg = format!(
                     "id=target,if=none,file={},format={},cache={t_cache},aio={}",
-                    target.path.display(),
+                    escape_qemu_opt_value(&target.path),
                     target.format,
                     t_aio.as_str()
                 );
@@ -1695,15 +2095,28 @@ pub fn build_qemu_args(
                 // Cold-boot `Auto` defaults to VirtioBlk (9 GB/s seq, 52.5k 4K IOPS on Sequoia vs NVMe 25.6k).
                 match target.bus {
                     DiskBus::Auto | DiskBus::VirtioBlk => {
-                        args.push("-object".into());
-                        args.push("iothread,id=io0".into());
-                        args.push("-device".into());
-                        args.push(format!(
-                            "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
-                        ));
+                        #[cfg(target_os = "windows")]
+                        {
+                            args.push("-device".into());
+                            args.push(format!("virtio-blk-pci,drive=target{block_props}"));
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            args.push("-object".into());
+                            args.push("iothread,id=io0".into());
+                            args.push("-device".into());
+                            args.push(format!(
+                                "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
+                            ));
+                        }
                     }
                     DiskBus::Nvme => {
                         args.push("-device".into());
+                        #[cfg(target_os = "windows")]
+                        args.push(format!(
+                            "nvme,drive=target,serial=ANYMACFS01{block_props}"
+                        ));
+                        #[cfg(not(target_os = "windows"))]
                         args.push(format!(
                             "nvme,drive=target,serial=ANYMACFS01,ioeventfd=on{block_props}"
                         ));
@@ -1744,14 +2157,30 @@ pub fn build_qemu_args(
         }
     }
 
-    // virtio-9p share for launch.sh + env.sh + anymacfs-agent
-    args.push("-fsdev".into());
-    args.push(format!(
-        "local,id=fsdev0,path={},security_model=none,readonly=on",
-        spec.share_9p_dir.display()
-    ));
-    args.push("-device".into());
-    args.push("virtio-9p-pci,fsdev=fsdev0,mount_tag=anymacfs".into());
+    // Guest agent injection:
+    // - Linux: virtio-9p share (`launch.sh` + `env.sh` + `anymacfs-agent`).
+    // - Windows: read-only raw USTAR tar disk image (`agent.img`, since Windows QEMU lacks fsdev/9p).
+    #[cfg(target_os = "windows")]
+    {
+        let agent_img = spec.share_9p_dir.join("agent.img");
+        args.push("-drive".into());
+        args.push(format!(
+            "id=agentimg,if=none,file={},format=raw,readonly=on",
+            escape_qemu_opt_value(&agent_img)
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=agentimg".into());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        args.push("-fsdev".into());
+        args.push(format!(
+            "local,id=fsdev0,path={},security_model=none,readonly=on",
+            escape_qemu_opt_value(&spec.share_9p_dir)
+        ));
+        args.push("-device".into());
+        args.push("virtio-9p-pci,fsdev=fsdev0,mount_tag=anymacfs".into());
+    }
 
     // Transport: zero-TCP virtio-vsock (primary), TAP+vhost-net, or SLIRP fallback
     match &spec.net_mode {
@@ -1815,14 +2244,18 @@ pub fn build_qemu_args(
 
     // QMP & Serial
     args.push("-qmp".into());
-    args.push(format!(
-        "unix:{},server=on,wait=off",
-        spec.qmp_sock.display()
-    ));
+    if let Some(qmp_str) = spec.qmp_sock.to_str().filter(|s| s.starts_with("tcp:")) {
+        args.push(format!("{qmp_str},server=on,wait=off"));
+    } else {
+        args.push(format!(
+            "unix:{},server=on,wait=off",
+            escape_qemu_opt_value(&spec.qmp_sock)
+        ));
+    }
     args.push("-chardev".into());
     args.push(format!(
         "file,id=serial0,path={}",
-        spec.serial_log.display()
+        escape_qemu_opt_value(&spec.serial_log)
     ));
     args.push("-serial".into());
     args.push("chardev:serial0".into());
@@ -1847,6 +2280,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn cpuinfo_intel_and_amd_profiles() {
         let intel = parse_proc_cpuinfo(
             "vendor_id\t: GenuineIntel\nflags\t: fpu nonstop_tsc pclmulqdq ssse3 fma sse4_2 movbe popcnt aes xsave avx rdrand bmi1 avx2 bmi2 xsaveopt xgetbv1\n",
@@ -1870,6 +2304,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn smp_topology_matches_macos_constraints() {
         assert_eq!(
             build_smp_arg(4).unwrap(),
@@ -1947,6 +2382,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_whpx_cpu_and_smp_topology_profiles() {
+        let intel = parse_proc_cpuinfo(
+            "vendor_id\t: GenuineIntel\nflags\t: fpu nonstop_tsc ssse3 sse4_2 popcnt aes xsave avx avx2 xsaveopt\n",
+        );
+        let arg = build_cpu_arg(&intel, MacOsVersion::Sequoia, true);
+        assert!(arg.starts_with("Skylake-Client-v4,vendor=GenuineIntel,"));
+        assert!(arg.contains("vmware-cpuid-freq=on"));
+        assert!(!arg.contains("+invtsc"));
+        assert_eq!(build_smp_arg(4).unwrap(), "4,sockets=4,cores=1,threads=1");
+        assert_eq!(build_smp_arg(1).unwrap(), "1,sockets=1,cores=1,threads=1");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn build_qemu_args_includes_all_required_devices() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args")
@@ -2046,6 +2496,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn build_qemu_args_fast_boot_save_and_incoming_restore_match_topology() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-incoming")
@@ -2280,6 +2731,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn build_qemu_args_vsock_omits_netdev_and_auto_disk_uses_virtio_blk() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-vsock")
@@ -2430,6 +2882,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn build_qemu_args_fast_boot_virtio_blk_swap_and_shared_ram_topology() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-vblk-swap")
@@ -2583,6 +3036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn cold_boot_4kn_target_passes_4096_sector_sizes_on_virtio_blk_pci() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-4kn")
@@ -2901,6 +3355,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn cold_boot_target_drive_omits_discard_on_raw_and_keeps_on_qcow2() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-discard")
@@ -3237,6 +3692,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn build_qemu_args_separates_writable_reg_target_from_readonly_and_system_drives() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/test-qemu-args-target-cache")
@@ -3441,6 +3897,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     fn find_embedded_qemu_runtime() -> Option<(PathBuf, PathBuf)> {
         let home = std::env::var_os("HOME")?;
         let runtime_root = PathBuf::from(home).join(".cache/anymacfs/runtime");
@@ -3456,6 +3913,7 @@ mod tests {
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn find_hfs_plain_img() -> Option<PathBuf> {
         let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-disks/hfs_plain.img");
         if local.is_file() {
@@ -3482,6 +3940,7 @@ mod tests {
         candidate.is_file().then_some(candidate)
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn real_qemu_multi_slot_rw_ro_overlay_reopen_detach_and_usb_hub_overflow() {
         let Some((qemu_bin, qemu_share)) = find_embedded_qemu_runtime() else {
@@ -3787,6 +4246,83 @@ mod tests {
             target_drive.contains("readonly=on"),
             "expected readonly=on in {target_drive}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qmp_tcp_endpoint_and_comma_path_escaping() {
+        assert_eq!(
+            escape_qemu_opt_value(Path::new(r"C:\Users\alice\disk.img")),
+            r"C:\Users\alice\disk.img"
+        );
+        assert_eq!(
+            escape_qemu_opt_value(Path::new("/data/my,disk,1.img")),
+            "/data/my,,disk,,1.img"
+        );
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-qemu-args-tcp-qmp")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("9p")).unwrap();
+        let ovmf_code = dir.join("OVMF_CODE.fd");
+        let ovmf_vars = dir.join("OVMF_VARS.fd");
+        let boot_img = dir.join("boot.img");
+        let raw_rec = dir.join("BaseSystem.raw");
+        for f in [&ovmf_code, &ovmf_vars, &boot_img, &raw_rec] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let spec = QemuLaunchSpec {
+            macos_version: MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "00:16:CB:11:22:33".into(),
+            ovmf_code,
+            ovmf_vars,
+            boot_img,
+            recovery_dmg: dir.join("BaseSystem.dmg"),
+            recovery_raw: Some(raw_rec),
+            recovery_bus: RecoveryBus::VirtioBlk,
+            share_9p_dir: dir.join("9p"),
+            qmp_sock: PathBuf::from("tcp:127.0.0.1:41234"),
+            serial_log: dir.join("serial.log"),
+            net_mode: NetMode::Slirp {
+                host_ip: "127.0.0.1".into(),
+                host_port: 19999,
+                guest_ip: "10.99.0.2".into(),
+                guest_port: 19999,
+                netmask: "255.255.255.0".into(),
+                mtu: 1500,
+            },
+            target: None,
+            target_logical_block_size: 512,
+            hotplug_bus: HotplugBus::VirtioBlkSwap,
+            fast_boot: false,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+        let probes = HostProbes {
+            kvm_available: true,
+            ignore_msrs: None,
+            clocksource: None,
+            io_uring_allowed: false,
+            linux_aio_allowed: false,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: HostCpuInfo {
+                vendor: CpuVendor::Intel,
+                flags: HashSet::new(),
+            },
+        };
+        let args = build_qemu_args(&spec, &probes).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-qmp" && w[1] == "tcp:127.0.0.1:41234,server=on,wait=off"));
+        assert!(!args.iter().any(|a| a.starts_with("unix:tcp:")));
 
         let _ = fs::remove_dir_all(&dir);
     }

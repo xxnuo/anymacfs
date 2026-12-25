@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -45,15 +46,26 @@ pub const SEQUOIA_RC_MARKER: &[u8] = b"rc.cdrom -- Arguments";
 pub const SEQUOIA_RC_END: &[u8] = b"/usr/libexec/bs-early-tasks \"$1\"\n";
 
 /// Retry-safe bootstrap command:
-/// - Does NOT create `/tmp/m` lockout marker before `exec`, so early transient `mount_9p` failures retry cleanly.
+/// - Does NOT create `/tmp/m` lockout marker before `exec`, so early transient failures retry cleanly.
 /// - Exits loop immediately once `/tmp/anymacfs-launch.lock` exists (created inside `launch.sh`), preventing duplicate
 ///   invocation if `launchd` invokes `/private/etc/rc.cdrom.sh` after `recoveryosd` replacement.
+/// - On Linux/Unix hosts, mounts the QEMU `virtio-9p` tag `anymacfs` to `/Volumes/anymacfs`.
+/// - On Windows hosts (where QEMU lacks `virtio-9p`), scans `/dev/disk[0-9]` for the raw USTAR tar
+///   disk image `agent.img` starting with `anymacfs/` and extracts it to `/tmp`.
+#[cfg(not(target_os = "windows"))]
 pub const SCRIPT_BOOTSTRAP: &[u8] = b"i=0;while [ ! -d /tmp/anymacfs-launch.lock ]&&[ $i -lt 60 ];do /sbin/mount_9p anymacfs >/dev/null 2>&1;[ -e /Volumes/anymacfs/launch.sh ]&&exec /Volumes/anymacfs/launch.sh;i=$((i+1));sleep 1;done\n";
 
+#[cfg(target_os = "windows")]
+pub const SCRIPT_BOOTSTRAP: &[u8] = b"i=0;while [ ! -d /tmp/anymacfs-launch.lock ]&&[ $i -lt 60 ];do for d in /dev/disk[0-9];do dd if=$d bs=512 count=1|grep -aq ^anymacfs/&&tar -xf $d -C /tmp&&exec /tmp/anymacfs/launch.sh;done;i=$((i+1));sleep 1;done\n";
+
 /// Sequoia 15 `rc.cdrom.sh` replacement preserving early-boot setup on first invocation
-/// (`/tmp/.rc_cdrom_done`) and running the retry-safe `mount_9p` bootstrap on subsequent
+/// (`/tmp/.rc_cdrom_done`) and running the retry-safe bootstrap on subsequent
 /// invocations (`com.apple.recoveryosd`).
+#[cfg(not(target_os = "windows"))]
 pub const SEQUOIA_BOOTSTRAP_PREFIX: &[u8] = b"#!/bin/sh\nif [ ! -e /tmp/.rc_cdrom_done ];then : >/tmp/.rc_cdrom_done;mount -u -o ro /;/usr/libexec/rc.prelogindata;exec /usr/libexec/bs-early-tasks \"$1\";fi\ni=0;while [ ! -d /tmp/anymacfs-launch.lock ]&&[ $i -lt 60 ];do /sbin/mount_9p anymacfs >/dev/null 2>&1;[ -e /Volumes/anymacfs/launch.sh ]&&exec /Volumes/anymacfs/launch.sh;i=$((i+1));sleep 1;done\n";
+
+#[cfg(target_os = "windows")]
+pub const SEQUOIA_BOOTSTRAP_PREFIX: &[u8] = b"#!/bin/sh\nif [ ! -e /tmp/.rc_cdrom_done ];then : >/tmp/.rc_cdrom_done;mount -u -o ro /;/usr/libexec/rc.prelogindata;exec /usr/libexec/bs-early-tasks \"$1\";fi\nPATH=/usr/bin:/bin:/usr/sbin:/sbin;i=0;while [ ! -d /tmp/anymacfs-launch.lock ]&&[ $i -lt 60 ];do for d in /dev/disk[0-9];do dd if=$d bs=512 count=1|grep -aq ^anymacfs/&&tar -xf $d -C /tmp&&exec /tmp/anymacfs/launch.sh;done;i=$((i+1));sleep 1;done\n";
 
 pub const RECOVERY_ORIGINAL: &[u8] = b"/usr/libexec/recoveryosd";
 pub const RECOVERY_REPLACEMENT: &[u8] = b"/private/etc/rc.cdrom.sh";
@@ -1517,8 +1529,16 @@ mod tests {
         assert_eq!(repl.len(), SCRIPT_ORIGINAL.len());
         let repl_str = std::str::from_utf8(&repl).unwrap();
         assert!(!repl_str.contains("/tmp/m"));
-        assert!(repl_str.contains("/sbin/mount_9p anymacfs"));
-        assert!(repl_str.contains("exec /Volumes/anymacfs/launch.sh"));
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(repl_str.contains("/sbin/mount_9p anymacfs"));
+            assert!(repl_str.contains("exec /Volumes/anymacfs/launch.sh"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(repl_str.contains("tar -xf $d -C /tmp"));
+            assert!(repl_str.contains("exec /tmp/anymacfs/launch.sh"));
+        }
 
         verify_cached_patched_dmg(&dmg_path, &meta).expect("cached verification succeeds");
 
@@ -1636,7 +1656,10 @@ mod tests {
         .unwrap();
         let patched_script = std::str::from_utf8(&decoded[128..128 + 509]).unwrap();
         assert!(patched_script.starts_with("#!/bin/sh\nif [ ! -e /tmp/.rc_cdrom_done ];then : >/tmp/.rc_cdrom_done;mount -u -o ro /;/usr/libexec/rc.prelogindata;exec /usr/libexec/bs-early-tasks \"$1\";fi\n"));
+        #[cfg(not(target_os = "windows"))]
         assert!(patched_script.contains("exec /Volumes/anymacfs/launch.sh"));
+        #[cfg(target_os = "windows")]
+        assert!(patched_script.contains("exec /tmp/anymacfs/launch.sh"));
         assert!(patched_script.ends_with('\n'));
         assert!(!decoded.windows(SEQUOIA_RC_MARKER.len()).any(|w| w == SEQUOIA_RC_MARKER));
         assert!(decoded.windows(RECOVERY_REPLACEMENT.len()).any(|w| w == RECOVERY_REPLACEMENT));

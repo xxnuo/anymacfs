@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::Path;
 
 use anymacfs_dmg::udif::{
@@ -27,6 +26,7 @@ const UDF_BEA01_MAGIC: [u8; 5] = *b"BEA01";
 const UDF_NSR02_MAGIC: [u8; 5] = *b"NSR02";
 const UDF_NSR03_MAGIC: [u8; 5] = *b"NSR03";
 const MAX_PLIST_DEPTH: usize = 64;
+#[cfg(target_os = "linux")]
 const BLKGETSIZE64: libc::Ioctl = libc::_IOR::<u64>(0x12, 114) as libc::Ioctl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +113,27 @@ impl DetectedImageFormat {
 /// Probes disk/image container format strictly by magic bytes (extension only disambiguates `.cdr` vs `.iso`
 /// and fallback notes for trailer-less `.dmg`).
 pub fn probe_image_format(path: &Path) -> io::Result<DetectedImageFormat> {
+    #[cfg(target_os = "windows")]
+    if is_windows_raw_device_path(path) {
+        let size = File::open(path)
+            .ok()
+            .and_then(|f| probe_file_or_device_size(&f));
+        return Ok(DetectedImageFormat {
+            format: ImageFormat::BlockDevice,
+            driver: Some("raw"),
+            force_read_only: false,
+            supported: true,
+            unsupported_reason: None,
+            virtual_size_hint: size,
+            detail: None,
+        });
+    }
+
     let meta = fs::metadata(path)?;
-    if meta.file_type().is_block_device() {
-        let size = File::open(path).ok().and_then(|f| query_block_size_bytes(&f));
+    if is_block_device_meta(&meta) {
+        let size = File::open(path)
+            .ok()
+            .and_then(|f| probe_file_or_device_size(&f));
         return Ok(DetectedImageFormat {
             format: ImageFormat::BlockDevice,
             driver: Some("raw"),
@@ -145,7 +163,7 @@ pub fn probe_image_format(path: &Path) -> io::Result<DetectedImageFormat> {
 pub fn probe_image_format_from_file(file: &File, file_len: u64, path: &Path) -> DetectedImageFormat {
     let mut head = [0u8; 512];
     let head_len = (file_len as usize).min(head.len());
-    let has_head = head_len == 0 || file.read_exact_at(&mut head[..head_len], 0).is_ok();
+    let has_head = head_len == 0 || read_exact_at_file(file, &mut head[..head_len], 0).is_ok();
     let head_slice = if has_head { &head[..head_len] } else { &[] };
 
     // 1. QCOW2 / QCOW1 (`QFI\xfb` @ 0)
@@ -493,7 +511,7 @@ fn try_classify_vpc(file: &File, file_len: u64) -> Option<DetectedImageFormat> {
             continue;
         }
         let mut footer = [0u8; 64];
-        if file.read_exact_at(&mut footer, off).is_err() {
+        if read_exact_at_file(file, &mut footer, off).is_err() {
             continue;
         }
         if footer[0..8] != VPC_MAGIC {
@@ -525,7 +543,7 @@ fn detect_iso_udf_or_apm(file: &File, file_len: u64, head: &[u8]) -> Option<&'st
     for off in [0x8001u64, 0x8801u64, 0x9001u64] {
         if off.checked_add(5).is_some_and(|end| end <= file_len) {
             let mut sig = [0u8; 5];
-            if file.read_exact_at(&mut sig, off).is_ok() && sig == ISO9660_MAGIC {
+            if read_exact_at_file(file, &mut sig, off).is_ok() && sig == ISO9660_MAGIC {
                 return Some("ISO 9660 光盘镜像");
             }
         }
@@ -534,14 +552,14 @@ fn detect_iso_udf_or_apm(file: &File, file_len: u64, head: &[u8]) -> Option<&'st
     // UDF volume recognition sequence: `BEA01` @ 0x8001 and `NSR02`/`NSR03` in adjacent 2048B descriptor.
     if 0x8001u64.checked_add(5).is_some_and(|end| end <= file_len) {
         let mut bea = [0u8; 5];
-        if file.read_exact_at(&mut bea, 0x8001).is_ok() && bea == UDF_BEA01_MAGIC {
+        if read_exact_at_file(file, &mut bea, 0x8001).is_ok() && bea == UDF_BEA01_MAGIC {
             for k in 1u64..=4 {
                 let off = 0x8001u64 + k * 2048;
                 if off.checked_add(5).is_none_or(|end| end > file_len) {
                     break;
                 }
                 let mut nsr = [0u8; 5];
-                if file.read_exact_at(&mut nsr, off).is_ok()
+                if read_exact_at_file(file, &mut nsr, off).is_ok()
                     && (nsr == UDF_NSR02_MAGIC || nsr == UDF_NSR03_MAGIC)
                 {
                     return Some("UDF 光盘镜像");
@@ -557,7 +575,7 @@ fn detect_iso_udf_or_apm(file: &File, file_len: u64, head: &[u8]) -> Option<&'st
             let pm_off = u64::from(block_size);
             if pm_off.checked_add(2).is_some_and(|end| end <= file_len) {
                 let mut pm = [0u8; 2];
-                if file.read_exact_at(&mut pm, pm_off).is_ok() && pm == *b"PM" {
+                if read_exact_at_file(file, &mut pm, pm_off).is_ok() && pm == *b"PM" {
                     return Some("Apple 分区表镜像 (APM)");
                 }
             }
@@ -572,7 +590,7 @@ fn try_classify_udif_dmg(file: &File, file_len: u64) -> Option<DetectedImageForm
         return None;
     }
     let mut koly = [0u8; 512];
-    if file.read_exact_at(&mut koly, file_len - KOLY_SIZE).is_err() {
+    if read_exact_at_file(file, &mut koly, file_len - KOLY_SIZE).is_err() {
         return None;
     }
     if &koly[0..4] != KOLY_MAGIC {
@@ -625,7 +643,7 @@ fn try_classify_udif_dmg(file: &File, file_len: u64) -> Option<DetectedImageForm
         ));
     };
     let mut xml_bytes = vec![0u8; xml_len_usize];
-    if let Err(err) = file.read_exact_at(&mut xml_bytes, xml_offset) {
+    if let Err(err) = read_exact_at_file(file, &mut xml_bytes, xml_offset) {
         return Some(reject_dmg(
             format!("读取 UDIF DMG XML plist 元数据失败: {err}"),
             "UDIF DMG (读取失败)",
@@ -1121,14 +1139,125 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn query_block_size_bytes(file: &File) -> Option<u64> {
-    use std::os::fd::AsRawFd;
-    let mut bytes: u64 = 0;
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut bytes) };
-    if rc == 0 && bytes > 0 {
-        Some(bytes)
-    } else {
+/// Cross-platform exact positional read without mutating the file's seek cursor on Unix.
+pub(crate) fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut slice = buf;
+        let mut cur_off = offset;
+        while !slice.is_empty() {
+            match file.seek_read(slice, cur_off) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    slice = &mut slice[n..];
+                    cur_off = cur_off.saturating_add(n as u64);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cross-platform check for Unix block device metadata.
+pub(crate) fn is_block_device_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        meta.file_type().is_block_device()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Checks whether a path refers to a Windows raw device namespace path
+/// (e.g. `\\.\PhysicalDrive0`, `\\?\PhysicalDrive0`, `\\.\Harddisk0Partition1`).
+#[allow(dead_code)]
+pub(crate) fn is_windows_raw_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix(r"\\.\")
+        .or_else(|| lower.strip_prefix(r"\\?\"));
+    let Some(tail) = rest else {
+        return false;
+    };
+    tail.starts_with("physicaldrive")
+        || tail.starts_with("harddisk")
+        || tail.starts_with("globalroot\\device\\harddisk")
+}
+
+/// Queries byte length of a block device or regular file across Linux and Windows.
+pub(crate) fn probe_file_or_device_size(file: &File) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut bytes: u64 = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut bytes) };
+        if rc == 0 && bytes > 0 {
+            return Some(bytes);
+        }
+        if let Ok(meta) = file.metadata() {
+            if meta.is_file() && meta.len() > 0 {
+                return Some(meta.len());
+            }
+        }
         None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{
+            GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
+        };
+
+        let mut info = GET_LENGTH_INFORMATION { Length: 0 };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as HANDLE,
+                IOCTL_DISK_GET_LENGTH_INFO,
+                std::ptr::null(),
+                0,
+                (&mut info as *mut GET_LENGTH_INFORMATION).cast(),
+                std::mem::size_of::<GET_LENGTH_INFORMATION>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && info.Length > 0 {
+            return Some(info.Length as u64);
+        }
+        if let Ok(meta) = file.metadata() {
+            if meta.is_file() && meta.len() > 0 {
+                return Some(meta.len());
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        file.metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| m.len())
     }
 }
 

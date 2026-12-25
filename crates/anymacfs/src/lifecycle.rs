@@ -1,11 +1,16 @@
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,7 +26,18 @@ use anymacfs_proto::control::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(not(unix))]
+use tokio::net::{TcpListener, TcpStream};
+
+const WIRE_ENOENT: i32 = 2;
+const WIRE_EIO: i32 = 5;
+const WIRE_EACCES: i32 = 13;
+const WIRE_EINVAL: i32 = 22;
+const WIRE_ENOSYS: i32 = 38;
+const WIRE_ENOTSUP: i32 = 95;
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
@@ -38,7 +54,10 @@ pub const FUSE_UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const GUEST_UNMOUNT_TIMEOUT: Duration = Duration::from_millis(15_000);
 pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(150);
+#[cfg(not(target_os = "windows"))]
 pub const COLD_BOOT_RETRY_TIMEOUT: Duration = Duration::from_secs(110);
+#[cfg(target_os = "windows")]
+pub const COLD_BOOT_RETRY_TIMEOUT: Duration = Duration::from_secs(240);
 pub const CTRL_UNMOUNT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BOOT_IMG_EXACT_BYTES: u64 = 256 * 1024 * 1024;
@@ -907,7 +926,7 @@ pub async fn unlock_volume_with_secret(
                 .unwrap_or_else(|| "密码验证失败".to_string()),
         }),
         Err(RpcError::RemoteErrno { errno, message, .. })
-            if errno == libc::EACCES || errno == libc::EINVAL =>
+            if errno == WIRE_EACCES || errno == WIRE_EINVAL =>
         {
             Err(LifecycleError::UnlockAuthFailed {
                 dev_id: dev_id.to_string(),
@@ -918,18 +937,38 @@ pub async fn unlock_volume_with_secret(
     }
 }
 
+#[cfg(unix)]
 fn is_stdin_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
 }
 
+#[cfg(target_os = "windows")]
+fn is_stdin_tty() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut mode: u32 = 0;
+    unsafe { GetConsoleMode(h, &mut mode) != 0 }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn is_stdin_tty() -> bool {
+    false
+}
+
 /// RAII guard that disables `ECHO` on `STDIN_FILENO` and restores original termios
 /// on drop (even across `Ctrl+C` cancellation or unwind).
+#[cfg(unix)]
 struct TermiosEchoGuard {
     fd: libc::c_int,
     original: libc::termios,
     restored: bool,
 }
 
+#[cfg(unix)]
 impl TermiosEchoGuard {
     fn disable_echo(fd: libc::c_int) -> Result<Self, std::io::Error> {
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
@@ -960,6 +999,7 @@ impl TermiosEchoGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TermiosEchoGuard {
     fn drop(&mut self) {
         self.restore();
@@ -988,6 +1028,7 @@ async fn read_passphrase_tty(
         })?
 }
 
+#[cfg(unix)]
 fn read_passphrase_tty_blocking(
     cancel: Arc<AtomicBool>,
 ) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
@@ -1053,6 +1094,71 @@ fn read_passphrase_tty_blocking(
     byte.zeroize();
     guard.restore();
     Ok(buf)
+}
+
+#[cfg(target_os = "windows")]
+fn read_passphrase_tty_blocking(
+    cancel: Arc<AtomicBool>,
+) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
+    use std::io::BufRead as _;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+
+    struct WinConsoleEchoGuard {
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        original: u32,
+    }
+    impl Drop for WinConsoleEchoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetConsoleMode(self.handle, self.original);
+            }
+        }
+    }
+
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut _guard = None;
+    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+        let mut orig: u32 = 0;
+        if unsafe { GetConsoleMode(h, &mut orig) != 0 } {
+            let _ = unsafe { SetConsoleMode(h, orig & !ENABLE_ECHO_INPUT) };
+            _guard = Some(WinConsoleEchoGuard {
+                handle: h,
+                original: orig,
+            });
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(LifecycleError::Interrupted);
+    }
+
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    lock.read_line(&mut line)?;
+    drop(_guard);
+    let _ = std::io::stderr().write_all(b"\n");
+
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let mut out = Zeroizing::new(trimmed.as_bytes().to_vec());
+    line.zeroize();
+    if cancel.load(Ordering::SeqCst) {
+        out.zeroize();
+        return Err(LifecycleError::Interrupted);
+    }
+    Ok(out)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn read_passphrase_tty_blocking(
+    _cancel: Arc<AtomicBool>,
+) -> Result<Zeroizing<Vec<u8>>, LifecycleError> {
+    Err(LifecycleError::PassphraseRequired(
+        "interactive TTY password input is not supported on this platform".to_string(),
+    ))
 }
 
 /// Checks `TargetDiskSelection` for locked non-system encrypted volumes and unlocks
@@ -1142,7 +1248,7 @@ pub async fn unlock_locked_volumes(
 
 fn map_mount_rpc_error(err: RpcError) -> LifecycleError {
     match &err {
-        RpcError::RemoteErrno { errno, message, .. } if *errno == libc::ENOTSUP => {
+        RpcError::RemoteErrno { errno, message, .. } if *errno == WIRE_ENOTSUP => {
             if let Some(msg) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if msg.to_ascii_lowercase().contains("corestorage") {
                     LifecycleError::CoreStorageUnsupported
@@ -1185,7 +1291,7 @@ pub async fn mount_target_volumes(
 
     let resp = pool.mount_volumes(&req).await.map_err(|e| match e {
         RpcError::RemoteErrno { errno, .. }
-            if errno == libc::ENOENT && cfg.volume.is_some() =>
+            if errno == WIRE_ENOENT && cfg.volume.is_some() =>
         {
             LifecycleError::VolumeFilterNoMatch {
                 disk_id: disk_id.to_string(),
@@ -1277,6 +1383,7 @@ pub async fn mount_target_snapshot(
 // 4. Linux FUSE Unmount Helper (`umount2` -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`)
 // ============================================================================
 
+#[cfg(target_os = "linux")]
 fn is_mountpoint_active(mount_point: &Path) -> bool {
     if crate::fuse::session::is_mountpoint_in_mountinfo(mount_point, false) {
         return true;
@@ -1291,6 +1398,7 @@ fn is_mountpoint_active(mount_point: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 async fn run_unmount_fallback_with<F, Fut, M>(
     mount_point: &Path,
     last_err: &std::io::Error,
@@ -1359,6 +1467,7 @@ where
 
 /// Unmounts a Linux FUSE mount point using `umount2(0)` with `EBUSY` retry
 /// up to 3 seconds before falling back to `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`.
+#[cfg(target_os = "linux")]
 pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), LifecycleError> {
     if !is_mountpoint_active(mount_point) {
         debug!(mount_point = %mount_point.display(), "FUSE 挂载点已处于未挂载状态");
@@ -1416,6 +1525,12 @@ pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), Lifecycle
         is_mountpoint_active,
     )
     .await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn unmount_fuse_mountpoint(mount_point: &Path) -> Result<(), LifecycleError> {
+    crate::fuse::unmount_path(mount_point)
+        .map_err(|e| LifecycleError::FuseUnmount(e.to_string()))
 }
 
 // ============================================================================
@@ -1687,7 +1802,50 @@ pub fn spawn_signal_handlers(coordinator: Arc<ShutdownCoordinator>) -> JoinHandl
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            use tokio::signal::windows as win_sig;
+            let mut ctrl_break = win_sig::ctrl_break().ok();
+            let mut ctrl_close = win_sig::ctrl_close().ok();
+            let mut ctrl_logoff = win_sig::ctrl_logoff().ok();
+            let mut ctrl_shutdown = win_sig::ctrl_shutdown().ok();
+
+            loop {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            coordinator.request_shutdown("收到 CTRL_C_EVENT (Ctrl+C)");
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = ctrl_break { s.recv().await } else { std::future::pending().await }
+                    } => {
+                        coordinator.request_shutdown("收到 CTRL_BREAK_EVENT");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = ctrl_close { s.recv().await } else { std::future::pending().await }
+                    } => {
+                        coordinator.request_shutdown("收到 CTRL_CLOSE_EVENT (终端窗口关闭)");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = ctrl_logoff { s.recv().await } else { std::future::pending().await }
+                    } => {
+                        coordinator.request_shutdown("收到 CTRL_LOGOFF_EVENT (系统注销)");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = ctrl_shutdown { s.recv().await } else { std::future::pending().await }
+                    } => {
+                        coordinator.request_shutdown("收到 CTRL_SHUTDOWN_EVENT (系统关机)");
+                    }
+                }
+                if coordinator.shutdown_completed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
         {
             if tokio::signal::ctrl_c().await.is_ok() {
                 coordinator.request_shutdown("收到 SIGINT (Ctrl+C)");
@@ -1728,41 +1886,88 @@ impl CtrlSockServer {
             fs::create_dir_all(parent)?;
         }
 
-        if sock_path.exists() {
-            if StdUnixStream::connect(&sock_path).is_ok() {
-                return Err(LifecycleError::CtrlSocketOccupied(sock_path));
+        #[cfg(unix)]
+        {
+            if sock_path.exists() {
+                if StdUnixStream::connect(&sock_path).is_ok() {
+                    return Err(LifecycleError::CtrlSocketOccupied(sock_path));
+                }
+                let _ = fs::remove_file(&sock_path);
             }
-            let _ = fs::remove_file(&sock_path);
-        }
 
-        let listener = UnixListener::bind(&sock_path)?;
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            let listener = UnixListener::bind(&sock_path)?;
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
 
-        let path_for_log = sock_path.clone();
-        let task = tokio::spawn(async move {
-            debug!(sock = %path_for_log.display(), "控制套接字已开始监听");
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let coord = Arc::clone(&coordinator);
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_ctrl_conn(stream, coord).await {
-                                debug!(error = %e, "ctrl.sock 连接处理结束");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "ctrl.sock accept 错误");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+            let path_for_log = sock_path.clone();
+            let task = tokio::spawn(async move {
+                debug!(sock = %path_for_log.display(), "控制套接字已开始监听");
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let coord = Arc::clone(&coordinator);
+                            tokio::spawn(async move {
+                                let (rd, wr) = stream.into_split();
+                                if let Err(e) = handle_ctrl_conn(rd, wr, coord).await {
+                                    debug!(error = %e, "ctrl.sock 连接处理结束");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "ctrl.sock accept 错误");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        Ok(Self {
-            sock_path,
-            task: Some(task),
-        })
+            Ok(Self {
+                sock_path,
+                task: Some(task),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(existing) = fs::read_to_string(&sock_path) {
+                let addr = existing.trim();
+                if !addr.is_empty() && std::net::TcpStream::connect(addr).is_ok() {
+                    return Err(LifecycleError::CtrlSocketOccupied(sock_path));
+                }
+                let _ = fs::remove_file(&sock_path);
+            }
+
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            std_listener.set_nonblocking(true)?;
+            let local_addr = std_listener.local_addr()?;
+            let listener = TcpListener::from_std(std_listener)?;
+            fs::write(&sock_path, format!("{local_addr}\n"))?;
+
+            let path_for_log = sock_path.clone();
+            let task = tokio::spawn(async move {
+                debug!(sock = %path_for_log.display(), addr = %local_addr, "本地控制服务已开始监听");
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let coord = Arc::clone(&coordinator);
+                            tokio::spawn(async move {
+                                let (rd, wr) = stream.into_split();
+                                if let Err(e) = handle_ctrl_conn(rd, wr, coord).await {
+                                    debug!(error = %e, "ctrl 连接处理结束");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "ctrl accept 错误");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                sock_path,
+                task: Some(task),
+            })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1817,11 +2022,15 @@ fn parse_ctrl_line(line: &str) -> Result<CtrlRequest, String> {
         .map_err(|e| format!("无效的控制命令: {e}"))
 }
 
-async fn handle_ctrl_conn(
-    stream: UnixStream,
+async fn handle_ctrl_conn<R, W>(
+    rd: R,
+    mut wr: W,
     coordinator: Arc<ShutdownCoordinator>,
-) -> Result<(), LifecycleError> {
-    let (rd, mut wr) = stream.into_split();
+) -> Result<(), LifecycleError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(rd);
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
@@ -1928,19 +2137,45 @@ async fn handle_ctrl_conn(
     Ok(())
 }
 
-/// Sends an `unmount` request to a running `anymacfs` instance over `ctrl.sock`.
-pub async fn trigger_unmount_via_sock(
+#[cfg(unix)]
+async fn connect_ctrl_stream(
     sock_path: &Path,
-    target_or_mount: Option<&str>,
-    force: bool,
-) -> Result<CtrlUnmountResponse, LifecycleError> {
+) -> Result<(tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf), LifecycleError> {
     let stream = UnixStream::connect(sock_path).await.map_err(|e| {
         LifecycleError::CtrlSocket(format!(
             "无法连接控制套接字 {}: {e}（请确认 anymacfs 正在运行）",
             sock_path.display()
         ))
     })?;
-    let (rd, mut wr) = stream.into_split();
+    Ok(stream.into_split())
+}
+
+#[cfg(not(unix))]
+async fn connect_ctrl_stream(
+    sock_path: &Path,
+) -> Result<(tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf), LifecycleError> {
+    let raw = fs::read_to_string(sock_path).map_err(|e| {
+        LifecycleError::CtrlSocket(format!(
+            "无法读取控制通道 {}: {e}（请确认 anymacfs 正在运行）",
+            sock_path.display()
+        ))
+    })?;
+    let addr = raw.trim();
+    let stream = TcpStream::connect(addr).await.map_err(|e| {
+        LifecycleError::CtrlSocket(format!(
+            "无法连接控制端点 {addr}: {e}（请确认 anymacfs 正在运行）"
+        ))
+    })?;
+    Ok(stream.into_split())
+}
+
+/// Sends an `unmount` request to a running `anymacfs` instance over `ctrl.sock`.
+pub async fn trigger_unmount_via_sock(
+    sock_path: &Path,
+    target_or_mount: Option<&str>,
+    force: bool,
+) -> Result<CtrlUnmountResponse, LifecycleError> {
+    let (rd, mut wr) = connect_ctrl_stream(sock_path).await?;
 
     let req = CtrlRequest::Unmount {
         target_or_mount: target_or_mount.map(str::to_string),
@@ -1969,13 +2204,7 @@ pub async fn trigger_unmount_via_sock(
 
 /// Queries live session status from a running `anymacfs` instance over `ctrl.sock`.
 pub async fn query_status_via_sock(sock_path: &Path) -> Result<CtrlStatusResponse, LifecycleError> {
-    let stream = UnixStream::connect(sock_path).await.map_err(|e| {
-        LifecycleError::CtrlSocket(format!(
-            "无法连接控制套接字 {}: {e}（当前可能无运行中的 anymacfs 实例）",
-            sock_path.display()
-        ))
-    })?;
-    let (rd, mut wr) = stream.into_split();
+    let (rd, mut wr) = connect_ctrl_stream(sock_path).await?;
 
     let mut payload = serde_json::to_vec(&CtrlRequest::Status)
         .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
@@ -2003,13 +2232,7 @@ pub async fn query_status_via_sock(sock_path: &Path) -> Result<CtrlStatusRespons
 pub async fn query_guest_agent_info_via_sock(
     sock_path: &Path,
 ) -> Result<(AgentEndpoint, [u8; 32]), LifecycleError> {
-    let stream = UnixStream::connect(sock_path).await.map_err(|e| {
-        LifecycleError::CtrlSocket(format!(
-            "无法连接控制套接字 {}: {e}（请确认 anymacfs 正在运行）",
-            sock_path.display()
-        ))
-    })?;
-    let (rd, mut wr) = stream.into_split();
+    let (rd, mut wr) = connect_ctrl_stream(sock_path).await?;
 
     let mut payload = serde_json::to_vec(&CtrlRequest::GuestAgentInfo)
         .map_err(|e| LifecycleError::CtrlSocket(e.to_string()))?;
@@ -3630,7 +3853,7 @@ where
     }
     let pre_heal_mp = cfg.mount_point.clone();
     let pre_heal_task = tokio::task::spawn_blocking(move || {
-        crate::fuse::session::heal_stale_mount(&pre_heal_mp)
+        crate::fuse::heal_stale_mount(&pre_heal_mp)
     });
 
     let mounted_volumes = if let Some(ref snap_name) = cfg.snapshot {
@@ -4552,7 +4775,7 @@ mod tests {
                                     let rh = FrameHeader::error(
                                         Opcode::MountVolumes,
                                         hdr.request_id,
-                                        libc::ENOENT,
+                                        WIRE_ENOENT,
                                     );
                                     write_frame(&mut wr, &rh, &[]).await.unwrap();
                                 } else {
@@ -4585,7 +4808,7 @@ mod tests {
                                 let rh = FrameHeader::error(
                                     hdr.opcode,
                                     hdr.request_id,
-                                    libc::ENOSYS,
+                                    WIRE_ENOSYS,
                                 );
                                 write_frame(&mut wr, &rh, &[]).await.unwrap();
                             }
@@ -4737,7 +4960,7 @@ mod tests {
                                 let rh = FrameHeader::error(
                                     hdr.opcode,
                                     hdr.request_id,
-                                    libc::ENOSYS,
+                                    WIRE_ENOSYS,
                                 );
                                 write_frame(&mut wr, &rh, &[]).await.unwrap();
                             }
@@ -4893,7 +5116,7 @@ mod tests {
                                     let rh = FrameHeader::error(
                                         Opcode::UnlockVolume,
                                         hdr.request_id,
-                                        libc::EACCES,
+                                        WIRE_EACCES,
                                     );
                                     write_frame(&mut wr, &rh, &[]).await.unwrap();
                                 }
@@ -4902,7 +5125,7 @@ mod tests {
                                 let rh = FrameHeader::error(
                                     hdr.opcode,
                                     hdr.request_id,
-                                    libc::ENOSYS,
+                                    WIRE_ENOSYS,
                                 );
                                 write_frame(&mut wr, &rh, &[]).await.unwrap();
                             }
@@ -4981,6 +5204,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn unmount_fuse_mountpoint_and_unified_fallback_sequence() {
         use std::os::unix::process::ExitStatusExt;
@@ -5163,7 +5387,7 @@ mod tests {
     fn map_mount_rpc_error_distinguishes_corestorage_from_other_enotsup() {
         let cs_err = map_mount_rpc_error(RpcError::RemoteErrno {
             opcode: anymacfs_proto::Opcode::MountVolumes,
-            errno: libc::ENOTSUP,
+            errno: WIRE_ENOTSUP,
             message: Some("检测到 CoreStorage 卷，无法挂载".to_string()),
         });
         assert!(matches!(cs_err, LifecycleError::CoreStorageUnsupported));
@@ -5171,7 +5395,7 @@ mod tests {
         let ntfs_msg = "当前 macOS Recovery 环境缺少 mount_ntfs，暂不支持挂载 NTFS 分区";
         let ntfs_err = map_mount_rpc_error(RpcError::RemoteErrno {
             opcode: anymacfs_proto::Opcode::MountVolumes,
-            errno: libc::ENOTSUP,
+            errno: WIRE_ENOTSUP,
             message: Some(ntfs_msg.to_string()),
         });
         assert!(matches!(ntfs_err, LifecycleError::Unsupported(ref m) if m == ntfs_msg));
@@ -5180,7 +5404,7 @@ mod tests {
 
         let empty_enotsup = map_mount_rpc_error(RpcError::RemoteErrno {
             opcode: anymacfs_proto::Opcode::MountSnapshot,
-            errno: libc::ENOTSUP,
+            errno: WIRE_ENOTSUP,
             message: None,
         });
         assert!(matches!(empty_enotsup, LifecycleError::Rpc(_)));
@@ -5188,7 +5412,7 @@ mod tests {
 
         let other_errno = map_mount_rpc_error(RpcError::RemoteErrno {
             opcode: anymacfs_proto::Opcode::MountVolumes,
-            errno: libc::EIO,
+            errno: WIRE_EIO,
             message: Some("CoreStorage I/O error".to_string()),
         });
         assert!(matches!(other_errno, LifecycleError::Rpc(_)));

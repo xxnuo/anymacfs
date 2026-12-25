@@ -416,8 +416,8 @@ impl RuntimeConfig {
         let mount = mount_args.unwrap_or(&cli.default_mount);
 
         let container = is_container_env();
-        let euid = unsafe { libc::geteuid() };
-        let egid = unsafe { libc::getegid() };
+        let euid = current_euid();
+        let egid = current_egid();
 
         let cache_dir = cli
             .cache_dir
@@ -634,23 +634,44 @@ impl RuntimeConfig {
         if let Some(p) = env_nonempty("ANYMACFS_QEMU_BIN") {
             return PathBuf::from(p);
         }
+        #[cfg(target_os = "windows")]
+        let bin_rel = "bin/qemu-system-x86_64.exe";
+        #[cfg(not(target_os = "windows"))]
+        let bin_rel = "bin/qemu-system-x86_64";
+
         if self.assets_dir_is_explicit() {
-            let candidate = self.assets_dir.join("bin/qemu-system-x86_64");
+            let candidate = self.assets_dir.join(bin_rel);
             if candidate.is_file() {
                 return candidate;
             }
         }
         if let Some(root) = self.extracted_runtime_root() {
-            let candidate = root.join("bin/qemu-system-x86_64");
+            let candidate = root.join(bin_rel);
             if candidate.is_file() {
                 return candidate;
             }
         }
-        let sys_bin = Path::new("/usr/local/bin/qemu-system-x86_64");
-        if sys_bin.is_file() {
-            return sys_bin.to_path_buf();
+        #[cfg(target_os = "windows")]
+        {
+            for sys_bin in [
+                r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+                r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
+            ] {
+                let p = Path::new(sys_bin);
+                if p.is_file() {
+                    return p.to_path_buf();
+                }
+            }
+            PathBuf::from("qemu-system-x86_64.exe")
         }
-        PathBuf::from("qemu-system-x86_64")
+        #[cfg(not(target_os = "windows"))]
+        {
+            let sys_bin = Path::new("/usr/local/bin/qemu-system-x86_64");
+            if sys_bin.is_file() {
+                return sys_bin.to_path_buf();
+            }
+            PathBuf::from("qemu-system-x86_64")
+        }
     }
 
     pub fn resolve_qemu_datadir(&self) -> Option<PathBuf> {
@@ -672,11 +693,27 @@ impl RuntimeConfig {
                 return Some(dir);
             }
         }
-        let sys_dir = Path::new("/usr/local/share/qemu");
-        if sys_dir.is_dir() {
-            return Some(sys_dir.to_path_buf());
+        #[cfg(target_os = "windows")]
+        {
+            for sys_dir in [
+                r"C:\Program Files\qemu\share",
+                r"C:\Program Files (x86)\qemu\share",
+            ] {
+                let p = Path::new(sys_dir);
+                if p.is_dir() {
+                    return Some(p.to_path_buf());
+                }
+            }
+            None
         }
-        None
+        #[cfg(not(target_os = "windows"))]
+        {
+            let sys_dir = Path::new("/usr/local/share/qemu");
+            if sys_dir.is_dir() {
+                return Some(sys_dir.to_path_buf());
+            }
+            None
+        }
     }
 
     pub fn resolve_opencore_dir(&self) -> PathBuf {
@@ -841,24 +878,109 @@ fn find_latest_extracted_runtime_dir(cache_dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+pub fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+pub fn current_egid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getegid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 pub fn is_container_env() -> bool {
-    Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists()
-        || Path::new("/cache").exists()
+    #[cfg(target_os = "windows")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists()
+            || Path::new("/cache").exists()
+    }
 }
 
+/// Returns `true` when hardware virtualization acceleration is available and accessible
+/// (`/dev/kvm` R/W on Linux, Windows Hypervisor Platform `WHPX` on Windows).
 pub fn probe_kvm_rw() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_ok()
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        probe_whpx_available()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
 }
 
-/// Returns `true` when running on a native Linux desktop GUI session (X11 or Wayland).
+#[cfg(target_os = "windows")]
+pub fn probe_whpx_available() -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    let dll_name: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
+    let hmod = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    if hmod.is_null() {
+        return false;
+    }
+    type WhvGetCapabilityFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+    let proc = unsafe { GetProcAddress(hmod, b"WHvGetCapability\0".as_ptr()) };
+    let present = if let Some(f) = proc {
+        let whv_get_cap: WhvGetCapabilityFn = unsafe { std::mem::transmute(f) };
+        // WHvCapabilityCodeHypervisorPresent = 0x00000000, buffer = u64 (BOOL in low 32 bits)
+        let mut cap_buf: u64 = 0;
+        let mut written: u32 = 0;
+        let hr = unsafe {
+            whv_get_cap(
+                0,
+                (&mut cap_buf as *mut u64).cast::<c_void>(),
+                std::mem::size_of::<u64>() as u32,
+                &mut written,
+            )
+        };
+        hr >= 0 && (cap_buf & 0xFFFF_FFFF) != 0
+    } else {
+        false
+    };
+    unsafe {
+        FreeLibrary(hmod);
+    }
+    present
+}
+
+/// Returns `true` when running on a native desktop GUI session (X11/Wayland on Linux, always true on Windows).
 pub fn has_desktop_gui_session() -> bool {
-    !is_container_env()
-        && (env_nonempty("WAYLAND_DISPLAY").is_some() || env_nonempty("DISPLAY").is_some())
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        !is_container_env()
+            && (env_nonempty("WAYLAND_DISPLAY").is_some() || env_nonempty("DISPLAY").is_some())
+    }
 }
 
 fn resolve_desktop_user_info<F, L, U>(
@@ -1014,13 +1136,27 @@ fn resolve_default_cache_dir<F>(container_mode: bool, euid: u32, get_env: F) -> 
 where
     F: Fn(&str) -> Option<String>,
 {
-    resolve_default_cache_dir_with(
-        container_mode,
-        euid,
-        get_env,
-        lookup_system_user_home,
-        lookup_system_uid_info,
-    )
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (container_mode, euid);
+        if let Some(local) = get_env("LOCALAPPDATA") {
+            return PathBuf::from(local).join("AnyMacFS").join("cache");
+        }
+        if let Some(profile) = get_env("USERPROFILE") {
+            return PathBuf::from(profile).join(".cache").join("anymacfs");
+        }
+        PathBuf::from(".tmp/cache")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_default_cache_dir_with(
+            container_mode,
+            euid,
+            get_env,
+            lookup_system_user_home,
+            lookup_system_uid_info,
+        )
+    }
 }
 
 fn resolve_default_run_dir<F>(
@@ -1032,16 +1168,27 @@ fn resolve_default_run_dir<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if container_mode {
-        return default_run_dir();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (container_mode, euid);
+        if let Some(local) = get_env("LOCALAPPDATA") {
+            return PathBuf::from(local).join("AnyMacFS").join("run");
+        }
+        cache_dir.join("run")
     }
-    if euid == 0 {
-        return PathBuf::from("/run/anymacfs");
+    #[cfg(not(target_os = "windows"))]
+    {
+        if container_mode {
+            return default_run_dir();
+        }
+        if euid == 0 {
+            return PathBuf::from("/run/anymacfs");
+        }
+        if let Some(xdg_rt) = get_env("XDG_RUNTIME_DIR") {
+            return PathBuf::from(xdg_rt).join("anymacfs");
+        }
+        cache_dir.join("run")
     }
-    if let Some(xdg_rt) = get_env("XDG_RUNTIME_DIR") {
-        return PathBuf::from(xdg_rt).join("anymacfs");
-    }
-    cache_dir.join("run")
 }
 
 fn lookup_passwd_home(username: &str, passwd_content: &str) -> Option<PathBuf> {
@@ -1115,7 +1262,18 @@ fn resolve_default_mount_point<F>(container_mode: bool, euid: u32, get_env: F) -
 where
     F: Fn(&str) -> Option<String>,
 {
-    resolve_default_mount_point_with(container_mode, euid, get_env, lookup_system_user_home)
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (container_mode, euid);
+        if let Some(profile) = get_env("USERPROFILE") {
+            return PathBuf::from(profile).join("MacDrives");
+        }
+        PathBuf::from("./MacDrives")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_default_mount_point_with(container_mode, euid, get_env, lookup_system_user_home)
+    }
 }
 
 pub fn parse_ram_size_mib(raw: &str) -> Result<u64, ConfigError> {
@@ -1372,6 +1530,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn xdg_and_container_default_path_resolution() {
         let env_full = |k: &str| -> Option<String> {
             match k {
@@ -1527,11 +1686,11 @@ mod tests {
             let expected_uid = env_nonempty("PUID")
                 .or_else(|| env_nonempty("SUDO_UID"))
                 .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or_else(|| unsafe { libc::geteuid() });
+                .unwrap_or_else(current_euid);
             let expected_gid = env_nonempty("PGID")
                 .or_else(|| env_nonempty("SUDO_GID"))
                 .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or_else(|| unsafe { libc::getegid() });
+                .unwrap_or_else(current_egid);
             assert_eq!(cfg.puid, expected_uid);
             assert_eq!(cfg.pgid, expected_gid);
         }

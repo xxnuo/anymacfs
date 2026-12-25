@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::collections::{HashSet, VecDeque};
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -77,19 +80,39 @@ pub(crate) fn parse_smaps_rollup_pss_bytes(content: &str) -> Option<u64> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_pss_bytes(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
     parse_smaps_rollup_pss_bytes(&text).filter(|&b| b > 0)
 }
 
 fn read_page_size() -> u64 {
-    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps > 0 { ps as u64 } else { 4096 }
+    #[cfg(target_os = "linux")]
+    {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { ps as u64 } else { 4096 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        4096
+    }
 }
 
 fn read_clk_tck() -> f64 {
-    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if tck > 0 { tck as f64 } else { 100.0 }
+    #[cfg(target_os = "linux")]
+    {
+        let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if tck > 0 { tck as f64 } else { 100.0 }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // GetProcessTimes returns 100-nanosecond intervals (10,000,000 ticks/sec).
+        10_000_000.0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        100.0
+    }
 }
 
 fn read_num_cpus() -> f64 {
@@ -99,6 +122,7 @@ fn read_num_cpus() -> f64 {
         .max(1.0)
 }
 
+#[cfg(target_os = "linux")]
 fn read_total_memory_bytes() -> u64 {
     let meminfo_bytes = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -131,6 +155,25 @@ fn read_total_memory_bytes() -> u64 {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn read_total_memory_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    if ok != 0 {
+        st.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_total_memory_bytes() -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
 fn read_child_pids(pid: u32) -> Vec<u32> {
     let task_dir = format!("/proc/{pid}/task");
     let Ok(entries) = fs::read_dir(&task_dir) else {
@@ -151,6 +194,7 @@ fn read_child_pids(pid: u32) -> Vec<u32> {
     children
 }
 
+#[cfg(target_os = "linux")]
 fn collect_live_procs(root_pid: u32, page_size: u64) -> Vec<ProcSample> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
@@ -194,6 +238,70 @@ fn collect_live_procs(root_pid: u32, page_size: u64) -> Vec<ProcSample> {
     }
 
     out
+}
+
+#[cfg(target_os = "windows")]
+fn collect_live_procs(root_pid: u32, _page_size: u64) -> Vec<ProcSample> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    fn ft_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    fn sample_handle(pid: u32, handle: windows_sys::Win32::Foundation::HANDLE, is_qemu: bool) -> Option<ProcSample> {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok_mem = unsafe { K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) };
+        let rss_bytes = if ok_mem != 0 {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        };
+        let mut c: FILETIME = unsafe { std::mem::zeroed() };
+        let mut e: FILETIME = unsafe { std::mem::zeroed() };
+        let mut k: FILETIME = unsafe { std::mem::zeroed() };
+        let mut u: FILETIME = unsafe { std::mem::zeroed() };
+        let ok_t = unsafe { GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) };
+        let total_ticks = if ok_t != 0 {
+            ft_to_u64(k).saturating_add(ft_to_u64(u))
+        } else {
+            0
+        };
+        Some(ProcSample {
+            pid,
+            total_ticks,
+            rss_bytes,
+            is_qemu,
+        })
+    }
+
+    let mut out = Vec::new();
+    let self_pid = std::process::id();
+    if root_pid == self_pid {
+        if let Some(s) = sample_handle(self_pid, unsafe { GetCurrentProcess() }, false) {
+            out.push(s);
+        }
+    } else {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, root_pid) };
+        if !h.is_null() {
+            if let Some(s) = sample_handle(root_pid, h, false) {
+                out.push(s);
+            }
+            unsafe { CloseHandle(h) };
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn collect_live_procs(_root_pid: u32, _page_size: u64) -> Vec<ProcSample> {
+    Vec::new()
 }
 
 fn collect_io_counters(snap: &WebSessionSnapshot) -> Vec<(String, u64, u64)> {
@@ -478,6 +586,7 @@ Pss_Dirty:         66152 kB
         assert_eq!(parse_smaps_rollup_pss_bytes("Pss: bad kB\n"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_proc_self_pss_is_positive_and_bounded_by_rss() {
         let pid = std::process::id();

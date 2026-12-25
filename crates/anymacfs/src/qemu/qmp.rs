@@ -1,11 +1,18 @@
+use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf as TcpReadHalf, OwnedWriteHalf as TcpWriteHalf};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf as UnixReadHalf, OwnedWriteHalf as UnixWriteHalf};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tracing::{debug, trace};
 
@@ -36,9 +43,65 @@ pub struct QmpStatus {
     pub singlestep: bool,
 }
 
+enum QmpReadHalf {
+    Tcp(TcpReadHalf),
+    #[cfg(unix)]
+    Unix(UnixReadHalf),
+}
+
+impl AsyncRead for QmpReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+enum QmpWriteHalf {
+    Tcp(TcpWriteHalf),
+    #[cfg(unix)]
+    Unix(UnixWriteHalf),
+}
+
+impl AsyncWrite for QmpWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
 pub struct QmpClient {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<QmpReadHalf>,
+    writer: QmpWriteHalf,
 }
 
 impl std::fmt::Debug for QmpClient {
@@ -49,22 +112,74 @@ impl std::fmt::Debug for QmpClient {
 
 #[allow(dead_code)]
 impl QmpClient {
-    /// Connects to a QEMU QMP Unix socket and completes `qmp_capabilities` negotiation.
+    /// Connects to a QEMU QMP endpoint (Unix socket path on Unix, or `tcp:host:port` on any OS)
+    /// and completes `qmp_capabilities` negotiation.
     pub async fn connect(sock_path: &Path, timeout: Duration) -> Result<Self, QmpError> {
+        if let Some(addr_str) = sock_path.to_str().and_then(|s| s.strip_prefix("tcp:")) {
+            let addr: SocketAddr = addr_str.parse().map_err(|e| {
+                QmpError::Protocol(format!("invalid QMP tcp address '{addr_str}': {e}"))
+            })?;
+            return Self::connect_tcp(addr, timeout).await;
+        }
+
+        #[cfg(unix)]
+        {
+            let start = Instant::now();
+            let stream = loop {
+                match UnixStream::connect(sock_path).await {
+                    Ok(s) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        if start.elapsed() >= timeout {
+                            return Err(QmpError::Timeout(format!(
+                                "connecting to QMP socket {} timed out: {e}",
+                                sock_path.display()
+                            )));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(e) => return Err(QmpError::Io(e)),
+                }
+            };
+            let (rd, wr) = stream.into_split();
+            Self::finish_handshake(
+                QmpReadHalf::Unix(rd),
+                QmpWriteHalf::Unix(wr),
+                timeout,
+                &sock_path.display().to_string(),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(QmpError::Protocol(format!(
+                "Unix QMP socket '{}' is not supported on this platform (use tcp:host:port)",
+                sock_path.display()
+            )))
+        }
+    }
+
+    /// Connects to a QEMU QMP TCP loopback endpoint and completes `qmp_capabilities` negotiation.
+    pub async fn connect_tcp(addr: SocketAddr, timeout: Duration) -> Result<Self, QmpError> {
         let start = Instant::now();
         let stream = loop {
-            match UnixStream::connect(sock_path).await {
+            match TcpStream::connect(addr).await {
                 Ok(s) => break s,
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::TimedOut
                     ) =>
                 {
                     if start.elapsed() >= timeout {
                         return Err(QmpError::Timeout(format!(
-                            "connecting to QMP socket {} timed out: {e}",
-                            sock_path.display()
+                            "connecting to QMP TCP {addr} timed out: {e}"
                         )));
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -72,8 +187,23 @@ impl QmpClient {
                 Err(e) => return Err(QmpError::Io(e)),
             }
         };
-
+        let _ = stream.set_nodelay(true);
         let (rd, wr) = stream.into_split();
+        Self::finish_handshake(
+            QmpReadHalf::Tcp(rd),
+            QmpWriteHalf::Tcp(wr),
+            timeout,
+            &format!("tcp:{addr}"),
+        )
+        .await
+    }
+
+    async fn finish_handshake(
+        rd: QmpReadHalf,
+        wr: QmpWriteHalf,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Self, QmpError> {
         let mut client = Self {
             reader: BufReader::new(rd),
             writer: wr,
@@ -91,7 +221,7 @@ impl QmpClient {
         trace!(greeting = %greeting, "received QMP greeting");
 
         client.execute("qmp_capabilities", None).await?;
-        debug!(path = %sock_path.display(), "QMP session negotiated");
+        debug!(endpoint = %label, "QMP session negotiated");
         Ok(client)
     }
 
@@ -284,7 +414,7 @@ pub fn extract_block_node_virtual_size(nodes: &[Value], node_name: &str) -> Opti
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

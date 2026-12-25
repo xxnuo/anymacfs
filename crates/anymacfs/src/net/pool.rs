@@ -2,11 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::control::{
@@ -24,6 +25,7 @@ use anymacfs_proto::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+#[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -97,6 +99,19 @@ impl fmt::Display for AgentEndpoint {
 // ============================================================================
 // Non-blocking AF_VSOCK async stream (Linux host) & unified AgentStream
 // ============================================================================
+
+#[cfg(target_os = "linux")]
+use vsock_impl::{AsyncVsockReadHalf, AsyncVsockStream, AsyncVsockWriteHalf};
+
+#[cfg(target_os = "linux")]
+mod vsock_impl {
+use std::io::{self, IoSlice};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{ready, Context, Poll};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const AF_VSOCK_LINUX: libc::c_int = 40;
 const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
@@ -456,11 +471,13 @@ impl AsyncWrite for AsyncVsockStream {
         Poll::Ready(shutdown_write_fd(self.inner.as_raw_fd()))
     }
 }
+}
 
 /// Unified host-side agent transport stream (`Tcp` or `Vsock`).
 #[derive(Debug)]
 pub enum AgentStream {
     Tcp(TcpStream),
+    #[cfg(target_os = "linux")]
     Vsock(AsyncVsockStream),
 }
 
@@ -471,6 +488,7 @@ impl AgentStream {
                 let (r, w) = s.into_split();
                 (AgentReadHalf::Tcp(r), AgentWriteHalf::Tcp(w))
             }
+            #[cfg(target_os = "linux")]
             Self::Vsock(s) => {
                 let (r, w) = s.into_split();
                 (AgentReadHalf::Vsock(r), AgentWriteHalf::Vsock(w))
@@ -479,10 +497,12 @@ impl AgentStream {
     }
 }
 
+#[cfg(unix)]
 impl AsRawFd for AgentStream {
     fn as_raw_fd(&self) -> RawFd {
         match self {
             Self::Tcp(s) => s.as_raw_fd(),
+            #[cfg(target_os = "linux")]
             Self::Vsock(s) => s.as_raw_fd(),
         }
     }
@@ -492,16 +512,19 @@ impl AsRawFd for AgentStream {
 #[derive(Debug)]
 pub enum AgentReadHalf {
     Tcp(OwnedReadHalf),
+    #[cfg(target_os = "linux")]
     Vsock(AsyncVsockReadHalf),
     /// Placeholder kept in `PooledConn::reader` once a multiplexed channel hands its real read
     /// half to the background demux task.
     Detached,
 }
 
+#[cfg(unix)]
 impl AgentReadHalf {
     fn raw_fd(&self) -> Option<RawFd> {
         match self {
             Self::Tcp(r) => Some(r.as_ref().as_raw_fd()),
+            #[cfg(target_os = "linux")]
             Self::Vsock(r) => Some(r.as_raw_fd()),
             Self::Detached => None,
         }
@@ -516,6 +539,7 @@ impl AsyncRead for AgentReadHalf {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(target_os = "linux")]
             Self::Vsock(r) => Pin::new(r).poll_read(cx, buf),
             Self::Detached => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -529,6 +553,7 @@ impl AsyncRead for AgentReadHalf {
 #[derive(Debug)]
 pub enum AgentWriteHalf {
     Tcp(OwnedWriteHalf),
+    #[cfg(target_os = "linux")]
     Vsock(AsyncVsockWriteHalf),
 }
 
@@ -540,6 +565,7 @@ impl AsyncWrite for AgentWriteHalf {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(target_os = "linux")]
             Self::Vsock(w) => Pin::new(w).poll_write(cx, buf),
         }
     }
@@ -551,6 +577,7 @@ impl AsyncWrite for AgentWriteHalf {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(w) => Pin::new(w).poll_write_vectored(cx, buf_slice_check(bufs)),
+            #[cfg(target_os = "linux")]
             Self::Vsock(w) => Pin::new(w).poll_write_vectored(cx, bufs),
         }
     }
@@ -558,6 +585,7 @@ impl AsyncWrite for AgentWriteHalf {
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Tcp(w) => w.is_write_vectored(),
+            #[cfg(target_os = "linux")]
             Self::Vsock(w) => w.is_write_vectored(),
         }
     }
@@ -565,6 +593,7 @@ impl AsyncWrite for AgentWriteHalf {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(target_os = "linux")]
             Self::Vsock(w) => Pin::new(w).poll_flush(cx),
         }
     }
@@ -572,6 +601,7 @@ impl AsyncWrite for AgentWriteHalf {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(target_os = "linux")]
             Self::Vsock(w) => Pin::new(w).poll_shutdown(cx),
         }
     }
@@ -758,7 +788,10 @@ struct MuxState {
     write_queue: StdMutex<WriteQueue>,
     dead: AtomicBool,
     /// Private dup of the socket used only to `shutdown(2)` it from any context.
+    #[cfg(unix)]
     kill_fd: OwnedFd,
+    #[cfg(not(unix))]
+    kill_notify: tokio::sync::Notify,
     /// Coalesced-write telemetry (frames written inside multi-frame batches / batch count).
     coalesced_frames: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -767,8 +800,13 @@ struct MuxState {
 impl MuxState {
     fn kill(&self) {
         self.dead.store(true, Ordering::Release);
+        #[cfg(unix)]
         unsafe {
             libc::shutdown(self.kill_fd.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        #[cfg(not(unix))]
+        {
+            self.kill_notify.notify_waiters();
         }
     }
 
@@ -953,7 +991,16 @@ impl Drop for CallGuard<'_> {
 async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
     let (kind, msg) = loop {
         let mut hb = [0u8; HEADER_LEN];
-        if let Err(e) = rd.read_exact(&mut hb).await {
+        #[cfg(unix)]
+        let read_hdr_res = rd.read_exact(&mut hb).await;
+        #[cfg(not(unix))]
+        let read_hdr_res = tokio::select! {
+            res = rd.read_exact(&mut hb) => res,
+            _ = state.kill_notify.notified() => {
+                break (std::io::ErrorKind::ConnectionAborted, "multiplexed channel killed".to_string());
+            }
+        };
+        if let Err(e) = read_hdr_res {
             break (e.kind(), format!("agent connection read failed: {e}"));
         }
         let hdr = match FrameHeader::decode(&hb) {
@@ -994,6 +1041,7 @@ async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
     state.fail_all(kind, &msg);
 }
 
+#[cfg(unix)]
 fn dup_owned_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     let r = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if r < 0 {
@@ -1004,17 +1052,31 @@ fn dup_owned_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
 
 /// Starts the background reader for a freshly authenticated stream.
 fn start_mux(rd: AgentReadHalf) -> std::io::Result<Arc<MuxState>> {
-    let fd = rd.raw_fd().ok_or_else(|| {
-        std::io::Error::new(
+    #[cfg(unix)]
+    let kill_fd = {
+        let fd = rd.raw_fd().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot start multiplexer on detached read half",
+            )
+        })?;
+        dup_owned_fd(fd)?
+    };
+    #[cfg(not(unix))]
+    if matches!(rd, AgentReadHalf::Detached) {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cannot start multiplexer on detached read half",
-        )
-    })?;
+        ));
+    }
     let state = Arc::new(MuxState {
         pending: PendingTable::new(),
         write_queue: StdMutex::new(WriteQueue::new()),
         dead: AtomicBool::new(false),
-        kill_fd: dup_owned_fd(fd)?,
+        #[cfg(unix)]
+        kill_fd,
+        #[cfg(not(unix))]
+        kill_notify: tokio::sync::Notify::new(),
         coalesced_frames: AtomicU64::new(0),
         coalesced_batches: AtomicU64::new(0),
     });
@@ -1050,7 +1112,10 @@ fn remote_error(opcode: Opcode, hdr: &FrameHeader, payload: &[u8]) -> RpcError {
 
 pub struct PooledConn {
     pub role: ChannelRole,
+    #[cfg(unix)]
     pub raw_fd: RawFd,
+    #[cfg(not(unix))]
+    pub raw_fd: isize,
     /// Serializes request/response exchanges on non-multiplexed channels (`Ctrl`, `Shell`).
     pub rpc_lock: Mutex<()>,
     /// Real read half on non-multiplexed channels (`Ctrl`, `Shell`). On multiplexed channels the
@@ -1106,7 +1171,10 @@ impl PooledConn {
                 ))
             })??;
 
+        #[cfg(unix)]
         let raw_fd = stream.as_raw_fd();
+        #[cfg(not(unix))]
+        let raw_fd: isize = 0;
         let (reader, writer) = stream.into_split();
 
         let mut conn = Self {
@@ -1732,10 +1800,16 @@ async fn connect_endpoint(endpoint: AgentEndpoint) -> std::io::Result<AgentStrea
             configure_tcp_socket(&stream);
             Ok(AgentStream::Tcp(stream))
         }
+        #[cfg(target_os = "linux")]
         AgentEndpoint::Vsock { cid, port } => {
             let stream = AsyncVsockStream::connect(cid, port).await?;
             Ok(AgentStream::Vsock(stream))
         }
+        #[cfg(not(target_os = "linux"))]
+        AgentEndpoint::Vsock { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "AF_VSOCK is not supported on this platform",
+        )),
     }
 }
 
@@ -1744,34 +1818,37 @@ fn configure_tcp_socket(stream: &TcpStream) {
         warn!(error = %e, "failed to set TCP_NODELAY on agent socket");
     }
 
-    let fd = stream.as_raw_fd();
-    let buf_sz: libc::c_int = SOCKET_BUF_BYTES;
-    unsafe {
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&buf_sz as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        ) != 0
-        {
-            debug!(
-                errno = std::io::Error::last_os_error().raw_os_error(),
-                "SO_SNDBUF 4MiB hint returned error (non-fatal)"
-            );
-        }
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&buf_sz as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        ) != 0
-        {
-            debug!(
-                errno = std::io::Error::last_os_error().raw_os_error(),
-                "SO_RCVBUF 4MiB hint returned error (non-fatal)"
-            );
+    #[cfg(unix)]
+    {
+        let fd = stream.as_raw_fd();
+        let buf_sz: libc::c_int = SOCKET_BUF_BYTES;
+        unsafe {
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&buf_sz as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) != 0
+            {
+                debug!(
+                    errno = std::io::Error::last_os_error().raw_os_error(),
+                    "SO_SNDBUF 4MiB hint returned error (non-fatal)"
+                );
+            }
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&buf_sz as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) != 0
+            {
+                debug!(
+                    errno = std::io::Error::last_os_error().raw_os_error(),
+                    "SO_RCVBUF 4MiB hint returned error (non-fatal)"
+                );
+            }
         }
     }
 }
@@ -2241,6 +2318,10 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
+    const POSIX_ENOENT: i32 = 2;
+    const POSIX_EACCES: i32 = 13;
+    const POSIX_ENOSYS: i32 = 38;
+
     async fn spawn_mock_agent(expected_token: [u8; 32]) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2278,7 +2359,7 @@ mod tests {
                                     let rh = FrameHeader::error(
                                         Opcode::Auth,
                                         hdr.request_id,
-                                        libc::EACCES,
+                                        POSIX_EACCES,
                                     );
                                     write_frame(&mut wr, &rh, &[]).await.unwrap();
                                 }
@@ -2432,7 +2513,7 @@ mod tests {
                                 let rh = FrameHeader::error(
                                     hdr.opcode,
                                     hdr.request_id,
-                                    libc::ENOSYS,
+                                    POSIX_ENOSYS,
                                 );
                                 write_frame(&mut wr, &rh, &[]).await.unwrap();
                             }
@@ -2682,7 +2763,7 @@ mod tests {
                                 );
                                 write_frame(&mut *w, &rh, &body).await.unwrap();
                             } else {
-                                let rh = FrameHeader::error(Opcode::Auth, hdr.request_id, libc::EACCES);
+                                let rh = FrameHeader::error(Opcode::Auth, hdr.request_id, POSIX_EACCES);
                                 write_frame(&mut *w, &rh, &[]).await.unwrap();
                             }
                             continue;
@@ -2776,7 +2857,7 @@ mod tests {
         let handler: Handler = Arc::new(|hdr, payload, wr| {
             tokio::spawn(async move {
                 if hdr.opcode == Opcode::Unlink {
-                    let rh = FrameHeader::error(hdr.opcode, hdr.request_id, libc::ENOENT);
+                    let rh = FrameHeader::error(hdr.opcode, hdr.request_id, POSIX_ENOENT);
                     let mut w = wr.lock().await;
                     write_frame(&mut *w, &rh, &[]).await.unwrap();
                 } else {
@@ -2793,7 +2874,7 @@ mod tests {
         let mut out = vec![9u8; 4];
         match conn.call_into(Opcode::Unlink, 0, b"x", &mut out).await {
             Err(RpcError::RemoteErrno { errno, opcode, .. }) => {
-                assert_eq!(errno, libc::ENOENT);
+                assert_eq!(errno, POSIX_ENOENT);
                 assert_eq!(opcode, Opcode::Unlink);
             }
             other => panic!("expected RemoteErrno, got {other:?}"),
@@ -3072,6 +3153,7 @@ mod tests {
         assert_eq!(AgentEndpoint::parse_str("vsock://bad"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn async_vsock_stream_vectored_write_and_large_frame_roundtrip() {
         // Exercise AsyncVsockStream (AsyncFd<OwnedFd> + libc::writev + uninit read) over a

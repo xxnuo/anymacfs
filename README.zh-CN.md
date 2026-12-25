@@ -1,9 +1,9 @@
-# anymacfs — 在 Linux 上完整读写 macOS APFS、HFS+、FileVault 加密盘与 DMG 镜像
+# anymacfs — 在 Linux 与 Windows 上完整读写 macOS APFS、HFS+、FileVault 加密盘与 DMG 镜像
 
 [English](README.md) | 简体中文 | [llms.txt](llms.txt)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](#快速开始)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-lightgrey.svg)](#快速开始)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](Cargo.toml)
 [![Filesystems](https://img.shields.io/badge/filesystems-APFS%20%7C%20FileVault%20%7C%20HFS%2B%20%7C%20CoreStorage%20%7C%20DMG-informational.svg)](#支持格式与文件系统)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg)](docker/docker-compose.yml)
@@ -50,12 +50,26 @@ flowchart LR
 
 ## 快速开始
 
-### 方式一：Linux 桌面端（X11 / Wayland）
+### 方式一：桌面端（Linux X11 / Wayland 与 Windows 10/11）
 
 ```bash
-# 零参数启动，自动打开原生图形控制台
-# （默认开启 1~2 秒极速启动与 ~/MacDrives 挂载目录；直通裸块设备 /dev/sdX 时可加 sudo）
+# Linux：零参数启动，自动打开原生 GTK4 图形控制台
 ./dist/anymacfs
+```
+
+```powershell
+# Windows：首次安装 WinFsp 驱动即可；提供原生 Win32 桌面端 anymacfs.exe 与控制台入口 anymacfs-cli.exe
+# （纯 Rust 只读无需开启虚拟化；完整读写需启用“Windows 虚拟机监控程序平台 / WHPX”）
+winget install WinFsp.WinFsp
+
+# 零虚拟机纯 Rust 毫秒只读挂载至盘符或目录
+anymacfs-cli.exe mount --engine native --read-only .\mac-backup.dmg M:
+
+# 通过内嵌 QEMU + WHPX 完整读写挂载 APFS / FileVault 盘或镜像
+anymacfs-cli.exe mount --engine vm .\apfs-disk.img R:
+
+# 一键构建内嵌 QEMU 的 Windows 发行版（产出 dist\windows-x64\anymacfs.exe + anymacfs-cli.exe）
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
 ### 方式二：Docker Compose（Web 控制台 `http://127.0.0.1:8080`）

@@ -53,6 +53,19 @@ pub fn install_desktop_tray(store: AppStore) {
         return;
     }
     set_quit_mode(QuitMode::Explicit);
+    #[cfg(target_os = "windows")]
+    {
+        nsh_core::element::desktop::on_reopen(move || {
+            store.tray_popup_open.set(false);
+            store.main_window_open.set(true);
+        });
+        nsh_core::element::desktop::on_quit_request(move || {
+            store.request_safe_quit();
+        });
+        nsh_core::element::desktop::on_app_quit(|| async {
+            crate::backend::run_quit_hook();
+        });
+    }
     effect(move || {
         let lang = store.lang.get();
         let tooltip = tray_tooltip(store);

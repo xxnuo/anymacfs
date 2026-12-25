@@ -522,8 +522,9 @@ impl WebSessionSnapshot {
         let runtime_mode = detect_runtime_mode();
         let kvm_available = crate::config::probe_kvm_rw();
         let desktop_gui = crate::config::has_desktop_gui_session();
-        let effective_uid = unsafe { libc::geteuid() };
-        let can_elevate = effective_uid != 0 && crate::desktop::can_elevate_via_pkexec();
+        let privileged = crate::desktop::is_privileged_user();
+        let effective_uid = if privileged { 0 } else { 1000 };
+        let can_elevate = !privileged && crate::desktop::can_elevate_via_pkexec();
         let snapshot_cached = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
             .ok()
             .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
@@ -1668,6 +1669,61 @@ pub(crate) fn scan_sys_block_names(sys_block_dir: &Path) -> BTreeSet<String> {
     out
 }
 
+#[cfg(target_os = "windows")]
+fn scan_windows_physical_drives() -> BTreeSet<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let mut out = BTreeSet::new();
+    for idx in 0..32u32 {
+        let path = format!(r"\\.\PhysicalDrive{idx}");
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0, // metadata-only probe; works even without admin on existing drives
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(h) };
+            out.insert(path);
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            out.insert(path);
+        }
+    }
+    out
+}
+
+fn scan_host_hotplug_devices(sys_block_dir: &Path) -> BTreeSet<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = sys_block_dir;
+        scan_windows_physical_drives()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        scan_sys_block_names(sys_block_dir)
+    }
+}
+
+fn format_hotplug_dev_path(name: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        name.to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("/dev/{name}")
+    }
+}
+
 /// Parses a `/proc/self/mountinfo`-like file into a set of `(mount_source, mount_point)` pairs
 /// for `/dev/*` sources. Pure procfs/RAM read (zero block-device I/O).
 pub(crate) fn read_dev_mountinfo_signature(mountinfo_path: &Path) -> BTreeSet<(String, String)> {
@@ -1862,7 +1918,7 @@ pub(crate) fn spawn_web_background_monitors(
         let mountinfo = PathBuf::from("/proc/self/mountinfo");
         let mut known = tokio::task::spawn_blocking({
             let p = sys_block.clone();
-            move || scan_sys_block_names(&p)
+            move || scan_host_hotplug_devices(&p)
         })
         .await
         .unwrap_or_default();
@@ -1883,7 +1939,7 @@ pub(crate) fn spawn_web_background_monitors(
             let m = mountinfo.clone();
             let (current, mount_sig) = tokio::task::spawn_blocking(move || {
                 (
-                    scan_sys_block_names(&p),
+                    scan_host_hotplug_devices(&p),
                     read_dev_mountinfo_signature(&m),
                 )
             })
@@ -1910,7 +1966,7 @@ pub(crate) fn spawn_web_background_monitors(
             }
 
             if let Some(new_dev_name) = added.first() {
-                let dev_path = format!("/dev/{new_dev_name}");
+                let dev_path = format_hotplug_dev_path(new_dev_name);
                 info!(device = %dev_path, "热插拔监控检测到新接入块设备，刷新磁盘列表");
                 let disks_res = hotplug_state.controller.list_disks().await;
 
@@ -1937,7 +1993,7 @@ pub(crate) fn spawn_web_background_monitors(
                 let mut has_new_apple_disk = false;
                 if let Ok(ref res) = disks_res {
                     let added_paths: BTreeSet<String> =
-                        added.iter().map(|n| format!("/dev/{n}")).collect();
+                        added.iter().map(|n| format_hotplug_dev_path(n)).collect();
                     let matching: Vec<&HostDiskInfo> = res
                         .disks
                         .iter()
@@ -3236,6 +3292,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn idle_sleep_skips_when_mount_is_busy_with_child_cwd() {
         let busy_dir = PathBuf::from(format!(".tmp/idle-busy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&busy_dir);

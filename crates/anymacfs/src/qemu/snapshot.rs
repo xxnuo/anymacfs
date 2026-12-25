@@ -1,8 +1,12 @@
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -398,40 +402,48 @@ pub fn prewarm_snapshot_files(cache_dir: &Path) -> usize {
 }
 
 pub(crate) fn prewarm_snapshot_files_unconditional(cache_dir: &Path) -> usize {
-    let root = snapshots_root(cache_dir);
-    let Ok(entries) = fs::read_dir(&root) else {
-        return 0;
-    };
-    let mut advised = 0usize;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let paths = SnapshotPaths::from_dir(&dir);
-        for target in [&paths.vmstate_bin, &paths.ovmf_vars] {
-            let Ok(meta) = fs::metadata(target) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() == 0 {
+    #[cfg(target_os = "linux")]
+    {
+        let root = snapshots_root(cache_dir);
+        let Ok(entries) = fs::read_dir(&root) else {
+            return 0;
+        };
+        let mut advised = 0usize;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
                 continue;
             }
-            if let Ok(file) = File::open(target) {
-                let rc = unsafe {
-                    libc::posix_fadvise(
-                        file.as_raw_fd(),
-                        0,
-                        meta.len() as libc::off_t,
-                        libc::POSIX_FADV_WILLNEED,
-                    )
+            let paths = SnapshotPaths::from_dir(&dir);
+            for target in [&paths.vmstate_bin, &paths.ovmf_vars] {
+                let Ok(meta) = fs::metadata(target) else {
+                    continue;
                 };
-                if rc == 0 {
-                    advised += 1;
+                if !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                if let Ok(file) = File::open(target) {
+                    let rc = unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            0,
+                            meta.len() as libc::off_t,
+                            libc::POSIX_FADV_WILLNEED,
+                        )
+                    };
+                    if rc == 0 {
+                        advised += 1;
+                    }
                 }
             }
         }
+        advised
     }
-    advised
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cache_dir;
+        0
+    }
 }
 
 pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<SnapshotMeta, String> {
@@ -502,12 +514,23 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
             }
             // Enforce read-only permissions (0444 or stricter) so cached ram.bin cannot be
             // accidentally mutated by a writable mapping.
-            let ram_mode = ram_meta.permissions().mode() & 0o777;
-            if (ram_mode & 0o222) != 0 {
-                return Err(format!(
-                    "{RAM_FILENAME} has writable permissions {:04o} (expected read-only 0444)",
-                    ram_mode
-                ));
+            #[cfg(target_os = "linux")]
+            {
+                let ram_mode = ram_meta.permissions().mode() & 0o777;
+                if (ram_mode & 0o222) != 0 {
+                    return Err(format!(
+                        "{RAM_FILENAME} has writable permissions {:04o} (expected read-only 0444)",
+                        ram_mode
+                    ));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if !ram_meta.permissions().readonly() {
+                    return Err(format!(
+                        "{RAM_FILENAME} is writable (expected read-only)"
+                    ));
+                }
             }
         }
         SnapshotMode::Zstd => {
@@ -748,13 +771,16 @@ pub fn read_snapshot_token(path: &Path) -> Result<Zeroizing<[u8; 32]>, SnapshotE
             path.display()
         )));
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(SnapshotError::InvalidToken(format!(
-            "{} has insecure permissions {:04o} (expected 0600)",
-            path.display(),
-            mode
-        )));
+    #[cfg(target_os = "linux")]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(SnapshotError::InvalidToken(format!(
+                "{} has insecure permissions {:04o} (expected 0600)",
+                path.display(),
+                mode
+            )));
+        }
     }
 
     let raw = Zeroizing::new(fs::read(path)?);
@@ -792,15 +818,16 @@ pub fn write_snapshot_token_atomic(dir: &Path, token: &[u8; 32]) -> Result<(), S
     let tmp_path = dir.join(format!("{TOKEN_FILENAME}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    open_opts.mode(0o600);
+    let mut file = open_opts.open(&tmp_path)?;
     file.write_all(token)?;
     file.sync_all()?;
     drop(file);
 
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp_path, dir.join(TOKEN_FILENAME))?;
     Ok(())
@@ -813,11 +840,11 @@ pub fn write_snapshot_meta_atomic(dir: &Path, meta: &SnapshotMeta) -> Result<(),
     let _ = fs::remove_file(&tmp_path);
 
     let bytes = serde_json::to_vec_pretty(meta)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&tmp_path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    open_opts.mode(0o644);
+    let mut file = open_opts.open(&tmp_path)?;
     file.write_all(&bytes)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
@@ -835,7 +862,7 @@ pub fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), SnapshotError> {
     let _ = fs::remove_file(&tmp_path);
 
     fs::copy(src, &tmp_path)?;
-    let f = File::open(&tmp_path)?;
+    let f = fs::OpenOptions::new().read(true).write(true).open(&tmp_path)?;
     f.sync_all()?;
     drop(f);
 
@@ -894,6 +921,31 @@ pub fn set_dir_nocow(dir: &Path) {
     crate::disk::try_set_nocow(dir);
 }
 
+fn lock_file_readonly(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms)
+    }
+}
+
+fn remove_possibly_readonly(path: &Path) {
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
 /// Verifies `tmp_ram` size, flushes it to disk, locks permissions to `0444`, and atomically
 /// renames it to `dst_ram`. Caller MUST have already terminated the `share=on` QEMU process.
 pub fn finalize_ram_file_readonly(
@@ -910,12 +962,12 @@ pub fn finalize_ram_file_readonly(
             expected_bytes
         )));
     }
-    let f = File::open(tmp_ram)?;
+    let f = fs::OpenOptions::new().read(true).write(true).open(tmp_ram)?;
     f.sync_all()?;
     drop(f);
 
-    fs::set_permissions(tmp_ram, fs::Permissions::from_mode(0o444))?;
-    let _ = fs::remove_file(dst_ram);
+    lock_file_readonly(tmp_ram)?;
+    remove_possibly_readonly(dst_ram);
     fs::rename(tmp_ram, dst_ram)?;
     Ok(())
 }
@@ -929,18 +981,26 @@ fn is_all_zero(buf: &[u8]) -> bool {
 }
 
 /// Probes available writable bytes on `dir` using POSIX `statvfs(2)`.
-/// Returns `None` if `dir` does not exist or is mounted read-only.
+/// Returns `None` if `dir` does not exist, is mounted read-only, or on non-Linux hosts.
 pub fn probe_dir_avail_bytes(dir: &Path) -> Option<u64> {
-    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return None;
+        }
+        if (st.f_flag & libc::ST_RDONLY) != 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
     }
-    if (st.f_flag & libc::ST_RDONLY) != 0 {
-        return None;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        None
     }
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 /// Sequentially copies `expected_bytes` from `src` (starting at offset 0) into `tmp_ram`, skipping
@@ -956,12 +1016,12 @@ pub fn copy_sparse_to_readonly(
     const CHUNK_SIZE: usize = 1024 * 1024;
 
     src.seek(SeekFrom::Start(0))?;
-    let _ = fs::remove_file(tmp_ram);
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(tmp_ram)?;
+    remove_possibly_readonly(tmp_ram);
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    open_opts.mode(0o644);
+    let mut dst = open_opts.open(tmp_ram)?;
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut total_read: u64 = 0;
@@ -1014,8 +1074,8 @@ pub fn copy_sparse_to_readonly(
     dst.sync_all()?;
     drop(dst);
 
-    fs::set_permissions(tmp_ram, fs::Permissions::from_mode(0o444))?;
-    let _ = fs::remove_file(dst_ram);
+    lock_file_readonly(tmp_ram)?;
+    remove_possibly_readonly(dst_ram);
     fs::rename(tmp_ram, dst_ram)?;
 
     Ok((written_bytes, sparse_zero_bytes))
@@ -1175,15 +1235,21 @@ mod tests {
         write_snapshot_token_atomic(&tmp, &token).unwrap();
 
         let token_path = tmp.join(TOKEN_FILENAME);
-        let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(target_os = "linux")]
+        {
+            let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let loaded = read_snapshot_token(&token_path).unwrap();
         assert_eq!(*loaded, token);
 
-        // Overly permissive permissions must be rejected
-        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_snapshot_token(&token_path).is_err());
+        // Overly permissive permissions must be rejected on Linux
+        #[cfg(target_os = "linux")]
+        {
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_snapshot_token(&token_path).is_err());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1242,11 +1308,16 @@ mod tests {
         bad.recovery_bus = RecoveryBus::Sata;
         assert!(!is_snapshot_valid(&dir, &bad));
 
-        // Permissive token permissions invalidate snapshot
-        fs::set_permissions(dir.join(TOKEN_FILENAME), fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(!is_snapshot_valid(&dir, &exp));
-        fs::set_permissions(dir.join(TOKEN_FILENAME), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(is_snapshot_valid(&dir, &exp));
+        // Permissive token permissions invalidate snapshot on Linux
+        #[cfg(target_os = "linux")]
+        {
+            fs::set_permissions(dir.join(TOKEN_FILENAME), fs::Permissions::from_mode(0o640))
+                .unwrap();
+            assert!(!is_snapshot_valid(&dir, &exp));
+            fs::set_permissions(dir.join(TOKEN_FILENAME), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(is_snapshot_valid(&dir, &exp));
+        }
 
         // Empty vmstate.zst invalidates snapshot
         fs::write(dir.join(VMSTATE_FILENAME), b"").unwrap();
@@ -1413,10 +1484,13 @@ mod tests {
         fs::write(&tmp_ram, vec![0xABu8; 1024 * 1024]).unwrap();
         finalize_ram_file_readonly(&tmp_ram, &paths.ram_bin, 1024 * 1024).unwrap();
         assert!(!tmp_ram.exists());
+        #[cfg(target_os = "linux")]
         assert_eq!(
             fs::metadata(&paths.ram_bin).unwrap().permissions().mode() & 0o777,
             0o444
         );
+        #[cfg(not(target_os = "linux"))]
+        assert!(fs::metadata(&paths.ram_bin).unwrap().permissions().readonly());
 
         fs::write(&paths.vmstate_bin, b"qemu-vmstate-bin").unwrap();
         fs::write(&paths.ovmf_vars, b"ovmf-vars").unwrap();
@@ -1438,13 +1512,20 @@ mod tests {
         assert!(err_mode.contains("snapshot_mode"), "unexpected: {err_mode}");
 
         // Writable ram.bin must be rejected (protects against CoW mutation bugs)
+        #[cfg(target_os = "linux")]
         fs::set_permissions(&paths.ram_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut perms = fs::metadata(&paths.ram_bin).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&paths.ram_bin, perms).unwrap();
+        }
         let err_perm = validate_snapshot(&snap_dir, &exp).unwrap_err();
         assert!(err_perm.contains("writable"), "unexpected: {err_perm}");
 
         // Wrong ram.bin size must be rejected
         fs::write(&paths.ram_bin, b"too-short").unwrap();
-        fs::set_permissions(&paths.ram_bin, fs::Permissions::from_mode(0o444)).unwrap();
+        lock_file_readonly(&paths.ram_bin).unwrap();
         let err_sz = validate_snapshot(&snap_dir, &exp).unwrap_err();
         assert!(err_sz.contains("size mismatch"), "unexpected: {err_sz}");
 
@@ -1482,10 +1563,13 @@ mod tests {
         assert_eq!(written, 1024 * 1024);
         assert_eq!(skipped, 3 * 1024 * 1024);
         assert!(!tmp_ram.exists());
+        #[cfg(target_os = "linux")]
         assert_eq!(
             fs::metadata(&dst_ram).unwrap().permissions().mode() & 0o777,
             0o444
         );
+        #[cfg(not(target_os = "linux"))]
+        assert!(fs::metadata(&dst_ram).unwrap().permissions().readonly());
         let dumped = fs::read(&dst_ram).unwrap();
         assert_eq!(dumped.len(), total as usize);
         assert_eq!(dumped, expected);
@@ -1495,6 +1579,7 @@ mod tests {
         assert!(validate_x_ignore_shared_vmstate_size(2_500_000, four_gib).is_ok());
         assert!(validate_x_ignore_shared_vmstate_size(0, four_gib).is_err());
         assert!(validate_x_ignore_shared_vmstate_size(3_500_000_000, four_gib).is_err());
+        #[cfg(target_os = "linux")]
         assert!(probe_dir_avail_bytes(&tmp).unwrap_or(0) > 0);
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1636,6 +1721,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn prewarm_snapshot_files_advises_existing_vmstate_bin_and_ovmf_vars() {
         let tmp = test_tmp_dir("prewarm");

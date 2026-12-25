@@ -1,8 +1,20 @@
+#[cfg(unix)]
 mod diskutil;
+#[cfg(unix)]
 mod fd_pool;
+#[cfg(unix)]
 mod fs_ops;
+#[cfg(unix)]
 mod server;
 
+#[cfg(not(unix))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("anymacfs-agent is the macOS guest daemon and must be built for Unix/macOS targets")
+}
+
+#[cfg(unix)]
+mod unix_app {
+use super::{diskutil, fd_pool, fs_ops, server};
 use std::net::SocketAddr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -484,7 +496,7 @@ async fn dispatch_vsock_server(listener_fd: OwnedFd, state: Arc<AgentState>) -> 
     crate::server::run_vsock_server(listener_fd, state).await
 }
 
-fn main() -> anyhow::Result<()> {
+pub fn run() -> anyhow::Result<()> {
     let cfg = parse_config()?;
 
     let default_level = if cfg.debug { "debug" } else { "info" };
@@ -571,4 +583,10 @@ mod tests {
 
         assert!(decode_token_bytes(b"too-short").is_err());
     }
+}
+}
+
+#[cfg(unix)]
+fn main() -> anyhow::Result<()> {
+    unix_app::run()
 }

@@ -1,20 +1,23 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
 #[cfg(target_os = "linux")]
 mod tray_position;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct DesktopArgs {
     api_url: String,
     #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
     has_explicit_api_url: bool,
     token: Option<String>,
-    #[cfg(not(feature = "native-engine"))]
+    #[cfg(all(target_os = "linux", not(feature = "native-engine")))]
     no_spawn_backend: bool,
     tray_minimized: bool,
     exit_after_ms: Option<u64>,
+    #[cfg(target_os = "linux")]
     #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
     no_elevate: bool,
 }
@@ -44,7 +47,7 @@ impl Drop for BackendChildGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn parse_args() -> DesktopArgs {
     let env_api_url = std::env::var("ANYMACFS_API_URL")
         .ok()
@@ -56,13 +59,14 @@ fn parse_args() -> DesktopArgs {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    #[cfg(not(feature = "native-engine"))]
+    #[cfg(all(target_os = "linux", not(feature = "native-engine")))]
     let mut no_spawn_backend = false;
     let mut tray_minimized = false;
     let mut exit_after_ms = std::env::var("ANYMACFS_DESKTOP_EXIT_AFTER_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v > 0);
+    #[cfg(target_os = "linux")]
     let mut no_elevate = std::env::var("ANYMACFS_NO_ELEVATE")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -99,14 +103,17 @@ fn parse_args() -> DesktopArgs {
                 };
             }
         } else if arg == "--no-spawn-backend" {
-            #[cfg(not(feature = "native-engine"))]
+            #[cfg(all(target_os = "linux", not(feature = "native-engine")))]
             {
                 no_spawn_backend = true;
             }
         } else if arg == "--tray" || arg == "--minimized" {
             tray_minimized = true;
         } else if arg == "--no-elevate" {
-            no_elevate = true;
+            #[cfg(target_os = "linux")]
+            {
+                no_elevate = true;
+            }
         } else if let Some(val) = arg.strip_prefix("--exit-after-ms=") {
             exit_after_ms = val.trim().parse::<u64>().ok().filter(|&v| v > 0);
         } else if arg == "--exit-after-ms" {
@@ -120,10 +127,11 @@ fn parse_args() -> DesktopArgs {
         api_url: anymacfs_ui::api::normalize_api_base(&api_url),
         has_explicit_api_url,
         token,
-        #[cfg(not(feature = "native-engine"))]
+        #[cfg(all(target_os = "linux", not(feature = "native-engine")))]
         no_spawn_backend,
         tray_minimized,
         exit_after_ms,
+        #[cfg(target_os = "linux")]
         no_elevate,
     }
 }
@@ -168,14 +176,20 @@ fn effective_uid_from_proc() -> u32 {
     1000
 }
 
-#[cfg(all(target_os = "linux", feature = "native-engine"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "native-engine"))]
 mod native_glue {
     use std::ffi::OsString;
+    #[cfg(target_os = "linux")]
     use std::os::unix::io::RawFd;
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, RwLock};
+    #[cfg(target_os = "linux")]
+    use std::sync::Arc;
+    use std::sync::RwLock;
 
-    use anymacfs::{InProcessRequest, IpcEngineClient, NativeEngineHandle};
+    #[cfg(target_os = "linux")]
+    use anymacfs::IpcEngineClient;
+    use anymacfs::{InProcessRequest, NativeEngineHandle};
     use anymacfs_ui::backend::{BackendReply, NativeBackend};
 
     const DESKTOP_BOOL_FLAGS: &[&str] = &[
@@ -187,6 +201,7 @@ mod native_glue {
 
     const DESKTOP_VALUE_FLAGS: &[&str] = &["--api-url", "--token", "--exit-after-ms"];
 
+    #[cfg(target_os = "linux")]
     pub const IPC_FD_ENV: &str = "ANYMACFS_IPC_FD";
 
     pub fn build_cli_delegation_args(args: &[OsString]) -> Option<Vec<OsString>> {
@@ -300,11 +315,13 @@ mod native_glue {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub struct IpcBackend {
         client: Arc<IpcEngineClient>,
         shutdown_done: AtomicBool,
     }
 
+    #[cfg(target_os = "linux")]
     impl IpcBackend {
         pub fn new(client: Arc<IpcEngineClient>) -> Self {
             Self {
@@ -314,6 +331,7 @@ mod native_glue {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl NativeBackend for IpcBackend {
         fn request(
             &self,
@@ -347,6 +365,7 @@ mod native_glue {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn parse_ipc_fd_env() -> Option<Result<RawFd, String>> {
         let raw = std::env::var(IPC_FD_ENV).ok()?;
         let trimmed = raw.trim();
@@ -438,6 +457,7 @@ mod native_glue {
             );
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn ipc_backend_roundtrips_over_socketpair() {
             use std::os::unix::net::UnixStream;
@@ -489,6 +509,7 @@ mod native_glue {
             server.join().expect("ipc server thread");
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn auto_elevate_startup_policy_checks_all_guards() {
             use crate::should_auto_elevate_on_startup;
@@ -1263,5 +1284,88 @@ fn main() -> std::process::ExitCode {
     std::process::Termination::report(exit)
 }
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("Run anymacfs desktop binary on Linux; use `nsh package --target web` for Web.");
+#[cfg(target_os = "windows")]
+fn main() -> std::process::ExitCode {
+    #[cfg(feature = "native-engine")]
+    {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if let Some(cli_args) = native_glue::build_cli_delegation_args(&raw_args) {
+            return match anymacfs::run_cli_from_iter(cli_args) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
+    env_logger::init();
+    let args = parse_args();
+    if args.tray_minimized {
+        anymacfs_ui::backend::set_startup_minimized(true);
+    }
+
+    #[cfg(feature = "native-engine")]
+    {
+        use anymacfs_ui::backend::NativeBackend as _;
+        if args.has_explicit_api_url {
+            anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
+        } else {
+            let handle = match anymacfs::NativeEngineHandle::start() {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = format!("启动内置引擎失败: {e:#}");
+                    eprintln!("Error: {msg}");
+                    platform::fatal_error(&msg);
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
+            let hook_backend = std::sync::Arc::clone(&backend);
+            anymacfs_ui::backend::register_native_backend(backend);
+            anymacfs_ui::backend::set_quit_hook(move || {
+                hook_backend.shutdown();
+            });
+        }
+    }
+
+    #[cfg(not(feature = "native-engine"))]
+    {
+        anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
+    }
+
+    if let Some(ms) = args.exit_after_ms {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            anymacfs_ui::backend::run_quit_hook();
+            std::process::exit(0);
+        });
+    }
+
+    let allow_multi = std::env::var("ANYMACFS_ALLOW_MULTI_INSTANCE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
+    let single_instance =
+        !allow_multi && !args.has_explicit_api_url && args.exit_after_ms.is_none();
+
+    let exit = platform::run_app(
+        platform::AppSource::Rust(nsh_wpui::with_fonts(
+            platform::Root::of::<anymacfs_ui::AnymacfsApp>(),
+        )),
+        platform::AppOptions {
+            app_id: "io.anymacfs.desktop".to_owned(),
+            title: "AnyMacFS".to_owned(),
+            size: (1060, 720),
+            single_instance,
+            appearance: nsh_core::platform::Appearance::System,
+            ..Default::default()
+        },
+    );
+    anymacfs_ui::backend::run_quit_hook();
+    std::process::Termination::report(exit)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("Run anymacfs desktop binary on Linux or Windows; use `nsh package --target web` for Web.");

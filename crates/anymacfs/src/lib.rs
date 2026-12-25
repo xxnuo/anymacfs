@@ -1,5 +1,7 @@
 mod config;
 pub mod desktop;
+#[cfg(target_os = "windows")]
+mod desktop_win;
 mod disk;
 mod embedded;
 mod fuse;
@@ -7,6 +9,7 @@ mod lifecycle;
 mod net;
 mod qemu;
 mod web;
+pub mod winfsp;
 
 pub use config::has_desktop_gui_session;
 pub use config::is_container_env;
@@ -18,19 +21,53 @@ pub use disk::{
 pub use web::HotplugPromptEvent;
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CString, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{BufReader, BufWriter, Write as _};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+
+const WIRE_ENOENT: i32 = 2;
+const WIRE_EACCES: i32 = 13;
+const WIRE_EEXIST: i32 = 17;
+const WIRE_EINVAL: i32 = 22;
+const WIRE_EROFS: i32 = 30;
+const WIRE_ENOTSUP: i32 = 95;
+
+fn is_rofs_io_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EROFS)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // ERROR_WRITE_PROTECT (19)
+        e.raw_os_error() == Some(19)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = e;
+        false
+    }
+}
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(unix)]
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
+#[cfg(unix)]
+use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
@@ -414,6 +451,13 @@ struct IpcResponseFrame {
     resp: IpcResponse,
 }
 
+#[cfg(unix)]
+pub use unix_ipc::{serve_ipc_stream, spawn_sudo_ui_child, IpcEngineClient};
+
+#[cfg(unix)]
+mod unix_ipc {
+use super::*;
+
 fn write_ipc_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<()> {
     let payload = serde_json::to_vec(msg).context("序列化 IPC 消息失败")?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
@@ -764,6 +808,7 @@ pub fn spawn_sudo_ui_child(
     drop(child_stream);
     Ok((child, parent_stream))
 }
+}
 
 fn run_internal_zstd(args: &InternalZstdArgs) -> Result<()> {
     if let Some(ref out_path) = args.compress {
@@ -1017,32 +1062,40 @@ fn is_synthetic_vm_media_name(name: &str) -> bool {
 }
 
 pub(crate) fn resolve_host_block_display_name(target: &str) -> Option<String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let canon = fs::canonicalize(trimmed).ok()?;
+        let meta = fs::metadata(&canon).ok()?;
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_block_device() {
+            return None;
+        }
+        let dev_name = canon.file_name()?.to_str()?;
+        let sys_dev = Path::new("/sys/block").join(dev_name).join("device");
+        let vendor = fs::read_to_string(sys_dev.join("vendor"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let model = fs::read_to_string(sys_dev.join("model"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if vendor.is_none() && model.is_none() {
+            return None;
+        }
+        let formatted = format_disk_vendor_model(vendor.as_deref(), model.as_deref(), dev_name);
+        let trimmed_fmt = formatted.trim();
+        (!trimmed_fmt.is_empty()).then(|| trimmed_fmt.to_string())
     }
-    let canon = fs::canonicalize(trimmed).ok()?;
-    let meta = fs::metadata(&canon).ok()?;
-    use std::os::unix::fs::FileTypeExt;
-    if !meta.file_type().is_block_device() {
-        return None;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+        None
     }
-    let dev_name = canon.file_name()?.to_str()?;
-    let sys_dev = Path::new("/sys/block").join(dev_name).join("device");
-    let vendor = fs::read_to_string(sys_dev.join("vendor"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let model = fs::read_to_string(sys_dev.join("model"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if vendor.is_none() && model.is_none() {
-        return None;
-    }
-    let formatted = format_disk_vendor_model(vendor.as_deref(), model.as_deref(), dev_name);
-    let trimmed_fmt = formatted.trim();
-    (!trimmed_fmt.is_empty()).then(|| trimmed_fmt.to_string())
 }
 
 fn derive_mount_slug(
@@ -1756,7 +1809,7 @@ impl LiveWebController {
                 let mp = base_mp.join(&candidate);
                 let mp_in_use = used_mps.contains(&mp);
                 let non_empty_or_mounted = if mp.exists() {
-                    crate::fuse::session::is_mountpoint_in_mountinfo(&mp, false)
+                    crate::fuse::is_mountpoint_in_mountinfo(&mp, false)
                         || fs::read_dir(&mp)
                             .map(|mut it| it.next().is_some())
                             .unwrap_or(false)
@@ -2908,7 +2961,7 @@ impl MountController for LiveWebController {
                             preflight_path.display()
                         ))
                     }
-                    Err(e) if !preflight_ro && e.raw_os_error() == Some(libc::EROFS) => {
+                    Err(e) if !preflight_ro && is_rofs_io_error(&e) => {
                         // Hardware read-only device: verify read access succeeds.
                         match std::fs::OpenOptions::new().read(true).open(&preflight_path) {
                             Ok(_) => Ok(()),
@@ -3788,7 +3841,7 @@ impl MountController for LiveWebController {
                     Ok(resp)
                 }
                 Err(RpcError::RemoteErrno { errno, message, .. })
-                    if errno == libc::EACCES || errno == libc::EINVAL =>
+                    if errno == WIRE_EACCES || errno == WIRE_EINVAL =>
                 {
                     Ok(UnlockVolumeResponse {
                         dev_id: params.device.clone(),
@@ -3949,7 +4002,7 @@ impl MountController for LiveWebController {
             let req = ListSnapshotsRequest { dev_id };
             pool.list_snapshots(&req).await.map_err(|e| match e {
                 RpcError::RemoteErrno { errno, message, .. }
-                    if matches!(errno, libc::EINVAL | libc::ENOENT | libc::ENOTSUP) =>
+                    if matches!(errno, WIRE_EINVAL | WIRE_ENOENT | WIRE_ENOTSUP) =>
                 {
                     WebControllerError::BadRequest(
                         message.unwrap_or_else(|| format!("查询快照失败 (errno={errno})")),
@@ -3988,7 +4041,7 @@ impl MountController for LiveWebController {
                 snapshot_name,
             };
             pool.create_snapshot(&req).await.map_err(|e| match e {
-                RpcError::RemoteErrno { errno, message, .. } if errno == libc::EEXIST => {
+                RpcError::RemoteErrno { errno, message, .. } if errno == WIRE_EEXIST => {
                     WebControllerError::Conflict(
                         message.unwrap_or_else(|| "同名 APFS 快照已存在".to_string()),
                     )
@@ -3996,7 +4049,7 @@ impl MountController for LiveWebController {
                 RpcError::RemoteErrno { errno, message, .. }
                     if matches!(
                         errno,
-                        libc::EINVAL | libc::ENOENT | libc::EROFS | libc::ENOTSUP
+                        WIRE_EINVAL | WIRE_ENOENT | WIRE_EROFS | WIRE_ENOTSUP
                     ) =>
                 {
                     WebControllerError::BadRequest(
@@ -4204,10 +4257,30 @@ async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
     println!("  打开控制台: {launch_url}");
     println!("  默认挂载目录: {}", cfg.mount_point.display());
     println!("  极速启动 (FAST_BOOT): {}", if cfg.fast_boot { "已开启" } else { "已关闭" });
-    if kvm_available {
-        println!("  KVM 硬件加速: 可用 (/dev/kvm 读写正常)");
-    } else {
-        println!("  KVM 硬件加速: 不可用 (/dev/kvm 无读写权限或未启用；请检查 `ls -l /dev/kvm` 或执行 `sudo usermod -aG kvm $USER` / `sudo chmod 666 /dev/kvm`)");
+    #[cfg(target_os = "windows")]
+    {
+        let wf = winfsp::detect_winfsp();
+        if wf.installed {
+            println!(
+                "  WinFsp 驱动: 已安装 ({})",
+                wf.version.as_deref().unwrap_or("ready")
+            );
+        } else {
+            println!("  WinFsp 驱动: 未安装（请运行 `winget install WinFsp.WinFsp` 或访问 https://winfsp.dev 安装）");
+        }
+        if kvm_available {
+            println!("  WHPX 硬件加速: 可用 (Windows Hypervisor Platform 正常)");
+        } else {
+            println!("  WHPX 硬件加速: 不可用（只读模式无需 WHPX；如需读写请在“启用或关闭 Windows 功能”中开启 Windows 虚拟机监控程序平台并重启）");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if kvm_available {
+            println!("  KVM 硬件加速: 可用 (/dev/kvm 读写正常)");
+        } else {
+            println!("  KVM 硬件加速: 不可用 (/dev/kvm 无读写权限或未启用；请检查 `ls -l /dev/kvm` 或执行 `sudo usermod -aG kvm $USER` / `sudo chmod 666 /dev/kvm`)");
+        }
     }
 
     if config::has_desktop_gui_session() && !cfg.web_no_open {
@@ -4910,6 +4983,7 @@ mod tests {
         assert!(run_cli_from_iter(["anymacfs", "--definitely-unknown-flag"]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn ipc_stream_roundtrip_over_anonymous_socketpair() {
         let handle = NativeEngineHandle::start().expect("start engine for ipc");

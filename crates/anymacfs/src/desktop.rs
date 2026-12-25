@@ -1,14 +1,3 @@
-use std::env;
-use std::ffi::{CStr, CString, OsString};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-use tracing::debug;
-
 pub const ELEVATE_READY_SOCK_ENV: &str = "ANYMACFS_ELEVATE_READY_SOCK";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +17,26 @@ pub struct SudoDesktopSession {
     pub runtime_dir: String,
     pub dbus_addr: String,
 }
+
+#[cfg(target_os = "windows")]
+pub use crate::desktop_win::*;
+
+#[cfg(unix)]
+pub use unix_impl::*;
+
+#[cfg(unix)]
+mod unix_impl {
+use super::{ElevateOutcome, SudoDesktopSession, ELEVATE_READY_SOCK_ENV};
+use std::env;
+use std::ffi::{CStr, CString, OsString};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tracing::debug;
 
 fn resolve_user_by_uid(uid: u32) -> Option<(String, u32, String)> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
@@ -142,6 +151,11 @@ fn find_pkexec_bin() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns `true` when running as root (`geteuid() == 0`).
+pub fn is_privileged_user() -> bool {
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Returns `true` when running unprivileged outside a container with `pkexec` available.
@@ -861,4 +875,5 @@ mod tests {
         drop(file);
         let _ = std::fs::remove_file(tmp);
     }
+}
 }

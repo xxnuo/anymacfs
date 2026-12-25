@@ -2497,50 +2497,81 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || access_denied_memo.get(),
                     move || {
-                        wp::alert()
+                        let alert = wp::alert()
                             .warning()
                             .child(wp::alert_description(move || {
                                 let lang = store.lang.get();
                                 let p = disk_memo
                                     .with(|d| d.as_ref().map(|x| x.path.clone()))
                                     .unwrap_or_default();
-                                i18n::access_denied_desc(lang, &p)
-                            }))
+                                let base = i18n::access_denied_desc(lang, &p);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let hint = lang.pick(
+                                        "请点击“提权重启”并通过 UAC 管理员授权，或右键选择“以管理员身份运行”。",
+                                        "Click \"Restart as Admin\" and approve the UAC prompt, or run AnyMacFS as Administrator.",
+                                    );
+                                    format!("{base} {hint}")
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    base
+                                }
+                            }));
+
+                        #[cfg(target_os = "windows")]
+                        let actions = wp::alert_action().child(when(
+                            move || can_elevate_memo.get(),
+                            move || {
+                                wp::button(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("提权重启", "Restart as Admin")
+                                })
+                                    .primary()
+                                    .small()
+                                    .disabled(move || store.elevating.get())
+                                    .on_press(move || store.request_elevate_restart())
+                            },
+                        ));
+
+                        #[cfg(not(target_os = "windows"))]
+                        let actions = wp::alert_action()
+                            .child(when(
+                                move || can_elevate_memo.get(),
+                                move || {
+                                    wp::button(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("提权重启", "Restart as Admin")
+                                    })
+                                        .primary()
+                                        .small()
+                                        .disabled(move || store.elevating.get())
+                                        .on_press(move || store.request_elevate_restart())
+                                },
+                            ))
                             .child(
-                                wp::alert_action()
-                                    .child(when(
-                                        move || can_elevate_memo.get(),
-                                        move || {
-                                            wp::button(move || {
-                                                store
-                                                    .lang
-                                                    .get()
-                                                    .pick("提权重启", "Restart as Admin")
-                                            })
-                                                .primary()
-                                                .small()
-                                                .disabled(move || store.elevating.get())
-                                                .on_press(move || store.request_elevate_restart())
-                                        },
-                                    ))
-                                    .child(
-                                        wp::button(move || {
-                                            store
-                                                .lang
-                                                .get()
-                                                .pick("复制 sudo 命令", "Copy sudo Command")
-                                        })
-                                            .secondary()
-                                            .small()
-                                            .on_press(move || {
-                                                let label = store
-                                                    .lang
-                                                    .get_untracked()
-                                                    .pick("启动命令", "launch command");
-                                                store.copy_text("sudo anymacfs", label)
-                                            }),
-                                    ),
-                            )
+                                wp::button(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("复制 sudo 命令", "Copy sudo Command")
+                                })
+                                    .secondary()
+                                    .small()
+                                    .on_press(move || {
+                                        let label = store
+                                            .lang
+                                            .get_untracked()
+                                            .pick("启动命令", "launch command");
+                                        store.copy_text("sudo anymacfs", label)
+                                    }),
+                            );
+
+                        alert.child(actions)
                     },
                 ))
                 .child(when(
@@ -2799,7 +2830,11 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                             .child(
                                             wp::input()
                                                 .small()
-                                                .placeholder("/path/to/macos-disk.dmg")
+                                                .placeholder(if cfg!(target_os = "windows") {
+                                                    r"C:\path\to\macos-disk.dmg"
+                                                } else {
+                                                    "/path/to/macos-disk.dmg"
+                                                })
                                                 .value(move || Some(store.image_path_input.get()))
                                                 .on_change(move |v: &SharedString| {
                                                     store.image_path_input.set(v.clone())

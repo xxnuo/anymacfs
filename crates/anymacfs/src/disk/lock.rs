@@ -1,17 +1,8 @@
-use std::collections::HashSet;
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info, warn};
 
 #[derive(Debug, Error)]
 pub enum DiskSafetyError {
@@ -74,8 +65,8 @@ pub enum DiskSafetyError {
     MountInfoIo(#[from] std::io::Error),
 }
 
-/// RAII guard holding an exclusive (`LOCK_EX`) or shared (`LOCK_SH`) `flock(2)`
-/// on `$CACHE_DIR/.locks/<id>.lock`. Releases the lock automatically on `Drop`.
+/// RAII guard holding an exclusive or shared advisory/file lock on
+/// `$CACHE_DIR/.locks/<id>.lock`. Releases the lock automatically on `Drop`.
 #[derive(Debug)]
 pub struct TargetLockGuard {
     file: File,
@@ -97,6 +88,90 @@ impl TargetLockGuard {
         self.shared
     }
 }
+
+/// Record describing a non-system host partition mount cleanly unmounted before attaching
+/// a target disk to macOS Recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUnmountedHostMount {
+    pub source: String,
+    pub mount_point: String,
+    pub fstype: String,
+}
+
+/// Public summary of a conflicting host/container mount detected on a target disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostMountConflictItem {
+    pub source: String,
+    pub mount_point: String,
+    pub fstype: String,
+    pub read_only: bool,
+}
+
+/// Read-only inspection report for host/container mount conflicts on a target disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostMountConflictReport {
+    pub conflicts: Vec<HostMountConflictItem>,
+    pub can_auto_unmount: bool,
+    pub blocked_reason: Option<String>,
+}
+
+/// Process currently holding an open file descriptor or working directory inside a mount point.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BusyProcessInfo {
+    pub pid: u32,
+    pub comm: String,
+    pub kind: String,
+}
+
+fn read_lock_holder_summary(lock_path: &Path) -> String {
+    let Ok(mut content) = fs::read_to_string(lock_path) else {
+        return "占用者信息未知".to_string();
+    };
+    content = content.trim().to_string();
+    if content.is_empty() {
+        return "占用者信息未知".to_string();
+    }
+    let mut pid = None;
+    let mut mode = None;
+    let mut target = None;
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("mode=") {
+            mode = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("target=") {
+            target = Some(v.trim());
+        }
+    }
+    match (pid, mode, target) {
+        (Some(p), Some(m), Some(t)) => format!("PID={p}, 模式={m}, 目标={t}"),
+        (Some(p), Some(m), None) => format!("PID={p}, 模式={m}"),
+        (Some(p), None, _) => format!("PID={p}"),
+        _ => content.replace('\n', ", "),
+    }
+}
+
+fn format_busy_procs_label(procs: &[BusyProcessInfo]) -> String {
+    procs
+        .iter()
+        .map(|p| format!("{} (PID {})", p.comm, p.pid))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing::{debug, info, warn};
 
 impl Drop for TargetLockGuard {
     fn drop(&mut self) {
@@ -229,71 +304,17 @@ pub fn acquire_target_lock(
     })
 }
 
-fn read_lock_holder_summary(lock_path: &Path) -> String {
-    let Ok(mut content) = fs::read_to_string(lock_path) else {
-        return "占用者信息未知".to_string();
-    };
-    content = content.trim().to_string();
-    if content.is_empty() {
-        return "占用者信息未知".to_string();
-    }
-    let mut pid = None;
-    let mut mode = None;
-    let mut target = None;
-    for line in content.lines() {
-        if let Some(v) = line.strip_prefix("pid=") {
-            pid = Some(v.trim());
-        } else if let Some(v) = line.strip_prefix("mode=") {
-            mode = Some(v.trim());
-        } else if let Some(v) = line.strip_prefix("target=") {
-            target = Some(v.trim());
-        }
-    }
-    match (pid, mode, target) {
-        (Some(p), Some(m), Some(t)) => format!("PID={p}, 模式={m}, 目标={t}"),
-        (Some(p), Some(m), None) => format!("PID={p}, 模式={m}"),
-        (Some(p), None, _) => format!("PID={p}"),
-        _ => content.replace('\n', ", "),
-    }
-}
-
 #[derive(Debug, Clone)]
-struct TargetWatchSet {
-    canonical_target: PathBuf,
-    is_block_device: bool,
-    dev_names: HashSet<String>,
-    dev_paths: HashSet<String>,
-    dev_maj_min: HashSet<(u32, u32)>,
-    file_dev_ino: Option<(u64, u64)>,
+pub(super) struct TargetWatchSet {
+    pub(super) canonical_target: PathBuf,
+    pub(super) is_block_device: bool,
+    pub(super) dev_names: HashSet<String>,
+    pub(super) dev_paths: HashSet<String>,
+    pub(super) dev_maj_min: HashSet<(u32, u32)>,
+    pub(super) file_dev_ino: Option<(u64, u64)>,
 }
 
-/// Record describing a non-system host partition mount cleanly unmounted before attaching
-/// a target disk to macOS Recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutoUnmountedHostMount {
-    pub source: String,
-    pub mount_point: String,
-    pub fstype: String,
-}
-
-/// Public summary of a conflicting host/container mount detected on a target disk.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostMountConflictItem {
-    pub source: String,
-    pub mount_point: String,
-    pub fstype: String,
-    pub read_only: bool,
-}
-
-/// Read-only inspection report for host/container mount conflicts on a target disk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostMountConflictReport {
-    pub conflicts: Vec<HostMountConflictItem>,
-    pub can_auto_unmount: bool,
-    pub blocked_reason: Option<String>,
-}
-
-enum UnmountAttempt {
+pub(super) enum UnmountAttempt {
     Ok,
     Busy,
     Failed(String),
@@ -346,14 +367,6 @@ fn format_host_conflict_error(
         mount_point: entry.mount_point.clone(),
         detail,
     }
-}
-
-fn format_busy_procs_label(procs: &[BusyProcessInfo]) -> String {
-    procs
-        .iter()
-        .map(|p| format!("{} (PID {})", p.comm, p.pid))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn try_clean_unmount_host_mount(source: &str, mount_point: &str) -> UnmountAttempt {
@@ -423,7 +436,7 @@ fn try_clean_unmount_host_mount(source: &str, mount_point: &str) -> UnmountAttem
     }
 }
 
-fn resolve_host_mount_conflicts_with<B, U>(
+pub(super) fn resolve_host_mount_conflicts_with<B, U>(
     raw_target: &str,
     conflicts: Vec<MountEntry>,
     is_system_disk: bool,
@@ -552,7 +565,7 @@ where
     Ok(unmounted)
 }
 
-fn inspect_host_mount_conflicts_with(
+pub(super) fn inspect_host_mount_conflicts_with(
     raw_target: &str,
     conflicts: &[MountEntry],
     is_system_disk: bool,
@@ -752,7 +765,7 @@ pub fn check_host_mount_conflicts(
     )
 }
 
-fn build_target_watch_set(
+pub(super) fn build_target_watch_set(
     raw_target: &str,
     canonical_target: &Path,
     is_block_device: bool,
@@ -929,7 +942,7 @@ fn source_matches_watch(source: &str, watch: &TargetWatchSet) -> bool {
 }
 
 /// Checks if `candidate` (e.g. `sdb1` or `nvme0n1p1`) is a partition of `base` (`sdb`, `nvme0n1`).
-fn is_child_partition_name(candidate: &str, base: &str) -> bool {
+pub(super) fn is_child_partition_name(candidate: &str, base: &str) -> bool {
     let Some(suffix) = candidate.strip_prefix(base) else {
         return false;
     };
@@ -947,14 +960,14 @@ fn is_child_partition_name(candidate: &str, base: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct MountEntry {
-    maj_min: Option<(u32, u32)>,
-    root: String,
-    mount_point: String,
-    fstype: String,
-    source: String,
-    is_ro: bool,
-    subvol: Option<String>,
+pub(super) struct MountEntry {
+    pub(super) maj_min: Option<(u32, u32)>,
+    pub(super) root: String,
+    pub(super) mount_point: String,
+    pub(super) fstype: String,
+    pub(super) source: String,
+    pub(super) is_ro: bool,
+    pub(super) subvol: Option<String>,
 }
 
 fn parse_mountinfo_entries(content: &str) -> Vec<MountEntry> {
@@ -1072,7 +1085,7 @@ fn collect_host_mount_conflicts_with_inputs(
     conflicts
 }
 
-fn check_host_mount_conflicts_with_inputs(
+pub(super) fn check_host_mount_conflicts_with_inputs(
     raw_target: &str,
     watch: &TargetWatchSet,
     mountinfo_content: &str,
@@ -1162,7 +1175,7 @@ pub fn cleanup_stale_fuse_mount(mount_point: &Path) -> Result<(), DiskSafetyErro
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum MountPointAction {
+pub(super) enum MountPointAction {
     Clean,
     NeedsStaleCleanup,
     Busy { fstype: String, mount_source: String },
@@ -1175,7 +1188,7 @@ fn is_fuse_fstype(fstype: &str) -> bool {
         || fstype == "fuseblk"
 }
 
-fn classify_mount_point_state(
+pub(super) fn classify_mount_point_state(
     mount_point: &Path,
     mountinfo_content: &str,
     lstat_res: Result<libc::mode_t, i32>,
@@ -1267,7 +1280,7 @@ fn classify_mount_point_state(
     }
 }
 
-fn perform_stale_cleanup_sequence_with<U, F, S>(
+pub(super) fn perform_stale_cleanup_sequence_with<U, F, S>(
     mount_point: &Path,
     mut umount2_detach: U,
     mut run_cmd: F,
@@ -1442,14 +1455,6 @@ fn unescape_proc_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Process currently holding an open file descriptor or working directory inside a mount point.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BusyProcessInfo {
-    pub pid: u32,
-    pub comm: String,
-    pub kind: String,
-}
-
 fn is_system_mountpoint(mp: &str) -> bool {
     matches!(
         mp,
@@ -1457,7 +1462,7 @@ fn is_system_mountpoint(mp: &str) -> bool {
     )
 }
 
-fn source_belongs_to_disk(source: &str, disk_path: &str) -> bool {
+pub(super) fn source_belongs_to_disk(source: &str, disk_path: &str) -> bool {
     let src = source.trim();
     let disk = disk_path.trim();
     if src == disk {
@@ -1597,10 +1602,943 @@ pub fn detect_mount_busy_processes(mount_point: &Path) -> Vec<BusyProcessInfo> {
 // Keep `Read` imported cleanly if used in future extensions.
 #[allow(dead_code)]
 fn _read_trait_check<R: Read>(_: R) {}
+} // mod linux_impl
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub use linux_impl::{
+    acquire_target_lock, check_host_mount_conflicts, cleanup_stale_fuse_mount,
+    detect_mount_busy_processes, inspect_host_mount_conflicts, is_host_system_disk,
+    resolve_host_mount_conflicts,
+};
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing::{debug, info, warn};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
+        ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, GetLogicalDrives, GetVolumeInformationW,
+        LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+    use windows_sys::Win32::System::Ioctl::{
+        DISK_EXTENT, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER, VOLUME_DISK_EXTENTS,
+    };
+    use windows_sys::Win32::System::RestartManager::{
+        RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+        RM_PROCESS_INFO,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // Lock a single byte at a high offset so byte range [0..4096) remains readable by
+    // other processes calling `read_lock_holder_summary` despite Windows mandatory locks.
+    const WIN_LOCK_OFFSET_LOW: u32 = 0;
+    const WIN_LOCK_OFFSET_HIGH: u32 = 0x7FFF_0000;
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+
+    fn make_lock_overlapped() -> OVERLAPPED {
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.Anonymous.Anonymous.Offset = WIN_LOCK_OFFSET_LOW;
+        ov.Anonymous.Anonymous.OffsetHigh = WIN_LOCK_OFFSET_HIGH;
+        ov
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn path_to_wide_null(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn open_win_device(path: &str, access: u32) -> std::io::Result<File> {
+        let wide = to_wide_null(path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+    }
+
+    pub(super) fn parse_windows_physical_drive_number(path: &str) -> Option<u32> {
+        let trimmed = path.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let tail = lower
+            .strip_prefix(r"\\.\physicaldrive")
+            .or_else(|| lower.strip_prefix(r"\\?\physicaldrive"))?;
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        tail.parse::<u32>().ok()
+    }
+
+    pub(super) fn parse_windows_drive_letter(path: &str) -> Option<char> {
+        let trimmed = path.trim();
+        let rest = trimmed
+            .strip_prefix(r"\\.\")
+            .or_else(|| trimmed.strip_prefix(r"\\?\"))
+            .unwrap_or(trimmed);
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.len() == 2
+                || (bytes.len() == 3 && (bytes[2] == b'\\' || bytes[2] == b'/'))
+            {
+                return Some((bytes[0] as char).to_ascii_uppercase());
+            }
+        }
+        None
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn derive_windows_lock_id(target: &str) -> Result<(String, PathBuf), DiskSafetyError> {
+        if let Some(disk_num) = parse_windows_physical_drive_number(target) {
+            return Ok((format!("win_phys_{disk_num}"), PathBuf::from(target)));
+        }
+
+        let resolved = fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        let target_file = OpenOptions::new().read(true).open(&resolved).map_err(|source| {
+            DiskSafetyError::TargetAccess {
+                path: target.to_string(),
+                source,
+            }
+        })?;
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandle(target_file.as_raw_handle() as HANDLE, &mut info)
+        };
+        if ok != 0 {
+            let file_idx =
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            return Ok((
+                format!("win_file_{:08x}_{:016x}", info.dwVolumeSerialNumber, file_idx),
+                resolved,
+            ));
+        }
+
+        let norm = resolved.to_string_lossy().to_ascii_lowercase();
+        let digest = fnv1a_64(norm.as_bytes());
+        Ok((format!("win_path_{digest:016x}"), resolved))
+    }
+
+    impl Drop for TargetLockGuard {
+        fn drop(&mut self) {
+            let mut ov = make_lock_overlapped();
+            let ok = unsafe {
+                UnlockFileEx(self.file.as_raw_handle() as HANDLE, 0, 1, 0, &mut ov)
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                debug!(
+                    lock_path = %self.lock_path.display(),
+                    error = %err,
+                    "释放 LockFileEx 锁返回错误"
+                );
+            } else {
+                debug!(
+                    lock_path = %self.lock_path.display(),
+                    target = %self.target,
+                    shared = self.shared,
+                    "已释放目标设备安全锁"
+                );
+            }
+        }
+    }
+
+    /// Acquires a Windows `LockFileEx` exclusive or shared lock on `$CACHE_DIR/.locks/<id>.lock`.
+    pub fn acquire_target_lock(
+        cache_dir: &Path,
+        target: &str,
+        read_only: bool,
+        allow_shared_ro: bool,
+    ) -> Result<TargetLockGuard, DiskSafetyError> {
+        let (lock_id, resolved) = derive_windows_lock_id(target)?;
+
+        let locks_dir = cache_dir.join(".locks");
+        fs::create_dir_all(&locks_dir).map_err(|source| DiskSafetyError::LockIo {
+            path: locks_dir.clone(),
+            source,
+        })?;
+
+        let lock_path = locks_dir.join(format!("{lock_id}.lock"));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| DiskSafetyError::LockIo {
+                path: lock_path.clone(),
+                source,
+            })?;
+
+        let shared = read_only && allow_shared_ro;
+        let flags = if shared {
+            LOCKFILE_FAIL_IMMEDIATELY
+        } else {
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+        };
+
+        let mut ov = make_lock_overlapped();
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as HANDLE,
+                flags,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0) as u32;
+            if code == ERROR_LOCK_VIOLATION || code == ERROR_SHARING_VIOLATION {
+                let holder = read_lock_holder_summary(&lock_path);
+                return Err(DiskSafetyError::LockOccupied {
+                    target: target.to_string(),
+                    lock_path,
+                    holder,
+                });
+            }
+            return Err(DiskSafetyError::LockIo {
+                path: lock_path,
+                source: err,
+            });
+        }
+
+        let pid = std::process::id();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mode_label = if shared { "shared_ro" } else { "exclusive" };
+        let record = format!(
+            "pid={pid}\ntarget={}\nmode={mode_label}\nacquired_at={ts}\n",
+            resolved.display()
+        );
+
+        if !shared {
+            let _ = file.set_len(0);
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(record.as_bytes());
+            let _ = file.flush();
+        } else {
+            let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if cur_len == 0 {
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.write_all(record.as_bytes());
+                let _ = file.flush();
+            }
+        }
+
+        info!(
+            lock_path = %lock_path.display(),
+            target = %target,
+            mode = mode_label,
+            "已获取目标设备安全锁"
+        );
+
+        Ok(TargetLockGuard {
+            file,
+            lock_path,
+            target: target.to_string(),
+            shared,
+        })
+    }
+
+    fn query_volume_disk_numbers(volume_device: &str) -> Vec<u32> {
+        let Ok(file) = open_win_device(volume_device, 0) else {
+            return Vec::new();
+        };
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut out = Vec::new();
+
+        // 1. Fast path: IOCTL_STORAGE_GET_DEVICE_NUMBER
+        let mut dev_num: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                std::ptr::null(),
+                0,
+                (&mut dev_num as *mut STORAGE_DEVICE_NUMBER).cast(),
+                std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            out.push(dev_num.DeviceNumber);
+        }
+
+        // 2. Multi-disk / dynamic volume path: IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+        let mut buf = vec![0u8; 4096];
+        let mut ext_returned: u32 = 0;
+        let ext_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ext_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ext_ok != 0
+            && (ext_returned as usize) >= std::mem::size_of::<VOLUME_DISK_EXTENTS>()
+        {
+            let header = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<VOLUME_DISK_EXTENTS>()) };
+            let count = header.NumberOfDiskExtents as usize;
+            let extents_offset = std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents);
+            let extents_ptr = unsafe { buf.as_ptr().add(extents_offset).cast::<DISK_EXTENT>() };
+            let max_fit = (ext_returned as usize)
+                .saturating_sub(extents_offset)
+                / std::mem::size_of::<DISK_EXTENT>();
+            for i in 0..count.min(max_fit) {
+                let extent = unsafe { std::ptr::read_unaligned(extents_ptr.add(i)) };
+                if !out.contains(&extent.DiskNumber) {
+                    out.push(extent.DiskNumber);
+                }
+            }
+        }
+
+        out
+    }
+
+    fn get_system_drive_letter() -> Option<char> {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len < 2 || len >= buf.len() {
+            return None;
+        }
+        let dir = String::from_utf16_lossy(&buf[..len]);
+        let bytes = dir.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            Some((bytes[0] as char).to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    fn get_system_disk_numbers() -> Vec<u32> {
+        let Some(letter) = get_system_drive_letter() else {
+            return Vec::new();
+        };
+        let vol = format!(r"\\.\{letter}:");
+        query_volume_disk_numbers(&vol)
+    }
+
+    /// Checks whether `disk_path` refers to the Windows system physical drive or volume
+    /// (determined dynamically via `GetSystemDirectoryW` + `IOCTL_STORAGE_GET_DEVICE_NUMBER`).
+    pub fn is_host_system_disk(disk_path: &str) -> bool {
+        let sys_letter = get_system_drive_letter();
+        let sys_disks = get_system_disk_numbers();
+
+        if let Some(n) = parse_windows_physical_drive_number(disk_path) {
+            return sys_disks.contains(&n);
+        }
+
+        if let Some(ch) = parse_windows_drive_letter(disk_path) {
+            if sys_letter == Some(ch) {
+                return true;
+            }
+            let vol = format!(r"\\.\{ch}:");
+            return query_volume_disk_numbers(&vol)
+                .iter()
+                .any(|n| sys_disks.contains(n));
+        }
+
+        false
+    }
+
+    fn is_windows_elevated() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let info_ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        info_ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    fn query_volume_fs_info(letter: char) -> (String, bool) {
+        let root = to_wide_null(&format!(r"{letter}:\"));
+        let mut fs_name = [0u16; 64];
+        let mut fs_flags: u32 = 0;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut fs_flags,
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return ("UNKNOWN".to_string(), false);
+        }
+        let name = utf16_z_to_string(&fs_name);
+        let fstype = if name.is_empty() {
+            "UNKNOWN".to_string()
+        } else {
+            name
+        };
+        let is_ro = (fs_flags & FILE_READ_ONLY_VOLUME) != 0;
+        (fstype, is_ro)
+    }
+
+    #[derive(Debug, Clone)]
+    struct WinMountConflict {
+        letter: char,
+        source: String,
+        mount_point: String,
+        fstype: String,
+        read_only: bool,
+    }
+
+    fn collect_windows_conflicts(
+        target: &str,
+        read_only: bool,
+        allow_shared_ro: bool,
+    ) -> Result<Vec<WinMountConflict>, DiskSafetyError> {
+        let target_disks = if let Some(n) = parse_windows_physical_drive_number(target) {
+            vec![n]
+        } else if let Some(ch) = parse_windows_drive_letter(target) {
+            query_volume_disk_numbers(&format!(r"\\.\{ch}:"))
+        } else {
+            // Regular image file: verify it exists / is accessible.
+            fs::metadata(target).map_err(|source| DiskSafetyError::TargetAccess {
+                path: target.to_string(),
+                source,
+            })?;
+            return Ok(Vec::new());
+        };
+
+        if target_disks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mask = unsafe { GetLogicalDrives() };
+        let mut conflicts = Vec::new();
+        for bit in 0..26u32 {
+            if (mask & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let vol_dev = format!(r"\\.\{letter}:");
+            let vol_disks = query_volume_disk_numbers(&vol_dev);
+            if !vol_disks.iter().any(|d| target_disks.contains(d)) {
+                continue;
+            }
+            let (fstype, vol_ro) = query_volume_fs_info(letter);
+            if read_only && allow_shared_ro && vol_ro {
+                debug!(
+                    target,
+                    volume = %vol_dev,
+                    "目标卷在宿主机以只读模式挂载且允许共享只读 (ALLOW_SHARED_RO=true)，放行"
+                );
+                continue;
+            }
+            conflicts.push(WinMountConflict {
+                letter,
+                source: vol_dev,
+                mount_point: format!(r"{letter}:\"),
+                fstype,
+                read_only: vol_ro,
+            });
+        }
+        Ok(conflicts)
+    }
+
+    pub fn inspect_host_mount_conflicts(
+        target: &str,
+        read_only: bool,
+        allow_shared_ro: bool,
+    ) -> Result<HostMountConflictReport, DiskSafetyError> {
+        let conflicts = collect_windows_conflicts(target, read_only, allow_shared_ro)?;
+        let items: Vec<HostMountConflictItem> = conflicts
+            .iter()
+            .map(|c| HostMountConflictItem {
+                source: c.source.clone(),
+                mount_point: c.mount_point.clone(),
+                fstype: c.fstype.clone(),
+                read_only: c.read_only,
+            })
+            .collect();
+
+        if conflicts.is_empty() {
+            return Ok(HostMountConflictReport {
+                conflicts: items,
+                can_auto_unmount: true,
+                blocked_reason: None,
+            });
+        }
+
+        let sys_letter = get_system_drive_letter();
+        if is_host_system_disk(target)
+            || conflicts.iter().any(|c| sys_letter == Some(c.letter))
+        {
+            let first = &conflicts[0];
+            return Ok(HostMountConflictReport {
+                conflicts: items,
+                can_auto_unmount: false,
+                blocked_reason: Some(format!(
+                    "目标 {} 为 Windows 系统磁盘，拒绝自动卸载 {} (fstype={})",
+                    target, first.mount_point, first.fstype
+                )),
+            });
+        }
+
+        if !is_windows_elevated() {
+            return Ok(HostMountConflictReport {
+                conflicts: items,
+                can_auto_unmount: false,
+                blocked_reason: Some(
+                    "当前未以管理员权限运行，请以管理员身份启动或在磁盘管理中先脱机/弹出冲突卷后再挂载"
+                        .to_string(),
+                ),
+            });
+        }
+
+        Ok(HostMountConflictReport {
+            conflicts: items,
+            can_auto_unmount: true,
+            blocked_reason: None,
+        })
+    }
+
+    pub fn check_host_mount_conflicts(
+        target: &str,
+        read_only: bool,
+        allow_shared_ro: bool,
+    ) -> Result<(), DiskSafetyError> {
+        let conflicts = collect_windows_conflicts(target, read_only, allow_shared_ro)?;
+        if let Some(first) = conflicts.first() {
+            let mode_str = if first.read_only {
+                "只读 (ro)"
+            } else {
+                "读写 (rw)"
+            };
+            let detail = format!(
+                "目标 {} 的关联卷 ({}) 当前在 Windows 挂载为 {} ({}, fstype={})；请先弹出/脱机后再使用 anymacfs",
+                target, first.source, first.mount_point, mode_str, first.fstype
+            );
+            return Err(DiskSafetyError::HostMountConflict {
+                target: target.to_string(),
+                mount_point: first.mount_point.clone(),
+                detail,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn resolve_host_mount_conflicts(
+        target: &str,
+        read_only: bool,
+        allow_shared_ro: bool,
+    ) -> Result<Vec<AutoUnmountedHostMount>, DiskSafetyError> {
+        let conflicts = collect_windows_conflicts(target, read_only, allow_shared_ro)?;
+        if conflicts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sys_letter = get_system_drive_letter();
+        if is_host_system_disk(target)
+            || conflicts.iter().any(|c| sys_letter == Some(c.letter))
+        {
+            let first = &conflicts[0];
+            return Err(DiskSafetyError::HostMountConflict {
+                target: target.to_string(),
+                mount_point: first.mount_point.clone(),
+                detail: format!(
+                    "目标 {} 为 Windows 系统磁盘，拒绝自动卸载 {} (fstype={})",
+                    target, first.mount_point, first.fstype
+                ),
+            });
+        }
+
+        if !is_windows_elevated() {
+            return Err(DiskSafetyError::HostMountConflict {
+                target: target.to_string(),
+                mount_point: conflicts[0].mount_point.clone(),
+                detail: format!(
+                    "目标 {} 的关联卷 ({}) 挂载在 {}，当前未以管理员权限运行，无法自动脱机卸载",
+                    target, conflicts[0].source, conflicts[0].mount_point
+                ),
+            });
+        }
+
+        let mut unmounted = Vec::with_capacity(conflicts.len());
+        for c in conflicts {
+            let mp_path = Path::new(&c.mount_point);
+            let busy = detect_mount_busy_processes(mp_path);
+            if !busy.is_empty() {
+                let detail = format!(
+                    "目标 {} 的关联卷 ({}) 挂载在 {}，正被以下程序占用，已暂停自动卸载: {}",
+                    target,
+                    c.source,
+                    c.mount_point,
+                    format_busy_procs_label(&busy)
+                );
+                return Err(DiskSafetyError::HostMountBusy {
+                    target: target.to_string(),
+                    device: c.source,
+                    mount_point: c.mount_point,
+                    detail,
+                    busy_processes: busy,
+                });
+            }
+
+            let vol_file = open_win_device(&c.source, GENERIC_READ | GENERIC_WRITE).map_err(
+                |err| DiskSafetyError::HostMountConflict {
+                    target: target.to_string(),
+                    mount_point: c.mount_point.clone(),
+                    detail: format!("打开冲突卷 {} 失败: {err}", c.source),
+                },
+            )?;
+            let handle = vol_file.as_raw_handle() as HANDLE;
+            let mut returned: u32 = 0;
+
+            let lock_ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_LOCK_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if lock_ok == 0 {
+                let err = std::io::Error::last_os_error();
+                let code = err.raw_os_error().unwrap_or(0) as u32;
+                if matches!(
+                    code,
+                    ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+                ) {
+                    let busy_after = detect_mount_busy_processes(mp_path);
+                    let detail = if busy_after.is_empty() {
+                        format!(
+                            "目标 {} 的关联卷 ({}) 正被占用，FSCTL_LOCK_VOLUME 失败 ({err})，请先关闭占用该卷的程序窗口",
+                            target, c.mount_point
+                        )
+                    } else {
+                        format!(
+                            "目标 {} 的关联卷 ({}) 正被以下程序占用: {}",
+                            target,
+                            c.mount_point,
+                            format_busy_procs_label(&busy_after)
+                        )
+                    };
+                    return Err(DiskSafetyError::HostMountBusy {
+                        target: target.to_string(),
+                        device: c.source,
+                        mount_point: c.mount_point,
+                        detail,
+                        busy_processes: busy_after,
+                    });
+                }
+                return Err(DiskSafetyError::HostMountConflict {
+                    target: target.to_string(),
+                    mount_point: c.mount_point.clone(),
+                    detail: format!("锁定冲突卷 {} 失败: {err}", c.source),
+                });
+            }
+
+            let dismount_ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_DISMOUNT_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+
+            let _ = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_UNLOCK_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+
+            if dismount_ok == 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(DiskSafetyError::HostMountConflict {
+                    target: target.to_string(),
+                    mount_point: c.mount_point.clone(),
+                    detail: format!("脱机卸载冲突卷 {} 失败 (FSCTL_DISMOUNT_VOLUME): {err}", c.source),
+                });
+            }
+
+            info!(
+                target = %target,
+                source = %c.source,
+                mount_point = %c.mount_point,
+                fstype = %c.fstype,
+                "已通过 FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME 安全脱机冲突卷"
+            );
+            unmounted.push(AutoUnmountedHostMount {
+                source: c.source,
+                mount_point: c.mount_point,
+                fstype: c.fstype,
+            });
+        }
+
+        Ok(unmounted)
+    }
+
+    pub fn cleanup_stale_fuse_mount(mount_point: &Path) -> Result<(), DiskSafetyError> {
+        let mp_str = mount_point.to_string_lossy();
+        if let Some(letter) = parse_windows_drive_letter(&mp_str) {
+            let mask = unsafe { GetLogicalDrives() };
+            let bit = (letter as u8 - b'A') as u32;
+            if (mask & (1u32 << bit)) != 0 {
+                let root = format!(r"{letter}:\");
+                if fs::read_dir(&root).is_ok() {
+                    let (fstype, _) = query_volume_fs_info(letter);
+                    return Err(DiskSafetyError::MountPointBusy {
+                        mount_point: mount_point.to_path_buf(),
+                        fstype,
+                        mount_source: format!(r"\\.\{letter}:"),
+                    });
+                }
+                warn!(
+                    mount_point = %mount_point.display(),
+                    "检测到疑似残留盘符，继续交由 WinFsp 校验"
+                );
+            }
+            return Ok(());
+        }
+
+        match fs::symlink_metadata(mount_point) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(DiskSafetyError::MountPointNotDirectory(
+                        mount_point.to_path_buf(),
+                    ));
+                }
+                if fs::read_dir(mount_point).is_err() {
+                    // Broken WinFsp directory reparse point: remove stale empty directory entry.
+                    warn!(
+                        mount_point = %mount_point.display(),
+                        "检测到残留不可访问挂载目录，尝试清理"
+                    );
+                    let _ = fs::remove_dir(mount_point);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(DiskSafetyError::StaleFuseCleanup {
+                    mount_point: mount_point.to_path_buf(),
+                    reason: format!("探测挂载目录状态失败: {err}"),
+                });
+            }
+        }
+
+        fs::create_dir_all(mount_point).map_err(|reason| DiskSafetyError::StaleFuseCleanup {
+            mount_point: mount_point.to_path_buf(),
+            reason: format!("创建/确认挂载目录失败: {reason}"),
+        })?;
+
+        Ok(())
+    }
+
+    struct RmSessionGuard(u32);
+    impl Drop for RmSessionGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RmEndSession(self.0);
+            }
+        }
+    }
+
+    /// Queries Windows Restart Manager for processes holding files under `mount_point`.
+    /// Degrades gracefully to an empty list on any Restart Manager error.
+    pub fn detect_mount_busy_processes(mount_point: &Path) -> Vec<BusyProcessInfo> {
+        let mut session: u32 = 0;
+        let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+        let rc = unsafe { RmStartSession(&mut session, 0, session_key.as_mut_ptr()) };
+        if rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let _guard = RmSessionGuard(session);
+
+        let mut wide_paths: Vec<Vec<u16>> = Vec::new();
+        wide_paths.push(path_to_wide_null(mount_point));
+        if let Ok(entries) = fs::read_dir(mount_point) {
+            for entry in entries.flatten().take(32) {
+                wide_paths.push(path_to_wide_null(&entry.path()));
+            }
+        }
+        let ptrs: Vec<*const u16> = wide_paths.iter().map(|w| w.as_ptr()).collect();
+        let reg_rc = unsafe {
+            RmRegisterResources(
+                session,
+                ptrs.len() as u32,
+                ptrs.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if reg_rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+
+        let mut needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut reboot_reasons: u32 = 0;
+        let list_rc = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                std::ptr::null_mut(),
+                &mut reboot_reasons,
+            )
+        };
+        if list_rc != ERROR_MORE_DATA || needed == 0 {
+            return Vec::new();
+        }
+
+        let mut procs: Vec<RM_PROCESS_INFO> =
+            vec![unsafe { std::mem::zeroed() }; needed as usize];
+        count = needed;
+        let list_rc2 = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                procs.as_mut_ptr(),
+                &mut reboot_reasons,
+            )
+        };
+        if list_rc2 != ERROR_SUCCESS {
+            return Vec::new();
+        }
+
+        let self_pid = std::process::id();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for info in procs.iter().take(count as usize) {
+            let pid = info.Process.dwProcessId;
+            if pid == 0 || pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            let app = utf16_z_to_string(&info.strAppName).trim().to_string();
+            let comm = if app.is_empty() {
+                format!("pid-{pid}")
+            } else {
+                app
+            };
+            out.push(BusyProcessInfo {
+                pid,
+                comm,
+                kind: "handle".to_string(),
+            });
+            if out.len() >= 16 {
+                break;
+            }
+        }
+        out.sort_by_key(|p| p.pid);
+        out
+    }
+} // mod windows_impl
+
+#[cfg(target_os = "windows")]
+pub use windows_impl::{
+    acquire_target_lock, check_host_mount_conflicts, cleanup_stale_fuse_mount,
+    detect_mount_busy_processes, inspect_host_mount_conflicts, is_host_system_disk,
+    resolve_host_mount_conflicts,
+};
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use super::linux_impl::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

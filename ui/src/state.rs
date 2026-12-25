@@ -156,10 +156,15 @@ pub fn is_image_target(target: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    if !t.starts_with("/dev/") {
+    let lower = t.to_ascii_lowercase();
+    let is_block_device = t.starts_with("/dev/")
+        || lower.starts_with(r"\\.\physicaldrive")
+        || lower.starts_with(r"\\?\physicaldrive")
+        || lower.starts_with(r"\\.\harddisk")
+        || lower.starts_with(r"\\?\harddisk");
+    if !is_block_device {
         return true;
     }
-    let lower = t.to_ascii_lowercase();
     [
         ".dmg", ".img", ".qcow2", ".raw", ".bin", ".dd", ".vmdk", ".vhdx", ".vhd", ".iso", ".cdr",
     ]

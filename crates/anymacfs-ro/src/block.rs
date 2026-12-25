@@ -48,7 +48,7 @@ impl HostBlockSource {
             ));
         }
 
-        let (len, sector_size, is_block_device) = probe_device_geometry(&file, &meta)?;
+        let (len, sector_size, is_block_device) = probe_device_geometry(&file, path, &meta)?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -118,7 +118,11 @@ impl BlockSource for HostBlockSource {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_device_geometry(file: &File, meta: &std::fs::Metadata) -> io::Result<(u64, u32, bool)> {
+fn probe_device_geometry(
+    file: &File,
+    _path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<(u64, u32, bool)> {
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::io::AsRawFd;
 
@@ -153,8 +157,93 @@ fn probe_device_geometry(file: &File, meta: &std::fs::Metadata) -> io::Result<(u
     Ok((size_bytes, sector_size, true))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn probe_device_geometry(_file: &File, meta: &std::fs::Metadata) -> io::Result<(u64, u32, bool)> {
+#[cfg(target_os = "windows")]
+fn is_windows_raw_device_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with(r"\\.\physicaldrive")
+        || lower.starts_with(r"\\?\physicaldrive")
+        || lower.starts_with(r"\\.\harddisk")
+        || lower.starts_with(r"\\.\cdrom")
+        || (lower.starts_with(r"\\.\") && lower.ends_with(':') && lower.len() == 6)
+        || lower.starts_with(r"\\?\volume{")
+}
+
+#[cfg(target_os = "windows")]
+fn probe_device_geometry(
+    file: &File,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<(u64, u32, bool)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        IOCTL_DISK_GET_LENGTH_INFO,
+    };
+
+    if !is_windows_raw_device_path(path) && meta.len() > 0 {
+        return Ok((meta.len(), 512, false));
+    }
+
+    let handle = file.as_raw_handle() as _;
+    let mut length_info: GET_LENGTH_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut bytes_returned: u32 = 0;
+    let ok_len = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            std::ptr::null(),
+            0,
+            (&mut length_info as *mut GET_LENGTH_INFORMATION).cast(),
+            std::mem::size_of::<GET_LENGTH_INFORMATION>() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if ok_len == 0 {
+        if !is_windows_raw_device_path(path) {
+            return Ok((meta.len(), 512, false));
+        }
+        return Err(io::Error::last_os_error());
+    }
+
+    let size_bytes = u64::try_from(length_info.Length).unwrap_or(0);
+    let mut geom_ex: DISK_GEOMETRY_EX = unsafe { std::mem::zeroed() };
+    let mut geom_bytes: u32 = 0;
+    let ok_geom = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            std::ptr::null(),
+            0,
+            (&mut geom_ex as *mut DISK_GEOMETRY_EX).cast(),
+            std::mem::size_of::<DISK_GEOMETRY_EX>() as u32,
+            &mut geom_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    let ssz = if ok_geom != 0 {
+        geom_ex.Geometry.BytesPerSector
+    } else {
+        512
+    };
+    let sector_size = if (512..=65536).contains(&ssz) && ssz.is_power_of_two() {
+        ssz
+    } else {
+        512
+    };
+
+    Ok((size_bytes, sector_size, true))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn probe_device_geometry(
+    _file: &File,
+    _path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<(u64, u32, bool)> {
     Ok((meta.len(), 512, false))
 }
 

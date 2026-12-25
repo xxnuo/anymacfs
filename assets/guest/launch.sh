@@ -5,6 +5,9 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 export PATH
 
 SHARE_DIR="/Volumes/anymacfs"
+if [ -f "/tmp/anymacfs/env.sh" ] || [ -f "/tmp/anymacfs/anymacfs-agent" ]; then
+  SHARE_DIR="/tmp/anymacfs"
+fi
 ENV_FILE="$SHARE_DIR/env.sh"
 AGENT_SRC="$SHARE_DIR/anymacfs-agent"
 AGENT_DST="/tmp/anymacfs-agent"

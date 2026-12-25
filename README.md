@@ -1,9 +1,9 @@
-# anymacfs — Mount macOS APFS, HFS+, FileVault & DMG on Linux (Full Read/Write)
+# anymacfs — Mount macOS APFS, HFS+, FileVault & DMG on Linux & Windows (Full Read/Write)
 
 English | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](#quick-start)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-lightgrey.svg)](#quick-start)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](Cargo.toml)
 [![Filesystems](https://img.shields.io/badge/filesystems-APFS%20%7C%20FileVault%20%7C%20HFS%2B%20%7C%20CoreStorage%20%7C%20DMG-informational.svg)](#supported-formats--filesystems)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg)](docker/docker-compose.yml)
@@ -50,12 +50,26 @@ flowchart LR
 
 ## Quick Start
 
-### Option 1: Linux Desktop App (X11 / Wayland)
+### Option 1: Desktop App (Linux X11 / Wayland & Windows 10/11)
 
 ```bash
-# Zero-arg launch — opens the native desktop console
-# (FAST_BOOT 1-2s restore & ~/MacDrives enabled by default; use sudo for raw /dev/sdX if needed)
+# Linux: zero-arg launch opens the native GTK4 desktop console
 ./dist/anymacfs
+```
+
+```powershell
+# Windows: install WinFsp once, then launch the native Win32 GUI (`anymacfs.exe`)
+# or use the CLI console entry (`anymacfs-cli.exe`). Full R/W requires Windows Hypervisor Platform (WHPX).
+winget install WinFsp.WinFsp
+
+# Instant VM-less read-only mount to a drive letter or directory
+anymacfs-cli.exe mount --engine native --read-only .\mac-backup.dmg M:
+
+# Full read/write mount via embedded WHPX macOS microVM
+anymacfs-cli.exe mount --engine vm .\apfs-disk.img R:
+
+# Build self-contained Windows release binaries (embedded QEMU + GUI + CLI)
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
 ### Option 2: Docker Compose (Web UI at `http://127.0.0.1:8080`)

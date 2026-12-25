@@ -11,6 +11,14 @@ description = "Mount macOS APFS, HFS+, FileVault encrypted drives, and DMG image
 keywords = ["apfs", "hfsplus", "filevault", "fuse", "macos"]
 categories = ["filesystem", "command-line-utilities", "os::linux-apis"]
 
+[[bin]]
+name = "anymacfs"
+path = "src/main.rs"
+
+[[bin]]
+name = "anymacfs-cli"
+path = "src/bin/anymacfs-cli.rs"
+
 [dependencies]
 anymacfs-proto.workspace = true
 anymacfs-dmg.workspace = true
@@ -21,7 +29,6 @@ bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-libc.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +40,12 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [features]
 default = []

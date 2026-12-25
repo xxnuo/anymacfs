@@ -30,8 +30,12 @@ pub const ESP_PARTITION_NAME: &str = "primary";
 pub const DEFAULT_MODEL: &str = "iMacPro1,1";
 pub const BOOT_IMG_REV: u32 = 2;
 pub const APPLE_NVRAM_GUID: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
+#[cfg(not(target_os = "windows"))]
 pub const BASE_BOOT_ARGS: &str =
     "amfi_get_out_of_my_way=1 keepsyms=1 -lilubeta -wegbeta vmhState=enabled";
+#[cfg(target_os = "windows")]
+pub const BASE_BOOT_ARGS: &str =
+    "amfi_get_out_of_my_way=1 keepsyms=1 slide=16 -vmhoff";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
@@ -1169,7 +1173,10 @@ mod tests {
             .as_dictionary()
             .unwrap();
         let args = nvram_add.get("boot-args").unwrap().as_string().unwrap();
+        #[cfg(not(target_os = "windows"))]
         assert!(args.contains("vmhState=enabled"));
+        #[cfg(target_os = "windows")]
+        assert!(args.contains("-vmhoff"));
         assert!(args.contains("-v serial=3 debug=0x100"));
 
         let uefi_output = root

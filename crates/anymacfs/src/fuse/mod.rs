@@ -1,11 +1,14 @@
 pub mod cache;
+#[cfg(target_os = "linux")]
 pub mod fs;
+#[cfg(target_os = "linux")]
 pub mod ro;
+#[cfg(target_os = "linux")]
 pub mod session;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod e2e_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod mock_agent;
 
 use std::path::PathBuf;
@@ -16,12 +19,187 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use cache::{InodeTable, MetadataCache, NodeIdentity, SyntheticVolumeEntry};
+#[cfg(target_os = "linux")]
 #[allow(unused_imports)]
 pub use fs::AnymacFs;
+#[cfg(target_os = "linux")]
 #[allow(unused_imports)]
 pub use ro::mount_and_serve_ro;
+#[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use session::{heal_stale_mount, mount_and_serve, unmount_path, FuseSessionHandle};
+pub use session::{
+    heal_stale_mount, is_mountpoint_in_mountinfo, mount_and_serve, unmount_path, FuseSessionHandle,
+};
+
+#[cfg(target_os = "windows")]
+pub use win_bridge::{
+    heal_stale_mount, is_mountpoint_in_mountinfo, mount_and_serve, mount_and_serve_ro,
+    unmount_path, FuseSessionHandle,
+};
+
+#[cfg(target_os = "windows")]
+mod win_bridge {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    use anymacfs_proto::control::MountedVolume;
+
+    use super::{FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute};
+    use crate::net::AgentPool;
+    use crate::winfsp::ro::WinFspSessionHandle as WinRoHandle;
+    use crate::winfsp::rw::WinFspRwHandle as WinRwHandle;
+
+    enum WinHandleInner {
+        Ro(WinRoHandle),
+        Rw(WinRwHandle),
+    }
+
+    pub struct FuseSessionHandle {
+        pub routed_volumes: Vec<MountedVolumeRoute>,
+        inner: WinHandleInner,
+    }
+
+    impl std::fmt::Debug for FuseSessionHandle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FuseSessionHandle")
+                .field("mount_point", &self.mount_point())
+                .field("routed_volumes", &self.routed_volumes.len())
+                .finish()
+        }
+    }
+
+    #[allow(dead_code)]
+    impl FuseSessionHandle {
+        pub fn mount_point(&self) -> &Path {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.mount_point(),
+                WinHandleInner::Rw(h) => h.mount_point(),
+            }
+        }
+
+        pub fn routed_volumes(&self) -> &[MountedVolumeRoute] {
+            &self.routed_volumes
+        }
+
+        pub fn counters(&self) -> &Arc<FuseCounters> {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.counters(),
+                WinHandleInner::Rw(h) => h.counters(),
+            }
+        }
+
+        pub fn stats(&self) -> FuseStatsSnapshot {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.stats(),
+                WinHandleInner::Rw(h) => h.stats(),
+            }
+        }
+
+        pub fn last_activity_ms(&self) -> &Arc<AtomicU64> {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.last_activity_ms(),
+                WinHandleInner::Rw(h) => h.last_activity_ms(),
+            }
+        }
+
+        pub fn last_activity_epoch_ms(&self) -> u64 {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.last_activity_epoch_ms(),
+                WinHandleInner::Rw(h) => h.last_activity_epoch_ms(),
+            }
+        }
+
+        pub fn set_shutting_down(&self, val: bool) {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.set_shutting_down(val),
+                WinHandleInner::Rw(h) => h.set_shutting_down(val),
+            }
+        }
+
+        pub fn is_shutting_down(&self) -> bool {
+            match &self.inner {
+                WinHandleInner::Ro(h) => h.is_shutting_down(),
+                WinHandleInner::Rw(h) => h.is_shutting_down(),
+            }
+        }
+
+        pub async fn unmount(&mut self) -> Result<(), FuseError> {
+            match &mut self.inner {
+                WinHandleInner::Ro(h) => h.unmount().await,
+                WinHandleInner::Rw(h) => h.unmount().await,
+            }
+        }
+
+        pub fn unmount_blocking(&mut self) -> Result<(), FuseError> {
+            match &mut self.inner {
+                WinHandleInner::Ro(h) => h.unmount_blocking(),
+                WinHandleInner::Rw(h) => h.unmount_blocking(),
+            }
+        }
+    }
+
+    pub fn is_mountpoint_in_mountinfo(mount_point: &Path, _fuse_only: bool) -> bool {
+        let s = mount_point.to_string_lossy();
+        let trimmed = s.trim_end_matches(&['\\', '/'][..]);
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            Path::new(&format!("{trimmed}\\")).exists()
+        } else {
+            mount_point.exists()
+        }
+    }
+
+    pub fn heal_stale_mount(mount_point: &Path) -> Result<(), FuseError> {
+        crate::disk::cleanup_stale_fuse_mount(mount_point).map_err(|e| {
+            FuseError::StaleMountCleanup {
+                path: mount_point.to_path_buf(),
+                reason: e.to_string(),
+            }
+        })
+    }
+
+    pub fn unmount_path(mount_point: &Path) -> Result<(), FuseError> {
+        let s = mount_point.to_string_lossy();
+        let is_drive = s.len() == 2 && s.as_bytes()[1] == b':';
+        if !is_drive && mount_point.is_dir() {
+            let _ = std::fs::remove_dir(mount_point);
+        }
+        Ok(())
+    }
+
+    pub async fn mount_and_serve_ro(
+        cfg: FuseMountConfig,
+        vfs: Arc<anymacfs_ro::RoVfs>,
+        volumes: &[MountedVolume],
+    ) -> Result<FuseSessionHandle, FuseError> {
+        let h = crate::winfsp::ro::mount_and_serve_ro(cfg, vfs, volumes).await?;
+        let routed_volumes = h.routed_volumes().to_vec();
+        Ok(FuseSessionHandle {
+            routed_volumes,
+            inner: WinHandleInner::Ro(h),
+        })
+    }
+
+    pub async fn mount_and_serve(
+        cfg: FuseMountConfig,
+        pool: Arc<AgentPool>,
+        volumes: &[MountedVolume],
+    ) -> Result<FuseSessionHandle, FuseError> {
+        let h = crate::winfsp::rw::mount_and_serve(cfg, pool, volumes).await?;
+        let routed_volumes = h.routed_volumes().to_vec();
+        Ok(FuseSessionHandle {
+            routed_volumes,
+            inner: WinHandleInner::Rw(h),
+        })
+    }
+
+    #[allow(dead_code)]
+    fn _assert_send_sync() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FuseSessionHandle>();
+        let _ = PathBuf::new();
+    }
+}
 
 use crate::config::RuntimeConfig;
 

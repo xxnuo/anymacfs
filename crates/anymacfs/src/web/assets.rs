@@ -170,7 +170,7 @@ fn serve_embedded_file<F>(lookup: &F, rel: &Path, is_immutable_asset: bool) -> O
 where
     F: Fn(&str) -> Option<&'static [u8]>,
 {
-    let rel_str = rel.to_string_lossy();
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
     let bytes = lookup(&rel_str)?;
     Some(build_static_response(
         Body::from(bytes),

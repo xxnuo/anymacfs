@@ -3,11 +3,14 @@ pub mod qmp;
 pub mod snapshot;
 
 use std::collections::{HashSet, VecDeque};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -26,7 +29,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{is_container_env, DiskBus, RuntimeConfig};
+#[cfg(target_os = "linux")]
+use crate::config::is_container_env;
+use crate::config::{DiskBus, RuntimeConfig};
 use crate::disk::try_set_nocow;
 use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
 use args::{
@@ -40,16 +45,65 @@ use args::{
     HOTPLUG_BLOCKDEV_NODE, HOTPLUG_USB_BUS,
 };
 use qmp::{QmpClient, QmpError};
+#[cfg(target_os = "linux")]
 use snapshot::{
-    build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
-    check_zstd_available, copy_file_atomic, copy_staged_ram_to_readonly,
-    finalize_ram_file_readonly, net_vsock_cid, normalize_snapshot_sector_size,
-    peek_snapshot_vsock_cid, probe_dir_avail_bytes, probe_qemu_version, read_snapshot_token,
-    set_dir_nocow, snapshot_dir_for_hotplug_bus, snapshots_root, validate_snapshot,
-    validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
+    check_zstd_available, normalize_snapshot_sector_size, peek_snapshot_vsock_cid,
+    probe_dir_avail_bytes, probe_qemu_version, snapshot_dir_for_hotplug_bus, snapshots_root,
+    validate_snapshot,
+};
+use snapshot::{
+    build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri, copy_file_atomic,
+    copy_staged_ram_to_readonly, finalize_ram_file_readonly, net_vsock_cid, read_snapshot_token,
+    set_dir_nocow, validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
     write_snapshot_token_atomic, SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths,
     RAM_FILENAME, VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
+
+fn tap_mode_ref(tap: &TapHandle) -> &NetMode {
+    #[cfg(target_os = "linux")]
+    {
+        &tap.mode
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        tap.mode()
+    }
+}
+
+fn tap_teardown(tap: &mut TapHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        tap.teardown();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tap;
+    }
+}
+
+fn setup_tap_for_env(
+    agent_mtu: u32,
+    agent_port: u16,
+    preferred_cid: Option<u32>,
+) -> Result<TapHandle, QemuError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(match preferred_cid {
+            Some(cid) => TapHandle::setup_for_env_with_cid(
+                is_container_env(),
+                agent_mtu,
+                agent_port,
+                Some(cid),
+            ),
+            None => TapHandle::setup_for_env(is_container_env(), agent_mtu, agent_port),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (agent_mtu, preferred_cid);
+        Ok(TapHandle::setup_slirp(agent_port)?)
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Error)]
@@ -398,7 +452,7 @@ impl std::fmt::Debug for QemuVm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QemuVm")
             .field("run_dir", &self.run_dir)
-            .field("net_mode", &self.tap.mode)
+            .field("net_mode", tap_mode_ref(&self.tap))
             .field("token", &"<redacted>")
             .finish()
     }
@@ -413,6 +467,7 @@ impl QemuVm {
         recovery: &RecoveryArtifacts,
         boot_img: &BootImgArtifacts,
     ) -> Result<Self, QemuError> {
+        let effective_fast_boot = cfg!(target_os = "linux") && cfg.fast_boot;
         let hotplug_bus = effective_hotplug_bus(cfg);
         let target_logical_block_size = cfg
             .target
@@ -424,7 +479,7 @@ impl QemuVm {
             recovery,
             boot_img,
             false,
-            cfg.fast_boot,
+            effective_fast_boot,
             hotplug_bus,
             target_logical_block_size,
             None,
@@ -473,8 +528,30 @@ impl QemuVm {
             .as_deref()
             .map(|t| target_logical_block_size_for_sector_sizes(probe_block_sector_sizes(Path::new(t))))
             .unwrap_or(512);
-        let snap_sector_size =
-            normalize_snapshot_sector_size(hotplug_bus.tag(), raw_target_sector_size);
+
+        // Windows M1/M2 disables FAST_BOOT snapshots by default until WHPX snapshots are validated.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cfg!(target_os = "linux") && cfg.fast_boot;
+            let vm = Self::launch_internal(
+                cfg,
+                recovery,
+                boot_img,
+                !attach_initial_target,
+                false,
+                hotplug_bus,
+                raw_target_sector_size,
+                None,
+                None,
+            )
+            .await?;
+            Ok((vm, false))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let snap_sector_size =
+                normalize_snapshot_sector_size(hotplug_bus.tag(), raw_target_sector_size);
 
         let snap_mode = SnapshotMode::selected();
         if snap_mode == SnapshotMode::Zstd {
@@ -498,19 +575,14 @@ impl QemuVm {
         let qemu_ver = probe_qemu_version(&qemu_bin);
 
         let preferred_cid = peek_snapshot_vsock_cid(&snap_dir);
-        let tap = TapHandle::setup_for_env_with_cid(
-            is_container_env(),
-            cfg.agent_mtu,
-            cfg.agent_port,
-            preferred_cid,
-        );
+        let tap = setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, preferred_cid)?;
         let expected = SnapshotExpectation::new(
             cfg.macos_version,
             norm_cores,
             cfg.ram_mib,
             boot_img.identity.mac.clone(),
             boot_img.signature.clone(),
-            &tap.mode,
+            tap_mode_ref(&tap),
             cfg.agent_port,
             cfg.recovery_bus,
             qemu_ver.clone(),
@@ -523,7 +595,7 @@ impl QemuVm {
             Ok(_meta) => {
                 info!(
                     dir = %snap_dir.display(),
-                    net = tap.mode.label(),
+                    net = tap_mode_ref(&tap).label(),
                     mode = snap_mode.as_str(),
                     bus = hotplug_bus.tag(),
                     sector_size = snap_sector_size,
@@ -601,7 +673,11 @@ impl QemuVm {
             None,
         )
         .await?;
-        let first_wait = vm.wait_for_agent(Duration::from_secs(110)).await;
+        #[cfg(not(target_os = "windows"))]
+        let first_wait_timeout = Duration::from_secs(110);
+        #[cfg(target_os = "windows")]
+        let first_wait_timeout = Duration::from_secs(240);
+        let first_wait = vm.wait_for_agent(first_wait_timeout).await;
         let pool_res = match first_wait {
             Ok(ok) => Ok(ok),
             Err(QemuError::AgentRpc(RpcError::Timeout(reason))) => {
@@ -687,12 +763,7 @@ impl QemuVm {
 
                 // Immediately restore from the read-only (`0444`) `ram.bin` via `MAP_PRIVATE` CoW
                 // (~60-90 ms) so cached `ram.bin` is NEVER mutated.
-                let restore_tap = TapHandle::setup_for_env_with_cid(
-                    is_container_env(),
-                    cfg.agent_mtu,
-                    cfg.agent_port,
-                    saved_cid,
-                );
+                let restore_tap = setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, saved_cid)?;
                 let mut restored = Self::try_restore_snapshot(
                     cfg,
                     recovery,
@@ -732,17 +803,13 @@ impl QemuVm {
 
                 if hotplug_bus.is_preattached_swap() && attach_initial_target && cfg.target.is_some()
                 {
-                    let saved_cid = net_vsock_cid(&vm.tap.mode);
+                    let saved_cid = net_vsock_cid(tap_mode_ref(&vm.tap));
                     let _ = qmp.quit().await;
                     drop(qmp);
                     vm.shutdown(None).await;
 
-                    let restore_tap = TapHandle::setup_for_env_with_cid(
-                        is_container_env(),
-                        cfg.agent_mtu,
-                        cfg.agent_port,
-                        saved_cid,
-                    );
+                    let restore_tap =
+                        setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, saved_cid)?;
                     let mut restored = Self::try_restore_snapshot(
                         cfg,
                         recovery,
@@ -780,6 +847,7 @@ impl QemuVm {
 
                 Ok((vm, false))
             }
+        }
         }
     }
 
@@ -939,6 +1007,9 @@ impl QemuVm {
     ) -> Result<Self, QemuError> {
         let probes = probe_host(cfg.ram_mib);
         if !probes.kvm_available {
+            #[cfg(target_os = "windows")]
+            warn!("Windows Hypervisor Platform (WHPX) is not available; QEMU will fall back to slow TCG emulation");
+            #[cfg(not(target_os = "windows"))]
             warn!("/dev/kvm is not accessible; QEMU will fall back to slow TCG emulation");
         }
 
@@ -981,9 +1052,8 @@ impl QemuVm {
                 })?;
 
                 fs::copy(&ovmf.vars, &run_ovmf_vars)?;
-                let tap =
-                    TapHandle::setup_for_env(is_container_env(), cfg.agent_mtu, cfg.agent_port);
-                let tap_mode = tap.mode.clone();
+                let tap = setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, None)?;
+                let tap_mode = tap_mode_ref(&tap).clone();
                 guard.set_tap(tap);
 
                 let mut token = Zeroizing::new([0u8; 32]);
@@ -1008,10 +1078,23 @@ impl QemuVm {
             .expect("tap must be set in LaunchCleanupGuard")
             .clone();
 
-        let qmp_sock = run_dir.join("qmp.sock");
+        let qmp_sock = {
+            #[cfg(target_os = "windows")]
+            {
+                let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+                let qmp_port = listener.local_addr()?.port();
+                drop(listener);
+                PathBuf::from(format!("tcp:127.0.0.1:{qmp_port}"))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let p = run_dir.join("qmp.sock");
+                let _ = fs::remove_file(&p);
+                p
+            }
+        };
         let serial_log = run_dir.join("serial.log");
         let stderr_log = run_dir.join("qemu-stderr.log");
-        let _ = fs::remove_file(&qmp_sock);
         File::create(&serial_log)?;
 
         let target_spec = if omit_target {
@@ -1084,7 +1167,6 @@ impl QemuVm {
             .truncate(true)
             .open(&stderr_log)?;
 
-        let netns_enter = guard.tap_netns_enter();
         let mut qemu_cmd = Command::new(&qemu_bin);
         qemu_cmd
             .args(&qemu_args)
@@ -1092,14 +1174,17 @@ impl QemuVm {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true);
-        if let Some(enter) = netns_enter {
-            // SAFETY: `enter()` only issues raw setns(2) syscalls (async-signal-safe).
-            unsafe {
-                qemu_cmd.pre_exec(move || enter.enter());
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(enter) = guard.tap_netns_enter() {
+                // SAFETY: `enter()` only issues raw setns(2) syscalls (async-signal-safe).
+                unsafe {
+                    qemu_cmd.pre_exec(move || enter.enter());
+                }
             }
+            // Release the /dev/vhost-vsock CID reservation right before QEMU claims the same CID.
+            guard.release_vsock_reservation();
         }
-        // Release the /dev/vhost-vsock CID reservation right before QEMU claims the same CID.
-        guard.release_vsock_reservation();
         let child = qemu_cmd.spawn()?;
 
         info!(
@@ -1175,12 +1260,12 @@ impl QemuVm {
     }
 
     pub fn agent_addr(&self) -> SocketAddr {
-        self.tap.mode.agent_addr(self.agent_port)
+        tap_mode_ref(&self.tap).agent_addr(self.agent_port)
     }
 
     /// Returns `Some((cid, port))` when this VM uses `virtio-vsock` transport.
     pub fn vsock_endpoint(&self) -> Option<(u32, u32)> {
-        self.tap.mode.vsock_endpoint()
+        tap_mode_ref(&self.tap).vsock_endpoint()
     }
 
     /// Returns the active [`AgentEndpoint`] (`Vsock` when virtio-vsock is active, else `Tcp`).
@@ -1193,7 +1278,7 @@ impl QemuVm {
     }
 
     pub fn net_mode(&self) -> &NetMode {
-        &self.tap.mode
+        tap_mode_ref(&self.tap)
     }
 
     pub fn qmp_sock(&self) -> &Path {
@@ -1385,7 +1470,7 @@ impl QemuVm {
         }
         self.cleaned_up = true;
         self.token.zeroize();
-        self.tap.teardown();
+        tap_teardown(&mut self.tap);
         // Always remove env.sh / 9p staging directory first so AGENT_TOKEN never lingers on disk.
         let _ = fs::remove_dir_all(self.run_dir.join("9p"));
         let _ = fs::remove_dir_all(&self.run_dir);
@@ -1448,7 +1533,7 @@ async fn save_vm_snapshot_shared_ram(
     }
 
     let tmp_len = fs::metadata(&tmp_vmstate).map(|m| m.len()).unwrap_or(0);
-    let saved_vsock_cid = net_vsock_cid(&vm.tap.mode);
+    let saved_vsock_cid = net_vsock_cid(tap_mode_ref(&vm.tap));
     let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
     let expectation = SnapshotExpectation::new(
         cfg.macos_version,
@@ -1456,7 +1541,7 @@ async fn save_vm_snapshot_shared_ram(
         cfg.ram_mib,
         boot_img.identity.mac.clone(),
         boot_img.signature.clone(),
-        &vm.tap.mode,
+        tap_mode_ref(&vm.tap),
         cfg.agent_port,
         cfg.recovery_bus,
         qemu_version,
@@ -1612,7 +1697,7 @@ async fn save_vm_snapshot_zstd(
         cfg.ram_mib,
         boot_img.identity.mac.clone(),
         boot_img.signature.clone(),
-        &vm.tap.mode,
+        tap_mode_ref(&vm.tap),
         cfg.agent_port,
         cfg.recovery_bus,
         qemu_version,
@@ -2097,7 +2182,7 @@ async fn prepare_guest_snapshot_best_effort(pool: &AgentPool) {
                 "guest PrepareSnapshot completed before FAST_BOOT snapshot save"
             );
         }
-        Ok(Err(RpcError::RemoteErrno { errno, .. })) if errno == libc::ENOSYS => {
+        Ok(Err(RpcError::RemoteErrno { errno, .. })) if errno == 38 => {
             debug!("guest agent does not support OP_PREPARE_SNAPSHOT (ENOSYS); continuing");
         }
         Ok(Err(e)) => {
@@ -2145,6 +2230,7 @@ impl Drop for TempFileGuard {
 /// 1. `/dev/shm/anymacfs-ram-save-<pid>-<seq>.bin` (`0600`) when `/dev/shm` has >= `ram_mib + 256 MiB` free.
 /// 2. Private `tmpfs` mounted at `<run_dir>/ram-stage-<pid>-<seq>` when `euid == 0` (e.g. Docker default 64 MiB `/dev/shm`).
 /// 3. Fallback `<snap_dir>/ram.bin.tmp.<pid>` (with `set_dir_nocow`) if both are unavailable.
+#[cfg(target_os = "linux")]
 struct RamStageGuard {
     ram_path: PathBuf,
     unlink_file_on_drop: bool,
@@ -2153,6 +2239,7 @@ struct RamStageGuard {
     kind_label: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 impl RamStageGuard {
     fn prepare(run_dir: &Path, snap_dir: &Path, ram_mib: u64) -> Result<Self, QemuError> {
         let required_bytes = ram_mib.saturating_add(256).saturating_mul(1024 * 1024);
@@ -2297,6 +2384,7 @@ impl RamStageGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for RamStageGuard {
     fn drop(&mut self) {
         if self.unlink_file_on_drop {
@@ -2309,6 +2397,56 @@ impl Drop for RamStageGuard {
                 }
             }
             let _ = fs::remove_dir(mount_dir);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct RamStageGuard {
+    ram_path: PathBuf,
+    unlink_file_on_drop: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+impl RamStageGuard {
+    fn prepare(_run_dir: &Path, snap_dir: &Path, _ram_mib: u64) -> Result<Self, QemuError> {
+        fs::create_dir_all(snap_dir)?;
+        let fallback_path = snap_dir.join(format!("{RAM_FILENAME}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&fallback_path);
+        Ok(Self {
+            ram_path: fallback_path,
+            unlink_file_on_drop: true,
+        })
+    }
+
+    fn ram_path(&self) -> &Path {
+        &self.ram_path
+    }
+
+    fn is_in_snap_dir(&self) -> bool {
+        true
+    }
+
+    fn kind_label(&self) -> &'static str {
+        "noop-fallback"
+    }
+
+    fn reset_file(&self) -> Result<(), QemuError> {
+        let _ = fs::remove_file(&self.ram_path);
+        Ok(())
+    }
+
+    fn disarm_file(&mut self) {
+        self.unlink_file_on_drop = false;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for RamStageGuard {
+    fn drop(&mut self) {
+        if self.unlink_file_on_drop {
+            let _ = fs::remove_file(&self.ram_path);
         }
     }
 }
@@ -2330,10 +2468,12 @@ impl LaunchCleanupGuard {
         self.tap = Some(tap);
     }
 
+    #[cfg(target_os = "linux")]
     fn tap_netns_enter(&self) -> Option<crate::net::netns::NetnsEnter> {
         self.tap.as_ref().and_then(|t| t.netns_enter())
     }
 
+    #[cfg(target_os = "linux")]
     fn release_vsock_reservation(&mut self) {
         if let Some(ref mut tap) = self.tap {
             tap.release_vsock_reservation();
@@ -2341,7 +2481,7 @@ impl LaunchCleanupGuard {
     }
 
     fn tap_mode(&self) -> Option<&NetMode> {
-        self.tap.as_ref().map(|t| &t.mode)
+        self.tap.as_ref().map(tap_mode_ref)
     }
 
     fn disarm(mut self) -> Option<TapHandle> {
@@ -2353,13 +2493,129 @@ impl LaunchCleanupGuard {
 impl Drop for LaunchCleanupGuard {
     fn drop(&mut self) {
         if let Some(mut tap) = self.tap.take() {
-            tap.teardown();
+            tap_teardown(&mut tap);
         }
         if let Some(ref dir) = self.run_dir {
             let _ = fs::remove_dir_all(dir.join("9p"));
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+#[allow(dead_code)]
+const USTAR_BLOCK_SIZE: usize = 512;
+#[allow(dead_code)]
+const AGENT_TAR_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
+#[allow(dead_code)]
+fn build_ustar_header(name: &str, mode: u32, size: u64, mtime: u64) -> std::io::Result<[u8; USTAR_BLOCK_SIZE]> {
+    let name_bytes = name.as_bytes();
+    if name_bytes.len() >= 100 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("USTAR entry name too long ({} bytes): {name}", name_bytes.len()),
+        ));
+    }
+
+    let mut hdr = [0u8; USTAR_BLOCK_SIZE];
+    hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+
+    let mode_field = format!("{mode:07o}\0");
+    hdr[100..108].copy_from_slice(mode_field.as_bytes());
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+
+    let size_field = format!("{size:011o}\0");
+    hdr[124..136].copy_from_slice(size_field.as_bytes());
+
+    let mtime_field = format!("{mtime:011o}\0");
+    hdr[136..148].copy_from_slice(mtime_field.as_bytes());
+
+    // Checksum field must be 8 ASCII spaces while computing header sum.
+    hdr[148..156].fill(b' ');
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    hdr[265..270].copy_from_slice(b"root\0");
+    hdr[297..303].copy_from_slice(b"wheel\0");
+    hdr[329..337].copy_from_slice(b"0000000\0");
+    hdr[337..345].copy_from_slice(b"0000000\0");
+
+    let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+    let chksum_field = format!("{chksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chksum_field.as_bytes());
+
+    Ok(hdr)
+}
+
+/// Pure-Rust POSIX USTAR tar builder for the read-only raw `agent.img` block device attached on
+/// Windows WHPX (where QEMU lacks `virtio-9p`).
+///
+/// Writes entries in strict order:
+/// 1. `anymacfs/launch.sh` (`0o755`)
+/// 2. `anymacfs/env.sh` (`0o644`)
+/// 3. `anymacfs/anymacfs-agent` (`0o755`)
+///
+/// Appends a 1024-byte zero EOF trailer and pads with zeros to at least 4 MiB (512-byte aligned).
+#[allow(dead_code)]
+pub fn build_agent_tar_image(
+    out_path: &Path,
+    launch_sh: &Path,
+    env_sh: &Path,
+    agent_bin: &Path,
+) -> std::io::Result<()> {
+    let mtime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let entries = [
+        ("anymacfs/launch.sh", 0o755u32, launch_sh),
+        ("anymacfs/env.sh", 0o644u32, env_sh),
+        ("anymacfs/anymacfs-agent", 0o755u32, agent_bin),
+    ];
+
+    let _ = fs::remove_file(out_path);
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(target_os = "linux")]
+    open_opts.mode(0o600);
+    let mut out = open_opts.open(out_path)?;
+
+    let mut total_written: u64 = 0;
+    let zero_block = [0u8; USTAR_BLOCK_SIZE];
+
+    for (tar_name, mode, src_path) in entries {
+        let data = fs::read(src_path)?;
+        let hdr = build_ustar_header(tar_name, mode, data.len() as u64, mtime)?;
+        out.write_all(&hdr)?;
+        total_written = total_written.saturating_add(USTAR_BLOCK_SIZE as u64);
+
+        if !data.is_empty() {
+            out.write_all(&data)?;
+            total_written = total_written.saturating_add(data.len() as u64);
+            let rem = data.len() % USTAR_BLOCK_SIZE;
+            if rem != 0 {
+                let pad = USTAR_BLOCK_SIZE - rem;
+                out.write_all(&zero_block[..pad])?;
+                total_written = total_written.saturating_add(pad as u64);
+            }
+        }
+    }
+
+    // Standard 1024-byte (two 512-byte blocks) EOF zero trailer.
+    out.write_all(&zero_block)?;
+    out.write_all(&zero_block)?;
+    total_written = total_written.saturating_add((USTAR_BLOCK_SIZE * 2) as u64);
+
+    // Ensure total size is 512-byte aligned and at least 4 MiB.
+    let aligned_total = total_written.next_multiple_of(USTAR_BLOCK_SIZE as u64);
+    let final_len = aligned_total.max(AGENT_TAR_MIN_BYTES);
+    if final_len > total_written {
+        out.set_len(final_len)?;
+    }
+    out.sync_all()?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2375,10 +2631,12 @@ fn stage_9p_dir(
 ) -> Result<(), QemuError> {
     let launch_dst = share_9p_dir.join("launch.sh");
     fs::copy(launch_src, &launch_dst)?;
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&launch_dst, fs::Permissions::from_mode(0o755))?;
 
     let agent_dst = share_9p_dir.join("anymacfs-agent");
     fs::copy(agent_src, &agent_dst)?;
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&agent_dst, fs::Permissions::from_mode(0o755))?;
 
     let token_hex = Zeroizing::new(hex::encode(token));
@@ -2388,35 +2646,45 @@ fn stage_9p_dir(
     } else {
         String::new()
     };
+    let (env_netmask, env_mtu, env_stage_to_ram) = if cfg!(target_os = "windows") {
+        ("255.255.255.0", 1500u32, false)
+    } else {
+        (net_mode.netmask(), net_mode.mtu(), stage_to_ram)
+    };
     let env_content = Zeroizing::new(format!(
         "TRANSPORT=\"{transport}\"\n\
          {vsock_line}\
          AGENT_IP=\"{}\"\n\
-         AGENT_NETMASK=\"{}\"\n\
+         AGENT_NETMASK=\"{env_netmask}\"\n\
          AGENT_PORT=\"{agent_port}\"\n\
          AGENT_TOKEN=\"{}\"\n\
-         MTU=\"{}\"\n\
+         MTU=\"{env_mtu}\"\n\
          DEBUG=\"{}\"\n\
          STAGE_TO_RAM=\"{}\"\n",
         net_mode.guest_ip(),
-        net_mode.netmask(),
         &*token_hex,
-        net_mode.mtu(),
         if debug_flag { "1" } else { "0" },
-        if stage_to_ram { "1" } else { "0" },
+        if env_stage_to_ram { "1" } else { "0" },
     ));
 
     let env_dst = share_9p_dir.join("env.sh");
     let _ = fs::remove_file(&env_dst);
-    let mut env_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&env_dst)?;
+    let mut env_opts = OpenOptions::new();
+    env_opts.write(true).create(true).truncate(true);
+    #[cfg(target_os = "linux")]
+    env_opts.mode(0o600);
+    let mut env_file = env_opts.open(&env_dst)?;
     env_file.write_all(env_content.as_bytes())?;
     env_file.sync_all()?;
+    drop(env_file);
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&env_dst, fs::Permissions::from_mode(0o600))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let agent_img = share_9p_dir.join("agent.img");
+        build_agent_tar_image(&agent_img, &launch_dst, &env_dst, &agent_dst)?;
+    }
 
     Ok(())
 }
@@ -2487,86 +2755,99 @@ pub fn find_ram_bin_vmas(maps_text: &str) -> Vec<(usize, usize)> {
 /// Best-effort applies `process_madvise(MADV_COLD | MADV_PAGEOUT)` to every `rw-p` `ram.bin` VMA
 /// of QEMU process `pid`, iterating in 1 GiB chunks (safely under Linux `MAX_RW_COUNT` ~2 GiB).
 ///
-/// Silently returns `Ok(0)` when unprivileged (`EPERM`), unsupported (`ENOSYS`), or when QEMU
-/// is not using a `ram.bin` `memory-backend-file`.
+/// Silently returns `Ok(0)` when unprivileged (`EPERM`), unsupported (`ENOSYS`), when QEMU
+/// is not using a `ram.bin` `memory-backend-file`, or on non-Linux hosts.
 pub fn advise_qemu_ram_vma(pid: u32, pageout: bool) -> Result<usize, std::io::Error> {
-    // Linux UAPI <asm-generic/mman-common.h> (kernel >= 5.4)
-    const MADV_COLD: libc::c_int = 20;
-    const MADV_PAGEOUT: libc::c_int = 21;
-    // Stay strictly under Linux `MAX_RW_COUNT` (2,147,479,552 bytes) per `process_madvise` call.
-    const CHUNK_BYTES: usize = 1024 * 1024 * 1024;
-
-    let maps_path = format!("/proc/{pid}/maps");
-    let maps = match fs::read_to_string(&maps_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let vmas = find_ram_bin_vmas(&maps);
-    if vmas.is_empty() {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, pageout);
         return Ok(0);
     }
 
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
-    if pidfd < 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::ESRCH)
-        ) {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux UAPI <asm-generic/mman-common.h> (kernel >= 5.4)
+        const MADV_COLD: libc::c_int = 20;
+        const MADV_PAGEOUT: libc::c_int = 21;
+        // Stay strictly under Linux `MAX_RW_COUNT` (2,147,479,552 bytes) per `process_madvise` call.
+        const CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
+        let maps_path = format!("/proc/{pid}/maps");
+        let maps = match fs::read_to_string(&maps_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let vmas = find_ram_bin_vmas(&maps);
+        if vmas.is_empty() {
             return Ok(0);
         }
-        return Err(err);
-    }
 
-    let advice = if pageout { MADV_PAGEOUT } else { MADV_COLD };
-    let mut total_advised: usize = 0;
-    let mut result: Result<usize, std::io::Error> = Ok(0);
+        let pidfd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
+        if pidfd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::ESRCH)
+            ) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
 
-    'outer: for (base, len) in vmas {
-        let mut offset = 0usize;
-        while offset < len {
-            let chunk = (len - offset).min(CHUNK_BYTES);
-            let iov = libc::iovec {
-                iov_base: (base + offset) as *mut libc::c_void,
-                iov_len: chunk,
-            };
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_process_madvise,
-                    pidfd as libc::c_int,
-                    &iov as *const libc::iovec,
-                    1 as libc::size_t,
-                    advice,
-                    0 as libc::c_uint,
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EPERM) | Some(libc::ENOSYS) | Some(libc::ESRCH) | Some(libc::EINVAL)
-                ) {
-                    debug!(
-                        pid,
-                        errno = ?err.raw_os_error(),
-                        "process_madvise skipped (unprivileged or unsupported)"
-                    );
-                    result = Ok(total_advised);
+        let advice = if pageout { MADV_PAGEOUT } else { MADV_COLD };
+        let mut total_advised: usize = 0;
+        let mut result: Result<usize, std::io::Error> = Ok(0);
+
+        'outer: for (base, len) in vmas {
+            let mut offset = 0usize;
+            while offset < len {
+                let chunk = (len - offset).min(CHUNK_BYTES);
+                let iov = libc::iovec {
+                    iov_base: (base + offset) as *mut libc::c_void,
+                    iov_len: chunk,
+                };
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_process_madvise,
+                        pidfd as libc::c_int,
+                        &iov as *const libc::iovec,
+                        1 as libc::size_t,
+                        advice,
+                        0 as libc::c_uint,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EPERM)
+                            | Some(libc::ENOSYS)
+                            | Some(libc::ESRCH)
+                            | Some(libc::EINVAL)
+                    ) {
+                        debug!(
+                            pid,
+                            errno = ?err.raw_os_error(),
+                            "process_madvise skipped (unprivileged or unsupported)"
+                        );
+                        result = Ok(total_advised);
+                        break 'outer;
+                    }
+                    result = Err(err);
                     break 'outer;
                 }
-                result = Err(err);
-                break 'outer;
+                total_advised = total_advised.saturating_add(rc as usize);
+                offset += chunk;
             }
-            total_advised = total_advised.saturating_add(rc as usize);
-            offset += chunk;
         }
-    }
 
-    unsafe {
-        libc::close(pidfd as libc::c_int);
+        unsafe {
+            libc::close(pidfd as libc::c_int);
+        }
+        result.map(|_| total_advised)
     }
-    result.map(|_| total_advised)
 }
 
 fn spawn_serial_tailer(serial_log: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<()> {
@@ -2631,13 +2912,22 @@ mod tests {
         fs::write(&agent_src, b"ELF_OR_MACHO").unwrap();
 
         let token = [0xABu8; 32];
-        let net = TapHandle::slirp_fallback(19999, 9000);
+        let net = setup_tap_for_env(9000, 19999, None).unwrap();
+        let slirp_mode = NetMode::Slirp {
+            host_ip: "127.0.0.1".into(),
+            host_port: 19999,
+            guest_ip: "10.99.0.2".into(),
+            guest_port: 19999,
+            netmask: "255.255.255.0".into(),
+            mtu: 1500,
+        };
+        drop(net);
         stage_9p_dir(
             &share,
             &launch_src,
             &agent_src,
             &token,
-            &net.mode,
+            &slirp_mode,
             19999,
             true,
             false,
@@ -2647,16 +2937,21 @@ mod tests {
         let env_txt = fs::read_to_string(share.join("env.sh")).unwrap();
         assert!(env_txt.contains("TRANSPORT=\"tcp\""));
         assert!(env_txt.contains("AGENT_IP=\"10.99.0.2\""));
+        assert!(env_txt.contains("AGENT_NETMASK=\"255.255.255.0\""));
         assert!(env_txt.contains("AGENT_PORT=\"19999\""));
         assert!(env_txt.contains(&format!("AGENT_TOKEN=\"{}\"", "ab".repeat(32))));
+        assert!(env_txt.contains("MTU=\"1500\""));
         assert!(env_txt.contains("DEBUG=\"1\""));
 
-        let mode = fs::metadata(share.join("env.sh"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(target_os = "linux")]
+        {
+            let mode = fs::metadata(share.join("env.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let vsock_mode = NetMode::Vsock {
             cid: 100,
@@ -2676,7 +2971,96 @@ mod tests {
         let vsock_env = fs::read_to_string(share.join("env.sh")).unwrap();
         assert!(vsock_env.contains("TRANSPORT=\"vsock\""));
         assert!(vsock_env.contains("ANYMACFS_LISTEN_VSOCK=\"19999\""));
+        #[cfg(target_os = "linux")]
         assert!(vsock_env.contains("STAGE_TO_RAM=\"1\""));
+        #[cfg(target_os = "windows")]
+        assert!(vsock_env.contains("STAGE_TO_RAM=\"0\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_tar_image_has_valid_ustar_headers_checksums_and_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-agent-tar")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let launch_src = dir.join("launch.sh");
+        let env_src = dir.join("env.sh");
+        let agent_src = dir.join("anymacfs-agent");
+        let tar_out = dir.join("agent.img");
+
+        let launch_bytes = b"#!/bin/bash\necho hello-whpx\n".to_vec();
+        let env_bytes = b"TRANSPORT=\"tcp\"\nAGENT_NETMASK=\"255.255.255.0\"\nMTU=\"1500\"\nSTAGE_TO_RAM=\"0\"\n".to_vec();
+        let agent_bytes = vec![0xCFu8; 4097]; // non-512-aligned Mach-O payload
+
+        fs::write(&launch_src, &launch_bytes).unwrap();
+        fs::write(&env_src, &env_bytes).unwrap();
+        fs::write(&agent_src, &agent_bytes).unwrap();
+
+        build_agent_tar_image(&tar_out, &launch_src, &env_src, &agent_src).unwrap();
+
+        let raw = fs::read(&tar_out).unwrap();
+        assert_eq!(raw.len(), AGENT_TAR_MIN_BYTES as usize);
+        assert_eq!(&raw[..18], b"anymacfs/launch.sh");
+        assert_eq!(raw[18], 0);
+
+        let expected = [
+            ("anymacfs/launch.sh", "0000755\0", launch_bytes.as_slice()),
+            ("anymacfs/env.sh", "0000644\0", env_bytes.as_slice()),
+            ("anymacfs/anymacfs-agent", "0000755\0", agent_bytes.as_slice()),
+        ];
+
+        let mut off = 0usize;
+        for (name, mode_str, payload) in expected {
+            let hdr = &raw[off..off + USTAR_BLOCK_SIZE];
+            assert_eq!(&hdr[..name.len()], name.as_bytes());
+            assert_eq!(hdr[name.len()], 0);
+            assert_eq!(&hdr[100..108], mode_str.as_bytes());
+            assert_eq!(hdr[156], b'0');
+            assert_eq!(&hdr[257..263], b"ustar\0");
+            assert_eq!(&hdr[263..265], b"00");
+
+            // Verify USTAR header checksum independently.
+            let stored_chk_str = std::str::from_utf8(&hdr[148..154]).unwrap();
+            assert_eq!(hdr[154], 0);
+            assert_eq!(hdr[155], b' ');
+            let stored_chk = u32::from_str_radix(stored_chk_str, 8).unwrap();
+            let mut computed: u32 = 0;
+            for (idx, &b) in hdr.iter().enumerate() {
+                computed += if (148..156).contains(&idx) {
+                    b' ' as u32
+                } else {
+                    b as u32
+                };
+            }
+            assert_eq!(stored_chk, computed, "USTAR checksum mismatch for {name}");
+
+            let stored_size_str = std::str::from_utf8(&hdr[124..135]).unwrap();
+            assert_eq!(hdr[135], 0);
+            let stored_size = usize::from_str_radix(stored_size_str, 8).unwrap();
+            assert_eq!(stored_size, payload.len());
+
+            off += USTAR_BLOCK_SIZE;
+            assert_eq!(&raw[off..off + payload.len()], payload);
+            let padded = payload.len().next_multiple_of(USTAR_BLOCK_SIZE);
+            assert!(raw[off + payload.len()..off + padded].iter().all(|&b| b == 0));
+            off += padded;
+        }
+
+        // Remaining bytes (1024-byte EOF trailer + zero padding to 4 MiB) must all be zero.
+        assert!(raw.len() - off >= 1024);
+        assert!(raw[off..].iter().all(|&b| b == 0));
+
+        // Payload larger than 4 MiB must never be truncated and remains 512-byte aligned.
+        let big_agent = vec![0x5Au8; 4 * 1024 * 1024 + 123];
+        fs::write(&agent_src, &big_agent).unwrap();
+        build_agent_tar_image(&tar_out, &launch_src, &env_src, &agent_src).unwrap();
+        let big_len = fs::metadata(&tar_out).unwrap().len();
+        assert!(big_len > AGENT_TAR_MIN_BYTES);
+        assert_eq!(big_len % USTAR_BLOCK_SIZE as u64, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2690,9 +3074,20 @@ mod tests {
         fs::create_dir_all(run_err.join("9p")).unwrap();
         fs::write(run_err.join("9p/env.sh"), b"AGENT_TOKEN=secret").unwrap();
 
+        let make_tap = || {
+            #[cfg(target_os = "linux")]
+            {
+                TapHandle::slirp_fallback(19999, 1500)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                TapHandle::setup_slirp(19999).unwrap()
+            }
+        };
+
         {
             let mut guard = LaunchCleanupGuard::new(run_err.clone());
-            guard.set_tap(TapHandle::slirp_fallback(19999, 1500));
+            guard.set_tap(make_tap());
             // Drop without disarm -> simulates early error return
         }
         assert!(!run_err.exists());
@@ -2702,7 +3097,7 @@ mod tests {
         fs::write(run_ok.join("9p/env.sh"), b"AGENT_TOKEN=secret").unwrap();
         let tap = {
             let mut guard = LaunchCleanupGuard::new(run_ok.clone());
-            guard.set_tap(TapHandle::slirp_fallback(19999, 1500));
+            guard.set_tap(make_tap());
             guard.disarm()
         };
         assert!(tap.is_some());
@@ -2731,6 +3126,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ram_stage_guard_stages_0600_on_dev_shm_and_cleans_up_on_drop() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2914,6 +3310,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn attach_target_disk_uses_qmp_virtual_size_for_ro_overlay_and_rejects_unsupported() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

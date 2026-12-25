@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -21,7 +19,9 @@ pub const EFI_SYSTEM_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 /// All-zero unused GPT entry GUID.
 const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 
+#[cfg(target_os = "linux")]
 const BLKSSZGET: libc::Ioctl = 0x1268;
+#[cfg(target_os = "linux")]
 const BLKPBSZGET: libc::Ioctl = 0x127B;
 const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
 const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
@@ -31,7 +31,11 @@ const QCOW2_MAX_BACKING_DEPTH: usize = 8;
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 const GPT_MAX_ENTRIES_READ: usize = 4096;
 
-use crate::disk::format::{probe_image_format_from_file, ImageFormat};
+#[cfg(target_os = "windows")]
+use crate::disk::format::is_windows_raw_device_path;
+use crate::disk::format::{
+    is_block_device_meta, probe_image_format_from_file, read_exact_at_file, ImageFormat,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +241,34 @@ trait BlockReader {
 struct RawFileReader {
     file: File,
     size: u64,
+    sector_size: u32,
+    aligned_reads: bool,
+}
+
+impl RawFileReader {
+    fn new(file: File, size: u64) -> Self {
+        Self {
+            file,
+            size,
+            sector_size: 512,
+            aligned_reads: false,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn new_raw_device(file: File, size: u64, sector_size: u32) -> Self {
+        let align = if sector_size >= 512 && sector_size.is_power_of_two() {
+            sector_size
+        } else {
+            512
+        };
+        Self {
+            file,
+            size,
+            sector_size: align,
+            aligned_reads: true,
+        }
+    }
 }
 
 impl BlockReader for RawFileReader {
@@ -257,7 +289,33 @@ impl BlockReader for RawFileReader {
                 size: self.size,
             });
         }
-        self.file.read_exact_at(buf, offset)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !self.aligned_reads {
+            read_exact_at_file(&self.file, buf, offset)?;
+            return Ok(());
+        }
+
+        let align = u64::from(self.sector_size.max(512));
+        let aligned_start = (offset / align) * align;
+        let aligned_end = end
+            .checked_add(align - 1)
+            .map(|v| (v / align) * align)
+            .ok_or(ReadBlockError::OutOfBounds {
+                offset,
+                size: self.size,
+            })?;
+        let read_len = usize::try_from(aligned_end - aligned_start).map_err(|_| {
+            ReadBlockError::OutOfBounds {
+                offset,
+                size: self.size,
+            }
+        })?;
+        let mut scratch = vec![0u8; read_len];
+        read_exact_at_file(&self.file, &mut scratch, aligned_start)?;
+        let head_skip = (offset - aligned_start) as usize;
+        buf.copy_from_slice(&scratch[head_skip..head_skip + buf.len()]);
         Ok(())
     }
 }
@@ -300,7 +358,7 @@ impl Qcow2Reader {
 
         let mut hdr = [0u8; 104];
         let to_read = (file_len as usize).min(hdr.len());
-        file.read_exact_at(&mut hdr[..to_read], 0)?;
+        read_exact_at_file(&file, &mut hdr[..to_read], 0)?;
 
         if hdr[0..4] != QCOW2_MAGIC {
             return Err(ReadBlockError::InvalidQcow2("缺少 QFI\\xfb 魔数".to_string()));
@@ -341,7 +399,7 @@ impl Qcow2Reader {
                 .is_some_and(|end| end <= file_len)
             {
                 let mut bf_buf = vec![0u8; max_len];
-                file.read_exact_at(&mut bf_buf, backing_file_offset)?;
+                read_exact_at_file(&file, &mut bf_buf, backing_file_offset)?;
                 Some(String::from_utf8_lossy(&bf_buf).to_string())
             } else {
                 None
@@ -434,7 +492,7 @@ impl Qcow2Reader {
         }
 
         let mut entry_buf = [0u8; 8];
-        self.file.read_exact_at(&mut entry_buf, l1_entry_off)?;
+        read_exact_at_file(&self.file, &mut entry_buf, l1_entry_off)?;
         let l1_entry = u64::from_be_bytes(entry_buf);
         let l2_table_offset = l1_entry & 0x00ff_ffff_ffff_fe00;
         if l2_table_offset == 0 {
@@ -455,7 +513,7 @@ impl Qcow2Reader {
             return self.read_backing_or_zero(guest_off, out);
         }
 
-        self.file.read_exact_at(&mut entry_buf, l2_entry_off)?;
+        read_exact_at_file(&self.file, &mut entry_buf, l2_entry_off)?;
         let l2_entry = u64::from_be_bytes(entry_buf);
 
         if (l2_entry & QCOW2_OFLAG_COMPRESSED) != 0 {
@@ -485,12 +543,12 @@ impl Qcow2Reader {
                 return Ok(());
             }
             let avail = (self.file_len - phys_off) as usize;
-            self.file.read_exact_at(&mut out[..avail], phys_off)?;
+            read_exact_at_file(&self.file, &mut out[..avail], phys_off)?;
             out[avail..].fill(0);
             return Ok(());
         }
 
-        self.file.read_exact_at(out, phys_off)?;
+        read_exact_at_file(&self.file, out, phys_off)?;
         Ok(())
     }
 }
@@ -533,15 +591,16 @@ fn open_image_reader_with_depth(
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut magic = [0u8; 4];
-    if size >= 4 && file.read_exact_at(&mut magic, 0).is_ok() && magic == QCOW2_MAGIC {
+    if size >= 4 && read_exact_at_file(&file, &mut magic, 0).is_ok() && magic == QCOW2_MAGIC {
         let reader = Qcow2Reader::open(path, depth)?;
         return Ok(Box::new(reader));
     }
-    Ok(Box::new(RawFileReader { file, size }))
+    Ok(Box::new(RawFileReader::new(file, size)))
 }
 
 #[derive(Debug, Clone)]
 struct SysfsPartitionInfo {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     name: String,
     node: String,
     index: u32,
@@ -549,6 +608,7 @@ struct SysfsPartitionInfo {
     size_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct SysfsDiskInfo {
     name: String,
@@ -564,10 +624,15 @@ struct SysfsDiskInfo {
     partitions: Vec<SysfsPartitionInfo>,
 }
 
-/// Scans host block devices in `/sys/block` and optional `extra_paths` disk images
+/// Scans host block devices and optional `extra_paths` disk images
 /// without booting a QEMU VM.
 pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
+    #[cfg(target_os = "linux")]
     let mut disks = scan_sysfs_disks(Path::new("/sys/block"), Path::new("/dev"))?;
+    #[cfg(target_os = "windows")]
+    let mut disks = scan_windows_physical_disks()?;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let mut disks = Vec::new();
     let mut seen_canonical: HashSet<PathBuf> = disks
         .iter()
         .filter_map(|d| fs::canonicalize(&d.path).ok())
@@ -603,7 +668,7 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
                         .and_then(|e| e.to_str())
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_default();
-                    let kind = if meta.file_type().is_block_device() {
+                    let kind = if is_block_device_meta(&meta) {
                         DiskKind::BlockDevice
                     } else if ext_lower == "qcow2" {
                         DiskKind::Qcow2Image
@@ -662,6 +727,11 @@ pub fn list_disks(extra_paths: &[PathBuf]) -> Result<Vec<DiscoveredDisk>> {
 
 /// Inspects a single block device or disk image file without starting a VM.
 pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
+    #[cfg(target_os = "windows")]
+    if is_windows_raw_device_path(path) {
+        return inspect_windows_physical_disk(path);
+    }
+
     let meta = fs::metadata(path)
         .with_context(|| format!("无法访问目标磁盘或镜像: {}", path.display()))?;
     let display_path = path.to_string_lossy().to_string();
@@ -670,7 +740,8 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| display_path.clone());
 
-    if meta.file_type().is_block_device() {
+    #[cfg(target_os = "linux")]
+    if is_block_device_meta(&meta) {
         let sys_name = fs::canonicalize(path)
             .ok()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
@@ -697,10 +768,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
         let usb_external =
             path_indicates_usb(&Path::new("/sys/class/block").join(&sys_name));
         let size_bytes = query_block_size_bytes(&file).unwrap_or(0);
-        let reader = RawFileReader {
-            file,
-            size: size_bytes,
-        };
+        let reader = RawFileReader::new(file, size_bytes);
         let mut disk = DiscoveredDisk {
             path: display_path.clone(),
             name,
@@ -840,10 +908,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
             ImageFormat::Raw | ImageFormat::Iso | ImageFormat::Cdr
         )
     {
-        let reader = RawFileReader {
-            file,
-            size: file_len,
-        };
+        let reader = RawFileReader::new(file, file_len);
         probe_reader_into_disk(&reader, &[], &mut disk);
     }
 
@@ -851,6 +916,7 @@ pub fn inspect_disk_path(path: &Path) -> Result<DiscoveredDisk> {
     Ok(disk)
 }
 
+#[cfg(target_os = "linux")]
 fn should_include_sysfs_block_device(sys_block_root: &Path, name: &str) -> bool {
     if name.starts_with("loop") {
         // SPEC §2.5: include loopN only when `/sys/block/loopN/loop/backing_file` exists and is non-empty.
@@ -866,10 +932,12 @@ fn should_include_sysfs_block_device(sys_block_root: &Path, name: &str) -> bool 
     allowed_prefixes.iter().any(|p| name.starts_with(p))
 }
 
+#[cfg(target_os = "linux")]
 fn scan_sysfs_disks(sys_block_root: &Path, dev_root: &Path) -> Result<Vec<DiscoveredDisk>> {
     scan_sysfs_disks_with_udev(sys_block_root, dev_root, Path::new("/run/udev/data"))
 }
 
+#[cfg(target_os = "linux")]
 fn scan_sysfs_disks_with_udev(
     sys_block_root: &Path,
     dev_root: &Path,
@@ -906,6 +974,7 @@ fn scan_sysfs_disks_with_udev(
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
 fn read_sysfs_disk_entry(
     sys_dir: &Path,
     dev_name: &str,
@@ -996,6 +1065,7 @@ fn read_sysfs_disk_entry(
     }))
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 struct UdevBlockProps {
     part_table_type: Option<String>,
@@ -1007,6 +1077,7 @@ struct UdevBlockProps {
     fs_label: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 fn decode_udev_escaped(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1025,6 +1096,7 @@ fn decode_udev_escaped(raw: &str) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn read_udev_block_props(sys_dir: &Path, udev_data_root: &Path) -> Option<UdevBlockProps> {
     let dev_num = read_trimmed_file(&sys_dir.join("dev"))?;
     let data_path = udev_data_root.join(format!("b{dev_num}"));
@@ -1056,6 +1128,7 @@ fn read_udev_block_props(sys_dir: &Path, udev_data_root: &Path) -> Option<UdevBl
     Some(props)
 }
 
+#[cfg(target_os = "linux")]
 fn udev_fs_label_and_kind(
     props: &UdevBlockProps,
     part_type_kind: AppleFsKind,
@@ -1099,6 +1172,7 @@ fn udev_fs_label_and_kind(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn enrich_partitions_from_udev(
     disk: &mut DiscoveredDisk,
     disk_sys_dir: &Path,
@@ -1208,6 +1282,7 @@ fn enrich_partitions_from_udev(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_sysfs_disk_with_udev(
     info: SysfsDiskInfo,
     override_path: Option<String>,
@@ -1252,10 +1327,7 @@ fn probe_sysfs_disk_with_udev(
                 disk.physical_sector_size = disk.physical_sector_size.max(disk.sector_size);
             }
             disk.is_4kn = disk.sector_size == 4096;
-            let reader = RawFileReader {
-                file,
-                size: disk.size_bytes,
-            };
+            let reader = RawFileReader::new(file, disk.size_bytes);
             probe_reader_into_disk(&reader, &info.partitions, &mut disk);
             enrich_partitions_from_udev(
                 &mut disk,
@@ -1964,6 +2036,7 @@ fn append_note(note: &mut Option<String>, msg: String) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_trimmed_file(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
@@ -1971,12 +2044,14 @@ fn read_trimmed_file(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(target_os = "linux")]
 fn path_indicates_usb(path: &Path) -> bool {
     fs::canonicalize(path)
         .ok()
         .is_some_and(|p| p.to_string_lossy().contains("/usb"))
 }
 
+#[cfg(target_os = "linux")]
 fn detect_usb_external(sys_dir: &Path, dev_name: &str, removable: bool) -> bool {
     if removable {
         return true;
@@ -1993,7 +2068,9 @@ fn detect_usb_external(sys_dir: &Path, dev_name: &str, removable: bool) -> bool 
     false
 }
 
+#[cfg(target_os = "linux")]
 fn query_block_sector_size(file: &File) -> Option<u32> {
+    use std::os::fd::AsRawFd;
     let mut ssz: libc::c_int = 0;
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET, &mut ssz) };
     if rc == 0 && (ssz == 512 || ssz == 4096) {
@@ -2003,7 +2080,9 @@ fn query_block_sector_size(file: &File) -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn query_block_physical_sector_size(file: &File) -> Option<u32> {
+    use std::os::fd::AsRawFd;
     let mut pbsz: libc::c_uint = 0;
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKPBSZGET, &mut pbsz) };
     if rc == 0 && pbsz >= 512 && pbsz.is_power_of_two() {
@@ -2013,7 +2092,9 @@ fn query_block_physical_sector_size(file: &File) -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn query_block_size_bytes(file: &File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
     // BLKGETSIZE64 = _IOR(0x12, 114, size_t)
     const BLKGETSIZE64: libc::Ioctl = libc::_IOR::<u64>(0x12, 114) as libc::Ioctl;
     let mut bytes: u64 = 0;
@@ -2024,6 +2105,435 @@ fn query_block_size_bytes(file: &File) -> Option<u64> {
         None
     }
 }
+
+#[cfg(target_os = "windows")]
+mod win_disk {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_WRITE_PROTECT, GENERIC_READ, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
+        BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, BusTypeVirtual,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        STORAGE_BUS_TYPE,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_QUERY_PROPERTY,
+        PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR,
+        STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty, StorageDeviceProperty,
+    };
+
+    const MAX_PHYSICAL_DRIVES: u32 = 32;
+
+    #[derive(Debug, Default)]
+    struct WinDeviceProps {
+        vendor: Option<String>,
+        model: Option<String>,
+        bus_label: Option<&'static str>,
+        removable: bool,
+        usb_external: bool,
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn open_device_handle(path: &str, desired_access: u32) -> io::Result<File> {
+        let wide = to_wide_null(path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
+    fn query_disk_length(handle: HANDLE) -> Option<u64> {
+        let mut info = GET_LENGTH_INFORMATION { Length: 0 };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_LENGTH_INFO,
+                std::ptr::null(),
+                0,
+                (&mut info as *mut GET_LENGTH_INFORMATION).cast(),
+                std::mem::size_of::<GET_LENGTH_INFORMATION>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && info.Length > 0 {
+            Some(info.Length as u64)
+        } else {
+            None
+        }
+    }
+
+    fn query_disk_geometry_ex(handle: HANDLE) -> Option<(u64, u32)> {
+        let mut buf = [0u8; 256];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<DISK_GEOMETRY_EX>() {
+            return None;
+        }
+        let geom = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+        let size = if geom.DiskSize > 0 {
+            geom.DiskSize as u64
+        } else {
+            0
+        };
+        let ssz = geom.Geometry.BytesPerSector;
+        let sector_size = if ssz == 512 || ssz == 4096 { ssz } else { 512 };
+        Some((size, sector_size))
+    }
+
+    fn query_access_alignment(handle: HANDLE) -> Option<(u32, u32)> {
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageAccessAlignmentProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut desc: STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                (&mut desc as *mut STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR).cast(),
+                std::mem::size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0
+            || (returned as usize) < std::mem::size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>()
+        {
+            return None;
+        }
+        let logical = if desc.BytesPerLogicalSector == 512 || desc.BytesPerLogicalSector == 4096 {
+            desc.BytesPerLogicalSector
+        } else {
+            512
+        };
+        let physical = if desc.BytesPerPhysicalSector >= 512
+            && desc.BytesPerPhysicalSector.is_power_of_two()
+        {
+            desc.BytesPerPhysicalSector.max(logical)
+        } else {
+            logical
+        };
+        Some((logical, physical))
+    }
+
+    fn extract_cstr_at(buf: &[u8], offset: u32) -> Option<String> {
+        let off = offset as usize;
+        if off == 0 || off >= buf.len() {
+            return None;
+        }
+        let tail = &buf[off..];
+        let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        let s = String::from_utf8_lossy(&tail[..nul_pos]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn bus_type_info(bus: STORAGE_BUS_TYPE) -> (Option<&'static str>, bool) {
+        match bus {
+            BusTypeUsb => (Some("USB"), true),
+            BusType1394 => (Some("IEEE 1394"), true),
+            BusTypeSd => (Some("SD"), true),
+            BusTypeMmc => (Some("MMC"), true),
+            BusTypeNvme => (Some("NVMe"), false),
+            BusTypeSata => (Some("SATA"), false),
+            BusTypeSas => (Some("SAS"), false),
+            BusTypeScsi => (Some("SCSI"), false),
+            BusTypeAta | BusTypeAtapi => (Some("ATA"), false),
+            BusTypeVirtual | BusTypeFileBackedVirtual => (Some("Virtual"), false),
+            BusTypeSpaces => (Some("Storage Spaces"), false),
+            _ => (None, false),
+        }
+    }
+
+    fn query_storage_device_property(handle: HANDLE) -> Option<WinDeviceProps> {
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut buf = vec![0u8; 4096];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let valid_len = (returned as usize).min(buf.len());
+        if ok == 0 || valid_len < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+            return None;
+        }
+        let desc =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+        let valid_slice = &buf[..valid_len];
+        let vendor = extract_cstr_at(valid_slice, desc.VendorIdOffset);
+        let model = extract_cstr_at(valid_slice, desc.ProductIdOffset);
+        let removable = desc.RemovableMedia != 0;
+        let (bus_label, bus_external) = bus_type_info(desc.BusType);
+        Some(WinDeviceProps {
+            vendor,
+            model,
+            bus_label,
+            removable,
+            usb_external: removable || bus_external,
+        })
+    }
+
+    fn query_is_read_only(handle: HANDLE) -> bool {
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_IS_WRITABLE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            return code == ERROR_WRITE_PROTECT;
+        }
+        false
+    }
+
+    fn probe_open_device(dev_path: String, name: String, file: File) -> Option<DiscoveredDisk> {
+        let handle = file.as_raw_handle() as HANDLE;
+        let geom = query_disk_geometry_ex(handle);
+        let length = query_disk_length(handle)
+            .or_else(|| geom.map(|(sz, _)| sz).filter(|&sz| sz > 0))
+            .unwrap_or(0);
+        if length == 0 {
+            return None;
+        }
+
+        let alignment = query_access_alignment(handle);
+        let sector_size = alignment
+            .map(|(l, _)| l)
+            .or_else(|| geom.map(|(_, s)| s))
+            .unwrap_or(512);
+        let physical_sector_size = alignment
+            .map(|(_, p)| p)
+            .unwrap_or(sector_size)
+            .max(sector_size);
+
+        let props = query_storage_device_property(handle).unwrap_or_default();
+        let read_only = query_is_read_only(handle);
+        let model = match (props.model, props.bus_label) {
+            (Some(m), Some(bus)) if !m.to_ascii_uppercase().contains(&bus.to_ascii_uppercase()) => {
+                Some(format!("{m} [{bus}]"))
+            }
+            (Some(m), _) => Some(m),
+            (None, Some(bus)) => Some(bus.to_string()),
+            (None, None) => None,
+        };
+
+        let mut disk = DiscoveredDisk {
+            path: dev_path,
+            name,
+            kind: DiskKind::BlockDevice,
+            size_bytes: length,
+            sector_size,
+            physical_sector_size,
+            is_4kn: sector_size == 4096,
+            model,
+            vendor: props.vendor,
+            removable: props.removable,
+            usb_external: props.usb_external,
+            access_denied: false,
+            read_only,
+            partition_table: PartitionTableKind::Unknown,
+            has_apple_fs: false,
+            partitions: Vec::new(),
+            mount_command: None,
+            note: None,
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
+        };
+
+        let reader = RawFileReader::new_raw_device(file, length, sector_size);
+        probe_reader_into_disk(&reader, &[], &mut disk);
+        finalize_disk_summary(&mut disk);
+        Some(disk)
+    }
+
+    fn build_access_denied_entry(dev_path: String, name: String) -> DiscoveredDisk {
+        let mut size_bytes = 0u64;
+        let mut sector_size = 512u32;
+        let mut physical_sector_size = 512u32;
+        let mut props = WinDeviceProps::default();
+
+        if let Ok(meta_handle) = open_device_handle(&dev_path, 0) {
+            let h = meta_handle.as_raw_handle() as HANDLE;
+            if let Some(p) = query_storage_device_property(h) {
+                props = p;
+            }
+            if let Some((sz, ssz)) = query_disk_geometry_ex(h) {
+                size_bytes = sz;
+                sector_size = ssz;
+            }
+            if let Some(len) = query_disk_length(h) {
+                size_bytes = len;
+            }
+            if let Some((l, p)) = query_access_alignment(h) {
+                sector_size = l;
+                physical_sector_size = p.max(l);
+            } else {
+                physical_sector_size = sector_size;
+            }
+        }
+
+        let model = match (props.model, props.bus_label) {
+            (Some(m), Some(bus)) if !m.to_ascii_uppercase().contains(&bus.to_ascii_uppercase()) => {
+                Some(format!("{m} [{bus}]"))
+            }
+            (Some(m), _) => Some(m),
+            (None, Some(bus)) => Some(bus.to_string()),
+            (None, None) => None,
+        };
+
+        DiscoveredDisk {
+            path: dev_path,
+            name,
+            kind: DiskKind::BlockDevice,
+            size_bytes,
+            sector_size,
+            physical_sector_size,
+            is_4kn: sector_size == 4096,
+            model,
+            vendor: props.vendor,
+            removable: props.removable,
+            usb_external: props.usb_external,
+            access_denied: true,
+            read_only: false,
+            partition_table: PartitionTableKind::Unknown,
+            has_apple_fs: false,
+            partitions: Vec::new(),
+            mount_command: None,
+            note: Some(
+                "访问被拒绝：读取物理磁盘扇区及 APFS/HFS+ 分区信息需要以管理员身份运行"
+                    .to_string(),
+            ),
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
+        }
+    }
+
+    pub(super) fn scan_windows_physical_disks() -> Result<Vec<DiscoveredDisk>> {
+        let mut out = Vec::new();
+        for idx in 0..MAX_PHYSICAL_DRIVES {
+            let name = format!("PhysicalDrive{idx}");
+            let dev_path = format!(r"\\.\{name}");
+            match open_device_handle(&dev_path, GENERIC_READ) {
+                Ok(file) => {
+                    if let Some(disk) = probe_open_device(dev_path, name, file) {
+                        out.push(disk);
+                    }
+                }
+                Err(err) => {
+                    let code = err.raw_os_error().unwrap_or(0) as u32;
+                    if code == ERROR_FILE_NOT_FOUND {
+                        continue;
+                    }
+                    if code == ERROR_ACCESS_DENIED {
+                        debug!(
+                            device = %dev_path,
+                            "打开物理磁盘返回 ERROR_ACCESS_DENIED，需管理员权限"
+                        );
+                        out.push(build_access_denied_entry(dev_path, name));
+                    } else {
+                        debug!(device = %dev_path, error = %err, "跳过无法打开的 Windows 物理磁盘");
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn inspect_windows_physical_disk(path: &Path) -> Result<DiscoveredDisk> {
+        let dev_path = path.to_string_lossy().to_string();
+        let name = dev_path
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&dev_path)
+            .to_string();
+        match open_device_handle(&dev_path, GENERIC_READ) {
+            Ok(file) => probe_open_device(dev_path.clone(), name, file)
+                .ok_or_else(|| anyhow::anyhow!("物理磁盘 {dev_path} 容量为 0 或未就绪")),
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or(0) as u32;
+                if code == ERROR_ACCESS_DENIED {
+                    Ok(build_access_denied_entry(dev_path, name))
+                } else {
+                    Err(err).with_context(|| format!("无法打开 Windows 物理磁盘 {dev_path}"))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+use win_disk::{inspect_windows_physical_disk, scan_windows_physical_disks};
 
 fn be_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_be_bytes([buf[off], buf[off + 1]])
@@ -2380,6 +2890,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn scans_mock_sysfs_filters_virtual_devices_and_maps_partitions() {
         let dir = make_temp_dir("sysfs");
@@ -2666,6 +3177,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn detects_usb_external_enclosure_and_512e_vs_4kn_sysfs_geometry() {
         let dir = make_temp_dir("sysfs_usb_4kn");
@@ -2723,6 +3235,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn udev_fallback_detects_apfs_exfat_efi_and_access_denied() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2841,6 +3354,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn udev_whole_disk_vfat_gadget_is_detected_as_non_apple_fat16() {
         let dir = make_temp_dir("sysfs_udev_whole_disk_gadget");

@@ -734,7 +734,7 @@ impl InodeTable {
 /// Resolves a single child entry name relative to `parent_rel`.
 pub fn join_rel_path(parent_rel: &str, name: &str) -> Result<String, i32> {
     if name.is_empty() || name.contains('/') || name.contains('\0') {
-        return Err(libc::EINVAL);
+        return Err(22); // EINVAL
     }
     let parent = normalize_rel_path(parent_rel);
     if name == "." {

@@ -1904,6 +1904,7 @@ mod tests {
         app.press("text:USB SSD").unwrap();
         app.wait_for("text:需要管理员权限").unwrap();
         app.wait_for("text:提权重启").unwrap();
+        #[cfg(not(target_os = "windows"))]
         app.wait_for("text:复制 sudo 命令").unwrap();
 
         // Trigger sleep -> confirm -> returns 409 mount_busy -> busy modal -> force unmount -> confirm.
@@ -1979,6 +1980,11 @@ mod tests {
         assert!(!state::is_image_target("/dev/sdb"));
         assert!(!state::is_image_target("/dev/nvme0n1"));
         assert!(!state::is_image_target("/dev/disk.vdi"));
+        assert!(!state::is_image_target(r"\\.\PhysicalDrive0"));
+        assert!(!state::is_image_target(r"\\?\PhysicalDrive1"));
+        assert!(!state::is_image_target(r"\\.\Harddisk2"));
+        assert!(!state::is_image_target(r"\\?\HarddiskVolume1"));
+        assert!(state::is_image_target(r"C:\Users\demo\macos-disk.dmg"));
         assert!(!state::is_image_target(""));
 
         assert!(state::is_readonly_image_extension("/data/app.dmg"));
@@ -2730,6 +2736,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(disk_hits.load(Ordering::SeqCst), 2);
+        // Let start_polling() finish unwinding fetch_disks_only() and re-arm the next timer
+        // before advancing the manual clock.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = app.settle();
 
         // Change mount phase: next poll must fetch disks once more.
         *phase_str.lock().unwrap() = "mounted".to_owned();

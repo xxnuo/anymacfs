@@ -164,7 +164,7 @@ build:
 			cd ui && nsh package --target macos --out "$(abspath $(DIST_DIR))"; \
 			;; \
 		MINGW*|MSYS*|CYGWIN*) \
-			cd ui && nsh package --target windows --out "$(abspath $(DIST_DIR))"; \
+			powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1; \
 			;; \
 		*) \
 			echo "[build] ERROR: 暂不支持的平台: $$os $$arch" >&2; \
