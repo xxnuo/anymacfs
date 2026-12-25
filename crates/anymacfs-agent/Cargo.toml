@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "macOS Recovery guest agent for anymacfs"
+repository.workspace = true
+description = "Zero-GC Rust macOS Recovery guest agent over virtio-vsock for anymacfs"
+keywords = ["apfs", "macos", "virtio-vsock", "fuse", "microvm"]
+categories = ["filesystem", "os::macos-apis"]
 
 [[bin]]
 name = "anymacfs-agent"

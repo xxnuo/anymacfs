@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Pure-Rust Apple Recovery downloader, ChunkList CNKL verifier, UDIF DMG patcher, and OpenCore boot.img builder"
+keywords = ["macos", "dmg", "opencore", "recovery", "apfs"]
+categories = ["filesystem", "os"]
 
 [dependencies]
 base64.workspace = true

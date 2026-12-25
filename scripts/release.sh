@@ -259,14 +259,14 @@ package_tarballs() {
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.svg" "$WORK_DIR/$desktop_pkg/anymacfs.svg"
     install -m 0644 "$REPO_ROOT/LICENSE" "$WORK_DIR/$desktop_pkg/LICENSE"
     install -m 0644 "$REPO_ROOT/README.md" "$WORK_DIR/$desktop_pkg/README.md"
-    install -m 0644 "$REPO_ROOT/README.en.md" "$WORK_DIR/$desktop_pkg/README.en.md"
+    install -m 0644 "$REPO_ROOT/README.zh-CN.md" "$WORK_DIR/$desktop_pkg/README.zh-CN.md"
     tar --owner=0 --group=0 -C "$WORK_DIR" -czf "$RELEASE_DIR/${desktop_pkg}.tar.gz" "$desktop_pkg"
 
     install -m 0755 "$DIST_DIR/anymacfs-server" "$WORK_DIR/$server_pkg/anymacfs-server"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs-server.service" "$WORK_DIR/$server_pkg/anymacfs-server.service"
     install -m 0644 "$REPO_ROOT/LICENSE" "$WORK_DIR/$server_pkg/LICENSE"
     install -m 0644 "$REPO_ROOT/README.md" "$WORK_DIR/$server_pkg/README.md"
-    install -m 0644 "$REPO_ROOT/README.en.md" "$WORK_DIR/$server_pkg/README.en.md"
+    install -m 0644 "$REPO_ROOT/README.zh-CN.md" "$WORK_DIR/$server_pkg/README.zh-CN.md"
     tar --owner=0 --group=0 -C "$WORK_DIR" -czf "$RELEASE_DIR/${server_pkg}.tar.gz" "$server_pkg"
 
     cp -a "$REPO_ROOT/ui/dist-web/." "$WORK_DIR/$webui_pkg/"

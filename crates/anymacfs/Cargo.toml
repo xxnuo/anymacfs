@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Headless Linux orchestrator CLI, QEMU/KVM launcher, TAP/TCP pool, FUSE3 client, and WebUI for APFS/HFS+ volumes"
+repository.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Mount macOS APFS, HFS+, FileVault encrypted drives, and DMG images on Linux with full R/W (microVM) or VM-less pure-Rust RO via FUSE3, CLI, GUI, and Docker"
+keywords = ["apfs", "hfsplus", "filevault", "fuse", "macos"]
+categories = ["filesystem", "command-line-utilities", "os::linux-apis"]
 
 [dependencies]
 anymacfs-proto.workspace = true

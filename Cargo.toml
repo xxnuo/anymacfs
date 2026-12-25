@@ -13,6 +13,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["anymacfs contributors"]
+repository = "https://github.com/xxnuo/anymacfs"
+documentation = "https://github.com/xxnuo/anymacfs#readme"
 
 [workspace.dependencies]
 anymacfs-proto = { path = "crates/anymacfs-proto" }

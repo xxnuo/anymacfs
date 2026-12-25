@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Pure-Rust VM-less read-only Apple filesystem engine (APFS, HFS+/HFSX, CoreStorage, DMG)"
+repository.workspace = true
+description = "Pure-Rust VM-less read-only Apple filesystem engine (APFS, FileVault, HFS+/HFSX, CoreStorage, UDIF DMG)"
+keywords = ["apfs", "hfsplus", "filevault", "dmg", "corestorage"]
+categories = ["filesystem", "parsing"]
 
 [dependencies]
 atlas-fs-core = "26.1.1-a"

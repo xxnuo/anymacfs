@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Shared 24-byte binary RPC frame protocol, control payloads, and FUSE/Darwin data-plane codecs for anymacfs"
+keywords = ["apfs", "fuse", "rpc", "virtio-vsock", "macos"]
+categories = ["filesystem", "encoding"]
 
 [dependencies]
 bytes.workspace = true

@@ -1,73 +1,174 @@
-# anymacfs
+# anymacfs — Mount macOS APFS, HFS+, FileVault & DMG on Linux (Full Read/Write)
 
-简体中文 | [English](README.en.md)
+English | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
-> A lightweight Rust tool for plug-and-play, full R/W mounting of APFS and any macOS-supported filesystem via microVM using macOS built-in support.
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](#quick-start)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](Cargo.toml)
+[![Filesystems](https://img.shields.io/badge/filesystems-APFS%20%7C%20FileVault%20%7C%20HFS%2B%20%7C%20CoreStorage%20%7C%20DMG-informational.svg)](#supported-formats--filesystems)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg)](docker/docker-compose.yml)
 
-让 Linux 像插普通 U 盘一样直接安全读写 Mac 硬盘（支持普通盘与加密盘）。后台静默调用苹果原版驱动，安全不伤盘；单文件仅约 18 MB，不含任何苹果版权文件（首次使用自动从苹果官网拉取恢复镜像并本地缓存）。
+> **Plug-and-play, full read/write mounting of Apple APFS, FileVault encrypted drives, HFS+/HFSX, CoreStorage, and DMG images on Linux — powered by Apple's genuine drivers (via a 1–2s microVM) or a VM-less pure-Rust read-only engine.**
 
-## 对比其他方案
+**anymacfs** lets Linux users, sysadmins, and automation agents mount Mac external drives and disk images just like native USB storage — without reverse-engineered APFS write risks, out-of-tree Linux kernel modules, or paid proprietary drivers. The standalone app is only ~18 MB and ships **zero copyrighted Apple files** (official macOS Recovery images are downloaded directly from Apple on first VM boot and cached locally).
 
-| 方案 | 支持格式 | 读写能力 | 加密盘 (FileVault) | 写盘安全性 | 费用与开源 | 上手与维护 |
+## Key Features
+
+- **Dual-Engine Architecture (`--engine auto | vm | native`)**:
+  - **Full Read/Write Engine (`--engine vm`)**: Runs a stripped headless macOS Recovery microVM (QEMU/KVM + `virtio-vsock` + pure-Rust FUSE3) using Apple's genuine built-in APFS and HFS+ drivers for safe full R/W access and FileVault encrypted writes.
+  - **VM-less Pure-Rust Read-Only Engine (`--engine native`)**: Zero-VM, instant, low-memory read-only mounting for APFS (plain, multi-volume, FileVault software decryption, local snapshots), HFS+/HFSX (journal replay + `decmpfs`), CoreStorage, and UDIF `.dmg` (raw/zero/ADC/zlib/bzip2/LZFSE/LZMA).
+- **1–2s Snapshot Boot & Hardware Acceleration**: `FAST_BOOT` shared-memory snapshots warm-mount in **~1.2–2.0 s** (**~1.9–2.5 s** for FileVault) with `AES-NI` passthrough and `O_DIRECT` I/O (zero double-caching).
+- **Unlimited Multi-Disk on One Shared VM**: 16 pre-allocated multi-queue `virtio-blk-pci` hot-swap slots (12x512B + 4x4Kn) with seamless overflow onto cascaded `XHCI / USB Hub` (`usb-storage`). Each drive has an isolated FUSE3 mount point, async FileVault unlock, busy guard, and safe eject.
+- **Desktop GUI, Web UI, CLI & REST API**: Ships a unified pure-Rust GTK4 desktop app and WebAssembly console (`ui/`), Docker Compose deployment, scriptable CLI with `--json` output, and a local HTTP REST API (`/api/v1/*`).
+- **Kernel-Independent & No Out-of-Tree Modules**: Pure userspace FUSE3 + KVM — never breaks after Linux kernel upgrades.
+
+## Comparison: anymacfs vs. Alternatives
+
+| Solution | Filesystems & Images | Read / Write | FileVault Encryption | Write Safety | License & Cost | Setup & Maintenance |
 |---|---|---|---|---|---|---|
-| **anymacfs（本方案）** | APFS / HFS+ / exFAT / FAT32 / ISO9660 / UDF | 完整读写（光盘与 DMG 只读） | 原生支持 | 苹果原版驱动，可靠不伤盘 | 免费开源 | 单文件 / Docker 开箱即用，自带网页控制台，不挑内核 |
-| **apfs-fuse** | 仅 APFS | 仅只读（不能写） | 仅只读 | 只读不改数据 | 免费开源 | 需自行安装或编译，无法写入 |
-| **linux-apfs-rw** | 仅 APFS | 实验性写入 | 不支持完整加密写 | 逆向驱动，写盘有损盘风险 | 免费开源 | 需编译内核模块，升级内核易失效 |
-| **商业闭源驱动（如 Paragon）** | APFS / HFS+（通常分售） | 完整读写 | 受限 / 部分不支持 | 第三方闭源驱动 | 付费闭源 | 依赖内核模块，新 Linux 内核适配滞后 |
-| **Linux 自带（hfsplus）** | 仅老旧 HFS+ | 开日志时默认只读 | 不支持 | 仅限老格式 | 系统自带 | 免安装，但完全不识别现代 APFS 硬盘 |
+| **anymacfs (This Project)** | APFS, HFS+/HFSX, CoreStorage, DMG, exFAT, FAT32, ISO9660, UDF | **Full R/W** (VM engine) + **VM-less RO** (Rust engine) | **Native R/W** (VM) & **RO** (Native Rust) | Official Apple drivers, safe for data | Free & Open Source (Apache-2.0) | Single binary / Docker, Desktop & Web UI, kernel-independent |
+| **apfs-fuse** | APFS only | Read-only (no write) | Read-only | Read-only, never modifies disk | Free & Open Source | Build/install manually; cannot write to APFS |
+| **linux-apfs-rw** | APFS only | Experimental write | No full encrypted write | Reverse-engineered; write corruption risk | Free & Open Source | Out-of-tree kernel module; breaks on kernel updates |
+| **Paragon APFS / HFS+ for Linux** | APFS / HFS+ (sold separately) | Full R/W | Limited / partial | Closed-source third-party driver | Paid & Closed Source | Kernel module dependency; lags behind new kernels |
+| **Linux built-in `hfsplus`** | Legacy HFS+ only | Read-only when journaled | Unsupported | Legacy format only | Built into Linux | No install, cannot recognize APFS drives |
 
-> 一句话总结：想在 Linux 上免费、安全、开箱即用地完整读写现代 Mac 硬盘（尤其是 APFS 与 FileVault 加密盘），anymacfs 直接调用苹果原版驱动，既避免逆向写盘风险，也不用折腾 Linux 内核模块。
+> **Summary**: If you are looking for a free, safe, open-source alternative to `apfs-fuse`, `linux-apfs-rw`, or Paragon APFS for full read/write access to APFS and FileVault drives on Linux, `anymacfs` combines Apple's genuine drivers (for safe R/W) with a VM-less pure-Rust engine (for instant RO).
 
-## 架构与高性能设计
+## Architecture
 
 ```mermaid
 flowchart LR
-    A["Linux 应用 (/mnt/apfs)"] <--> B["anymacfs (Rust 宿主机引擎): 纯 Rust FUSE3 + 写回缓存 / 预读池"]
-    B <--> C["virtio-vsock 零网络栈: 多路复用二进制 RPC"]
-    C <--> D["anymacfs-agent (Rust Guest 代理): 零 GC 并发读写 + 1.9ms 克隆"]
-    D <--> E[("苹果原版 APFS + 硬盘: 1-2s 快照秒启 / AES-NI / O_DIRECT")]
+    A["Linux Apps (/mnt/apfs or ~/MacDrives)"] <--> B["anymacfs (Rust Host Engine): FUSE3 + Writeback Cache / Prefetch"]
+    B <--> C["virtio-vsock Zero-TCP Link: Multiplexed Binary RPC"]
+    C <--> D["anymacfs-agent (Rust Guest Agent): Zero-GC Concurrent I/O + 1.9ms clonefile"]
+    D <--> E[("Official Apple APFS / HFS+ Drivers: 1-2s Snapshot / AES-NI / O_DIRECT")]
 ```
 
-- **全链路纯 Rust 零 GC 加速**：宿主机 `anymacfs`（纯 Rust FUSE3 写回缓存与预读池）与客体 `anymacfs-agent`（零 GC 并发代理、`clonefile` 盘内克隆与批量目录读取）两端全 Rust 实现，消除运行时停顿与多余拷贝。
-- **零网络栈直连 + 多路复用**：Docker、本地 root 与非 root 均默认直走 `virtio-vsock` 配合多路复用二进制 RPC，绕过 TCP/IP 协议栈，普通用户免 `sudo` 同样满速。
-- **秒级快照 + 原版硬件加速**：无头 Recovery 仅保留苹果原版磁盘驱动并透传 `AES-NI` 硬件加密加速，配合 `FAST_BOOT` 共享内存快照约 **1.2 ~ 2 秒**热挂载（加密盘约 **1.9 ~ 2.5 秒**），底层 `O_DIRECT` 直通硬盘不占双倍空间。
-- **单共享 VM 无限多盘挂载**：单一共享虚拟机预置 16 个多队列 `virtio-blk-pci` 热切槽位（12x512B + 4x4Kn，512B/4Kn 共用统一快照），超出或异构扇区自动级联溢出至 `XHCI / USB Hub`（`usb-storage`）。每块盘拥有独立 Host FUSE3 挂载目录、独立 FileVault 异步解锁、独立繁忙检测与安全弹出（实测 4 盘 `RssAnon 1167.7 MiB`、17 盘溢出同驻 `1309.7 MiB`、热重启 `2.1 s`、单盘弹出 `736 ms`）。
+- **End-to-End Pure-Rust Zero-GC Data Plane**: Both the Linux host FUSE3 engine (`anymacfs`) and the macOS guest proxy (`anymacfs-agent`) are written in Rust, with writeback caching, prefetch pools, `clonefile` CoW cloning, and bulk directory reads.
+- **Zero-TCP Multiplexed Transport**: Defaults to `virtio-vsock` with 24-byte framed multiplexed binary RPC in Docker, root, and rootless setups — bypassing TCP/IP overhead.
+- **Shared VM Density**: Verified at 4 disks (`1167.7 MiB` `RssAnon`), 17-disk overflow (`1309.7 MiB`), warm restart (`2.1 s`), and single-disk safe eject (`736 ms`).
 
-## 快速开始
+## Quick Start
+
+### Option 1: Linux Desktop App (X11 / Wayland)
 
 ```bash
-# 方式一：Linux 桌面（X11 / Wayland）零参数启动，自动打开图形控制台
-# （默认开启 1~2 秒极速启动与 ~/MacDrives 挂载目录；直通裸块设备 /dev/sdX 时可加 sudo）
+# Zero-arg launch — opens the native desktop console
+# (FAST_BOOT 1-2s restore & ~/MacDrives enabled by default; use sudo for raw /dev/sdX if needed)
 ./dist/anymacfs
+```
 
-# 方式二：Docker 零配置启动，浏览器打开 http://127.0.0.1:8080 即可一键挂载与管理磁盘
+### Option 2: Docker Compose (Web UI at `http://127.0.0.1:8080`)
+
+```bash
 docker compose -f docker/docker-compose.yml up
 ```
 
-**统一 Rust 前端**：Web 与 Linux 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui`（Metro 风格界面，已取代旧 `webui/` React/pnpm 前端）。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（`nsh package --target web`，嵌入 `dist/anymacfs`）与 `dist/anymacfs-desktop`。
+### Option 3: CLI Usage (Scripts & AI Agents)
 
-## 支持格式
+```bash
+# Scan connected Apple disks and disk images (no VM boot, machine-readable JSON)
+anymacfs list --json
+anymacfs list --json ./backup.dmg ./disk.img
 
-- **镜像格式（QEMU 10.2.4 实测支持）**：`RAW`（`.img` / `.raw` / `.bin` / `.dd`）、`QCOW2`（无压缩 / `zlib` / `zstd`）、`DMG`（`zlib` / `bzip2` / 未压缩 `UDRW`，强制只读）、`VMDK`（sparse / `monolithicFlat` 可读写，`streamOptimized` 只读）、`VHDX`、`VHD`（`VPC` dynamic / fixed）、`ISO` / `CDR`（强制只读）。
-- **文件系统（macOS Sequoia 15.6.1 Recovery 实测）**：`APFS`（含 FileVault 加密卷）、`HFS+`、`exFAT`、`FAT32`、`ISO9660`（`cd9660`，只读）、`UDF`（只读）。
-- **当前限制**：Sequoia 15.6.1 Recovery 中缺失 `mount_ntfs`，暂不支持 NTFS 挂载；加密 / `LZFSE` / `LZMA` / `ADC` DMG、`QCOW2`（LUKS / AES）、`VDI`、`Parallels`、`QED`、`Bochs` 及 `sparsebundle` 暂不支持。
+# Mount an APFS / HFS+ drive with full read/write via microVM
+sudo anymacfs mount /dev/sdb /mnt/apfs
 
-## 实测性能参考
+# Mount strictly read-only without booting a VM (pure-Rust native engine)
+anymacfs mount --engine native --read-only ./mac-backup.dmg /mnt/apfs
 
-在同一块外接物理 SSD 上对比 Linux 原生读写：**大文件读取基本追平原生**（全冷盘达原生的 **91%**，日常二次打开命中缓存可达 **4~6 GiB/s**）；**日常小文件交互流畅，且 FileVault 加密卷在 AES-NI 硬件加速下几乎无额外掉速**（保存/删除 1000 个小文件仅约 0.1 秒，浏览目录毫秒级）。主要差距在**大文件持续写入**（日常拷贝含落盘约原生的 **52%~56%**）和**首次冷盘批量读小文件**（亚秒级，二次访问即回落到毫秒级）。
+# Unlock a FileVault encrypted volume using a passphrase file
+sudo anymacfs mount /dev/sdb /mnt/apfs --key-file /path/to/passphrase.txt
 
-| 日常场景 | Linux 原生 | anymacfs 明文 APFS | anymacfs FileVault 加密 |
+# Mount a specific APFS local snapshot (read-only)
+anymacfs mount /dev/sdb /mnt/apfs --snapshot com.apple.TimeMachine.2026-01-01-000000
+
+# Check status (JSON) and cleanly unmount / eject
+anymacfs status --json
+anymacfs unmount /mnt/apfs
+
+# Start headless Web UI and REST API server
+anymacfs web --bind 127.0.0.1 --port 8080
+```
+
+### REST API Endpoints (for Automation & Agent Integration)
+
+When running `anymacfs web` (or Docker), the local HTTP API exposes:
+
+- `GET /api/v1/health` — liveness check
+- `GET /api/v1/status` — engine, VM, and active mount status
+- `GET /api/v1/disks` — discovered host block devices and Apple partitions
+- `POST /api/v1/mount` — mount a block device or disk image
+- `POST /api/v1/unlock` — unlock a FileVault encrypted volume
+- `POST /api/v1/unmount` (alias `POST /api/v1/eject`) — flush and safely eject
+- `GET /api/v1/snapshots`, `POST /api/v1/snapshots/create`, `POST /api/v1/snapshots/mount` — APFS snapshot management
+- `GET /api/v1/usage`, `GET /api/v1/logs` — resource telemetry and runtime logs
+
+## Supported Formats & Filesystems
+
+### Filesystems
+
+| Filesystem | VM Engine (`--engine vm`, Apple Drivers) | Native Engine (`--engine native`, Pure Rust, No VM) |
+|---|---|---|
+| **APFS** (plain & multi-volume) | Full R/W | Read-only |
+| **APFS FileVault** (encrypted) | Full R/W (AES-NI accelerated) | Read-only (software decryption) |
+| **APFS Local Snapshots** | Read-only mount + create/list | Read-only mount |
+| **HFS+ / HFSX** (journaled) | Full R/W | Read-only (journal replay + `decmpfs`) |
+| **CoreStorage** (single-PV / FV2) | Supported via macOS stack | Read-only |
+| **exFAT / FAT32** | Full R/W | N/A (use Linux kernel mount) |
+| **ISO9660 / UDF** | Read-only | N/A (use Linux kernel mount) |
+
+### Disk Image Formats
+
+- **VM Engine (verified on QEMU 10.2.4)**: `RAW` (`.img` / `.raw` / `.bin` / `.dd`), `QCOW2` (uncompressed / `zlib` / `zstd`), `DMG` (`zlib` / `bzip2` / uncompressed `UDRW`, read-only), `VMDK` (sparse / `monolithicFlat` R/W, `streamOptimized` RO), `VHDX`, `VHD` (`VPC` dynamic / fixed), `ISO` / `CDR` (read-only).
+- **Native Rust RO Engine (`anymacfs-ro`)**: GPT (512B & 4Kn), MBR, Apple Partition Map (APM), bare volumes, and UDIF `.dmg` (`raw`, `zero`, `ADC`, `zlib`, `bzip2`, `LZFSE`, `LZMA`).
+- **Current Limitations**: macOS Sequoia 15.6.1 Recovery does not ship `mount_ntfs` (use Linux's native `ntfs3` for NTFS); encrypted DMG, `QCOW2` (LUKS / AES), `VDI`, `Parallels`, `QED`, `Bochs`, and `sparsebundle` are not supported yet.
+
+## Performance Benchmarks
+
+Measured on the same external physical NVMe USB 3.2 SSD against native Linux: **large-file reads reach 91% of native speed on cold disk** (**4–6 GiB/s** warm), and **FileVault encryption adds virtually zero overhead** under AES-NI.
+
+| Everyday Scenario | Native Linux | anymacfs Plain APFS | anymacfs FileVault Encrypted |
 |---|---|---|---|
-| 1 GiB 大文件冷读（刚插盘首次读） | 322 MiB/s (3.75 s) | **294 MiB/s (3.85 s, 91%)** | **292 MiB/s (3.99 s, 91%)** |
-| 1 GiB 大文件热读（二次打开/缓存） | 8.0 GiB/s (0.13 s) | **5.8 GiB/s (0.18 s)** | **4.3 GiB/s (0.24 s)** |
-| 1 GiB 大文件拷贝（含落盘可安全弹出） | 316 MiB/s (3.24 s) | **176 MiB/s (5.81 s, 56%)** | **166 MiB/s (6.19 s, 52%)** |
-| 保存 1000 个小文件（16 KiB/个） | 77 ms | **106 ms** | **92 ms** |
-| 浏览 1000 文件目录（冷盘 / 热态） | 5.9 ms / 1.7 ms | **33 ms / 8.6 ms** | **26 ms / 5.1 ms** |
-| 读取 1000 个小文件（冷盘 / 热态） | 0.28 s / 5.8 ms | **0.72 s / 91 ms** | **0.91 s / 67 ms** |
-| 删除 1000 个小文件 | 3.1 ms | **85 ms** | **84 ms** |
+| 1 GiB Cold Read (freshly plugged in) | 322 MiB/s (3.75 s) | **294 MiB/s (3.85 s, 91%)** | **292 MiB/s (3.99 s, 91%)** |
+| 1 GiB Warm Re-read (cached) | 8.0 GiB/s (0.13 s) | **5.8 GiB/s (0.18 s)** | **4.3 GiB/s (0.24 s)** |
+| 1 GiB Copy (flushed, safe to eject) | 316 MiB/s (3.24 s) | **176 MiB/s (5.81 s, 56%)** | **166 MiB/s (6.19 s, 52%)** |
+| Save 1,000 Small Files (16 KiB each) | 77 ms | **106 ms** | **92 ms** |
+| Browse 1,000-File Folder (Cold / Warm) | 5.9 ms / 1.7 ms | **33 ms / 8.6 ms** | **26 ms / 5.1 ms** |
+| Read 1,000 Small Files (Cold / Warm) | 0.28 s / 5.8 ms | **0.72 s / 91 ms** | **0.91 s / 67 ms** |
+| Delete 1,000 Small Files | 3.1 ms | **85 ms** | **84 ms** |
 
-> 测试环境：Intel Core i5-14400 + 同一块外接 `NVME USB 3.2`（5 Gbps）物理移动硬盘，全量不可压缩随机数据；冷盘项均经彻底卸载并关闭虚拟机清空全部缓存后实测。同盘非苹果 `exFAT` 分区如需极限读写，建议直接用 Linux 原生挂载。完整压测数据与工程演进记录见 [docs/engineering-history.md](docs/engineering-history.md)。
+> Test environment: Intel Core i5-14400 + external `NVMe USB 3.2` (5 Gbps) SSD with incompressible random payloads; cold-read rows were measured after full unmount and VM shutdown. Full benchmark logs and engineering notes are in [docs/engineering-history.md](docs/engineering-history.md).
 
-## 开源协议
+## Building from Source
 
-Apache License 2.0，详见 [LICENSE](LICENSE)。
+```bash
+# Build for the current platform into dist/
+make build
+
+# Run the unified Rust workspace and UI test suites
+make test
+```
+
+The Web console and Linux desktop app share one pure-Rust `NSH + nsh-wpui` Metro UI in `ui/`. `./scripts/build-ui.sh` outputs `ui/dist-web/` (embedded into `dist/anymacfs`) and `dist/anymacfs-desktop`.
+
+## Frequently Asked Questions (FAQ)
+
+### How do I mount an APFS drive read-write on Linux?
+Run `sudo anymacfs mount /dev/sdX /mnt/apfs` (or launch `./dist/anymacfs` / `docker compose -f docker/docker-compose.yml up`). `anymacfs` attaches the drive to a lightweight headless macOS Recovery microVM and exposes the Apple-mounted volume on Linux via FUSE3, giving full read/write access without risky reverse-engineered APFS write drivers.
+
+### Can I unlock and write to a FileVault encrypted Mac drive on Linux?
+Yes. Pass `--key-file /path/to/passphrase.txt` (or set `KEY_FILE` / `PASSPHRASE` env vars, or unlock interactively in the Desktop/Web UI). Under `--engine vm`, FileVault volumes support full read/write with `AES-NI` acceleration; under `--engine native`, FileVault volumes can be decrypted read-only without booting a VM.
+
+### Do I need KVM or a VM just to read an APFS drive or open a `.dmg` file?
+No. Pass `--engine native --read-only` (or let `--engine auto` pick it for read-only targets) to use the pure-Rust `anymacfs-ro` engine. It reads APFS, FileVault, HFS+/HFSX, CoreStorage, and `.dmg` (including LZFSE, LZMA, and ADC compression) directly on Linux with zero VM overhead.
+
+### Does anymacfs include any copyrighted Apple binaries or macOS images?
+No. The repository and release binaries contain zero Apple copyrighted files. When using the VM engine for the first time, `anymacfs` downloads the official macOS Recovery `BaseSystem.dmg` directly from Apple's software update servers (`anymacfs-dmg`), verifies its ChunkList signature, and caches it locally in `CACHE_DIR`.
+
+### Can AI agents or CI scripts automate disk mounting with anymacfs?
+Yes. Both `anymacfs list --json` and `anymacfs status --json` provide deterministic machine-readable output, and `anymacfs web` exposes a structured REST API under `/api/v1/*`. See [llms.txt](llms.txt) for a concise machine-readable specification.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

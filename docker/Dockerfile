@@ -253,6 +253,13 @@ RUN chmod +x /assets/opencore/fetch-opencore.sh /assets/guest/launch.sh \
 # -----------------------------------------------------------------------------
 FROM alpine:3.21 AS runtime
 
+LABEL org.opencontainers.image.title="anymacfs" \
+      org.opencontainers.image.description="Plug-and-play full read/write APFS, HFS+, FileVault & DMG mounting on Linux via Apple's native drivers (microVM) or VM-less Rust RO." \
+      org.opencontainers.image.url="https://github.com/xxnuo/anymacfs" \
+      org.opencontainers.image.source="https://github.com/xxnuo/anymacfs" \
+      org.opencontainers.image.documentation="https://github.com/xxnuo/anymacfs#readme" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apk add --no-cache \
     tini \
     iproute2-minimal \
