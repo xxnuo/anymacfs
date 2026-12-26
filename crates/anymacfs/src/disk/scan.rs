@@ -271,6 +271,10 @@ impl RawFileReader {
     }
 }
 
+thread_local! {
+    static ALIGN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl BlockReader for RawFileReader {
     fn size_bytes(&self) -> u64 {
         self.size
@@ -312,10 +316,26 @@ impl BlockReader for RawFileReader {
                 size: self.size,
             }
         })?;
-        let mut scratch = vec![0u8; read_len];
-        read_exact_at_file(&self.file, &mut scratch, aligned_start)?;
+        if aligned_start == offset && read_len == buf.len() {
+            read_exact_at_file(&self.file, buf, offset)?;
+            return Ok(());
+        }
         let head_skip = (offset - aligned_start) as usize;
-        buf.copy_from_slice(&scratch[head_skip..head_skip + buf.len()]);
+        ALIGN_BUF.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.len() < read_len {
+                scratch.resize(read_len, 0);
+            }
+            let res = read_exact_at_file(&self.file, &mut scratch[..read_len], aligned_start);
+            if res.is_ok() {
+                buf.copy_from_slice(&scratch[head_skip..head_skip + buf.len()]);
+            }
+            if scratch.capacity() > 256 * 1024 {
+                scratch.clear();
+                scratch.shrink_to(64 * 1024);
+            }
+            res
+        })?;
         Ok(())
     }
 }
@@ -1549,65 +1569,75 @@ fn try_parse_gpt(
             size: reader.size_bytes(),
         })?;
 
+    let avail_bytes = reader.size_bytes().saturating_sub(table_offset);
+    let readable_count = (avail_bytes / (entry_sz as u64)).min(count as u64) as usize;
+    if readable_count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    // Batch-read GPT entries (up to 32 KiB per read: 256 standard 128B entries in a single I/O).
+    let batch_cap = ((256 * 128) / entry_sz).clamp(1, 256);
+    let mut table_buf = vec![0u8; readable_count.min(batch_cap) * entry_sz];
     let mut out = Vec::new();
-    let mut entry_buf = vec![0u8; entry_sz];
 
-    for i in 0..count {
-        let Some(entry_rel_off) = (i as u64).checked_mul(entry_sz as u64) else {
+    let mut base_idx = 0usize;
+    while base_idx < readable_count {
+        let batch_n = (readable_count - base_idx).min(batch_cap);
+        let batch_bytes = batch_n * entry_sz;
+        let Some(rel_off) = (base_idx as u64).checked_mul(entry_sz as u64) else {
             break;
         };
-        let Some(off) = table_offset.checked_add(entry_rel_off) else {
+        let Some(batch_off) = table_offset.checked_add(rel_off) else {
             break;
         };
-        if off
-            .checked_add(entry_sz as u64)
-            .is_none_or(|end| end > reader.size_bytes())
-        {
-            break;
-        }
-        reader.read_exact_at(off, &mut entry_buf)?;
+        let batch_slice = &mut table_buf[..batch_bytes];
+        reader.read_exact_at(batch_off, batch_slice)?;
 
-        let type_guid = parse_mixed_endian_guid(&entry_buf[0..16]);
-        if type_guid == ZERO_GUID {
-            continue;
-        }
-        let part_guid = parse_mixed_endian_guid(&entry_buf[16..32]);
-        let start_lba = le_u64(&entry_buf, 32);
-        let end_lba = le_u64(&entry_buf, 40);
-        if end_lba < start_lba {
-            continue;
-        }
+        for (j, entry_buf) in batch_slice.chunks_exact(entry_sz).enumerate() {
+            let i = base_idx + j;
+            let type_guid = parse_mixed_endian_guid(&entry_buf[0..16]);
+            if type_guid == ZERO_GUID {
+                continue;
+            }
+            let part_guid = parse_mixed_endian_guid(&entry_buf[16..32]);
+            let start_lba = le_u64(entry_buf, 32);
+            let end_lba = le_u64(entry_buf, 40);
+            if end_lba < start_lba {
+                continue;
+            }
 
-        let Some(sector_count) = (end_lba - start_lba).checked_add(1) else {
-            continue;
-        };
-        let Some(start_offset_bytes) = start_lba.checked_mul(sector_size as u64) else {
-            continue;
-        };
-        let Some(size_bytes) = sector_count.checked_mul(sector_size as u64) else {
-            continue;
-        };
-        let part_name = decode_utf16le_name(&entry_buf[56..128]);
-        let fs_kind = classify_gpt_type_guid(&type_guid);
+            let Some(sector_count) = (end_lba - start_lba).checked_add(1) else {
+                continue;
+            };
+            let Some(start_offset_bytes) = start_lba.checked_mul(sector_size as u64) else {
+                continue;
+            };
+            let Some(size_bytes) = sector_count.checked_mul(sector_size as u64) else {
+                continue;
+            };
+            let part_name = decode_utf16le_name(&entry_buf[56..128]);
+            let fs_kind = classify_gpt_type_guid(&type_guid);
 
-        out.push(DiscoveredPartition {
-            index: (i as u32) + 1,
-            node: None,
-            name: part_name,
-            type_guid: Some(type_guid),
-            part_guid: Some(part_guid),
-            mbr_type: None,
-            start_lba,
-            end_lba,
-            start_offset_bytes,
-            size_bytes,
-            fs_kind,
-            fs_label: fs_kind.label().to_string(),
-            magic_detected: None,
-            apfs_info: None,
-            hfs_info: None,
-            encrypted: None,
-        });
+            out.push(DiscoveredPartition {
+                index: (i as u32) + 1,
+                node: None,
+                name: part_name,
+                type_guid: Some(type_guid),
+                part_guid: Some(part_guid),
+                mbr_type: None,
+                start_lba,
+                end_lba,
+                start_offset_bytes,
+                size_bytes,
+                fs_kind,
+                fs_label: fs_kind.label().to_string(),
+                magic_detected: None,
+                apfs_info: None,
+                hfs_info: None,
+                encrypted: None,
+            });
+        }
+        base_idx += batch_n;
     }
 
     Ok(Some(out))
@@ -2478,35 +2508,80 @@ mod win_disk {
         }
     }
 
-    pub(super) fn scan_windows_physical_disks() -> Result<Vec<DiscoveredDisk>> {
-        let mut out = Vec::new();
-        for idx in 0..MAX_PHYSICAL_DRIVES {
-            let name = format!("PhysicalDrive{idx}");
-            let dev_path = format!(r"\\.\{name}");
-            match open_device_handle(&dev_path, GENERIC_READ) {
-                Ok(file) => {
-                    if let Some(disk) = probe_open_device(dev_path, name, file) {
-                        out.push(disk);
-                    }
+    fn probe_physical_drive_index(idx: u32) -> Option<DiscoveredDisk> {
+        let name = format!("PhysicalDrive{idx}");
+        let dev_path = format!(r"\\.\{name}");
+        match open_device_handle(&dev_path, GENERIC_READ) {
+            Ok(file) => probe_open_device(dev_path, name, file),
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or(0) as u32;
+                if code == ERROR_FILE_NOT_FOUND {
+                    return None;
                 }
-                Err(err) => {
-                    let code = err.raw_os_error().unwrap_or(0) as u32;
-                    if code == ERROR_FILE_NOT_FOUND {
-                        continue;
-                    }
-                    if code == ERROR_ACCESS_DENIED {
-                        debug!(
-                            device = %dev_path,
-                            "打开物理磁盘返回 ERROR_ACCESS_DENIED，需管理员权限"
-                        );
-                        out.push(build_access_denied_entry(dev_path, name));
-                    } else {
-                        debug!(device = %dev_path, error = %err, "跳过无法打开的 Windows 物理磁盘");
-                    }
+                if code == ERROR_ACCESS_DENIED {
+                    debug!(
+                        device = %dev_path,
+                        "打开物理磁盘返回 ERROR_ACCESS_DENIED，需管理员权限"
+                    );
+                    Some(build_access_denied_entry(dev_path, name))
+                } else {
+                    debug!(device = %dev_path, error = %err, "跳过无法打开的 Windows 物理磁盘");
+                    None
                 }
             }
         }
-        Ok(out)
+    }
+
+    pub(super) fn scan_windows_physical_disks() -> Result<Vec<DiscoveredDisk>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let next_idx = AtomicU32::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(MAX_PHYSICAL_DRIVES as usize);
+
+        let mut indexed: Vec<(u32, DiscoveredDisk)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                let next_ref = &next_idx;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= MAX_PHYSICAL_DRIVES {
+                            break;
+                        }
+                        if let Some(disk) = probe_physical_drive_index(idx) {
+                            local.push((idx, disk));
+                        }
+                    }
+                    local
+                }));
+            }
+
+            let mut results = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= MAX_PHYSICAL_DRIVES {
+                    break;
+                }
+                if let Some(disk) = probe_physical_drive_index(idx) {
+                    results.push((idx, disk));
+                }
+            }
+
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    results.extend(part);
+                }
+            }
+            results
+        });
+
+        indexed.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, disk)| disk).collect())
     }
 
     pub(super) fn inspect_windows_physical_disk(path: &Path) -> Result<DiscoveredDisk> {
@@ -3478,6 +3553,84 @@ mod tests {
         assert_eq!(vdi_disk.format_label.as_deref(), Some("VDI"));
         assert!(vdi_disk.unsupported_reason.is_some());
         assert!(vdi_disk.mount_command.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_batch_reads_partition_table_in_single_io_and_aligned_reader_reuses_tls_buf() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReader<'a> {
+            inner: &'a dyn BlockReader,
+            reads: AtomicUsize,
+        }
+
+        impl BlockReader for CountingReader<'_> {
+            fn size_bytes(&self) -> u64 {
+                self.inner.size_bytes()
+            }
+
+            fn read_exact_at(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> std::result::Result<(), ReadBlockError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_exact_at(offset, buf)
+            }
+        }
+
+        let dir = make_temp_dir("gpt_batch_aligned");
+        let img_path = dir.join("disk4k_aligned.img");
+        let mut img = build_gpt_image(
+            4096,
+            64,
+            &[
+                (6, 9, EFI_SYSTEM_TYPE_GUID, "EFI"),
+                (10, 60, APFS_CONTAINER_TYPE_GUID, "MacOS_APFS"),
+            ],
+        );
+        write_nxsb(&mut img[10 * 4096..], 4096, 51, [0xAB; 16]);
+        fs::write(&img_path, &img).unwrap();
+
+        let file = File::open(&img_path).unwrap();
+        let raw_aligned = RawFileReader {
+            file,
+            size: img.len() as u64,
+            sector_size: 4096,
+            aligned_reads: true,
+        };
+
+        // Exercise unaligned small read + sector-aligned read + cross-sector unaligned read.
+        let mut unaligned = [0u8; 92];
+        raw_aligned.read_exact_at(4096, &mut unaligned).unwrap();
+        assert_eq!(&unaligned[0..8], GPT_SIGNATURE);
+
+        let mut cross_sector = [0u8; 100];
+        raw_aligned
+            .read_exact_at(4096 - 50, &mut cross_sector)
+            .unwrap();
+        assert_eq!(&cross_sector[50..58], GPT_SIGNATURE);
+
+        let mut exact_sector = vec![0u8; 4096];
+        raw_aligned.read_exact_at(4096, &mut exact_sector).unwrap();
+        assert_eq!(&exact_sector[0..8], GPT_SIGNATURE);
+
+        // Verify try_parse_gpt performs only 2 reads total (header + 1 batched table read).
+        let counting = CountingReader {
+            inner: &raw_aligned,
+            reads: AtomicUsize::new(0),
+        };
+        let parts = try_parse_gpt(&counting, 4096).unwrap().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name.as_deref(), Some("EFI"));
+        assert_eq!(parts[1].name.as_deref(), Some("MacOS_APFS"));
+        assert_eq!(
+            counting.reads.load(Ordering::Relaxed),
+            2,
+            "expected 1 header read + 1 batched GPT table read"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

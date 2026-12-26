@@ -70,6 +70,13 @@ base64 = "0.22"
 crc32fast = "1"
 fatfs = "0.3"
 zstd = { version = "0.13", features = ["zstdmt"] }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-tcp-cubic",
+] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 axum = "0.8"

@@ -211,12 +211,16 @@ pub fn unpack_amfsbndl_zst(zst_bytes: &[u8], dest_dir: &Path) -> Result<(), Embe
         )));
     }
 
+    const UNPACK_BUF_LEN: usize = 256 * 1024;
+    let mut copy_buf = vec![0u8; UNPACK_BUF_LEN];
+    let mut path_buf = Vec::new();
+
     for _ in 0..entry_count {
         let path_len = read_u16_le(&mut decoder)?;
         if path_len == 0 {
             return Err(EmbeddedError::InvalidPath("zero-length path".into()));
         }
-        let mut path_buf = vec![0u8; path_len as usize];
+        path_buf.resize(path_len as usize, 0);
         decoder.read_exact(&mut path_buf).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 EmbeddedError::InvalidArchive("unexpected EOF reading entry path".into())
@@ -243,12 +247,25 @@ pub fn unpack_amfsbndl_zst(zst_bytes: &[u8], dest_dir: &Path) -> Result<(), Embe
             .truncate(true)
             .open(&target_path)?;
 
-        let mut limited = decoder.by_ref().take(data_len);
-        let copied = io::copy(&mut limited, &mut out_file)?;
-        if copied != data_len {
-            return Err(EmbeddedError::InvalidArchive(format!(
-                "truncated entry '{path_str}': expected {data_len} bytes, got {copied}"
-            )));
+        let mut remaining = data_len;
+        while remaining > 0 {
+            let target = remaining.min(copy_buf.len() as u64) as usize;
+            let mut filled = 0usize;
+            while filled < target {
+                match decoder.read(&mut copy_buf[filled..target]) {
+                    Ok(0) => {
+                        let copied = data_len - remaining + filled as u64;
+                        return Err(EmbeddedError::InvalidArchive(format!(
+                            "truncated entry '{path_str}': expected {data_len} bytes, got {copied}"
+                        )));
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(EmbeddedError::Io(e)),
+                }
+            }
+            out_file.write_all(&copy_buf[..filled])?;
+            remaining -= filled as u64;
         }
         out_file.flush()?;
         drop(out_file);
@@ -758,6 +775,47 @@ mod tests {
             #[cfg(unix)]
             assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn amfsbndl_large_multi_buffer_and_empty_entry_roundtrip() {
+        let tmp = test_tmp_dir("large-buf");
+        let dest = tmp.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 600 KiB payload exercises multiple 256 KiB buffer iterations plus tail write.
+        let large: Vec<u8> = (0..(600 * 1024 + 137))
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let zst = pack_amfsbndl_zst(&[
+            ("bin/large.bin", 0o755, &large),
+            ("share/empty.txt", 0o644, b""),
+        ]);
+        unpack_amfsbndl_zst(&zst, &dest).unwrap();
+
+        assert_eq!(fs::read(dest.join("bin/large.bin")).unwrap(), large);
+        assert!(fs::read(dest.join("share/empty.txt")).unwrap().is_empty());
+
+        // Truncated payload must return InvalidArchive.
+        let mut raw_trunc = Vec::new();
+        raw_trunc.extend_from_slice(&AMFSBNDL_MAGIC);
+        raw_trunc.extend_from_slice(&AMFSBNDL_VERSION.to_le_bytes());
+        raw_trunc.extend_from_slice(&1u32.to_le_bytes());
+        let p = b"bin/trunc.bin";
+        raw_trunc.extend_from_slice(&(p.len() as u16).to_le_bytes());
+        raw_trunc.extend_from_slice(p);
+        raw_trunc.extend_from_slice(&0o644u32.to_le_bytes());
+        raw_trunc.extend_from_slice(&(1024u64).to_le_bytes());
+        raw_trunc.extend_from_slice(&[0xAA; 100]);
+        let trunc_zst = zstd::encode_all(Cursor::new(raw_trunc), 1).unwrap();
+        let dest2 = tmp.join("trunc");
+        fs::create_dir_all(&dest2).unwrap();
+        assert!(matches!(
+            unpack_amfsbndl_zst(&trunc_zst, &dest2),
+            Err(EmbeddedError::InvalidArchive(_))
+        ));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

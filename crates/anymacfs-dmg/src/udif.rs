@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -896,10 +896,84 @@ fn runs_are_disjoint(runs: &[ExtractWorkRun]) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn try_mark_sparse_file(file: &File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 49, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `file.as_raw_handle()` is a valid open Win32 handle for the duration of this call.
+    // `FSCTL_SET_SPARSE` accepts a null input buffer (equivalent to `SetSparse = TRUE`) and
+    // null output/overlapped pointers, writing only to `bytes_returned`.
+    let rc = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == 0 {
+        debug!(
+            error = %std::io::Error::last_os_error(),
+            "FSCTL_SET_SPARSE failed (non-NTFS filesystem); continuing without sparse attribute"
+        );
+    }
+}
+
 /// Streams a UDIF DMG (`koly` + XML `blkx` Mish tables) into a sparse raw disk image.
 ///
 /// - `UDRW` (`0x00000001`): copies raw bytes at exact output sector offset.
-/// - `UDZO` (`0x80000005`): decompresses zlib chunks via `flate2` (multi-threaded on Unix when runs are disjoint).
+/// - `UDZO` (`0x80000005`): decompresses zlib chunks via `flate2` (multi-threaded on Unix and Windows when runs are disjoint).
 /// - `UDIF_ZERO` (`0x00000000`), `UDIF_IGNORE` (`0x00000002`), `UDIF_COMMENT` (`0x7FFFFFFE`),
 ///   `UDIF_LAST` (`0xFFFFFFFF`): skipped without writing zeroes so the output stays sparse.
 /// - Any unsupported compression run type (e.g. `UDIF_BZ2`, `UDIF_ADC`, `UDIF_LZFSE`, `UDIF_LZMA`)
@@ -1113,12 +1187,12 @@ pub fn extract_dmg_to_sparse_raw(
         .create(true)
         .truncate(true)
         .open(raw_out_path)?;
+    #[cfg(windows)]
+    try_mark_sparse_file(&out_file);
 
     let extract_res: Result<(u64, u64)> = (|| {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if disjoint && work_runs.len() > 1 {
-            use std::os::unix::fs::FileExt;
-
             struct DispatchState {
                 next_dispatch: usize,
                 next_write: usize,
@@ -1158,6 +1232,15 @@ pub fn extract_dmg_to_sparse_raw(
                 for _ in 0..workers {
                     let tx = done_tx.clone();
                     s.spawn(move || {
+                        // On Windows, give each worker its own read-only handle so concurrent
+                        // `seek_read` calls avoid serializing on a single `FILE_OBJECT->Lock`.
+                        #[cfg(windows)]
+                        let worker_file = File::open(dmg_path).ok();
+                        #[cfg(windows)]
+                        let worker_in: &File = worker_file.as_ref().unwrap_or(in_ref);
+                        #[cfg(unix)]
+                        let worker_in: &File = in_ref;
+
                         let mut comp_buf: Vec<u8> = Vec::new();
                         let mut decompressor = Decompress::new(true);
 
@@ -1189,10 +1272,18 @@ pub fn extract_dmg_to_sparse_raw(
                             let step_res: Result<()> = (|| {
                                 if run.run_type == UDRW {
                                     out_buf.resize(run.compressed_length, 0);
-                                    in_ref.read_exact_at(&mut out_buf, run.physical_offset)?;
+                                    read_exact_at_file(
+                                        worker_in,
+                                        &mut out_buf,
+                                        run.physical_offset,
+                                    )?;
                                 } else {
                                     comp_buf.resize(run.compressed_length, 0);
-                                    in_ref.read_exact_at(&mut comp_buf, run.physical_offset)?;
+                                    read_exact_at_file(
+                                        worker_in,
+                                        &mut comp_buf,
+                                        run.physical_offset,
+                                    )?;
                                     decode_zlib_into(
                                         &mut decompressor,
                                         &comp_buf,

@@ -71,14 +71,7 @@ fn tap_mode_ref(tap: &TapHandle) -> &NetMode {
 }
 
 fn tap_teardown(tap: &mut TapHandle) {
-    #[cfg(target_os = "linux")]
-    {
-        tap.teardown();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = tap;
-    }
+    tap.teardown();
 }
 
 fn setup_tap_for_env(
@@ -100,8 +93,8 @@ fn setup_tap_for_env(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (agent_mtu, preferred_cid);
-        Ok(TapHandle::setup_slirp(agent_port)?)
+        let _ = preferred_cid;
+        Ok(TapHandle::setup_windows_default(agent_port, agent_mtu)?)
     }
 }
 
@@ -2647,7 +2640,7 @@ fn stage_9p_dir(
         String::new()
     };
     let (env_netmask, env_mtu, env_stage_to_ram) = if cfg!(target_os = "windows") {
-        ("255.255.255.0", 1500u32, false)
+        (net_mode.netmask(), net_mode.mtu().max(1500), false)
     } else {
         (net_mode.netmask(), net_mode.mtu(), stage_to_ram)
     };

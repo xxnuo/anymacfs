@@ -81,21 +81,27 @@ if [ "$TRANSPORT" = "vsock" ] || [ -n "$ANYMACFS_LISTEN_VSOCK" ]; then
   ANYMACFS_LISTEN_VSOCK="${ANYMACFS_LISTEN_VSOCK:-$AGENT_PORT}"
   echo "[anymacfs-launch] transport=vsock port=$ANYMACFS_LISTEN_VSOCK (skipping en* network config)"
 else
-  # Wait up to 30s (150 * 0.2s) for virtio-net interface (en0/en1/en*).
+  # Wait up to 30s (600 * 0.05s) for virtio-net interface (fast path checks en0 directly).
   IFACE=""
-  for _ in $(seq 1 150); do
-    for cand in en0 en1 $(/sbin/ifconfig -l 2>/dev/null || true); do
-      case "$cand" in
-        en[0-9]*)
-          if /sbin/ifconfig "$cand" >/dev/null 2>&1; then
-            IFACE="$cand"
-            break 2
-          fi
-          ;;
-      esac
+  if /sbin/ifconfig en0 >/dev/null 2>&1; then
+    IFACE="en0"
+  else
+    i=0
+    while [ "$i" -lt 600 ]; do
+      for cand in en0 en1 $(/sbin/ifconfig -l 2>/dev/null || true); do
+        case "$cand" in
+          en[0-9]*)
+            if /sbin/ifconfig "$cand" >/dev/null 2>&1; then
+              IFACE="$cand"
+              break 2
+            fi
+            ;;
+        esac
+      done
+      sleep 0.05
+      i=$((i + 1))
     done
-    sleep 0.2
-  done
+  fi
 
   if [ -z "$IFACE" ]; then
     echo "[anymacfs-launch] diagnostics: ifconfig -l => $(/sbin/ifconfig -l 2>&1 || true)"
@@ -116,15 +122,17 @@ else
   done
   echo "[anymacfs-launch] $IFACE MTU set to $ACTIVE_MTU (requested $MTU)"
 
-  # Apply high-throughput TCP/socket sysctl tunings (maxsockbuf must precede sendspace/recvspace).
-  /usr/sbin/sysctl -w kern.ipc.maxsockbuf=33554432 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.sendspace=8388608 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.recvspace=8388608 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.autorcvbufmax=16777216 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.autosndbufmax=16777216 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.rfc1323=1 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.delayed_ack=0 >/dev/null 2>&1 || true
-  /usr/sbin/sysctl -w net.inet.tcp.sack=1 >/dev/null 2>&1 || true
+  # Apply high-throughput TCP/socket sysctl tunings in a single sysctl invocation
+  # (maxsockbuf precedes sendspace/recvspace).
+  /usr/sbin/sysctl -w \
+    kern.ipc.maxsockbuf=33554432 \
+    net.inet.tcp.sendspace=8388608 \
+    net.inet.tcp.recvspace=8388608 \
+    net.inet.tcp.autorcvbufmax=16777216 \
+    net.inet.tcp.autosndbufmax=16777216 \
+    net.inet.tcp.rfc1323=1 \
+    net.inet.tcp.delayed_ack=0 \
+    net.inet.tcp.sack=1 >/dev/null 2>&1 || true
 fi
 
 # Raise file descriptor soft limit when supported by Recovery kernel.
@@ -133,8 +141,13 @@ ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
 # Stage agent binary into guest RAM (/tmp) before optional 9p unmount.
 [ -f "$AGENT_SRC" ] || fail "$AGENT_SRC not found"
 
-/bin/cp -f "$AGENT_SRC" "$AGENT_DST" || \
-  fail "failed to copy $AGENT_SRC to $AGENT_DST"
+if [ "$SHARE_DIR" = "/tmp/anymacfs" ]; then
+  /bin/mv -f "$AGENT_SRC" "$AGENT_DST" || /bin/cp -f "$AGENT_SRC" "$AGENT_DST" || \
+    fail "failed to stage $AGENT_SRC to $AGENT_DST"
+else
+  /bin/cp -f "$AGENT_SRC" "$AGENT_DST" || \
+    fail "failed to copy $AGENT_SRC to $AGENT_DST"
+fi
 /bin/chmod 0755 "$AGENT_DST" || true
 
 # Ad-hoc sign the guest agent with APFS snapshot entitlements so fs_snapshot_create(2)

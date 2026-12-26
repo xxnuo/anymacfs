@@ -173,6 +173,8 @@ pub fn device_layout_tag(net_mode: &NetMode, hotplug_tag: &str) -> String {
         NetMode::Tap {
             multi_queue, vhost, ..
         } => format!("tap(mq={},vhost={})", u8::from(*multi_queue), u8::from(*vhost)),
+        #[cfg(not(target_os = "linux"))]
+        NetMode::Stream { mtu, .. } => format!("stream(mtu={mtu})"),
         NetMode::Slirp { .. } => "slirp".to_string(),
     };
     format!("rev{DEVICE_LAYOUT_REV};net={net};hotplug={hotplug_tag}")
@@ -308,6 +310,8 @@ pub fn net_kind_str(mode: &NetMode) -> &'static str {
         NetMode::Vsock { .. } => "vsock",
         NetMode::Tap { vhost: true, .. } => "tap+vhost",
         NetMode::Tap { vhost: false, .. } => "tap",
+        #[cfg(not(target_os = "linux"))]
+        NetMode::Stream { .. } => "usernet-stream",
         NetMode::Slirp { .. } => "slirp",
     }
 }
@@ -315,6 +319,8 @@ pub fn net_kind_str(mode: &NetMode) -> &'static str {
 pub fn net_multi_queue_flag(mode: &NetMode) -> Option<bool> {
     match mode {
         NetMode::Tap { multi_queue, .. } => Some(*multi_queue),
+        #[cfg(not(target_os = "linux"))]
+        NetMode::Stream { .. } => None,
         NetMode::Vsock { .. } | NetMode::Slirp { .. } => None,
     }
 }
@@ -322,6 +328,8 @@ pub fn net_multi_queue_flag(mode: &NetMode) -> Option<bool> {
 pub fn net_vsock_cid(mode: &NetMode) -> Option<u32> {
     match mode {
         NetMode::Vsock { cid, .. } => Some(*cid),
+        #[cfg(not(target_os = "linux"))]
+        NetMode::Stream { .. } => None,
         NetMode::Tap { .. } | NetMode::Slirp { .. } => None,
     }
 }

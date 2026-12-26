@@ -985,9 +985,10 @@ fn host_has_qemu_flag(host: &HostCpuInfo, qemu_flag: &str) -> bool {
 }
 
 /// Golden `-cpu` flag string verified on Windows 11 WHPX + QEMU 11.1.0 with macOS Sequoia 15
-/// (omits `+invtsc` and `,check` so WHPX never rejects guest startup).
+/// (omits `+invtsc` and `,check` so WHPX never rejects guest startup, while enabling AVX2/AES/FMA/BMI
+/// instructions for faster APFS crypto and guest execution).
 #[cfg(any(target_os = "windows", test))]
-pub const WINDOWS_WHPX_CPU_ARG: &str = "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-hle,-rtm";
+pub const WINDOWS_WHPX_CPU_ARG: &str = "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,+fma,+bmi1,+bmi2,+pclmulqdq,+movbe,+rdrand,-hle,-rtm";
 
 /// Builds the `-cpu ...` argument string based on host CPU info, accelerator availability, and macOS version.
 pub fn build_cpu_arg(
@@ -2093,22 +2094,16 @@ pub fn build_qemu_args(
                     .unwrap_or_default();
 
                 // Cold-boot `Auto` defaults to VirtioBlk (9 GB/s seq, 52.5k 4K IOPS on Sequoia vs NVMe 25.6k).
+                // Both Linux KVM and Windows WHPX offload target disk I/O onto a dedicated IOThread
+                // so block traffic never contends with the QEMU main event loop / SLIRP network stack.
                 match target.bus {
                     DiskBus::Auto | DiskBus::VirtioBlk => {
-                        #[cfg(target_os = "windows")]
-                        {
-                            args.push("-device".into());
-                            args.push(format!("virtio-blk-pci,drive=target{block_props}"));
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        {
-                            args.push("-object".into());
-                            args.push("iothread,id=io0".into());
-                            args.push("-device".into());
-                            args.push(format!(
-                                "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
-                            ));
-                        }
+                        args.push("-object".into());
+                        args.push("iothread,id=io0".into());
+                        args.push("-device".into());
+                        args.push(format!(
+                            "virtio-blk-pci,drive=target,iothread=io0,num-queues=4,queue-size=256{block_props}"
+                        ));
                     }
                     DiskBus::Nvme => {
                         args.push("-device".into());
@@ -2219,6 +2214,23 @@ pub fn build_qemu_args(
             }
             args.push("-device".into());
             args.push(dev);
+        }
+        #[cfg(not(target_os = "linux"))]
+        NetMode::Stream {
+            stream_port, mtu, ..
+        } => {
+            args.push("-netdev".into());
+            args.push(format!(
+                "stream,id=net0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port={stream_port}"
+            ));
+            args.push("-device".into());
+            // Disable virtio-net checksum/GSO offloads because `-netdev stream` carries raw
+            // Ethernet frames without virtio-net headers; advertise `host_mtu={mtu}` (9000) so
+            // macOS AppleVirtIONet sends jumbo frames directly to our in-process smoltcp stack.
+            args.push(format!(
+                "virtio-net-pci,netdev=net0,mac={},host_mtu={mtu},csum=off,gso=off,guest_tso4=off,host_tso4=off,mrg_rxbuf=on,rx_queue_size=1024,tx_queue_size=256",
+                spec.mac_address
+            ));
         }
         NetMode::Slirp {
             host_ip,

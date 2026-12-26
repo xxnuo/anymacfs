@@ -3438,16 +3438,21 @@ where
         debug: cfg.debug,
     })?;
 
-    let has_snapshot = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
-        .ok()
-        .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
-    if cfg.fast_boot && has_snapshot {
+    let effective_fast_boot = cfg!(target_os = "linux") && cfg.fast_boot;
+    let has_snapshot = if effective_fast_boot {
+        crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
+            .ok()
+            .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files))
+    } else {
+        false
+    };
+    if effective_fast_boot && has_snapshot {
         coordinator.set_stage(
             "restoring_snapshot",
             "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
             52,
         );
-    } else if cfg.fast_boot {
+    } else if effective_fast_boot {
         coordinator.set_stage(
             "building_snapshot",
             "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
@@ -3460,7 +3465,7 @@ where
         obs.on_status_changed(coordinator.snapshot_status());
     }
 
-    let (mut vm_opt, first_timeout) = if cfg.fast_boot {
+    let (mut vm_opt, first_timeout) = if effective_fast_boot {
         let (vm, used_snapshot) = match QemuVm::launch_fast_boot(cfg, &recovery, &boot_img).await {
             Ok(res) => res,
             Err(e) => {
@@ -3527,7 +3532,7 @@ where
         }
     };
 
-    if !cfg.fast_boot && !coordinator.is_shutdown_requested() {
+    if !effective_fast_boot && !coordinator.is_shutdown_requested() {
         if let Some(Err(crate::qemu::QemuError::AgentRpc(RpcError::Timeout(ref reason)))) = wait_res {
             warn!(
                 reason = %reason,
@@ -3617,7 +3622,7 @@ where
         obs.on_status_changed(coordinator.snapshot_status());
     }
 
-    let hotplug_deadline = if cfg.fast_boot {
+    let hotplug_deadline = if effective_fast_boot {
         Some(tokio::time::Instant::now() + Duration::from_secs(30))
     } else {
         None

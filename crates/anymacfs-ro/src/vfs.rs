@@ -4,8 +4,8 @@
 //! volumes, using deterministic `u64` inode encoding and a bounded file-handle table.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use atlas_fs_core::fs::{
     DirBatch, DirProgress, FileSystem, Metadata, NodeId, NodeKind, Stream, Timestamp,
@@ -21,6 +21,9 @@ pub const FUSE_ROOT_ID: u64 = 1;
 
 /// Default upper bound on simultaneously open file handles.
 pub const DEFAULT_MAX_OPEN_HANDLES: usize = 4096;
+
+/// Number of independent `RwLock` shards for the open file-handle table.
+const HANDLE_SHARDS: usize = 16;
 
 /// Bit shift separating volume index tag from filesystem node ID in deterministic inodes.
 /// Tag occupies bits 54..63 (values 1..=511); bit 63 marks fallback table inodes.
@@ -171,7 +174,8 @@ pub struct RoVfs {
     opts: RoVfsOptions,
     max_open_handles: usize,
     next_fh: AtomicU64,
-    handles: Mutex<HashMap<u64, OpenHandle>>,
+    handles: [RwLock<HashMap<u64, OpenHandle>>; HANDLE_SHARDS],
+    open_handle_count: AtomicUsize,
     fallback_inodes: Mutex<FallbackInodes>,
 }
 
@@ -260,7 +264,8 @@ impl RoVfs {
             opts,
             max_open_handles,
             next_fh: AtomicU64::new(1),
-            handles: Mutex::new(HashMap::new()),
+            handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            open_handle_count: AtomicUsize::new(0),
             fallback_inodes: Mutex::new(FallbackInodes::default()),
         })
     }
@@ -274,7 +279,12 @@ impl RoVfs {
     }
 
     pub fn open_handle_count(&self) -> usize {
-        self.handles.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.open_handle_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn handle_shard(&self, fh: u64) -> &RwLock<HashMap<u64, OpenHandle>> {
+        &self.handles[(fh as usize) & (HANDLE_SHARDS - 1)]
     }
 
     /// Resolve `name` inside directory `parent`, performing NFC/NFD fallback lookup
@@ -353,6 +363,64 @@ impl RoVfs {
         max_entries: usize,
     ) -> Result<Vec<RoDirEntry>> {
         self.read_dir_impl(dir_ino, offset, max_entries, true)
+    }
+
+    /// Read all entries of `dir_ino` in a single `FileSystem::read_dir` stream pass.
+    ///
+    /// Unlike paginated [`Self::readdir`] / [`Self::readdirplus`], this never restarts the
+    /// directory cursor when a directory contains more than 4096 entries, avoiding `O(N^2)` scans.
+    pub fn read_dir_all(&self, dir_ino: u64, with_attr: bool) -> Result<Vec<RoDirEntry>> {
+        match self.resolve(dir_ino)? {
+            ResolvedInode::VirtualRoot => {
+                let mut out = Vec::with_capacity(self.vols.len());
+                for (idx, vol) in self.vols.iter().enumerate() {
+                    let attr = with_attr.then(|| self.volume_root_attr(vol));
+                    out.push(RoDirEntry {
+                        ino: vol.synth_ino,
+                        off: idx as u64 + 1,
+                        name: vol.dir_name.clone(),
+                        kind: RoFileKind::Directory,
+                        attr,
+                    });
+                }
+                Ok(out)
+            }
+            ResolvedInode::VolumeNode { vol_idx, node } => {
+                let vol = &self.vols[vol_idx];
+                let mut stream = vol.fs.read_dir(node).map_err(RoError::from)?;
+                let mut batch = DirBatch::with_capacity(256, 256 * 24);
+                let mut out = Vec::new();
+                let mut seen: u64 = 0;
+
+                loop {
+                    batch.clear();
+                    let progress = stream.next_batch(&mut batch, 256).map_err(RoError::from)?;
+                    for entry in batch.iter() {
+                        if entry.name == "." || entry.name == ".." {
+                            continue;
+                        }
+                        seen += 1;
+                        let child_ino = self.encode_inode(vol_idx, entry.node);
+                        let attr = if with_attr {
+                            Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
+                        } else {
+                            None
+                        };
+                        out.push(RoDirEntry {
+                            ino: child_ino,
+                            off: seen,
+                            name: entry.name.to_string(),
+                            kind: RoFileKind::from(entry.kind),
+                            attr,
+                        });
+                    }
+                    if progress == DirProgress::Done {
+                        break;
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     fn read_dir_impl(
@@ -445,47 +513,94 @@ impl RoVfs {
         let src = vol.fs.open(node, Stream::Data).map_err(RoError::from)?;
         let size = src.len();
 
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        if handles.len() >= self.max_open_handles {
-            return Err(RoError::TooManyOpenFiles(self.max_open_handles));
+        let mut cur = self.open_handle_count.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_open_handles {
+                return Err(RoError::TooManyOpenFiles(self.max_open_handles));
+            }
+            match self.open_handle_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
+
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let mut handles = self
+            .handle_shard(fh)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         handles.insert(fh, OpenHandle { source: src, size });
         Ok(fh)
+    }
+
+    #[inline]
+    fn lookup_handle(&self, fh: u64) -> Result<(Arc<dyn BlockSource>, u64)> {
+        let handles = self
+            .handle_shard(fh)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = handles
+            .get(&fh)
+            .ok_or_else(|| RoError::InvalidArgument(format!("unknown file handle {fh}")))?;
+        Ok((Arc::clone(&h.source), h.size))
+    }
+
+    #[inline]
+    fn read_from_source(source: &dyn BlockSource, offset: u64, dst: &mut [u8]) -> Result<()> {
+        // Use read_bulk for larger reads so sequential streaming does not churn the LRU cache.
+        if dst.len() >= 64 * 1024 {
+            source.read_bulk(offset, dst).map_err(RoError::from)
+        } else {
+            source.read_at(offset, dst).map_err(RoError::from)
+        }
+    }
+
+    /// Read bytes at `offset` directly into `dst` without allocating an intermediate `Vec`.
+    ///
+    /// Returns the actual number of bytes read (`Ok(0)` at or past EOF or when `dst` is empty).
+    pub fn read_into(&self, fh: u64, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let (source, file_len) = self.lookup_handle(fh)?;
+        if dst.is_empty() || offset >= file_len {
+            return Ok(0);
+        }
+        let remain = file_len - offset;
+        let to_read = remain.min(dst.len() as u64) as usize;
+        Self::read_from_source(source.as_ref(), offset, &mut dst[..to_read])?;
+        Ok(to_read)
     }
 
     /// Read up to `size` bytes at `offset` from an open file handle.
     ///
     /// Returns a short (or empty) `Vec` when reading at or past EOF.
     pub fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
-        let (source, file_len) = {
-            let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let h = handles
-                .get(&fh)
-                .ok_or_else(|| RoError::InvalidArgument(format!("unknown file handle {fh}")))?;
-            (Arc::clone(&h.source), h.size)
-        };
-
+        let (source, file_len) = self.lookup_handle(fh)?;
         if size == 0 || offset >= file_len {
             return Ok(Vec::new());
         }
         let remain = file_len - offset;
         let to_read = (remain.min(u64::from(size))).min(16 * 1024 * 1024) as usize;
         let mut buf = vec![0u8; to_read];
-
-        // Use read_bulk for larger reads so sequential streaming does not churn the LRU cache.
-        if to_read >= 64 * 1024 {
-            source.read_bulk(offset, &mut buf).map_err(RoError::from)?;
-        } else {
-            source.read_at(offset, &mut buf).map_err(RoError::from)?;
-        }
+        Self::read_from_source(source.as_ref(), offset, &mut buf)?;
         Ok(buf)
     }
 
     /// Release a previously opened file handle.
     pub fn release(&self, fh: u64) {
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        handles.remove(&fh);
+        let removed = {
+            let mut handles = self
+                .handle_shard(fh)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            handles.remove(&fh).is_some()
+        };
+        if removed {
+            self.open_handle_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     pub fn readlink(&self, ino: u64) -> Result<String> {

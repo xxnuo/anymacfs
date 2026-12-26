@@ -1851,6 +1851,54 @@ fn configure_tcp_socket(stream: &TcpStream) {
             }
         }
     }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const i8,
+                optlen: i32,
+            ) -> i32;
+        }
+        let sock = stream.as_raw_socket() as usize;
+        let buf_sz: i32 = SOCKET_BUF_BYTES;
+        unsafe {
+            if setsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&buf_sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            ) != 0
+            {
+                debug!(
+                    errno = std::io::Error::last_os_error().raw_os_error(),
+                    "Windows SO_SNDBUF 4MiB hint returned error (non-fatal)"
+                );
+            }
+            if setsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&buf_sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            ) != 0
+            {
+                debug!(
+                    errno = std::io::Error::last_os_error().raw_os_error(),
+                    "Windows SO_RCVBUF 4MiB hint returned error (non-fatal)"
+                );
+            }
+        }
+    }
 }
 
 /// Multi-channel persistent agent connection pool (TCP or virtio-vsock) separating `Ctrl`, `Meta`,

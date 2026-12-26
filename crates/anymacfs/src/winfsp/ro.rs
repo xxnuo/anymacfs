@@ -11,17 +11,18 @@
 
 #![cfg(target_os = "windows")]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anymacfs_proto::control::MountedVolume;
-use anymacfs_ro::{RoAttr, RoError, RoFileKind, RoVfs, FUSE_ROOT_ID};
+use anymacfs_ro::{RoAttr, RoError, RoFileKind, RoStatFs, RoVfs, FUSE_ROOT_ID};
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -34,8 +35,11 @@ use crate::fuse::{
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_FILE_SYSTEM, FSP_FILE_SYSTEM_INTERFACE,
     FSP_FSCTL_DIR_INFO, FSP_FSCTL_DISK_DEVICE_NAME, FSP_FSCTL_FILE_INFO, FSP_FSCTL_VOLUME_INFO,
-    FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_FLAG_CASE_PRESERVED_NAMES,
-    FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME, FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY,
+    FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
+    FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
+    FSP_VOL_FLAG_ALLOW_OPEN_IN_KERNEL_MODE, FSP_VOL_FLAG_CASE_PRESERVED_NAMES,
+    FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
+    FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY, FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY,
     FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
     FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
@@ -53,19 +57,26 @@ pub type FuseStats = FuseCounters;
 
 /// Allocation unit size advertised to Windows (4 KiB).
 const ALLOCATION_UNIT: u64 = 4096;
-/// Max entries requested per `RoVfs::readdirplus` batch.
-const MAX_READDIR_BATCH: usize = 4096;
 /// Max UTF-16 code units copied into `FSP_FSCTL_DIR_INFO::FileNameBuf`.
 const MAX_WIN_COMPONENT_WCHARS: usize = 255;
+/// Maximum number of cached directory indices retained in memory.
+const MAX_DIR_INDEX_CACHE: usize = 2048;
+/// Maximum number of cached path lookups (positive and negative) retained in memory.
+const MAX_PATH_CACHE: usize = 32_768;
 
 // NT CreateOptions bits relevant to directory/file validation.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 
 // Write-intent access bits rejected as defense-in-depth on read-only volumes.
+const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
+const FILE_EXECUTE: u32 = 0x0000_0020;
+const GENERIC_ALL: u32 = 0x1000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const READ_DATA_ACCESS_MASK: u32 = FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_ALL;
 
 // SDDL revision 1 (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
@@ -153,9 +164,14 @@ fn now_epoch_secs() -> i64 {
 
 /// Cached directory entry prepared for WinFsp `ReadDirectory` pagination.
 struct CachedWinDirEntry {
-    display_name: String,
     name_u16: Vec<u16>,
     file_info: FSP_FSCTL_FILE_INFO,
+}
+
+/// Complete cached directory listing plus `O(1)` case-insensitive lookup table.
+struct RoDirIndex {
+    entries: Vec<CachedWinDirEntry>,
+    by_lower: HashMap<String, (u64, RoAttr, String)>,
 }
 
 /// Per-open-handle context (`UmFileContextIsUserContext2 = 1`).
@@ -163,8 +179,40 @@ struct RoFileContext {
     ino: u64,
     is_dir: bool,
     is_symlink: bool,
-    fh: Option<u64>,
-    dir_cache: Mutex<Option<Vec<CachedWinDirEntry>>>,
+    /// Lazily opened `RoVfs` file handle (`0` = not yet opened; avoids APFS/HFS+ extent parsing
+    /// on metadata-only `os.stat` / `GetFileAttributes` opens).
+    fh: AtomicU64,
+    open_lock: Mutex<()>,
+    file_info: FSP_FSCTL_FILE_INFO,
+}
+
+impl RoFileContext {
+    /// Returns the open `RoVfs` handle, opening lazily on first read if needed.
+    #[inline]
+    fn get_or_open_fh(&self, vfs: &RoVfs) -> Result<Option<u64>, RoError> {
+        let fh = self.fh.load(Ordering::Acquire);
+        if fh != 0 {
+            return Ok(Some(fh));
+        }
+        let _guard = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fh2 = self.fh.load(Ordering::Relaxed);
+        if fh2 != 0 {
+            return Ok(Some(fh2));
+        }
+        if self.is_symlink {
+            match vfs.open(self.ino) {
+                Ok(h) => {
+                    self.fh.store(h, Ordering::Release);
+                    Ok(Some(h))
+                }
+                Err(_) => Ok(None),
+            }
+        } else {
+            let h = vfs.open(self.ino)?;
+            self.fh.store(h, Ordering::Release);
+            Ok(Some(h))
+        }
+    }
 }
 
 /// Shared state referenced via `FSP_FILE_SYSTEM::UserContext` by all WinFsp dispatcher callbacks.
@@ -176,6 +224,9 @@ pub struct WinFspRoSession {
     shutting_down: Arc<AtomicBool>,
     sd_bytes: Vec<u8>,
     volume_label_u16: Vec<u16>,
+    cached_statfs: OnceLock<RoStatFs>,
+    dir_index_cache: RwLock<HashMap<u64, Arc<RoDirIndex>>>,
+    path_cache: RwLock<HashMap<String, Option<(u64, RoAttr)>>>,
 }
 
 impl WinFspRoSession {
@@ -205,6 +256,9 @@ impl WinFspRoSession {
             shutting_down,
             sd_bytes: build_default_security_descriptor(),
             volume_label_u16,
+            cached_statfs: OnceLock::new(),
+            dir_index_cache: RwLock::new(HashMap::new()),
+            path_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -213,6 +267,173 @@ impl WinFspRoSession {
         self.counters.inc_ops();
         self.last_activity_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    fn get_or_load_dir_index(&self, dir_ino: u64) -> Result<Arc<RoDirIndex>, RoError> {
+        {
+            let guard = self
+                .dir_index_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&dir_ino) {
+                self.counters.inc_cache_hits();
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let index = Arc::new(load_dir_index(&self.vfs, dir_ino)?);
+        {
+            let mut guard = self
+                .dir_index_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_DIR_INDEX_CACHE {
+                guard.clear();
+            }
+            guard.insert(dir_ino, Arc::clone(&index));
+        }
+        Ok(index)
+    }
+
+    /// Looks up `component` inside `parent_ino` with `O(1)` cached directory-index acceleration.
+    ///
+    /// Returns `(child_ino, attr, sanitized_display_name)`.
+    fn lookup_child_in_dir(
+        &self,
+        parent_ino: u64,
+        component: &str,
+    ) -> Result<(u64, RoAttr, String), RoError> {
+        let unsanitized = unsanitize_windows_name(component);
+
+        // Fast path: if `parent_ino` already has a loaded directory index, probe `by_lower` in O(1).
+        let cached_dir = {
+            let guard = self
+                .dir_index_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(&parent_ino).cloned()
+        };
+        if let Some(dir_index) = cached_dir {
+            self.counters.inc_cache_hits();
+            let comp_lower = component.to_lowercase();
+            if let Some(hit) = dir_index.by_lower.get(&comp_lower) {
+                return Ok(hit.clone());
+            }
+            if unsanitized != component {
+                let unsan_lower = unsanitized.to_lowercase();
+                if let Some(hit) = dir_index.by_lower.get(&unsan_lower) {
+                    return Ok(hit.clone());
+                }
+            }
+            // For non-ASCII names, still allow NFC/NFD fallback via `vfs.lookup`.
+            if !component.is_ascii() {
+                if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, component) {
+                    return Ok((ino, attr, sanitize_windows_name(component)));
+                }
+                if unsanitized != component {
+                    if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, &unsanitized) {
+                        return Ok((ino, attr, component.to_string()));
+                    }
+                }
+            }
+            return Err(RoError::NotFound(component.to_string()));
+        }
+
+        // Exact B-tree lookup first when the directory has not been indexed yet.
+        if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, component) {
+            return Ok((ino, attr, sanitize_windows_name(component)));
+        }
+        if unsanitized != component {
+            if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, &unsanitized) {
+                return Ok((ino, attr, component.to_string()));
+            }
+        }
+
+        // Load and cache the directory index once, then resolve case-insensitively in O(1).
+        let dir_index = self.get_or_load_dir_index(parent_ino)?;
+        let unsan_lower = unsanitized.to_lowercase();
+        if let Some(hit) = dir_index.by_lower.get(&unsan_lower) {
+            return Ok(hit.clone());
+        }
+        let comp_lower = component.to_lowercase();
+        if comp_lower != unsan_lower {
+            if let Some(hit) = dir_index.by_lower.get(&comp_lower) {
+                return Ok(hit.clone());
+            }
+        }
+
+        Err(RoError::NotFound(component.to_string()))
+    }
+
+    fn resolve_winfsp_path(&self, raw_path: &str) -> Result<(u64, RoAttr), NTSTATUS> {
+        {
+            let guard = self.path_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(raw_path) {
+                self.counters.inc_cache_hits();
+                return match entry {
+                    Some(hit) => Ok(*hit),
+                    None => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+                };
+            }
+        }
+
+        let resolved = self.resolve_winfsp_path_uncached(raw_path);
+        match resolved {
+            Ok(val) => {
+                let mut guard = self.path_cache.write().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_PATH_CACHE {
+                    guard.clear();
+                }
+                guard.insert(raw_path.to_string(), Some(val));
+                Ok(val)
+            }
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+                let mut guard = self.path_cache.write().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_PATH_CACHE {
+                    guard.clear();
+                }
+                guard.insert(raw_path.to_string(), None);
+                Err(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            Err(st) => Err(st),
+        }
+    }
+
+    fn resolve_winfsp_path_uncached(&self, raw_path: &str) -> Result<(u64, RoAttr), NTSTATUS> {
+        let components = normalize_winfsp_path(raw_path);
+        if components.is_empty() {
+            let attr = self
+                .vfs
+                .getattr(FUSE_ROOT_ID)
+                .map_err(|e| ro_error_to_ntstatus(&e))?;
+            return Ok((FUSE_ROOT_ID, attr));
+        }
+
+        let mut cur_ino = FUSE_ROOT_ID;
+        let last_idx = components.len() - 1;
+        for (idx, comp) in components.iter().enumerate() {
+            match self.lookup_child_in_dir(cur_ino, comp) {
+                Ok((child_ino, attr, _)) => {
+                    if idx < last_idx && attr.kind != RoFileKind::Directory {
+                        return Err(STATUS_NOT_A_DIRECTORY);
+                    }
+                    if idx == last_idx {
+                        return Ok((child_ino, attr));
+                    }
+                    cur_ino = child_ino;
+                }
+                Err(RoError::NotFound(_)) => {
+                    return Err(if idx < last_idx {
+                        STATUS_OBJECT_PATH_NOT_FOUND
+                    } else {
+                        STATUS_OBJECT_NAME_NOT_FOUND
+                    });
+                }
+                Err(err) => return Err(ro_error_to_ntstatus(&err)),
+            }
+        }
+
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
     }
 
     fn copy_security_descriptor(
@@ -544,13 +765,22 @@ fn mount_and_serve_ro_blocking(
     params.MaxComponentLength = MAX_WIN_COMPONENT_WCHARS as u16;
     params.VolumeCreationTime = unix_to_filetime(now_epoch_secs(), 0);
     params.VolumeSerialNumber = compute_volume_serial(&vfs);
-    params.FileInfoTimeout = 1000;
+    params.FileInfoTimeout = u32::MAX;
+    params.AdditionalFlags = FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID
+        | FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID
+        | FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID;
+    params.VolumeInfoTimeout = u32::MAX;
+    params.DirInfoTimeout = u32::MAX;
+    params.SecurityTimeout = u32::MAX;
     params.Flags = FSP_VOL_FLAG_CASE_PRESERVED_NAMES
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_READ_ONLY_VOLUME
         | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
-        | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
+        | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
+        | FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET
+        | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY
+        | FSP_VOL_FLAG_ALLOW_OPEN_IN_KERNEL_MODE;
     params.set_filesystem_name("AnyMacFS");
 
     let mut fs_ptr: *mut FSP_FILE_SYSTEM = std::ptr::null_mut();
@@ -617,7 +847,15 @@ fn mount_and_serve_ro_blocking(
         }
     };
 
-    let thread_count = cfg.worker_count.min(u32::MAX as usize) as u32;
+    let thread_count = if cfg.worker_count > 0 {
+        cfg.worker_count
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get() * 2)
+            .unwrap_or(16)
+            .clamp(8, 32)
+    }
+    .min(u32::MAX as usize) as u32;
     let start_st = unsafe { (lib.fsp_file_system_start_dispatcher)(fs_ptr, thread_count) };
     if !nt_success(start_st) {
         unsafe {
@@ -660,7 +898,7 @@ fn build_routed_volumes(vfs: &RoVfs, volumes: &[MountedVolume]) -> Vec<MountedVo
     let ro_vols = vfs.volumes();
     let multi = vfs.is_multi_volume();
     let root_names: Vec<String> = if multi {
-        vfs.readdir(FUSE_ROOT_ID, 0, MAX_READDIR_BATCH)
+        vfs.read_dir_all(FUSE_ROOT_ID, false)
             .map(|entries| entries.into_iter().map(|e| e.name).collect())
             .unwrap_or_default()
     } else {
@@ -746,134 +984,59 @@ fn attr_to_file_info(attr: &RoAttr) -> FSP_FSCTL_FILE_INFO {
     }
 }
 
-/// Looks up `component` inside `parent_ino`, trying exact match, unsanitized PUA reverse match,
-/// and finally a case-insensitive directory scan fallback for case-sensitive APFSX/HFSX volumes.
-fn lookup_child_in_dir(
-    vfs: &RoVfs,
-    parent_ino: u64,
-    component: &str,
-) -> Result<(u64, RoAttr, String), RoError> {
-    if let Ok((ino, attr)) = vfs.lookup(parent_ino, component) {
-        return Ok((ino, attr, component.to_string()));
-    }
-
-    let unsanitized = unsanitize_windows_name(component);
-    if unsanitized != component {
-        if let Ok((ino, attr)) = vfs.lookup(parent_ino, &unsanitized) {
-            return Ok((ino, attr, unsanitized));
-        }
-    }
-
-    // Bounded case-insensitive fallback (for case-sensitive APFSX/HFSX when Windows apps change case).
-    let target_lower = unsanitized.to_lowercase();
-    let mut offset = 0u64;
-    loop {
-        let batch = vfs.readdir(parent_ino, offset, MAX_READDIR_BATCH)?;
-        let count = batch.len();
-        for entry in batch {
-            offset = entry.off;
-            if entry.name.eq_ignore_ascii_case(&unsanitized)
-                || entry.name.to_lowercase() == target_lower
-                || sanitize_windows_name(&entry.name).eq_ignore_ascii_case(component)
-            {
-                let attr = vfs.getattr(entry.ino)?;
-                return Ok((entry.ino, attr, entry.name));
-            }
-        }
-        if count < MAX_READDIR_BATCH {
-            break;
-        }
-    }
-
-    Err(RoError::NotFound(component.to_string()))
-}
-
-fn resolve_winfsp_path(vfs: &RoVfs, raw_path: &str) -> Result<(u64, RoAttr), NTSTATUS> {
-    let components = normalize_winfsp_path(raw_path);
-    if components.is_empty() {
-        let attr = vfs.getattr(FUSE_ROOT_ID).map_err(|e| ro_error_to_ntstatus(&e))?;
-        return Ok((FUSE_ROOT_ID, attr));
-    }
-
-    let mut cur_ino = FUSE_ROOT_ID;
-    let last_idx = components.len() - 1;
-    for (idx, comp) in components.iter().enumerate() {
-        match lookup_child_in_dir(vfs, cur_ino, comp) {
-            Ok((child_ino, attr, _)) => {
-                if idx < last_idx && attr.kind != RoFileKind::Directory {
-                    return Err(STATUS_NOT_A_DIRECTORY);
-                }
-                if idx == last_idx {
-                    return Ok((child_ino, attr));
-                }
-                cur_ino = child_ino;
-            }
-            Err(RoError::NotFound(_)) => {
-                return Err(if idx < last_idx {
-                    STATUS_OBJECT_PATH_NOT_FOUND
-                } else {
-                    STATUS_OBJECT_NAME_NOT_FOUND
-                });
-            }
-            Err(err) => return Err(ro_error_to_ntstatus(&err)),
-        }
-    }
-
-    Err(STATUS_OBJECT_NAME_NOT_FOUND)
-}
-
-fn load_dir_entries(vfs: &RoVfs, dir_ino: u64) -> Result<Vec<CachedWinDirEntry>, RoError> {
-    let mut out = Vec::new();
+fn load_dir_index(vfs: &RoVfs, dir_ino: u64) -> Result<RoDirIndex, RoError> {
+    let raw_entries = vfs.read_dir_all(dir_ino, true)?;
+    let extra = if dir_ino != FUSE_ROOT_ID { 2 } else { 0 };
+    let mut entries = Vec::with_capacity(raw_entries.len() + extra);
+    let mut by_lower = HashMap::with_capacity(raw_entries.len());
 
     // Non-root directories must report "." and ".." on Windows.
     if dir_ino != FUSE_ROOT_ID {
         let self_attr = vfs.getattr(dir_ino)?;
         let self_info = attr_to_file_info(&self_attr);
-        out.push(CachedWinDirEntry {
-            display_name: ".".to_string(),
+        entries.push(CachedWinDirEntry {
             name_u16: vec![b'.' as u16],
             file_info: self_info,
         });
-        out.push(CachedWinDirEntry {
-            display_name: "..".to_string(),
+        entries.push(CachedWinDirEntry {
             name_u16: vec![b'.' as u16, b'.' as u16],
             file_info: self_info,
         });
     }
 
-    let mut offset = 0u64;
-    loop {
-        let batch = vfs.readdirplus(dir_ino, offset, MAX_READDIR_BATCH)?;
-        let count = batch.len();
-        for entry in batch {
-            offset = entry.off;
-            let attr = match entry.attr {
-                Some(a) => a,
-                None => match vfs.getattr(entry.ino) {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                },
-            };
-            let display_name = sanitize_windows_name(&entry.name);
-            let name_u16: Vec<u16> = display_name
-                .encode_utf16()
-                .take(MAX_WIN_COMPONENT_WCHARS)
-                .collect();
-            if name_u16.is_empty() {
-                continue;
-            }
-            out.push(CachedWinDirEntry {
-                display_name,
-                name_u16,
-                file_info: attr_to_file_info(&attr),
-            });
+    for entry in raw_entries {
+        let attr = match entry.attr {
+            Some(a) => a,
+            None => match vfs.getattr(entry.ino) {
+                Ok(a) => a,
+                Err(_) => continue,
+            },
+        };
+        let display_name = sanitize_windows_name(&entry.name);
+        let name_u16: Vec<u16> = display_name
+            .encode_utf16()
+            .take(MAX_WIN_COMPONENT_WCHARS)
+            .collect();
+        if name_u16.is_empty() {
+            continue;
         }
-        if count < MAX_READDIR_BATCH {
-            break;
+        let raw_lower = entry.name.to_lowercase();
+        let disp_lower = display_name.to_lowercase();
+        by_lower
+            .entry(raw_lower.clone())
+            .or_insert_with(|| (entry.ino, attr, display_name.clone()));
+        if disp_lower != raw_lower {
+            by_lower
+                .entry(disp_lower)
+                .or_insert_with(|| (entry.ino, attr, display_name));
         }
+        entries.push(CachedWinDirEntry {
+            name_u16,
+            file_info: attr_to_file_info(&attr),
+        });
     }
 
-    Ok(out)
+    Ok(RoDirIndex { entries, by_lower })
 }
 
 // ============================================================================
@@ -920,9 +1083,18 @@ unsafe extern "C" fn cb_get_volume_info(
         }
         session.touch_activity();
 
-        let stat = match session.vfs.statfs(FUSE_ROOT_ID) {
-            Ok(s) => s,
-            Err(e) => return ro_error_to_ntstatus(&e),
+        let stat = match session.cached_statfs.get() {
+            Some(&s) => {
+                session.counters.inc_cache_hits();
+                s
+            }
+            None => match session.vfs.statfs(FUSE_ROOT_ID) {
+                Ok(s) => {
+                    let _ = session.cached_statfs.set(s);
+                    s
+                }
+                Err(e) => return ro_error_to_ntstatus(&e),
+            },
         };
         let bs = u64::from(stat.bsize.max(4096));
         let info = unsafe { &mut *volume_info };
@@ -963,7 +1135,7 @@ unsafe extern "C" fn cb_get_security_by_name(
         session.touch_activity();
 
         let path = unsafe { utf16_to_string(file_name) };
-        let (_ino, attr) = match resolve_winfsp_path(&session.vfs, &path) {
+        let (_ino, attr) = match session.resolve_winfsp_path(&path) {
             Ok(v) => v,
             Err(st) => return st,
         };
@@ -1018,7 +1190,7 @@ unsafe extern "C" fn cb_open(
         }
 
         let path = unsafe { utf16_to_string(file_name) };
-        let (ino, attr) = match resolve_winfsp_path(&session.vfs, &path) {
+        let (ino, attr) = match session.resolve_winfsp_path(&path) {
             Ok(v) => v,
             Err(st) => return st,
         };
@@ -1033,27 +1205,33 @@ unsafe extern "C" fn cb_open(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
 
-        let fh = if is_dir {
-            None
+        // Only open the underlying APFS/HFS+ data stream eagerly when the caller actually
+        // requested read/execute data access; metadata-only opens (e.g. `os.stat`, Explorer
+        // attribute queries) skip B-tree extent loading and handle table locking completely.
+        let wants_read_data = (granted_access & READ_DATA_ACCESS_MASK) != 0;
+        let fh = if is_dir || !wants_read_data {
+            0
         } else if is_symlink {
-            session.vfs.open(ino).ok()
+            session.vfs.open(ino).unwrap_or(0)
         } else {
             match session.vfs.open(ino) {
-                Ok(h) => Some(h),
+                Ok(h) => h,
                 Err(e) => return ro_error_to_ntstatus(&e),
             }
         };
 
+        let cached_file_info = attr_to_file_info(&attr);
         let ctx = Box::new(RoFileContext {
             ino,
             is_dir,
             is_symlink,
-            fh,
-            dir_cache: Mutex::new(None),
+            fh: AtomicU64::new(fh),
+            open_lock: Mutex::new(()),
+            file_info: cached_file_info,
         });
         unsafe {
             *p_file_context = Box::into_raw(ctx) as *mut c_void;
-            *file_info = attr_to_file_info(&attr);
+            *file_info = cached_file_info;
         }
         STATUS_SUCCESS
     })
@@ -1096,7 +1274,8 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
         let ctx = unsafe { Box::from_raw(file_context as *mut RoFileContext) };
         if let Some(session) = unsafe { session_ref(file_system) } {
             session.touch_activity();
-            if let Some(fh) = ctx.fh {
+            let fh = ctx.fh.load(Ordering::Acquire);
+            if fh != 0 {
                 session.vfs.release(fh);
             }
         }
@@ -1135,9 +1314,17 @@ unsafe extern "C" fn cb_read(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
 
-        let data = if let Some(fh) = ctx.fh {
-            match session.vfs.read(fh, offset, length) {
-                Ok(d) => d,
+        let fh_opt = match ctx.get_or_open_fh(&session.vfs) {
+            Ok(v) => v,
+            Err(e) => return ro_error_to_ntstatus(&e),
+        };
+
+        let bytes_read = if let Some(fh) = fh_opt {
+            // SAFETY: WinFsp guarantees `buffer` points to at least `length` writable bytes
+            // for the duration of this `Read` callback.
+            let dst = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
+            match session.vfs.read_into(fh, offset, dst) {
+                Ok(n) => n,
                 Err(e) => return ro_error_to_ntstatus(&e),
             }
         } else if ctx.is_symlink {
@@ -1145,11 +1332,21 @@ unsafe extern "C" fn cb_read(
                 Ok(target) => {
                     let bytes = target.as_bytes();
                     if offset >= bytes.len() as u64 {
-                        Vec::new()
+                        0
                     } else {
                         let start = offset as usize;
                         let end = start.saturating_add(length as usize).min(bytes.len());
-                        bytes[start..end].to_vec()
+                        let n = end - start;
+                        // SAFETY: `start + n <= bytes.len()` and `n <= length`, so both ranges
+                        // are valid and non-overlapping.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr().add(start),
+                                buffer as *mut u8,
+                                n,
+                            );
+                        }
+                        n
                     }
                 }
                 Err(e) => return ro_error_to_ntstatus(&e),
@@ -1158,16 +1355,14 @@ unsafe extern "C" fn cb_read(
             return STATUS_INVALID_HANDLE;
         };
 
-        if data.is_empty() {
+        if bytes_read == 0 {
             return STATUS_END_OF_FILE;
         }
 
-        let n = data.len().min(length as usize);
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buffer as *mut u8, n);
-            *p_bytes_transferred = n as u32;
+            *p_bytes_transferred = bytes_read as u32;
         }
-        session.counters.add_read_bytes(n as u64);
+        session.counters.add_read_bytes(bytes_read as u64);
         STATUS_SUCCESS
     })
 }
@@ -1203,10 +1398,8 @@ unsafe extern "C" fn cb_flush(
         session.touch_activity();
         if !file_context.is_null() && !file_info.is_null() {
             let ctx = unsafe { &*(file_context as *const RoFileContext) };
-            if let Ok(attr) = session.vfs.getattr(ctx.ino) {
-                unsafe {
-                    *file_info = attr_to_file_info(&attr);
-                }
+            unsafe {
+                *file_info = ctx.file_info;
             }
         }
         STATUS_SUCCESS
@@ -1228,12 +1421,8 @@ unsafe extern "C" fn cb_get_file_info(
         session.touch_activity();
 
         let ctx = unsafe { &*(file_context as *const RoFileContext) };
-        let attr = match session.vfs.getattr(ctx.ino) {
-            Ok(a) => a,
-            Err(e) => return ro_error_to_ntstatus(&e),
-        };
         unsafe {
-            *file_info = attr_to_file_info(&attr);
+            *file_info = ctx.file_info;
         }
         STATUS_SUCCESS
     })
@@ -1341,6 +1530,12 @@ unsafe extern "C" fn cb_read_directory(
     length: u32,
     p_bytes_transferred: *mut u32,
 ) -> NTSTATUS {
+    // Compile-time check that the 640-byte stack scratch buffer holds any max-length entry.
+    const _: () = assert!(
+        size_of::<FSP_FSCTL_DIR_INFO>() + MAX_WIN_COMPONENT_WCHARS * size_of::<u16>()
+            <= 80 * size_of::<u64>()
+    );
+
     run_cb(|| {
         let Some(session) = (unsafe { session_ref(file_system) }) else {
             return STATUS_INTERNAL_ERROR;
@@ -1355,66 +1550,57 @@ unsafe extern "C" fn cb_read_directory(
             return STATUS_NOT_A_DIRECTORY;
         }
 
-        let mut cache_guard = ctx.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if marker.is_null() || cache_guard.is_none() {
-            let entries = match load_dir_entries(&session.vfs, ctx.ino) {
-                Ok(e) => e,
-                Err(err) => return ro_error_to_ntstatus(&err),
-            };
-            *cache_guard = Some(entries);
-        } else {
-            session.counters.inc_cache_hits();
-        }
+        let dir_index = match session.get_or_load_dir_index(ctx.ino) {
+            Ok(idx) => idx,
+            Err(err) => return ro_error_to_ntstatus(&err),
+        };
+        let entries = &dir_index.entries;
 
-        let entries = cache_guard.as_deref().unwrap_or(&[]);
+        // With `FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET`, WinFsp passes back the exact
+        // `Padding.NextOffset` written for the previous entry directly in `marker`.
         let start_idx = if marker.is_null() {
             0
         } else {
-            let marker_str = unsafe { utf16_to_string(marker) };
-            entries
-                .iter()
-                .position(|e| e.display_name == marker_str)
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .position(|e| e.display_name.eq_ignore_ascii_case(&marker_str))
-                })
-                .map(|idx| idx + 1)
-                .unwrap_or(entries.len())
+            marker as usize
         };
 
-        // Scratch 8-byte aligned buffer for FSP_FSCTL_DIR_INFO + FileNameBuf.
-        let mut scratch: Vec<u64> = Vec::with_capacity(
-            (size_of::<FSP_FSCTL_DIR_INFO>() + MAX_WIN_COMPONENT_WCHARS * size_of::<u16>())
-                .div_ceil(size_of::<u64>()),
-        );
+        // 8-byte aligned stack buffer (640 bytes >= 104 + 255 * 2 = 614 bytes).
+        let mut scratch = [0u64; 80];
 
-        for entry in &entries[start_idx..] {
-            let name_bytes = entry.name_u16.len() * size_of::<u16>();
-            let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_bytes;
-            let words = total_bytes.div_ceil(size_of::<u64>());
-            scratch.clear();
-            scratch.resize(words, 0u64);
+        if start_idx < entries.len() {
+            for (rel_idx, entry) in entries[start_idx..].iter().enumerate() {
+                let idx = start_idx + rel_idx;
+                let name_bytes = entry.name_u16.len() * size_of::<u16>();
+                let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_bytes;
 
-            let dir_info_ptr = scratch.as_mut_ptr() as *mut FSP_FSCTL_DIR_INFO;
-            unsafe {
-                (*dir_info_ptr).Size = total_bytes as u16;
-                (*dir_info_ptr).FileInfo = entry.file_info;
-                let dst_name = (*dir_info_ptr).FileNameBuf.as_mut_ptr();
-                std::ptr::copy_nonoverlapping(entry.name_u16.as_ptr(), dst_name, entry.name_u16.len());
-            }
+                let dir_info_ptr = scratch.as_mut_ptr() as *mut FSP_FSCTL_DIR_INFO;
+                // SAFETY: `scratch` is 8-byte aligned and at least `total_bytes` large
+                // (guaranteed by the compile-time assertion above and `MAX_WIN_COMPONENT_WCHARS`).
+                unsafe {
+                    (*dir_info_ptr).Size = total_bytes as u16;
+                    (*dir_info_ptr).FileInfo = entry.file_info;
+                    (*dir_info_ptr).Padding = Default::default();
+                    (*dir_info_ptr).Padding.NextOffset = (idx + 1) as u64;
+                    let dst_name = (*dir_info_ptr).FileNameBuf.as_mut_ptr();
+                    std::ptr::copy_nonoverlapping(
+                        entry.name_u16.as_ptr(),
+                        dst_name,
+                        entry.name_u16.len(),
+                    );
+                }
 
-            let added = unsafe {
-                (session.lib.fsp_file_system_add_dir_info)(
-                    dir_info_ptr,
-                    buffer,
-                    length,
-                    p_bytes_transferred,
-                )
-            };
-            if added == 0 {
-                // Buffer full; WinFsp will resume with Marker set to the last added entry.
-                return STATUS_SUCCESS;
+                let added = unsafe {
+                    (session.lib.fsp_file_system_add_dir_info)(
+                        dir_info_ptr,
+                        buffer,
+                        length,
+                        p_bytes_transferred,
+                    )
+                };
+                if added == 0 {
+                    // Buffer full; WinFsp will resume with Marker set to `Padding.NextOffset`.
+                    return STATUS_SUCCESS;
+                }
             }
         }
 
@@ -1456,27 +1642,28 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
-        let (_child_ino, attr, canonical_raw) =
-            match lookup_child_in_dir(&session.vfs, ctx.ino, &child_name) {
+        let (_child_ino, attr, display_name) =
+            match session.lookup_child_in_dir(ctx.ino, &child_name) {
                 Ok(v) => v,
                 Err(e) => return ro_error_to_ntstatus(&e),
             };
 
-        let display_name = sanitize_windows_name(&canonical_raw);
-        let name_u16: Vec<u16> = display_name
-            .encode_utf16()
-            .take(MAX_WIN_COMPONENT_WCHARS)
-            .collect();
-        let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_u16.len() * size_of::<u16>();
+        let mut name_buf = [0u16; MAX_WIN_COMPONENT_WCHARS];
+        let mut name_len = 0usize;
+        for unit in display_name.encode_utf16().take(MAX_WIN_COMPONENT_WCHARS) {
+            name_buf[name_len] = unit;
+            name_len += 1;
+        }
+        let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_len * size_of::<u16>();
 
         unsafe {
             (*dir_info).Size = total_bytes as u16;
             (*dir_info).FileInfo = attr_to_file_info(&attr);
             (*dir_info).Padding = Default::default();
             std::ptr::copy_nonoverlapping(
-                name_u16.as_ptr(),
+                name_buf.as_ptr(),
                 (*dir_info).FileNameBuf.as_mut_ptr(),
-                name_u16.len(),
+                name_len,
             );
         }
         STATUS_SUCCESS

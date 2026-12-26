@@ -15,33 +15,40 @@
 
 #![cfg(target_os = "windows")]
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::{
-    DirEntryPlus, FileKind, FlushReq, FsyncReq, GetattrReq, HandleTarget, MkdirReq, NodeTarget,
-    OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp,
-    ReadlinkResp, ReleaseReq, ReleasedirReq, RenameReq, SetattrReq, StatAttr, StatFsInfo,
-    StatfsReq, WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_RDWR,
+    BatchCreateWriteCloseItem, BatchCreateWriteCloseReq, BatchReleaseReq, DirEntryPlus, FileKind,
+    FlushReq, FsyncReq, GetattrReq, HandleTarget, MkdirReq, NodeTarget, OpenReq, OpenResp,
+    OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReadlinkResp, ReleaseReq,
+    ReleasedirReq, RenameReq, SetattrReq, StatAttr, StatFsInfo, StatfsReq, WriteCloseHeader,
+    WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_RDWR,
     PROTO_RENAME_NOREPLACE, SETATTR_ATIME, SETATTR_CRTIME, SETATTR_MODE, SETATTR_MTIME,
-    SETATTR_SIZE, STATELESS_EOF_DH_FLAG,
+    SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::Opcode;
 use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
 
-use crate::fuse::cache::{join_rel_path, InodeTable, FUSE_ROOT_ID};
+use crate::fuse::cache::{
+    join_rel_path, HandleReadPrefetch, InodeTable, PrefetchBufPool, PrefetchLookup, FUSE_ROOT_ID,
+    READ_PREFETCH_MIN_CHUNK, READ_PREFETCH_WINDOW,
+};
 use crate::fuse::{
     FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute,
 };
@@ -49,10 +56,12 @@ use crate::net::pool::{AgentPool, RpcError};
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_CLEANUP_DELETE, FSP_FILE_SYSTEM,
     FSP_FILE_SYSTEM_INTERFACE, FSP_FSCTL_DIR_INFO, FSP_FSCTL_DISK_DEVICE_NAME, FSP_FSCTL_FILE_INFO,
-    FSP_FSCTL_VOLUME_INFO, FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_FLAG_CASE_PRESERVED_NAMES,
+    FSP_FSCTL_VOLUME_INFO, FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
+    FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
+    FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET,
     FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME, FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY,
-    FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
-    FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
+    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
@@ -74,10 +83,35 @@ pub type WinFspRwSession = WinFspRwFs;
 const ALLOCATION_UNIT: u64 = 4096;
 /// Maximum payload chunk per `OP_READ` / `OP_WRITE` RPC (4 MiB).
 const MAX_IO_CHUNK: usize = 4 * 1024 * 1024;
-/// Maximum byte budget per `OP_READDIRPLUS` pagination RPC (256 KiB).
-const READDIRPLUS_MAX_BYTES: u32 = 256 * 1024;
+/// Maximum byte budget per `OP_READDIRPLUS` pagination RPC (1 MiB, aligned with Linux FUSE).
+const READDIRPLUS_MAX_BYTES: u32 = 1024 * 1024;
 /// Maximum UTF-16 code units copied into `FSP_FSCTL_DIR_INFO::FileNameBuf`.
 const MAX_WIN_COMPONENT_WCHARS: usize = 255;
+
+/// Coalesced sequential write chunk threshold per handle (1 MiB).
+const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent in-flight async `OP_WRITE` RPCs per open handle.
+const MAX_INFLIGHT_WRITES: usize = 6;
+/// Maximum buffered payload size eligible for deferred `OP_BATCH_CREATE_WRITE_CLOSE` (64 KiB).
+const PENDING_CREATE_MAX_BYTES: usize = 64 * 1024;
+/// Maximum total payload bytes per `OP_BATCH_CREATE_WRITE_CLOSE` batch (2 MiB).
+const CREATE_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Metadata cache TTLs and capacity bounds (exclusive mount guarantees host owns mutations).
+const ATTR_CACHE_TTL: Duration = Duration::from_secs(30);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+const DIR_CACHE_TTL: Duration = Duration::from_secs(30);
+const STATFS_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_ATTR_CACHE_ENTRIES: usize = 65_536;
+const MAX_NEG_CACHE_ENTRIES: usize = 32_768;
+const MAX_DIR_CACHE_ENTRIES: usize = 1_024;
+const MAX_SMALL_DATA_CACHE_ENTRIES: usize = 512;
+const SMALL_DATA_CACHE_TTL: Duration = Duration::from_secs(10);
+
+thread_local! {
+    /// Reusable per-dispatcher-thread scratch buffer for non-prefetch reads and small RPC replies.
+    static THREAD_IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// NTSTATUS `STATUS_NOT_SAME_DEVICE` (`0xC00000D4`), returned on cross-volume renames.
 const STATUS_NOT_SAME_DEVICE: NTSTATUS = 0xC000_00D4u32 as i32;
@@ -222,36 +256,748 @@ struct OpenGuestHandle {
 }
 
 /// Cached directory entry prepared for WinFsp `ReadDirectory` pagination.
+#[derive(Clone)]
 struct CachedWinDirEntry {
-    display_name: String,
     name_u16: Vec<u16>,
     file_info: FSP_FSCTL_FILE_INFO,
 }
 
+/// Cached complete directory snapshot shared across handles and used for O(1) lookups & negative hits.
+#[derive(Clone)]
+struct CachedDirSnapshot {
+    entries: Vec<CachedWinDirEntry>,
+    /// When `false`, `children_by_lower` is still authoritative for membership/negative-lookup checks,
+    /// while `ReadDirectory` should refresh `entries` from the guest to obtain canonical inodes/order.
+    entries_valid: bool,
+    /// Lowercase name (both raw POSIX and Windows-sanitized) -> (display_name, StatAttr).
+    children_by_lower: HashMap<String, (String, StatAttr)>,
+    known_complete: bool,
+}
+
+enum MetaLookup {
+    Hit(StatAttr),
+    NotFound,
+    Miss,
+}
+
+/// Splits `rel_path` (`"a/b/c"`) into `(parent, child)` (`("a/b", "c")`); top-level `"c"` -> `("", "c")`.
+#[inline]
+fn split_parent_child(rel_path: &str) -> (&str, &str) {
+    match rel_path.rsplit_once('/') {
+        Some((p, c)) => (p, c),
+        None => ("", rel_path),
+    }
+}
+
+#[derive(Default)]
+struct RwMetaCacheInner {
+    attrs: HashMap<(u32, String), (StatAttr, Instant)>,
+    negatives: HashMap<(u32, String), Instant>,
+    dirs: HashMap<(u32, String), (Arc<CachedDirSnapshot>, Instant)>,
+    statfs: HashMap<u32, (StatFsInfo, Instant)>,
+}
+
+/// Thread-safe, exclusive-mount metadata, negative-lookup, directory-snapshot, and statfs cache.
+struct RwMetaCache {
+    inner: RwLock<RwMetaCacheInner>,
+}
+
+impl RwMetaCache {
+    fn new() -> Self {
+        Self {
+            inner: RwLock::new(RwMetaCacheInner::default()),
+        }
+    }
+
+    fn lookup(&self, vol_id: u32, rel_path: &str, now: Instant) -> MetaLookup {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let key = (vol_id, rel_path.to_string());
+        if let Some((attr, exp)) = g.attrs.get(&key) {
+            if now < *exp {
+                return MetaLookup::Hit(*attr);
+            }
+        }
+        if let Some(exp) = g.negatives.get(&key) {
+            if now < *exp {
+                return MetaLookup::NotFound;
+            }
+        }
+        // Check known-complete parent directory snapshot for instant O(1) positive/negative answers.
+        if !rel_path.is_empty() {
+            let (parent, child) = split_parent_child(rel_path);
+            if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
+                if now < *exp {
+                    let lower = child.to_ascii_lowercase();
+                    if let Some((_, attr)) = snap.children_by_lower.get(&lower) {
+                        return MetaLookup::Hit(*attr);
+                    }
+                    if snap.known_complete && child.is_ascii() {
+                        return MetaLookup::NotFound;
+                    }
+                }
+            }
+        }
+        MetaLookup::Miss
+    }
+
+    fn get_dir(&self, vol_id: u32, dir_rel: &str, now: Instant) -> Option<Arc<CachedDirSnapshot>> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (snap, exp) = g.dirs.get(&(vol_id, dir_rel.to_string()))?;
+        if now < *exp && snap.entries_valid {
+            Some(Arc::clone(snap))
+        } else {
+            None
+        }
+    }
+
+    fn get_dir_membership(
+        &self,
+        vol_id: u32,
+        dir_rel: &str,
+        now: Instant,
+    ) -> Option<Arc<CachedDirSnapshot>> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (snap, exp) = g.dirs.get(&(vol_id, dir_rel.to_string()))?;
+        if now < *exp {
+            Some(Arc::clone(snap))
+        } else {
+            None
+        }
+    }
+
+    fn get_statfs(&self, vol_id: u32, now: Instant) -> Option<StatFsInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (info, exp) = g.statfs.get(&vol_id)?;
+        if now < *exp {
+            Some(*info)
+        } else {
+            None
+        }
+    }
+
+    fn insert_statfs(&self, vol_id: u32, info: StatFsInfo, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.statfs.insert(vol_id, (info, now + STATFS_CACHE_TTL));
+    }
+
+    /// Returns `true` when the parent directory of `rel_path` is known to exist and be a directory,
+    /// AND `rel_path` itself is known not to exist (via negative cache or complete parent listing).
+    fn can_defer_create(&self, vol_id: u32, rel_path: &str, now: Instant) -> bool {
+        if rel_path.is_empty() {
+            return false;
+        }
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let key = (vol_id, rel_path.to_string());
+        if let Some((_, exp)) = g.attrs.get(&key) {
+            if now < *exp {
+                return false;
+            }
+        }
+        let (parent, child) = split_parent_child(rel_path);
+        let parent_exists = parent.is_empty()
+            || g.attrs
+                .get(&(vol_id, parent.to_string()))
+                .is_some_and(|(a, exp)| now < *exp && FileKind::from_mode(a.mode) == Some(FileKind::Directory))
+            || g.dirs
+                .get(&(vol_id, parent.to_string()))
+                .is_some_and(|(_, exp)| now < *exp);
+        if !parent_exists {
+            return false;
+        }
+        if g.negatives.get(&key).is_some_and(|exp| now < *exp) {
+            return true;
+        }
+        if child.is_ascii() {
+            if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
+                if now < *exp
+                    && snap.known_complete
+                    && !snap.children_by_lower.contains_key(&child.to_ascii_lowercase())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn insert_attr(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
+            g.attrs.retain(|_, (_, exp)| now < *exp);
+            if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
+                g.attrs.clear();
+            }
+        }
+        let key = (vol_id, rel_path.to_string());
+        g.negatives.remove(&key);
+        g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
+    }
+
+    fn insert_negative(&self, vol_id: u32, rel_path: &str, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.negatives.len() >= MAX_NEG_CACHE_ENTRIES {
+            g.negatives.retain(|_, exp| now < *exp);
+            if g.negatives.len() >= MAX_NEG_CACHE_ENTRIES {
+                g.negatives.clear();
+            }
+        }
+        let key = (vol_id, rel_path.to_string());
+        g.attrs.remove(&key);
+        g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
+    }
+
+    fn insert_dir_snapshot(
+        &self,
+        vol_id: u32,
+        dir_rel: &str,
+        snap: Arc<CachedDirSnapshot>,
+        raw_children: &[(String, StatAttr)],
+        now: Instant,
+    ) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
+            g.dirs.retain(|_, (_, exp)| now < *exp);
+            if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
+                g.dirs.clear();
+            }
+        }
+        let attr_exp = now + ATTR_CACHE_TTL;
+        if g.attrs.len() + raw_children.len() < MAX_ATTR_CACHE_ENTRIES {
+            for (child_name, attr) in raw_children {
+                let child_rel = if dir_rel.is_empty() {
+                    child_name.clone()
+                } else {
+                    format!("{dir_rel}/{child_name}")
+                };
+                let key = (vol_id, child_rel);
+                g.negatives.remove(&key);
+                g.attrs.insert(key, (*attr, attr_exp));
+            }
+        }
+        g.dirs.insert((vol_id, dir_rel.to_string()), (snap, now + DIR_CACHE_TTL));
+    }
+
+    fn on_create(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
+            g.attrs.retain(|_, (_, exp)| now < *exp);
+            if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
+                g.attrs.clear();
+            }
+        }
+        let key = (vol_id, rel_path.to_string());
+        g.negatives.remove(&key);
+        g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
+        let (parent, child) = split_parent_child(rel_path);
+        // Preserve known-complete parent directory membership across file creation loops so
+        // subsequent `GetSecurityByName` probes for new sibling files resolve negative in 0 RTT!
+        if let Some((snap_arc, exp)) = g.dirs.get_mut(&(vol_id, parent.to_string())) {
+            if now < *exp && snap_arc.known_complete {
+                let snap = Arc::make_mut(snap_arc);
+                snap.entries_valid = false;
+                let disp = sanitize_windows_name(child);
+                snap.children_by_lower
+                    .insert(child.to_ascii_lowercase(), (disp.clone(), attr));
+                let disp_lower = disp.to_ascii_lowercase();
+                snap.children_by_lower
+                    .entry(disp_lower)
+                    .or_insert((disp, attr));
+                *exp = now + DIR_CACHE_TTL;
+            } else {
+                g.dirs.remove(&(vol_id, parent.to_string()));
+            }
+        }
+    }
+
+    /// Registers a newly created empty directory as `known_complete: true` so immediate
+    /// small-file creation bursts inside it hit 0-RTT negative lookups and deferred batch creation.
+    fn on_mkdir(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
+        self.on_create(vol_id, rel_path, attr, now);
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
+            g.dirs.retain(|_, (_, exp)| now < *exp);
+            if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
+                g.dirs.clear();
+            }
+        }
+        let snap = Arc::new(CachedDirSnapshot {
+            entries: Vec::new(),
+            entries_valid: false,
+            children_by_lower: HashMap::new(),
+            known_complete: true,
+        });
+        g.dirs
+            .insert((vol_id, rel_path.to_string()), (snap, now + DIR_CACHE_TTL));
+    }
+
+    fn on_remove(&self, vol_id: u32, rel_path: &str, is_dir: bool, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = (vol_id, rel_path.to_string());
+        g.attrs.remove(&key);
+        g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
+        let (parent, _) = split_parent_child(rel_path);
+        g.dirs.remove(&(vol_id, parent.to_string()));
+        if is_dir {
+            let prefix = format!("{rel_path}/");
+            g.dirs.remove(&(vol_id, rel_path.to_string()));
+            g.dirs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
+            g.attrs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
+        }
+    }
+
+    fn on_rename(&self, vol_id: u32, old_rel: &str, new_rel: &str, is_dir: bool, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let (old_parent, _) = split_parent_child(old_rel);
+        let (new_parent, _) = split_parent_child(new_rel);
+        g.dirs.remove(&(vol_id, old_parent.to_string()));
+        g.dirs.remove(&(vol_id, new_parent.to_string()));
+        if is_dir {
+            g.dirs.retain(|(v, _), _| *v != vol_id);
+            g.attrs.retain(|(v, _), _| *v != vol_id);
+            g.negatives.retain(|(v, _), _| *v != vol_id);
+        } else {
+            let old_key = (vol_id, old_rel.to_string());
+            let new_key = (vol_id, new_rel.to_string());
+            let moved = g.attrs.remove(&old_key);
+            g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
+            g.negatives.remove(&new_key);
+            if let Some((attr, _)) = moved {
+                g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
+            } else {
+                g.attrs.remove(&new_key);
+            }
+        }
+    }
+
+    fn on_write_update(&self, vol_id: u32, rel_path: &str, new_size: u64, mtime_sec: i64, now: Instant) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((attr, exp)) = g.attrs.get_mut(&(vol_id, rel_path.to_string())) {
+            if new_size > attr.size {
+                attr.size = new_size;
+                attr.blocks = new_size.div_ceil(512);
+            }
+            attr.mtime_sec = mtime_sec;
+            attr.mtime_nsec = 0;
+            attr.ctime_sec = mtime_sec;
+            attr.ctime_nsec = 0;
+            *exp = now + ATTR_CACHE_TTL;
+        }
+    }
+}
+
+/// Coalesced sequential write buffer and bounded async in-flight write pipeline per handle.
+struct WritePipeline {
+    buf: Vec<u8>,
+    buf_offset: u64,
+    inflight: VecDeque<tokio::task::JoinHandle<Result<(), NTSTATUS>>>,
+    first_err: Option<NTSTATUS>,
+}
+
+impl Default for WritePipeline {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            buf_offset: 0,
+            inflight: VecDeque::new(),
+            first_err: None,
+        }
+    }
+}
+
+impl WritePipeline {
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.buf.is_empty() || !self.inflight.is_empty() || self.first_err.is_some()
+    }
+}
+
+/// State of a deferred small-file create (`cb_create` -> `cb_write(<=64KiB)` -> `cb_cleanup`).
+enum PendingCreateState {
+    Pending {
+        vol_id: u32,
+        rel_path: String,
+        mode: u32,
+        buf: Vec<u8>,
+        mtime_sec: i64,
+    },
+    Materialized(OpenGuestHandle),
+    Submitted,
+    Discarded,
+}
+
+struct PendingCreateSlot {
+    state: Mutex<PendingCreateState>,
+}
+
+struct QueuedCreateItem {
+    vol_id: u32,
+    item: BatchCreateWriteCloseItem,
+}
+
+/// Background batcher coalescing deferred small-file creates into `OP_BATCH_CREATE_WRITE_CLOSE`.
+struct WinCreateBatcher {
+    queue: Mutex<VecDeque<QueuedCreateItem>>,
+    inflight_batches: AtomicUsize,
+    flush_requested: AtomicBool,
+    closed: AtomicBool,
+    wake: Notify,
+    drained: Notify,
+}
+
+impl WinCreateBatcher {
+    fn spawn(pool: Arc<AgentPool>, rt: &TokioHandle) -> Arc<Self> {
+        let batcher = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            inflight_batches: AtomicUsize::new(0),
+            flush_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+            drained: Notify::new(),
+        });
+        let worker = Arc::clone(&batcher);
+        rt.spawn(async move {
+            worker.run(pool).await;
+        });
+        batcher
+    }
+
+    #[inline]
+    fn has_work(&self) -> bool {
+        if self.inflight_batches.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn enqueue(&self, vol_id: u32, item: BatchCreateWriteCloseItem) {
+        let should_wake_now = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(QueuedCreateItem { vol_id, item });
+            q.len() == 1 || q.len() >= BatchCreateWriteCloseReq::MAX_ITEMS
+        };
+        if should_wake_now {
+            self.wake.notify_one();
+        }
+    }
+
+    fn flush_blocking(&self, rt: &TokioHandle) {
+        if !self.has_work() {
+            return;
+        }
+        self.flush_requested.store(true, Ordering::Release);
+        self.wake.notify_one();
+        rt.block_on(async {
+            loop {
+                let notified = self.drained.notified();
+                if !self.has_work() {
+                    break;
+                }
+                self.flush_requested.store(true, Ordering::Release);
+                self.wake.notify_one();
+                notified.await;
+            }
+        });
+        self.flush_requested.store(false, Ordering::Release);
+    }
+
+    fn shutdown_blocking(&self, rt: &TokioHandle) {
+        self.closed.store(true, Ordering::Release);
+        self.flush_blocking(rt);
+        self.wake.notify_one();
+    }
+
+    async fn run(self: Arc<Self>, pool: Arc<AgentPool>) {
+        loop {
+            let notified = self.wake.notified();
+            let q_len = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if q_len == 0 {
+                if self.closed.load(Ordering::Acquire) {
+                    self.drained.notify_waiters();
+                    break;
+                }
+                notified.await;
+                continue;
+            }
+
+            // Brief micro-coalesce window (1 ms) when not explicitly flushed so sequential
+            // small-file creation loops pack up to 64 files into a single RPC.
+            if q_len < BatchCreateWriteCloseReq::MAX_ITEMS
+                && !self.flush_requested.load(Ordering::Acquire)
+                && !self.closed.load(Ordering::Acquire)
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(1), self.wake.notified()).await;
+            }
+
+            // Drain up to MAX_ITEMS for the front volume within CREATE_BATCH_MAX_BYTES.
+            let batch_opt = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(first) = q.pop_front() {
+                    let vol_id = first.vol_id;
+                    let mut bytes = first.item.data.len() + first.item.rel_path.len() + 64;
+                    let mut items = Vec::with_capacity(BatchCreateWriteCloseReq::MAX_ITEMS);
+                    items.push(first.item);
+                    while items.len() < BatchCreateWriteCloseReq::MAX_ITEMS {
+                        let Some(front) = q.front() else {
+                            break;
+                        };
+                        if front.vol_id != vol_id {
+                            break;
+                        }
+                        let next_bytes = front.item.data.len() + front.item.rel_path.len() + 64;
+                        if bytes + next_bytes > CREATE_BATCH_MAX_BYTES {
+                            break;
+                        }
+                        if let Some(next) = q.pop_front() {
+                            bytes += next_bytes;
+                            items.push(next.item);
+                        }
+                    }
+                    self.inflight_batches.fetch_add(1, Ordering::AcqRel);
+                    Some((vol_id, items))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((vol_id, items)) = batch_opt {
+                let req = BatchCreateWriteCloseReq { vol_id, items };
+                match req.encode() {
+                    Ok(encoded) => {
+                        if let Err(e) = pool
+                            .write_conn_for_size(encoded.len())
+                            .call(Opcode::BatchCreateWriteClose, 0, &encoded)
+                            .await
+                        {
+                            warn!(
+                                vol_id,
+                                error = %e,
+                                "OP_BATCH_CREATE_WRITE_CLOSE failed in WinFsp background batcher"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(vol_id, error = %e, "failed to encode OP_BATCH_CREATE_WRITE_CLOSE");
+                    }
+                }
+                let prev = self.inflight_batches.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 && self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    self.drained.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
+/// Background batcher coalescing `cb_close` handle releases into `OP_BATCH_RELEASE`.
+struct WinReleaseBatcher {
+    queue: Mutex<VecDeque<HandleTarget>>,
+    inflight: AtomicUsize,
+    closed: AtomicBool,
+    wake: Notify,
+    drained: Notify,
+}
+
+impl WinReleaseBatcher {
+    fn spawn(pool: Arc<AgentPool>, rt: &TokioHandle) -> Arc<Self> {
+        let batcher = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            inflight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+            drained: Notify::new(),
+        });
+        let worker = Arc::clone(&batcher);
+        rt.spawn(async move {
+            worker.run(pool).await;
+        });
+        batcher
+    }
+
+    fn enqueue(&self, vol_id: u32, fh: u64) {
+        let should_wake = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(HandleTarget::new(vol_id, fh));
+            q.len() == 1 || q.len() >= 64
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+
+    fn shutdown_blocking(&self, rt: &TokioHandle) {
+        self.closed.store(true, Ordering::Release);
+        self.wake.notify_one();
+        rt.block_on(async {
+            loop {
+                let notified = self.drained.notified();
+                let empty = self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if empty && self.inflight.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                self.wake.notify_one();
+                notified.await;
+            }
+        });
+    }
+
+    async fn run(self: Arc<Self>, pool: Arc<AgentPool>) {
+        loop {
+            let notified = self.wake.notified();
+            let q_len = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if q_len == 0 {
+                if self.closed.load(Ordering::Acquire) {
+                    self.drained.notify_waiters();
+                    break;
+                }
+                notified.await;
+                continue;
+            }
+
+            if q_len < 64 && !self.closed.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_millis(2), self.wake.notified()).await;
+            }
+
+            let handles: Vec<HandleTarget> = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let take = q.len().min(BatchReleaseReq::MAX_HANDLES);
+                if take == 0 {
+                    continue;
+                }
+                self.inflight.fetch_add(1, Ordering::AcqRel);
+                q.drain(..take).collect()
+            };
+
+            if handles.len() == 1 {
+                let h = handles[0];
+                let req = ReleaseReq {
+                    vol_id: h.vol_id,
+                    fh: h.fh,
+                    flags: 0,
+                }
+                .encode();
+                if let Err(e) = pool.meta_conn().call(Opcode::Release, 0, &req).await {
+                    debug!(vol_id = h.vol_id, fh = h.fh, error = %e, "async OP_RELEASE failed");
+                }
+            } else if let Ok(encoded) = (BatchReleaseReq { handles }).encode() {
+                if let Err(e) = pool.meta_conn().call(Opcode::BatchRelease, 0, &encoded).await {
+                    debug!(error = %e, "async OP_BATCH_RELEASE failed");
+                }
+            }
+
+            let prev = self.inflight.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                self.drained.notify_waiters();
+            }
+        }
+    }
+}
+
 /// Per-open-handle context (`UmFileContextIsUserContext2 = 1`).
 struct RwFileContext {
-    target: Mutex<ResolvedTarget>,
+    target: RwLock<ResolvedTarget>,
     is_dir: bool,
     is_symlink: bool,
     open_handle: Mutex<Option<OpenGuestHandle>>,
+    cached_attr: RwLock<Option<StatAttr>>,
     dirty: AtomicBool,
-    dir_cache: Mutex<Option<Vec<CachedWinDirEntry>>>,
+    dir_cache: Mutex<Option<Arc<CachedDirSnapshot>>>,
+    prefetch: Option<Arc<HandleReadPrefetch>>,
+    write_epoch: Arc<AtomicU64>,
+    write_pipe: Mutex<WritePipeline>,
+    pending_create: Option<Arc<PendingCreateSlot>>,
+    /// Immutable inline payload for read-only opens that hit recently-created small files
+    /// (prevents Windows Defender / AV post-close scans from stalling `OP_BATCH_CREATE_WRITE_CLOSE`).
+    inline_read_data: Option<Arc<Vec<u8>>>,
 }
 
 impl RwFileContext {
+    fn new_dir(target: ResolvedTarget, attr: Option<StatAttr>) -> Self {
+        Self {
+            target: RwLock::new(target),
+            is_dir: true,
+            is_symlink: false,
+            open_handle: Mutex::new(None),
+            cached_attr: RwLock::new(attr),
+            dirty: AtomicBool::new(false),
+            dir_cache: Mutex::new(None),
+            prefetch: None,
+            write_epoch: Arc::new(AtomicU64::new(0)),
+            write_pipe: Mutex::new(WritePipeline::default()),
+            pending_create: None,
+            inline_read_data: None,
+        }
+    }
+
+    fn new_file(
+        target: ResolvedTarget,
+        is_symlink: bool,
+        open_handle: Option<OpenGuestHandle>,
+        attr: Option<StatAttr>,
+        prefetch: Arc<HandleReadPrefetch>,
+        pending_create: Option<Arc<PendingCreateSlot>>,
+        inline_read_data: Option<Arc<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            target: RwLock::new(target),
+            is_dir: false,
+            is_symlink,
+            open_handle: Mutex::new(open_handle),
+            cached_attr: RwLock::new(attr),
+            dirty: AtomicBool::new(false),
+            dir_cache: Mutex::new(None),
+            prefetch: Some(prefetch),
+            write_epoch: Arc::new(AtomicU64::new(0)),
+            write_pipe: Mutex::new(WritePipeline::default()),
+            pending_create,
+            inline_read_data,
+        }
+    }
+
     fn snapshot_target(&self) -> ResolvedTarget {
         self.target
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
     fn set_target(&self, new_target: ResolvedTarget) {
-        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = new_target;
+        *self.target.write().unwrap_or_else(|e| e.into_inner()) = new_target;
     }
 
     fn current_handle(&self) -> Option<OpenGuestHandle> {
         *self.open_handle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get_cached_attr(&self) -> Option<StatAttr> {
+        *self.cached_attr.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_cached_attr(&self, attr: StatAttr) {
+        *self.cached_attr.write().unwrap_or_else(|e| e.into_inner()) = Some(attr);
+    }
+
+    fn update_cached_write(&self, new_end: u64, mtime_sec: i64) -> Option<StatAttr> {
+        let mut g = self.cached_attr.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut attr) = *g {
+            if new_end > attr.size {
+                attr.size = new_end;
+                attr.blocks = new_end.div_ceil(512);
+            }
+            attr.mtime_sec = mtime_sec;
+            attr.mtime_nsec = 0;
+            attr.ctime_sec = mtime_sec;
+            attr.ctime_nsec = 0;
+            Some(*attr)
+        } else {
+            None
+        }
+    }
+
+    fn invalidate_read_prefetch(&self) {
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref pf) = self.prefetch {
+            pf.invalidate();
+        }
     }
 }
 
@@ -270,6 +1016,14 @@ pub struct WinFspRwFs {
     sd_bytes: Vec<u8>,
     volume_label_u16: Vec<u16>,
     mount_filetime: u64,
+    meta_cache: RwMetaCache,
+    prefetch_active: Arc<AtomicUsize>,
+    prefetch_pool: Arc<PrefetchBufPool>,
+    active_pending: RwLock<HashMap<(u32, String), Arc<PendingCreateSlot>>>,
+    recent_small_data: RwLock<HashMap<(u32, String), (Arc<Vec<u8>>, Instant)>>,
+    create_batcher: Arc<WinCreateBatcher>,
+    release_batcher: Arc<WinReleaseBatcher>,
+    next_synth_ino: AtomicU64,
 }
 
 impl WinFspRwFs {
@@ -312,6 +1066,9 @@ impl WinFspRwFs {
         };
         let volume_label_u16: Vec<u16> = label.encode_utf16().take(32).collect();
 
+        let create_batcher = WinCreateBatcher::spawn(Arc::clone(&pool), &rt);
+        let release_batcher = WinReleaseBatcher::spawn(Arc::clone(&pool), &rt);
+
         Self {
             pool,
             rt,
@@ -326,7 +1083,391 @@ impl WinFspRwFs {
             sd_bytes: build_default_security_descriptor(),
             volume_label_u16,
             mount_filetime: unix_to_filetime(now_epoch_secs(), 0),
+            meta_cache: RwMetaCache::new(),
+            prefetch_active: Arc::new(AtomicUsize::new(0)),
+            prefetch_pool: Arc::new(PrefetchBufPool::new()),
+            active_pending: RwLock::new(HashMap::new()),
+            recent_small_data: RwLock::new(HashMap::new()),
+            create_batcher,
+            release_batcher,
+            next_synth_ino: AtomicU64::new(0x4000_0000_0000_0000),
         }
+    }
+
+    fn shutdown_flush(&self) {
+        self.materialize_all_pending();
+        self.create_batcher.shutdown_blocking(&self.rt);
+        self.release_batcher.shutdown_blocking(&self.rt);
+    }
+
+    fn cache_recent_small_data(&self, vol_id: u32, rel_path: &str, data: Vec<u8>) {
+        if data.len() > PENDING_CREATE_MAX_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = self
+            .recent_small_data
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_SMALL_DATA_CACHE_ENTRIES {
+            g.retain(|_, (_, exp)| now < *exp);
+            if g.len() >= MAX_SMALL_DATA_CACHE_ENTRIES {
+                g.clear();
+            }
+        }
+        g.insert(
+            (vol_id, rel_path.to_string()),
+            (Arc::new(data), now + SMALL_DATA_CACHE_TTL),
+        );
+    }
+
+    fn lookup_recent_small_data(&self, vol_id: u32, rel_path: &str) -> Option<Arc<Vec<u8>>> {
+        let now = Instant::now();
+        let g = self
+            .recent_small_data
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (data, exp) = g.get(&(vol_id, rel_path.to_string()))?;
+        if now < *exp {
+            Some(Arc::clone(data))
+        } else {
+            None
+        }
+    }
+
+    fn invalidate_recent_small_data(&self, vol_id: u32, rel_path: &str, is_dir: bool) {
+        let mut g = self
+            .recent_small_data
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return;
+        }
+        g.remove(&(vol_id, rel_path.to_string()));
+        if is_dir {
+            let prefix = format!("{rel_path}/");
+            g.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
+        }
+    }
+
+    fn new_handle_prefetch(&self) -> Arc<HandleReadPrefetch> {
+        Arc::new(HandleReadPrefetch::new(
+            Arc::clone(&self.prefetch_active),
+            Arc::clone(&self.prefetch_pool),
+        ))
+    }
+
+    /// Ensures any deferred create for `(vol_id, rel_path)` is materialized on the guest and
+    /// any queued `OP_BATCH_CREATE_WRITE_CLOSE` batch has landed.
+    fn sync_pending_path(&self, vol_id: u32, rel_path: &str) {
+        let slot = {
+            let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
+            g.get(&(vol_id, rel_path.to_string())).cloned()
+        };
+        if let Some(slot) = slot {
+            let _ = self.materialize_slot(&slot);
+        }
+        if self.create_batcher.has_work() {
+            self.create_batcher.flush_blocking(&self.rt);
+        }
+    }
+
+    /// Ensures all deferred creates inside `dir_rel` (or globally) are materialized and flushed.
+    fn sync_pending_dir(&self, vol_id: u32, dir_rel: &str) {
+        let slots: Vec<Arc<PendingCreateSlot>> = {
+            let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|((v, p), _)| *v == vol_id && split_parent_child(p).0 == dir_rel)
+                .map(|(_, s)| Arc::clone(s))
+                .collect()
+        };
+        for slot in slots {
+            let _ = self.materialize_slot(&slot);
+        }
+        if self.create_batcher.has_work() {
+            self.create_batcher.flush_blocking(&self.rt);
+        }
+    }
+
+    fn materialize_all_pending(&self) {
+        let slots: Vec<Arc<PendingCreateSlot>> = {
+            let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
+            g.values().cloned().collect()
+        };
+        for slot in slots {
+            let _ = self.materialize_slot(&slot);
+        }
+    }
+
+    /// Materializes a deferred `PendingCreateSlot` into a real open guest handle and flushes
+    /// any buffered initial bytes synchronously.
+    fn materialize_slot(&self, slot: &PendingCreateSlot) -> Result<Option<OpenGuestHandle>, NTSTATUS> {
+        let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *st {
+            PendingCreateState::Materialized(h) => Ok(Some(*h)),
+            PendingCreateState::Submitted | PendingCreateState::Discarded => Ok(None),
+            PendingCreateState::Pending {
+                vol_id,
+                rel_path,
+                mode,
+                buf,
+                ..
+            } => {
+                let v = *vol_id;
+                let path = rel_path.clone();
+                let m = *mode;
+                let data = std::mem::take(buf);
+                let resp = self.rpc_open(v, &path, PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL, m)?;
+                let handle = OpenGuestHandle {
+                    vol_id: v,
+                    fh: resp.fh,
+                    writable: true,
+                };
+                if !data.is_empty() {
+                    let mut resp_buf = Vec::new();
+                    let mut off = 0usize;
+                    while off < data.len() {
+                        let end = (off + MAX_IO_CHUNK).min(data.len());
+                        let written =
+                            self.rpc_write(v, resp.fh, off as u64, &data[off..end], &mut resp_buf)?
+                                as usize;
+                        if written == 0 {
+                            break;
+                        }
+                        off += written;
+                    }
+                }
+                *st = PendingCreateState::Materialized(handle);
+                drop(st);
+                self.active_pending
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(v, path));
+                Ok(Some(handle))
+            }
+        }
+    }
+
+    /// Spawns background read-ahead RPCs for stripes `N+1 ..= N+6` into `ctx.prefetch`.
+    fn spawn_ahead_prefetch(
+        &self,
+        handle: OpenGuestHandle,
+        prefetch: &Arc<HandleReadPrefetch>,
+        write_epoch: &Arc<AtomicU64>,
+        current_stripe: u64,
+        known_size: Option<u64>,
+    ) {
+        let planned = prefetch.reserve_ahead_stripes(current_stripe, true, known_size);
+        if planned.is_empty() {
+            return;
+        }
+        let expected_epoch = write_epoch.load(Ordering::Acquire);
+        for (fetch_off, fetch_len) in planned {
+            let pool = Arc::clone(&self.pool);
+            let pf = Arc::clone(prefetch);
+            let buf_pool = Arc::clone(&self.prefetch_pool);
+            let epoch_ref = Arc::clone(write_epoch);
+            self.rt.spawn(async move {
+                let req = ReadReq {
+                    vol_id: handle.vol_id,
+                    fh: handle.fh,
+                    offset: fetch_off,
+                    size: fetch_len as u32,
+                }
+                .encode();
+                let mut buf = buf_pool.take();
+                let conn = pool.read_conn_for_size(fetch_len);
+                match conn.call_into(Opcode::Read, 0, &req, &mut buf).await {
+                    Ok(()) => {
+                        let matched = epoch_ref.load(Ordering::Acquire) == expected_epoch;
+                        pf.complete_prefetch(fetch_off, fetch_len, buf, matched);
+                    }
+                    Err(_) => {
+                        buf_pool.put(buf);
+                        pf.abort_prefetch(fetch_off);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Enqueues an async `OP_WRITE` task onto `ctx.write_pipe`, waiting for the oldest in-flight
+    /// write if `MAX_INFLIGHT_WRITES` is reached.
+    fn submit_async_write(
+        &self,
+        pipe: &mut WritePipeline,
+        handle: OpenGuestHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<(), NTSTATUS> {
+        if let Some(err) = pipe.first_err {
+            return Err(err);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        while pipe.inflight.len() >= MAX_INFLIGHT_WRITES {
+            if let Some(jh) = pipe.inflight.pop_front() {
+                match self.rt.block_on(jh) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(st)) => {
+                        pipe.first_err = Some(st);
+                        return Err(st);
+                    }
+                    Err(_) => {
+                        pipe.first_err = Some(STATUS_IO_DEVICE_ERROR);
+                        return Err(STATUS_IO_DEVICE_ERROR);
+                    }
+                }
+            }
+        }
+        let pool = Arc::clone(&self.pool);
+        let jh = self.rt.spawn(async move {
+            let mut off = 0usize;
+            let mut cur_offset = offset;
+            let mut resp_buf = Vec::with_capacity(8);
+            while off < data.len() {
+                let end = (off + MAX_IO_CHUNK).min(data.len());
+                let chunk = &data[off..end];
+                let hdr = WriteHeader {
+                    vol_id: handle.vol_id,
+                    fh: handle.fh,
+                    offset: cur_offset,
+                    write_flags: 0,
+                }
+                .encode();
+                let conn = pool.write_conn_for_size(chunk.len());
+                conn.call_vectored_into(Opcode::Write, 0, &[&hdr, chunk], &mut resp_buf)
+                    .await
+                    .map_err(|e| rpc_error_to_ntstatus(&e))?;
+                let resp = WriteResp::decode(&resp_buf).map_err(|_| STATUS_IO_DEVICE_ERROR)?;
+                let written = resp.written as usize;
+                if written == 0 {
+                    return Err(STATUS_IO_DEVICE_ERROR);
+                }
+                off += written;
+                cur_offset = cur_offset.saturating_add(written as u64);
+            }
+            Ok(())
+        });
+        pipe.inflight.push_back(jh);
+        Ok(())
+    }
+
+    /// Flushes any coalesced write buffer and awaits all in-flight async writes on `ctx`.
+    fn drain_writes(&self, ctx: &RwFileContext) -> Result<(), NTSTATUS> {
+        let mut pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
+        if !pipe.has_pending() {
+            return Ok(());
+        }
+        if !pipe.buf.is_empty() {
+            let handle = match ctx.current_handle() {
+                Some(h) => h,
+                None => {
+                    drop(pipe);
+                    let h = self.ensure_open_fh(ctx, true)?;
+                    pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
+                    h
+                }
+            };
+            let data = std::mem::take(&mut pipe.buf);
+            let off = pipe.buf_offset;
+            if let Err(st) = self.submit_async_write(&mut pipe, handle, off, data) {
+                // Drain remaining tasks before returning error.
+                while let Some(jh) = pipe.inflight.pop_front() {
+                    let _ = self.rt.block_on(jh);
+                }
+                pipe.first_err = None;
+                return Err(st);
+            }
+        }
+        let mut err = pipe.first_err.take();
+        while let Some(jh) = pipe.inflight.pop_front() {
+            match self.rt.block_on(jh) {
+                Ok(Ok(())) => {}
+                Ok(Err(st)) => {
+                    if err.is_none() {
+                        err = Some(st);
+                    }
+                }
+                Err(_) => {
+                    if err.is_none() {
+                        err = Some(STATUS_IO_DEVICE_ERROR);
+                    }
+                }
+            }
+        }
+        match err {
+            Some(st) => Err(st),
+            None => Ok(()),
+        }
+    }
+
+    /// Cached lookup over `(vol_id, rel_path)` using `RwMetaCache` (positive + negative + complete dir).
+    fn lookup_cached(&self, vol_id: u32, rel_path: &str) -> Result<StatAttr, NTSTATUS> {
+        let now = Instant::now();
+        match self.meta_cache.lookup(vol_id, rel_path, now) {
+            MetaLookup::Hit(attr) => {
+                self.counters.inc_cache_hits();
+                return Ok(attr);
+            }
+            MetaLookup::NotFound => {
+                self.counters.inc_cache_hits();
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
+            MetaLookup::Miss => {}
+        }
+        match self.rpc_lookup(vol_id, rel_path) {
+            Ok(attr) => {
+                self.meta_cache.insert_attr(vol_id, rel_path, attr, now);
+                Ok(attr)
+            }
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+                self.meta_cache.insert_negative(vol_id, rel_path, now);
+                Err(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            Err(st) => Err(st),
+        }
+    }
+
+    fn statfs_cached(&self, vol_id: u32) -> Result<StatFsInfo, NTSTATUS> {
+        let now = Instant::now();
+        if let Some(info) = self.meta_cache.get_statfs(vol_id, now) {
+            self.counters.inc_cache_hits();
+            return Ok(info);
+        }
+        let info = self.rpc_statfs(vol_id)?;
+        self.meta_cache.insert_statfs(vol_id, info, now);
+        Ok(info)
+    }
+
+    fn rpc_write_close(
+        &self,
+        vol_id: u32,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        mtime_sec: i64,
+    ) -> Result<(), NTSTATUS> {
+        let mut flags = WRITE_CLOSE_SET_MTIME;
+        if !data.is_empty() {
+            flags |= WRITE_CLOSE_HAS_DATA;
+        }
+        let hdr = WriteCloseHeader {
+            vol_id,
+            fh,
+            offset,
+            flags,
+            mtime_sec,
+            mtime_nsec: 0,
+        }
+        .encode();
+        let conn = self.pool.write_conn_for_size(data.len());
+        let mut resp_buf = Vec::new();
+        self.rt
+            .block_on(conn.call_vectored_into(Opcode::WriteClose, 0, &[&hdr, data], &mut resp_buf))
+            .map_err(|e| rpc_error_to_ntstatus(&e))?;
+        Ok(())
     }
 
     #[inline]
@@ -616,6 +1757,7 @@ impl WinFspRwFs {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn rpc_release(&self, vol_id: u32, fh: u64) -> Result<(), NTSTATUS> {
         let req = ReleaseReq {
             vol_id,
@@ -804,12 +1946,22 @@ impl WinFspRwFs {
     }
 
     /// Ensures `ctx` has an open guest file handle with the required writability, lazily opening
-    /// or upgrading a read-only handle when needed.
+    /// or upgrading a read-only handle (or materializing a deferred create) when needed.
     fn ensure_open_fh(
         &self,
         ctx: &RwFileContext,
         need_writable: bool,
     ) -> Result<OpenGuestHandle, NTSTATUS> {
+        // Materialize deferred small-file create first if present.
+        if let Some(ref slot) = ctx.pending_create {
+            if let Some(h) = self.materialize_slot(slot)? {
+                let mut guard = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(h);
+                }
+            }
+        }
+
         let mut guard = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = *guard {
             if !need_writable || h.writable {
@@ -830,52 +1982,57 @@ impl WinFspRwFs {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
         }
 
+        self.sync_pending_path(vol_id, &rel_path);
+
         let flags = if need_writable {
             PROTO_O_RDWR
         } else {
             PROTO_O_RDONLY
         };
         let resp = self.rpc_open(vol_id, &rel_path, flags, 0)?;
+        ctx.set_cached_attr(resp.attr);
+        self.meta_cache
+            .insert_attr(vol_id, &rel_path, resp.attr, Instant::now());
         let new_handle = OpenGuestHandle {
             vol_id,
             fh: resp.fh,
             writable: need_writable,
         };
 
-        // Release any previous read-only guest handle being upgraded to R/W.
+        // Release any previous read-only guest handle being upgraded to R/W asynchronously.
         if let Some(old) = guard.replace(new_handle) {
-            if let Err(st) = self.rpc_release(old.vol_id, old.fh) {
-                debug!(
-                    vol_id = old.vol_id,
-                    fh = old.fh,
-                    status = st,
-                    "failed to release upgraded read-only guest handle"
-                );
-            }
+            self.release_batcher.enqueue(old.vol_id, old.fh);
         }
         Ok(new_handle)
     }
 
-    fn load_dir_entries(&self, target: &ResolvedTarget) -> Result<Vec<CachedWinDirEntry>, NTSTATUS> {
-        let mut out = Vec::new();
-
+    fn load_dir_snapshot(
+        &self,
+        target: &ResolvedTarget,
+        self_cached_attr: Option<StatAttr>,
+    ) -> Result<Arc<CachedDirSnapshot>, NTSTATUS> {
+        let now = Instant::now();
         match target {
             ResolvedTarget::VirtualRoot => {
+                let mut entries = Vec::with_capacity(self.volumes.len());
+                let mut children_by_lower = HashMap::with_capacity(self.volumes.len() * 2);
                 for vol in &self.volumes {
-                    let file_info = match self.rpc_getattr(NodeTarget::Path(PathTarget::new(
-                        vol.vol_id,
-                        String::new(),
-                    ))) {
-                        Ok(attr) => {
+                    let attr_opt = self.lookup_cached(vol.vol_id, "").ok();
+                    let file_info = match attr_opt {
+                        Some(attr) => {
                             let mut fi = stat_attr_to_file_info(
                                 &attr,
                                 vol.read_only,
                                 self.ignore_permissions,
                             );
                             fi.IndexNumber = vol.synth_ino;
+                            children_by_lower.insert(
+                                vol.display_name.to_ascii_lowercase(),
+                                (vol.display_name.clone(), attr),
+                            );
                             fi
                         }
-                        Err(_) => self.fallback_volume_dir_info(vol),
+                        None => self.fallback_volume_dir_info(vol),
                     };
                     let name_u16: Vec<u16> = vol
                         .display_name
@@ -883,41 +2040,60 @@ impl WinFspRwFs {
                         .take(MAX_WIN_COMPONENT_WCHARS)
                         .collect();
                     if !name_u16.is_empty() {
-                        out.push(CachedWinDirEntry {
-                            display_name: vol.display_name.clone(),
+                        entries.push(CachedWinDirEntry {
                             name_u16,
                             file_info,
                         });
                     }
                 }
-                Ok(out)
+                Ok(Arc::new(CachedDirSnapshot {
+                    entries,
+                    entries_valid: true,
+                    children_by_lower,
+                    known_complete: true,
+                }))
             }
             ResolvedTarget::VolumePath {
                 vol_id,
                 rel_path,
                 read_only,
             } => {
+                // Ensure any deferred small-file creates in this directory have landed on the guest.
+                self.sync_pending_dir(*vol_id, rel_path);
+
+                if let Some(cached) = self.meta_cache.get_dir(*vol_id, rel_path, now) {
+                    self.counters.inc_cache_hits();
+                    return Ok(cached);
+                }
+
+                let mut entries = Vec::new();
+                let mut children_by_lower = HashMap::new();
+
                 // Non-root directories must report "." and ".." on Windows.
                 let is_mount_root = !self.multi_volume && rel_path.is_empty();
                 if !is_mount_root {
-                    let self_attr =
-                        self.rpc_getattr(NodeTarget::Path(PathTarget::new(*vol_id, rel_path)))?;
+                    let self_attr = match self_cached_attr {
+                        Some(a) => a,
+                        None => self.lookup_cached(*vol_id, rel_path)?,
+                    };
                     let self_info =
                         stat_attr_to_file_info(&self_attr, *read_only, self.ignore_permissions);
-                    out.push(CachedWinDirEntry {
-                        display_name: ".".to_string(),
+                    entries.push(CachedWinDirEntry {
                         name_u16: vec![b'.' as u16],
                         file_info: self_info,
                     });
-                    out.push(CachedWinDirEntry {
-                        display_name: "..".to_string(),
+                    entries.push(CachedWinDirEntry {
                         name_u16: vec![b'.' as u16, b'.' as u16],
                         file_info: self_info,
                     });
                 }
 
-                let entries = self.rpc_list_dir(*vol_id, rel_path, false)?;
-                for entry in entries {
+                let raw_entries = self.rpc_list_dir(*vol_id, rel_path, false)?;
+                let mut raw_children = Vec::with_capacity(raw_entries.len());
+                entries.reserve(raw_entries.len());
+                children_by_lower.reserve(raw_entries.len() * 2);
+
+                for entry in raw_entries {
                     if entry.name == "." || entry.name == ".." {
                         continue;
                     }
@@ -929,17 +2105,40 @@ impl WinFspRwFs {
                     if name_u16.is_empty() {
                         continue;
                     }
-                    out.push(CachedWinDirEntry {
-                        display_name,
+                    let fi = stat_attr_to_file_info(
+                        &entry.attr,
+                        *read_only,
+                        self.ignore_permissions,
+                    );
+                    children_by_lower.insert(
+                        entry.name.to_ascii_lowercase(),
+                        (display_name.clone(), entry.attr),
+                    );
+                    let disp_lower = display_name.to_ascii_lowercase();
+                    children_by_lower
+                        .entry(disp_lower)
+                        .or_insert_with(|| (display_name.clone(), entry.attr));
+                    raw_children.push((entry.name, entry.attr));
+                    entries.push(CachedWinDirEntry {
                         name_u16,
-                        file_info: stat_attr_to_file_info(
-                            &entry.attr,
-                            *read_only,
-                            self.ignore_permissions,
-                        ),
+                        file_info: fi,
                     });
                 }
-                Ok(out)
+
+                let snap = Arc::new(CachedDirSnapshot {
+                    entries,
+                    entries_valid: true,
+                    children_by_lower,
+                    known_complete: true,
+                });
+                self.meta_cache.insert_dir_snapshot(
+                    *vol_id,
+                    rel_path,
+                    Arc::clone(&snap),
+                    &raw_children,
+                    Instant::now(),
+                );
+                Ok(snap)
             }
         }
     }
@@ -963,6 +2162,7 @@ impl MountedWinFspRw {
     fn teardown(self) {
         unsafe {
             (self.lib.fsp_file_system_stop_dispatcher)(self.fs_ptr);
+            (*self.session_ptr).shutdown_flush();
             (self.lib.fsp_file_system_remove_mount_point)(self.fs_ptr);
             (self.lib.fsp_file_system_delete)(self.fs_ptr);
             drop(Box::from_raw(self.session_ptr));
@@ -1265,9 +2465,12 @@ fn mount_and_serve_blocking(
     let mut flags = FSP_VOL_FLAG_CASE_PRESERVED_NAMES
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
-        | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
+        | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
+        | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
+        | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY
+        | FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET;
     if global_read_only {
-        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY;
+        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME;
     }
 
     let mut params = FSP_FSCTL_VOLUME_PARAMS::default();
@@ -1276,8 +2479,14 @@ fn mount_and_serve_blocking(
     params.MaxComponentLength = MAX_WIN_COMPONENT_WCHARS as u16;
     params.VolumeCreationTime = session.mount_filetime;
     params.VolumeSerialNumber = serial;
-    params.FileInfoTimeout = 1000;
+    params.FileInfoTimeout = if global_read_only { u32::MAX } else { 10_000 };
     params.Flags = flags;
+    params.AdditionalFlags = FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID
+        | FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID
+        | FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID;
+    params.VolumeInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
+    params.DirInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
+    params.SecurityTimeout = u32::MAX;
     params.set_filesystem_name("AnyMacFS");
 
     let mut fs_ptr: *mut FSP_FILE_SYSTEM = std::ptr::null_mut();
@@ -1332,7 +2541,14 @@ fn mount_and_serve_blocking(
         }
     };
 
-    let thread_count = cfg.worker_count.min(u32::MAX as usize) as u32;
+    let thread_count = if cfg.worker_count > 0 {
+        cfg.worker_count.min(u32::MAX as usize) as u32
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_mul(2))
+            .unwrap_or(16)
+            .clamp(16, 32) as u32
+    };
     let start_st = unsafe { (lib.fsp_file_system_start_dispatcher)(fs_ptr, thread_count) };
     if !nt_success(start_st) {
         unsafe {
@@ -1509,7 +2725,7 @@ unsafe extern "C" fn cb_get_volume_info(
         let mut total_bytes = 0u64;
         let mut free_bytes = 0u64;
         for vol in &session.volumes {
-            match session.rpc_statfs(vol.vol_id) {
+            match session.statfs_cached(vol.vol_id) {
                 Ok(st) => {
                     let bs = u64::from(if st.frsize > 0 {
                         st.frsize
@@ -1584,7 +2800,7 @@ unsafe extern "C" fn cb_get_security_by_name(
                 rel_path,
                 read_only,
             } => {
-                let attr = match session.rpc_lookup(vol_id, &rel_path) {
+                let attr = match session.lookup_cached(vol_id, &rel_path) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
@@ -1647,22 +2863,22 @@ unsafe extern "C" fn cb_create(
         }
 
         if (create_options & FILE_DIRECTORY_FILE) != 0 {
+            session.sync_pending_path(vol_id, &rel_path);
             let attr = match session.rpc_mkdir(vol_id, &rel_path, 0o755) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
-            let ctx = Box::new(RwFileContext {
-                target: Mutex::new(ResolvedTarget::VolumePath {
+            session
+                .meta_cache
+                .on_mkdir(vol_id, &rel_path, attr, Instant::now());
+            let ctx = Box::new(RwFileContext::new_dir(
+                ResolvedTarget::VolumePath {
                     vol_id,
                     rel_path,
                     read_only: false,
-                }),
-                is_dir: true,
-                is_symlink: false,
-                open_handle: Mutex::new(None),
-                dirty: AtomicBool::new(false),
-                dir_cache: Mutex::new(None),
-            });
+                },
+                Some(attr),
+            ));
             unsafe {
                 *p_file_context = Box::into_raw(ctx) as *mut c_void;
                 *file_info = stat_attr_to_file_info(&attr, false, session.ignore_permissions);
@@ -1676,6 +2892,79 @@ unsafe extern "C" fn cb_create(
         } else {
             0o644
         };
+
+        let now = Instant::now();
+        // Fast path: defer creation of new regular files whose parent is known to exist and
+        // whose path is known absent so small `Create + Write(<=64KiB) + Close` collapses into
+        // a single batched `OP_BATCH_CREATE_WRITE_CLOSE` RPC.
+        let can_defer = (create_options & FILE_DELETE_ON_CLOSE) == 0
+            && session.meta_cache.can_defer_create(vol_id, &rel_path, now)
+            && !session
+                .active_pending
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(vol_id, rel_path.clone()));
+
+        if can_defer {
+            let now_secs = now_epoch_secs();
+            let synth_ino = session.next_synth_ino.fetch_add(1, Ordering::Relaxed);
+            let attr = StatAttr {
+                ino: synth_ino,
+                size: 0,
+                blocks: 0,
+                atime_sec: now_secs,
+                atime_nsec: 0,
+                mtime_sec: now_secs,
+                mtime_nsec: 0,
+                ctime_sec: now_secs,
+                ctime_nsec: 0,
+                crtime_sec: now_secs,
+                crtime_nsec: 0,
+                mode: 0o100_000 | mode,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                blksize: 4096,
+                flags: 0,
+            };
+            let slot = Arc::new(PendingCreateSlot {
+                state: Mutex::new(PendingCreateState::Pending {
+                    vol_id,
+                    rel_path: rel_path.clone(),
+                    mode,
+                    buf: Vec::new(),
+                    mtime_sec: now_secs,
+                }),
+            });
+            session
+                .active_pending
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((vol_id, rel_path.clone()), Arc::clone(&slot));
+            session.meta_cache.on_create(vol_id, &rel_path, attr, now);
+
+            let ctx = Box::new(RwFileContext::new_file(
+                ResolvedTarget::VolumePath {
+                    vol_id,
+                    rel_path,
+                    read_only: false,
+                },
+                false,
+                None,
+                Some(attr),
+                session.new_handle_prefetch(),
+                Some(slot),
+                None,
+            ));
+            unsafe {
+                *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                *file_info = stat_attr_to_file_info(&attr, false, session.ignore_permissions);
+            }
+            return STATUS_SUCCESS;
+        }
+
+        session.sync_pending_path(vol_id, &rel_path);
         let open_resp = match session.rpc_open(
             vol_id,
             &rel_path,
@@ -1685,23 +2974,27 @@ unsafe extern "C" fn cb_create(
             Ok(r) => r,
             Err(st) => return st,
         };
+        session
+            .meta_cache
+            .on_create(vol_id, &rel_path, open_resp.attr, Instant::now());
 
-        let ctx = Box::new(RwFileContext {
-            target: Mutex::new(ResolvedTarget::VolumePath {
+        let ctx = Box::new(RwFileContext::new_file(
+            ResolvedTarget::VolumePath {
                 vol_id,
                 rel_path,
                 read_only: false,
-            }),
-            is_dir: false,
-            is_symlink: false,
-            open_handle: Mutex::new(Some(OpenGuestHandle {
+            },
+            false,
+            Some(OpenGuestHandle {
                 vol_id,
                 fh: open_resp.fh,
                 writable: true,
-            })),
-            dirty: AtomicBool::new(false),
-            dir_cache: Mutex::new(None),
-        });
+            }),
+            Some(open_resp.attr),
+            session.new_handle_prefetch(),
+            None,
+            None,
+        ));
         unsafe {
             *p_file_context = Box::into_raw(ctx) as *mut c_void;
             *file_info = stat_attr_to_file_info(&open_resp.attr, false, session.ignore_permissions);
@@ -1745,14 +3038,7 @@ unsafe extern "C" fn cb_open(
                 if (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
                     return STATUS_FILE_IS_A_DIRECTORY;
                 }
-                let ctx = Box::new(RwFileContext {
-                    target: Mutex::new(ResolvedTarget::VirtualRoot),
-                    is_dir: true,
-                    is_symlink: false,
-                    open_handle: Mutex::new(None),
-                    dirty: AtomicBool::new(false),
-                    dir_cache: Mutex::new(None),
-                });
+                let ctx = Box::new(RwFileContext::new_dir(ResolvedTarget::VirtualRoot, None));
                 unsafe {
                     *p_file_context = Box::into_raw(ctx) as *mut c_void;
                     *file_info = session.virtual_root_file_info();
@@ -1770,7 +3056,9 @@ unsafe extern "C" fn cb_open(
                     return STATUS_MEDIA_WRITE_PROTECTED;
                 }
 
-                let attr = match session.rpc_lookup(vol_id, &rel_path) {
+                // Use cached attr populated by preceding GetSecurityByName / ReadDirectory to
+                // eliminate the duplicate OP_LOOKUP RTT on every Open.
+                let attr = match session.lookup_cached(vol_id, &rel_path) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
@@ -1786,13 +3074,34 @@ unsafe extern "C" fn cb_open(
                     return STATUS_FILE_IS_A_DIRECTORY;
                 }
 
+                if is_dir {
+                    let ctx = Box::new(RwFileContext::new_dir(
+                        ResolvedTarget::VolumePath {
+                            vol_id,
+                            rel_path,
+                            read_only,
+                        },
+                        Some(attr),
+                    ));
+                    unsafe {
+                        *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                        *file_info =
+                            stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
+                    }
+                    return STATUS_SUCCESS;
+                }
+
                 let mut final_attr = attr;
-                let open_handle = if is_dir {
-                    None
-                } else if wants_write_data {
+                let mut inline_read_data: Option<Arc<Vec<u8>>> = None;
+                let open_handle = if wants_write_data {
+                    session.invalidate_recent_small_data(vol_id, &rel_path, false);
+                    session.sync_pending_path(vol_id, &rel_path);
                     match session.rpc_open(vol_id, &rel_path, PROTO_O_RDWR, 0) {
                         Ok(resp) => {
                             final_attr = resp.attr;
+                            session
+                                .meta_cache
+                                .insert_attr(vol_id, &rel_path, resp.attr, Instant::now());
                             Some(OpenGuestHandle {
                                 vol_id,
                                 fh: resp.fh,
@@ -1802,35 +3111,56 @@ unsafe extern "C" fn cb_open(
                         Err(st) => return st,
                     }
                 } else if wants_read_data {
-                    match session.rpc_open(vol_id, &rel_path, PROTO_O_RDONLY, 0) {
-                        Ok(resp) => {
-                            final_attr = resp.attr;
-                            Some(OpenGuestHandle {
-                                vol_id,
-                                fh: resp.fh,
-                                writable: false,
-                            })
+                    // Fast path: serve read-only opens (e.g. Windows Defender real-time AV scans)
+                    // of recently-created small files straight from host RAM without flushing or
+                    // stalling the `OP_BATCH_CREATE_WRITE_CLOSE` pipeline!
+                    if !wants_delete_on_close {
+                        if let Some(cached) = session.lookup_recent_small_data(vol_id, &rel_path) {
+                            session.counters.inc_cache_hits();
+                            inline_read_data = Some(cached);
                         }
-                        Err(_) if is_symlink => None,
-                        Err(st) => return st,
+                    }
+                    if inline_read_data.is_some() {
+                        None
+                    } else {
+                        session.sync_pending_path(vol_id, &rel_path);
+                        match session.rpc_open(vol_id, &rel_path, PROTO_O_RDONLY, 0) {
+                            Ok(resp) => {
+                                final_attr = resp.attr;
+                                session.meta_cache.insert_attr(
+                                    vol_id,
+                                    &rel_path,
+                                    resp.attr,
+                                    Instant::now(),
+                                );
+                                Some(OpenGuestHandle {
+                                    vol_id,
+                                    fh: resp.fh,
+                                    writable: false,
+                                })
+                            }
+                            Err(_) if is_symlink => None,
+                            Err(st) => return st,
+                        }
                     }
                 } else {
-                    // Metadata-only open (e.g. stat, rename, delete, attribute query): open lazily if I/O occurs.
+                    // Metadata-only open (stat, rename, delete, attribute query): zero RPCs!
                     None
                 };
 
-                let ctx = Box::new(RwFileContext {
-                    target: Mutex::new(ResolvedTarget::VolumePath {
+                let ctx = Box::new(RwFileContext::new_file(
+                    ResolvedTarget::VolumePath {
                         vol_id,
                         rel_path,
                         read_only,
-                    }),
-                    is_dir,
+                    },
                     is_symlink,
-                    open_handle: Mutex::new(open_handle),
-                    dirty: AtomicBool::new(false),
-                    dir_cache: Mutex::new(None),
-                });
+                    open_handle,
+                    Some(final_attr),
+                    session.new_handle_prefetch(),
+                    None,
+                    inline_read_data,
+                ));
                 unsafe {
                     *p_file_context = Box::into_raw(ctx) as *mut c_void;
                     *file_info = stat_attr_to_file_info(
@@ -1883,9 +3213,46 @@ unsafe extern "C" fn cb_overwrite(
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
+        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        ctx.invalidate_read_prefetch();
+        if let Err(st) = session.drain_writes(ctx) {
+            return st;
+        }
+
+        // Fast path if still a deferred create: simply clear its local buffer.
+        if let Some(ref slot) = ctx.pending_create {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let PendingCreateState::Pending {
+                buf, mtime_sec, ..
+            } = &mut *st
+            {
+                buf.clear();
+                let now_s = now_epoch_secs();
+                *mtime_sec = now_s;
+                drop(st);
+                if let Some(mut a) = ctx.get_cached_attr() {
+                    a.size = 0;
+                    a.blocks = 0;
+                    a.mtime_sec = now_s;
+                    a.ctime_sec = now_s;
+                    ctx.set_cached_attr(a);
+                    session
+                        .meta_cache
+                        .insert_attr(vol_id, &rel_path, a, Instant::now());
+                    if !file_info.is_null() {
+                        unsafe {
+                            *file_info =
+                                stat_attr_to_file_info(&a, false, session.ignore_permissions);
+                        }
+                    }
+                }
+                return STATUS_SUCCESS;
+            }
+        }
+
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
         };
 
         let req = SetattrReq {
@@ -1908,6 +3275,10 @@ unsafe extern "C" fn cb_overwrite(
             Err(st) => return st,
         };
         ctx.dirty.store(true, Ordering::Release);
+        ctx.set_cached_attr(attr);
+        session
+            .meta_cache
+            .insert_attr(vol_id, &rel_path, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -1934,23 +3305,73 @@ unsafe extern "C" fn cb_cleanup(
         session.touch_activity();
 
         let ctx = unsafe { &*(file_context as *const RwFileContext) };
+        let is_delete = (flags & FSP_CLEANUP_DELETE) != 0 && !session.global_read_only;
 
-        // Flush dirty file handles via OP_FLUSH.
-        if ctx.dirty.swap(false, Ordering::AcqRel) {
-            if let Some(h) = ctx.current_handle() {
-                if let Err(st) = session.rpc_flush(h.vol_id, h.fh) {
-                    debug!(
-                        vol_id = h.vol_id,
-                        fh = h.fh,
-                        status = st,
-                        "OP_FLUSH during WinFsp Cleanup returned error"
-                    );
+        // Handle deferred small-file create at Cleanup time.
+        if let Some(ref slot) = ctx.pending_create {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let PendingCreateState::Pending {
+                vol_id,
+                rel_path,
+                mode,
+                buf,
+                mtime_sec,
+            } = &mut *st
+            {
+                let v = *vol_id;
+                let p = rel_path.clone();
+                let m = *mode;
+                let data = std::mem::take(buf);
+                let mt = *mtime_sec;
+                if is_delete {
+                    *st = PendingCreateState::Discarded;
+                    drop(st);
+                    session
+                        .active_pending
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(v, p.clone()));
+                    session.meta_cache.on_remove(v, &p, false, Instant::now());
+                    return;
                 }
+                *st = PendingCreateState::Submitted;
+                drop(st);
+                session
+                    .active_pending
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(v, p.clone()));
+                let mut wc_flags = WRITE_CLOSE_SET_MTIME;
+                if !data.is_empty() {
+                    wc_flags |= WRITE_CLOSE_HAS_DATA;
+                }
+                session.cache_recent_small_data(v, &p, data.clone());
+                session.create_batcher.enqueue(
+                    v,
+                    BatchCreateWriteCloseItem {
+                        rel_path: p,
+                        mode: m,
+                        flags: PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL,
+                        write_close_flags: wc_flags,
+                        mtime_sec: mt,
+                        mtime_nsec: 0,
+                        data,
+                    },
+                );
+                return;
             }
         }
 
+        // Flush any buffered / in-flight async writes before Cleanup completes.
+        // Note: Guest `OP_FLUSH` is a no-op FD check (writes already reside in macOS kernel page
+        // cache via `pwrite`), so we avoid a wasted synchronous `OP_FLUSH` RTT here.
+        if let Err(st) = session.drain_writes(ctx) {
+            debug!(status = st, "drain_writes during WinFsp Cleanup returned error");
+        }
+        ctx.dirty.store(false, Ordering::Release);
+
         // Perform delete-on-cleanup when FspCleanupDelete is set.
-        if (flags & FSP_CLEANUP_DELETE) != 0 && !session.global_read_only {
+        if is_delete {
             let delete_target = if !file_name.is_null() {
                 let raw = unsafe { utf16_to_string(file_name) };
                 if !raw.is_empty() {
@@ -1971,6 +3392,8 @@ unsafe extern "C" fn cb_cleanup(
             } = delete_target
             {
                 if !read_only && !rel_path.is_empty() {
+                    session.invalidate_recent_small_data(vol_id, &rel_path, ctx.is_dir);
+                    session.sync_pending_path(vol_id, &rel_path);
                     let res = if ctx.is_dir {
                         session.rpc_rmdir(vol_id, &rel_path)
                     } else {
@@ -1984,6 +3407,10 @@ unsafe extern "C" fn cb_cleanup(
                             status = st,
                             "delete during WinFsp Cleanup failed"
                         );
+                    } else {
+                        session
+                            .meta_cache
+                            .on_remove(vol_id, &rel_path, ctx.is_dir, Instant::now());
                     }
                 }
             }
@@ -2000,14 +3427,85 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
         let ctx = unsafe { Box::from_raw(file_context as *mut RwFileContext) };
         if let Some(session) = unsafe { session_ref(file_system) } {
             session.touch_activity();
-            if let Some(h) = ctx.current_handle() {
-                if let Err(st) = session.rpc_release(h.vol_id, h.fh) {
-                    debug!(
-                        vol_id = h.vol_id,
-                        fh = h.fh,
-                        status = st,
-                        "OP_RELEASE during WinFsp Close returned error"
+
+            // Safety net if a deferred create reached Close without Cleanup.
+            if let Some(ref slot) = ctx.pending_create {
+                let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let PendingCreateState::Pending {
+                    vol_id,
+                    rel_path,
+                    mode,
+                    buf,
+                    mtime_sec,
+                } = &mut *st
+                {
+                    let v = *vol_id;
+                    let p = rel_path.clone();
+                    let m = *mode;
+                    let data = std::mem::take(buf);
+                    let mt = *mtime_sec;
+                    *st = PendingCreateState::Submitted;
+                    drop(st);
+                    session
+                        .active_pending
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(v, p.clone()));
+                    let mut wc_flags = WRITE_CLOSE_SET_MTIME;
+                    if !data.is_empty() {
+                        wc_flags |= WRITE_CLOSE_HAS_DATA;
+                    }
+                    session.create_batcher.enqueue(
+                        v,
+                        BatchCreateWriteCloseItem {
+                            rel_path: p,
+                            mode: m,
+                            flags: PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL,
+                            write_close_flags: wc_flags,
+                            mtime_sec: mt,
+                            mtime_nsec: 0,
+                            data,
+                        },
                     );
+                    return;
+                }
+            }
+
+            // Fast path: if only a single small buffered write remains and no inflight tasks,
+            // combine Write + Release into a single `OP_WRITE_CLOSE` RPC.
+            let combined_done = {
+                let mut pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
+                if !pipe.buf.is_empty()
+                    && pipe.inflight.is_empty()
+                    && pipe.first_err.is_none()
+                    && pipe.buf.len() <= MAX_IO_CHUNK
+                {
+                    if let Some(h) = ctx.current_handle() {
+                        let data = std::mem::take(&mut pipe.buf);
+                        let off = pipe.buf_offset;
+                        drop(pipe);
+                        let _ = session.rpc_write_close(
+                            h.vol_id,
+                            h.fh,
+                            off,
+                            &data,
+                            now_epoch_secs(),
+                        );
+                        *ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+
+            if !combined_done {
+                let _ = session.drain_writes(&ctx);
+                if let Some(h) = ctx.current_handle() {
+                    // Enqueue handle release onto background `OP_BATCH_RELEASE` worker (0ms return).
+                    session.release_batcher.enqueue(h.vol_id, h.fh);
                 }
             }
         }
@@ -2046,6 +3544,30 @@ unsafe extern "C" fn cb_read(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
 
+        // Zero-RPC memory read fast-path for recently-created small files (e.g. AV scanner reads).
+        if let Some(ref inline_data) = ctx.inline_read_data {
+            if offset >= inline_data.len() as u64 {
+                return STATUS_END_OF_FILE;
+            }
+            let start = offset as usize;
+            let n = (inline_data.len() - start).min(length as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    inline_data.as_ptr().add(start),
+                    buffer as *mut u8,
+                    n,
+                );
+                *p_bytes_transferred = n as u32;
+            }
+            session.counters.add_read_bytes(n as u64);
+            return STATUS_SUCCESS;
+        }
+
+        // Ensure any buffered/in-flight writes on this handle are visible before reading.
+        if let Err(st) = session.drain_writes(ctx) {
+            return st;
+        }
+
         let handle = match session.ensure_open_fh(ctx, false) {
             Ok(h) => h,
             Err(st) if ctx.is_symlink => {
@@ -2076,37 +3598,199 @@ unsafe extern "C" fn cb_read(
             Err(st) => return st,
         };
 
+        let known_size = ctx.get_cached_attr().map(|a| a.size);
         let mut remaining = length as usize;
         let mut cur_offset = offset;
         let mut total_read = 0usize;
-        let mut chunk_buf = Vec::new();
 
         while remaining > 0 {
-            let chunk_len = remaining.min(MAX_IO_CHUNK) as u32;
-            if let Err(st) =
-                session.rpc_read(handle.vol_id, handle.fh, cur_offset, chunk_len, &mut chunk_buf)
-            {
-                if total_read > 0 {
-                    break;
+            let chunk_len = remaining.min(MAX_IO_CHUNK);
+
+            // Sequential prefetch fast-path for >= 64 KiB reads (256 KiB buffered / 1 MiB direct).
+            if chunk_len >= READ_PREFETCH_MIN_CHUNK {
+                if let Some(ref pf) = ctx.prefetch {
+                    let stripe_chunk = chunk_len.min(READ_PREFETCH_WINDOW);
+                    let mut served_from_pf = false;
+                    let mut hit_eof = false;
+
+                    loop {
+                        match pf.lookup_or_plan(cur_offset, stripe_chunk, known_size) {
+                            PrefetchLookup::Hit(slice) => {
+                                let got = slice.len.min(remaining);
+                                if got > 0 {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            slice.as_slice().as_ptr(),
+                                            (buffer as *mut u8).add(total_read),
+                                            got,
+                                        );
+                                    }
+                                    total_read += got;
+                                    cur_offset = cur_offset.saturating_add(got as u64);
+                                    remaining -= got;
+                                    let stripe = (cur_offset.saturating_sub(1))
+                                        / READ_PREFETCH_WINDOW as u64;
+                                    session.spawn_ahead_prefetch(
+                                        handle,
+                                        pf,
+                                        &ctx.write_epoch,
+                                        stripe,
+                                        known_size,
+                                    );
+                                } else {
+                                    hit_eof = true;
+                                }
+                                if got < stripe_chunk {
+                                    hit_eof = true;
+                                }
+                                served_from_pf = true;
+                                break;
+                            }
+                            PrefetchLookup::WaitInflight => {
+                                session.rt.block_on(pf.inflight_notify().notified());
+                                continue;
+                            }
+                            PrefetchLookup::FetchPrefetch {
+                                offset: fetch_off,
+                                len: fetch_len,
+                            } => {
+                                let expected_epoch = ctx.write_epoch.load(Ordering::Acquire);
+                                let mut buf = session.prefetch_pool.take();
+                                match session.rpc_read(
+                                    handle.vol_id,
+                                    handle.fh,
+                                    fetch_off,
+                                    fetch_len as u32,
+                                    &mut buf,
+                                ) {
+                                    Ok(()) => {
+                                        let matched =
+                                            ctx.write_epoch.load(Ordering::Acquire) == expected_epoch;
+                                        let arc = Arc::new(buf);
+                                        let rel = cur_offset.saturating_sub(fetch_off) as usize;
+                                        let avail = arc.len().saturating_sub(rel);
+                                        let got = avail.min(stripe_chunk).min(remaining);
+                                        if got > 0 {
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    arc.as_ptr().add(rel),
+                                                    (buffer as *mut u8).add(total_read),
+                                                    got,
+                                                );
+                                            }
+                                            total_read += got;
+                                            cur_offset = cur_offset.saturating_add(got as u64);
+                                            remaining -= got;
+                                        } else {
+                                            hit_eof = true;
+                                        }
+                                        if got < stripe_chunk {
+                                            hit_eof = true;
+                                        }
+                                        pf.complete_prefetch_arc(
+                                            fetch_off,
+                                            fetch_len,
+                                            arc,
+                                            matched,
+                                        );
+                                        if !hit_eof {
+                                            let stripe = fetch_off / READ_PREFETCH_WINDOW as u64;
+                                            session.spawn_ahead_prefetch(
+                                                handle,
+                                                pf,
+                                                &ctx.write_epoch,
+                                                stripe,
+                                                known_size,
+                                            );
+                                        }
+                                        served_from_pf = true;
+                                        break;
+                                    }
+                                    Err(st) => {
+                                        session.prefetch_pool.put(buf);
+                                        pf.abort_prefetch(fetch_off);
+                                        if total_read > 0 {
+                                            hit_eof = true;
+                                            served_from_pf = true;
+                                            break;
+                                        }
+                                        return st;
+                                    }
+                                }
+                            }
+                            PrefetchLookup::PassThrough => {
+                                // For aligned 1 MiB sequential reads, `lookup_or_plan` arms
+                                // read-ahead on the 2nd consecutive 1 MiB read; trigger ahead
+                                // stripes immediately in parallel with this pass-through RPC!
+                                if stripe_chunk == READ_PREFETCH_WINDOW
+                                    && (cur_offset & (READ_PREFETCH_WINDOW as u64 - 1)) == 0
+                                {
+                                    let stripe = cur_offset / READ_PREFETCH_WINDOW as u64;
+                                    session.spawn_ahead_prefetch(
+                                        handle,
+                                        pf,
+                                        &ctx.write_epoch,
+                                        stripe,
+                                        known_size,
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if served_from_pf {
+                        if hit_eof {
+                            break;
+                        }
+                        continue;
+                    }
                 }
-                return st;
             }
-            let got = chunk_buf.len().min(chunk_len as usize);
-            if got == 0 {
-                break;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    chunk_buf.as_ptr(),
-                    (buffer as *mut u8).add(total_read),
-                    got,
-                );
-            }
-            total_read += got;
-            cur_offset = cur_offset.saturating_add(got as u64);
-            remaining -= got;
-            if got < chunk_len as usize {
-                break;
+
+            // Direct pass-through read using thread-local reusable scratch buffer (zero alloc).
+            let rpc_len = chunk_len.min(READ_PREFETCH_WINDOW) as u32;
+            let got_res = THREAD_IO_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                match session.rpc_read(handle.vol_id, handle.fh, cur_offset, rpc_len, &mut scratch)
+                {
+                    Ok(()) => {
+                        let got = scratch.len().min(rpc_len as usize);
+                        if got > 0 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    scratch.as_ptr(),
+                                    (buffer as *mut u8).add(total_read),
+                                    got,
+                                );
+                            }
+                        }
+                        if scratch.capacity() > 4 * 1024 * 1024 {
+                            scratch.clear();
+                            scratch.shrink_to(READ_PREFETCH_WINDOW);
+                        }
+                        Ok(got)
+                    }
+                    Err(st) => Err(st),
+                }
+            });
+
+            match got_res {
+                Ok(0) => break,
+                Ok(got) => {
+                    total_read += got;
+                    cur_offset = cur_offset.saturating_add(got as u64);
+                    remaining -= got;
+                    if got < rpc_len as usize {
+                        break;
+                    }
+                }
+                Err(st) => {
+                    if total_read > 0 {
+                        break;
+                    }
+                    return st;
+                }
             }
         }
 
@@ -2154,6 +3838,103 @@ unsafe extern "C" fn cb_write(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
 
+        let target = ctx.snapshot_target();
+        let ResolvedTarget::VolumePath {
+            vol_id,
+            rel_path,
+            read_only,
+        } = target
+        else {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        };
+        if read_only {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
+
+        // Fast path: buffer small sequential writes into deferred `PendingCreate` with 0 RPCs.
+        if let Some(ref slot) = ctx.pending_create {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let PendingCreateState::Pending {
+                buf, mtime_sec, ..
+            } = &mut *st
+            {
+                let cur_size = buf.len() as u64;
+                let (eff_off, eff_len) = if write_to_end_of_file != 0 {
+                    (cur_size, length as usize)
+                } else if constrained_io != 0 {
+                    if offset >= cur_size {
+                        drop(st);
+                        if !file_info.is_null() {
+                            if let Some(attr) = ctx.get_cached_attr() {
+                                unsafe {
+                                    *file_info = stat_attr_to_file_info(
+                                        &attr,
+                                        false,
+                                        session.ignore_permissions,
+                                    );
+                                }
+                            }
+                        }
+                        return STATUS_SUCCESS;
+                    }
+                    (offset, (cur_size - offset).min(u64::from(length)) as usize)
+                } else {
+                    (offset, length as usize)
+                };
+
+                if eff_len == 0 {
+                    drop(st);
+                    if !file_info.is_null() {
+                        if let Some(attr) = ctx.get_cached_attr() {
+                            unsafe {
+                                *file_info = stat_attr_to_file_info(
+                                    &attr,
+                                    false,
+                                    session.ignore_permissions,
+                                );
+                            }
+                        }
+                    }
+                    return STATUS_SUCCESS;
+                }
+                if buffer.is_null() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                let new_end = eff_off.saturating_add(eff_len as u64);
+                if eff_off == cur_size && new_end <= PENDING_CREATE_MAX_BYTES as u64 {
+                    let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, eff_len) };
+                    buf.extend_from_slice(src);
+                    let now_s = now_epoch_secs();
+                    *mtime_sec = now_s;
+                    drop(st);
+
+                    ctx.dirty.store(true, Ordering::Release);
+                    session.counters.add_write_bytes(eff_len as u64);
+                    unsafe {
+                        *p_bytes_transferred = eff_len as u32;
+                    }
+                    let updated = ctx.update_cached_write(new_end, now_s);
+                    session
+                        .meta_cache
+                        .on_write_update(vol_id, &rel_path, new_end, now_s, Instant::now());
+                    if !file_info.is_null() {
+                        if let Some(attr) = updated {
+                            unsafe {
+                                *file_info = stat_attr_to_file_info(
+                                    &attr,
+                                    false,
+                                    session.ignore_permissions,
+                                );
+                            }
+                        }
+                    }
+                    return STATUS_SUCCESS;
+                }
+                // Oversized or non-sequential write: drop lock and materialize below.
+            }
+        }
+
         let handle = match session.ensure_open_fh(ctx, true) {
             Ok(h) => h,
             Err(st) => return st,
@@ -2161,11 +3942,18 @@ unsafe extern "C" fn cb_write(
 
         let (effective_offset, effective_len) =
             if write_to_end_of_file != 0 || constrained_io != 0 {
-                let cur_attr = match session
-                    .rpc_getattr(NodeTarget::Handle(HandleTarget::new(handle.vol_id, handle.fh)))
-                {
-                    Ok(a) => a,
-                    Err(st) => return st,
+                let cur_attr = match ctx.get_cached_attr() {
+                    Some(a) => a,
+                    None => match session.rpc_getattr(NodeTarget::Handle(HandleTarget::new(
+                        handle.vol_id,
+                        handle.fh,
+                    ))) {
+                        Ok(a) => {
+                            ctx.set_cached_attr(a);
+                            a
+                        }
+                        Err(st) => return st,
+                    },
                 };
                 if write_to_end_of_file != 0 {
                     (cur_attr.size, length as usize)
@@ -2192,9 +3980,7 @@ unsafe extern "C" fn cb_write(
 
         if effective_len == 0 {
             if !file_info.is_null() {
-                if let Ok(attr) = session
-                    .rpc_getattr(NodeTarget::Handle(HandleTarget::new(handle.vol_id, handle.fh)))
-                {
+                if let Some(attr) = ctx.get_cached_attr() {
                     unsafe {
                         *file_info =
                             stat_attr_to_file_info(&attr, false, session.ignore_permissions);
@@ -2207,53 +3993,87 @@ unsafe extern "C" fn cb_write(
             return STATUS_INVALID_PARAMETER;
         }
 
+        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        ctx.invalidate_read_prefetch();
         let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, effective_len) };
-        let mut total_written = 0usize;
-        let mut cur_offset = effective_offset;
-        let mut resp_buf = Vec::new();
 
-        while total_written < src.len() {
-            let end = (total_written + MAX_IO_CHUNK).min(src.len());
-            let chunk = &src[total_written..end];
-            let written = match session.rpc_write(
-                handle.vol_id,
-                handle.fh,
-                cur_offset,
-                chunk,
-                &mut resp_buf,
-            ) {
-                Ok(n) => n as usize,
-                Err(st) => {
-                    if total_written > 0 {
-                        break;
-                    }
+        // Coalesced + bounded async pipelined write path (up to 6 x 1 MiB in-flight writes).
+        {
+            let mut pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = pipe.first_err.take() {
+                return err;
+            }
+            let contiguous =
+                !pipe.buf.is_empty() && pipe.buf_offset.saturating_add(pipe.buf.len() as u64) == effective_offset;
+            if !pipe.buf.is_empty() && !contiguous {
+                let old_off = pipe.buf_offset;
+                let old_data = std::mem::take(&mut pipe.buf);
+                if let Err(st) = session.submit_async_write(&mut pipe, handle, old_off, old_data) {
                     return st;
                 }
-            };
-            if written == 0 {
-                break;
             }
-            total_written += written;
-            cur_offset = cur_offset.saturating_add(written as u64);
-            if written < chunk.len() {
-                break;
+
+            let mut src_off = 0usize;
+            let mut cur_off = effective_offset;
+            while src_off < src.len() {
+                if pipe.buf.is_empty() && src.len() - src_off >= WRITE_COALESCE_BYTES {
+                    let take = (src.len() - src_off).min(WRITE_COALESCE_BYTES);
+                    let chunk = src[src_off..src_off + take].to_vec();
+                    if let Err(st) = session.submit_async_write(&mut pipe, handle, cur_off, chunk) {
+                        return st;
+                    }
+                    src_off += take;
+                    cur_off = cur_off.saturating_add(take as u64);
+                } else {
+                    if pipe.buf.is_empty() {
+                        pipe.buf_offset = cur_off;
+                    }
+                    let room = WRITE_COALESCE_BYTES.saturating_sub(pipe.buf.len());
+                    let take = (src.len() - src_off).min(room);
+                    pipe.buf.extend_from_slice(&src[src_off..src_off + take]);
+                    src_off += take;
+                    cur_off = cur_off.saturating_add(take as u64);
+                    if pipe.buf.len() >= WRITE_COALESCE_BYTES {
+                        let flush_off = pipe.buf_offset;
+                        let flush_data = std::mem::take(&mut pipe.buf);
+                        if let Err(st) =
+                            session.submit_async_write(&mut pipe, handle, flush_off, flush_data)
+                        {
+                            return st;
+                        }
+                    }
+                }
             }
         }
 
-        if total_written > 0 {
-            ctx.dirty.store(true, Ordering::Release);
-            session.counters.add_write_bytes(total_written as u64);
-        }
+        let new_end = effective_offset.saturating_add(effective_len as u64);
+        let now_s = now_epoch_secs();
+        ctx.dirty.store(true, Ordering::Release);
+        session.counters.add_write_bytes(effective_len as u64);
         unsafe {
-            *p_bytes_transferred = total_written as u32;
+            *p_bytes_transferred = effective_len as u32;
         }
 
+        let updated = ctx.update_cached_write(new_end, now_s);
+        session
+            .meta_cache
+            .on_write_update(vol_id, &rel_path, new_end, now_s, Instant::now());
+
+        // Populate FileInfo directly from locally updated attributes (eliminating the extra
+        // `OP_GETATTR` RTT that previously doubled latency on every single Write).
         if !file_info.is_null() {
-            let attr = match session
-                .rpc_getattr(NodeTarget::Handle(HandleTarget::new(handle.vol_id, handle.fh)))
-            {
-                Ok(a) => a,
-                Err(st) => return st,
+            let attr = match updated {
+                Some(a) => a,
+                None => match session.rpc_getattr(NodeTarget::Handle(HandleTarget::new(
+                    handle.vol_id,
+                    handle.fh,
+                ))) {
+                    Ok(a) => {
+                        ctx.set_cached_attr(a);
+                        a
+                    }
+                    Err(st) => return st,
+                },
             };
             unsafe {
                 *file_info = stat_attr_to_file_info(&attr, false, session.ignore_permissions);
@@ -2277,6 +4097,8 @@ unsafe extern "C" fn cb_flush(
         // WinFsp passes NULL FileContext when flushing the entire volume.
         if file_context.is_null() {
             if !session.global_read_only {
+                session.materialize_all_pending();
+                session.create_batcher.flush_blocking(&session.rt);
                 let vol_ids: Vec<u32> = session
                     .volumes
                     .iter()
@@ -2312,8 +4134,10 @@ unsafe extern "C" fn cb_flush(
             } => {
                 if ctx.is_dir {
                     if !file_info.is_null() {
-                        if let Ok(attr) =
-                            session.rpc_getattr(NodeTarget::Path(PathTarget::new(vol_id, rel_path)))
+                        if let Ok(attr) = ctx
+                            .get_cached_attr()
+                            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+                            .or_else(|_| session.lookup_cached(vol_id, &rel_path))
                         {
                             unsafe {
                                 *file_info = stat_attr_to_file_info(
@@ -2325,6 +4149,24 @@ unsafe extern "C" fn cb_flush(
                         }
                     }
                     return STATUS_SUCCESS;
+                }
+
+                // Explicit FlushFileBuffers/os.fsync must materialize deferred creates and
+                // drain all buffered/in-flight writes before syncing on the guest.
+                if let Some(ref slot) = ctx.pending_create {
+                    match session.materialize_slot(slot) {
+                        Ok(Some(h)) => {
+                            let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(h);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(st) => return st,
+                    }
+                }
+                if let Err(st) = session.drain_writes(ctx) {
+                    return st;
                 }
 
                 let handle = ctx.current_handle();
@@ -2343,11 +4185,14 @@ unsafe extern "C" fn cb_flush(
                 }
 
                 if !file_info.is_null() {
-                    let node_target = match handle {
-                        Some(h) => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-                        None => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
-                    };
-                    if let Ok(attr) = session.rpc_getattr(node_target) {
+                    let attr_opt = ctx.get_cached_attr().or_else(|| {
+                        let node_target = match handle {
+                            Some(h) => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
+                            None => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+                        };
+                        session.rpc_getattr(node_target).ok()
+                    });
+                    if let Some(attr) = attr_opt {
                         unsafe {
                             *file_info = stat_attr_to_file_info(
                                 &attr,
@@ -2390,14 +4235,20 @@ unsafe extern "C" fn cb_get_file_info(
                 rel_path,
                 read_only,
             } => {
-                let node_target = match ctx.current_handle() {
-                    Some(h) => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-                    None => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
-                };
-                let attr = match session.rpc_getattr(node_target) {
+                // Fast path: return locally maintained handle/cache attributes without an RPC RTT.
+                if let Some(attr) = ctx.get_cached_attr() {
+                    session.counters.inc_cache_hits();
+                    unsafe {
+                        *file_info =
+                            stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                let attr = match session.lookup_cached(vol_id, &rel_path) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
+                ctx.set_cached_attr(attr);
                 unsafe {
                     *file_info =
                         stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
@@ -2444,9 +4295,21 @@ unsafe extern "C" fn cb_set_basic_info(
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
+        if let Some(ref slot) = ctx.pending_create {
+            if let Ok(Some(h)) = session.materialize_slot(slot) {
+                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(h);
+                }
+            }
+        }
+        if let Err(st) = session.drain_writes(ctx) {
+            return st;
+        }
+
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
         };
 
         let mut valid = 0u32;
@@ -2483,7 +4346,10 @@ unsafe extern "C" fn cb_set_basic_info(
             && file_attributes != 0
             && file_attributes != u32::MAX
         {
-            if let Ok(cur) = session.rpc_getattr(node_target.clone()) {
+            let cur_opt = ctx
+                .get_cached_attr()
+                .or_else(|| session.rpc_getattr(node_target.clone()).ok());
+            if let Some(cur) = cur_opt {
                 let want_ro = (file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
                 let cur_writable = (cur.mode & 0o222) != 0;
                 if want_ro && cur_writable {
@@ -2515,7 +4381,6 @@ unsafe extern "C" fn cb_set_basic_info(
             match session.rpc_setattr(&req) {
                 Ok(a) => a,
                 Err(st) if (valid & SETATTR_CRTIME) != 0 => {
-                    // Retry without SETATTR_CRTIME if target filesystem/agent rejects birth-time writes.
                     let reduced = valid & !SETATTR_CRTIME;
                     if reduced != 0 {
                         let retry_req = SetattrReq {
@@ -2527,7 +4392,11 @@ unsafe extern "C" fn cb_set_basic_info(
                             Err(st2) => return st2,
                         }
                     } else {
-                        match session.rpc_getattr(node_target) {
+                        match ctx
+                            .get_cached_attr()
+                            .ok_or(st)
+                            .or_else(|_| session.rpc_getattr(node_target))
+                        {
                             Ok(a) => a,
                             Err(_) => return st,
                         }
@@ -2536,11 +4405,19 @@ unsafe extern "C" fn cb_set_basic_info(
                 Err(st) => return st,
             }
         } else {
-            match session.rpc_getattr(node_target) {
-                Ok(a) => a,
-                Err(st) => return st,
+            match ctx.get_cached_attr() {
+                Some(a) => a,
+                None => match session.rpc_getattr(node_target) {
+                    Ok(a) => a,
+                    Err(st) => return st,
+                },
             }
         };
+
+        ctx.set_cached_attr(attr);
+        session
+            .meta_cache
+            .insert_attr(vol_id, &rel_path, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -2588,17 +4465,50 @@ unsafe extern "C" fn cb_set_file_size(
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
+        // Fast no-op for growing AllocationSize (very common right before writing on Windows).
+        if set_allocation_size != 0 {
+            if let Some(cur_attr) = ctx.get_cached_attr() {
+                if new_size >= cur_attr.size {
+                    if !file_info.is_null() {
+                        unsafe {
+                            *file_info = stat_attr_to_file_info(
+                                &cur_attr,
+                                false,
+                                session.ignore_permissions,
+                            );
+                        }
+                    }
+                    return STATUS_SUCCESS;
+                }
+            }
+        }
+
+        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        ctx.invalidate_read_prefetch();
+        if let Some(ref slot) = ctx.pending_create {
+            if let Ok(Some(h)) = session.materialize_slot(slot) {
+                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(h);
+                }
+            }
+        }
+        if let Err(st) = session.drain_writes(ctx) {
+            return st;
+        }
+
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
         };
 
-        // For SetAllocationSize, only truncate when shrinking below current FileSize;
-        // growing AllocationSize does not change logical FileSize on Windows.
         if set_allocation_size != 0 {
-            let cur_attr = match session.rpc_getattr(node_target.clone()) {
-                Ok(a) => a,
-                Err(st) => return st,
+            let cur_attr = match ctx.get_cached_attr() {
+                Some(a) => a,
+                None => match session.rpc_getattr(node_target.clone()) {
+                    Ok(a) => a,
+                    Err(st) => return st,
+                },
             };
             if new_size >= cur_attr.size {
                 if !file_info.is_null() {
@@ -2631,6 +4541,10 @@ unsafe extern "C" fn cb_set_file_size(
             Err(st) => return st,
         };
         ctx.dirty.store(true, Ordering::Release);
+        ctx.set_cached_attr(attr);
+        session
+            .meta_cache
+            .insert_attr(vol_id, &rel_path, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -2690,6 +4604,18 @@ unsafe extern "C" fn cb_can_delete(
         }
 
         if ctx.is_dir {
+            session.sync_pending_dir(vol_id, &rel_path);
+            if let Some(snap) = session
+                .meta_cache
+                .get_dir_membership(vol_id, &rel_path, Instant::now())
+            {
+                if !snap.children_by_lower.is_empty() {
+                    return STATUS_DIRECTORY_NOT_EMPTY;
+                }
+                if snap.known_complete {
+                    return STATUS_SUCCESS;
+                }
+            }
             let entries = match session.rpc_list_dir(vol_id, &rel_path, true) {
                 Ok(e) => e,
                 Err(st) => return st,
@@ -2767,6 +4693,22 @@ unsafe extern "C" fn cb_rename(
             return STATUS_SUCCESS;
         }
 
+        if let Some(ref slot) = ctx.pending_create {
+            if let Ok(Some(h)) = session.materialize_slot(slot) {
+                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(h);
+                }
+            }
+        }
+        if let Err(st) = session.drain_writes(ctx) {
+            return st;
+        }
+        session.invalidate_recent_small_data(old_vol, &old_rel, ctx.is_dir);
+        session.invalidate_recent_small_data(new_vol, &new_rel, ctx.is_dir);
+        session.sync_pending_path(old_vol, &old_rel);
+        session.sync_pending_path(new_vol, &new_rel);
+
         // Allow case-only renames on case-insensitive APFS/HFS+ even when ReplaceIfExists == 0.
         let flags = if replace_if_exists == 0 && !old_rel.eq_ignore_ascii_case(&new_rel) {
             PROTO_RENAME_NOREPLACE
@@ -2778,6 +4720,9 @@ unsafe extern "C" fn cb_rename(
             return st;
         }
 
+        session
+            .meta_cache
+            .on_rename(old_vol, &old_rel, &new_rel, ctx.is_dir, Instant::now());
         ctx.set_target(ResolvedTarget::VolumePath {
             vol_id: new_vol,
             rel_path: new_rel,
@@ -2857,52 +4802,47 @@ unsafe extern "C" fn cb_read_directory(
             return STATUS_NOT_A_DIRECTORY;
         }
 
-        let mut cache_guard = ctx.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if marker.is_null() || cache_guard.is_none() {
-            let target = ctx.snapshot_target();
-            let entries = match session.load_dir_entries(&target) {
-                Ok(e) => e,
-                Err(st) => return st,
-            };
-            *cache_guard = Some(entries);
-        } else {
-            session.counters.inc_cache_hits();
-        }
-
-        let entries = cache_guard.as_deref().unwrap_or(&[]);
-        let start_idx = if marker.is_null() {
-            0
-        } else {
-            let marker_str = unsafe { utf16_to_string(marker) };
-            entries
-                .iter()
-                .position(|e| e.display_name == marker_str)
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .position(|e| e.display_name.eq_ignore_ascii_case(&marker_str))
-                })
-                .map(|idx| idx + 1)
-                .unwrap_or(entries.len())
+        let snap = {
+            let mut cache_guard = ctx.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if marker.is_null() || cache_guard.is_none() {
+                let target = ctx.snapshot_target();
+                let loaded = match session.load_dir_snapshot(&target, ctx.get_cached_attr()) {
+                    Ok(s) => s,
+                    Err(st) => return st,
+                };
+                *cache_guard = Some(Arc::clone(&loaded));
+                loaded
+            } else {
+                session.counters.inc_cache_hits();
+                Arc::clone(cache_guard.as_ref().unwrap())
+            }
         };
 
-        // Scratch 8-byte aligned buffer for FSP_FSCTL_DIR_INFO + trailing FileNameBuf.
-        let mut scratch: Vec<u64> = Vec::with_capacity(
-            (size_of::<FSP_FSCTL_DIR_INFO>() + MAX_WIN_COMPONENT_WCHARS * size_of::<u16>())
-                .div_ceil(size_of::<u64>()),
-        );
+        // O(1) pagination using `FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET`.
+        let start_idx = if marker.is_null() {
+            0usize
+        } else {
+            marker as usize
+        };
 
-        for entry in &entries[start_idx..] {
+        // Stack-allocated 8-byte aligned scratch buffer (640 bytes >= 104 + 255*2 = 614 bytes).
+        const _: () = assert!(
+            size_of::<FSP_FSCTL_DIR_INFO>() + MAX_WIN_COMPONENT_WCHARS * size_of::<u16>()
+                <= 80 * size_of::<u64>()
+        );
+        let mut scratch = [0u64; 80];
+
+        for (idx, entry) in snap.entries.iter().enumerate().skip(start_idx) {
             let name_bytes = entry.name_u16.len() * size_of::<u16>();
             let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_bytes;
             let words = total_bytes.div_ceil(size_of::<u64>());
-            scratch.clear();
-            scratch.resize(words, 0u64);
+            scratch[..words].fill(0);
 
             let dir_info_ptr = scratch.as_mut_ptr() as *mut FSP_FSCTL_DIR_INFO;
             unsafe {
                 (*dir_info_ptr).Size = total_bytes as u16;
                 (*dir_info_ptr).FileInfo = entry.file_info;
+                (*dir_info_ptr).Padding.NextOffset = (idx + 1) as u64;
                 let dst_name = (*dir_info_ptr).FileNameBuf.as_mut_ptr();
                 std::ptr::copy_nonoverlapping(
                     entry.name_u16.as_ptr(),
@@ -2967,10 +4907,7 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
                 let Some(vol) = session.find_volume_by_component(&child_name) else {
                     return STATUS_OBJECT_NAME_NOT_FOUND;
                 };
-                let fi = match session.rpc_getattr(NodeTarget::Path(PathTarget::new(
-                    vol.vol_id,
-                    String::new(),
-                ))) {
+                let fi = match session.lookup_cached(vol.vol_id, "") {
                     Ok(attr) => {
                         let mut info =
                             stat_attr_to_file_info(&attr, vol.read_only, session.ignore_permissions);
@@ -2991,7 +4928,7 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
                     Ok(p) => p,
                     Err(errno) => return posix_errno_to_ntstatus(errno),
                 };
-                let attr = match session.rpc_lookup(vol_id, &child_rel) {
+                let attr = match session.lookup_cached(vol_id, &child_rel) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
@@ -3000,20 +4937,22 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
             }
         };
 
-        let name_u16: Vec<u16> = display_name
-            .encode_utf16()
-            .take(MAX_WIN_COMPONENT_WCHARS)
-            .collect();
-        let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_u16.len() * size_of::<u16>();
+        let mut name_buf = [0u16; MAX_WIN_COMPONENT_WCHARS];
+        let mut name_len = 0usize;
+        for u in display_name.encode_utf16().take(MAX_WIN_COMPONENT_WCHARS) {
+            name_buf[name_len] = u;
+            name_len += 1;
+        }
+        let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_len * size_of::<u16>();
 
         unsafe {
             (*dir_info).Size = total_bytes as u16;
             (*dir_info).FileInfo = file_info;
             (*dir_info).Padding = Default::default();
             std::ptr::copy_nonoverlapping(
-                name_u16.as_ptr(),
+                name_buf.as_ptr(),
                 (*dir_info).FileNameBuf.as_mut_ptr(),
-                name_u16.len(),
+                name_len,
             );
         }
         STATUS_SUCCESS

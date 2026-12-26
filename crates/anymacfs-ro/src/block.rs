@@ -2,7 +2,8 @@
 
 //! Host file / raw block device `BlockSource` and bounded LRU block cache.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,14 +23,32 @@ pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// large sequential reads from evicting hot metadata blocks.
 const BYPASS_CACHE_BLOCKS: usize = 4;
 
+/// Maximum scratch buffer retained per thread for misaligned block-device reads (`4 MiB`).
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Number of independent LRU shards used for high-concurrency block caching.
+const NUM_SHARDS: usize = 16;
+
+/// Small caches (`<= 64` entries) use a single shard to preserve exact global LRU ordering.
+const SINGLE_SHARD_THRESHOLD: usize = 64;
+
+/// Sentinel index for empty intrusive doubly-linked list links.
+const SENTINEL: usize = usize::MAX;
+
+thread_local! {
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Thread-safe, strictly read-only positional reader over a host regular file
-/// or Linux raw block device.
+/// or raw block device.
 pub struct HostBlockSource {
     file: File,
     path: PathBuf,
     len: u64,
     sector_size: u32,
     is_block_device: bool,
+    #[cfg(target_os = "windows")]
+    overlapped: bool,
 }
 
 impl HostBlockSource {
@@ -38,9 +57,14 @@ impl HostBlockSource {
     /// On Linux block devices, queries `BLKGETSIZE64` for the true byte length
     /// (since `metadata().len()` returns `0`) and `BLKSSZGET` for the logical
     /// sector size.
+    ///
+    /// On Windows, probes device geometry on a synchronous handle first and then
+    /// re-opens with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` so concurrent
+    /// reads bypass Windows `FILE_OBJECT->Lock` serialization (falling back to the
+    /// synchronous handle if overlapped open fails).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
+        let sync_file = File::open(path)?;
+        let meta = sync_file.metadata()?;
         if meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -48,13 +72,37 @@ impl HostBlockSource {
             ));
         }
 
-        let (len, sector_size, is_block_device) = probe_device_geometry(&file, path, &meta)?;
+        let (len, sector_size, is_block_device) = probe_device_geometry(&sync_file, path, &meta)?;
+
+        #[cfg(target_os = "windows")]
+        let (file, overlapped) = {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
+            };
+
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)
+                .open(path)
+            {
+                Ok(ov_file) => (ov_file, true),
+                Err(_) => (sync_file, false),
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let file = sync_file;
+
         Ok(Self {
             file,
             path: path.to_path_buf(),
             len,
             sector_size,
             is_block_device,
+            #[cfg(target_os = "windows")]
+            overlapped,
         })
     }
 
@@ -64,6 +112,18 @@ impl HostBlockSource {
 
     pub fn is_block_device(&self) -> bool {
         self.is_block_device
+    }
+
+    #[inline]
+    fn read_exact_at_file(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            read_exact_at(&self.file, buf, offset, self.overlapped)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            read_exact_at(&self.file, buf, offset)
+        }
     }
 
     fn read_raw(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -83,17 +143,36 @@ impl HostBlockSource {
                     let span = usize::try_from(end_aligned - start_aligned).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "aligned read too large")
                     })?;
-                    let mut tmp = vec![0u8; span];
-                    read_exact_at(&self.file, &mut tmp, start_aligned)?;
                     let head = usize::try_from(offset - start_aligned).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "offset delta overflow")
                     })?;
+
+                    if span <= MAX_RETAINED_SCRATCH_BYTES {
+                        return SCRATCH.with(|cell| {
+                            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                                if scratch.len() < span {
+                                    scratch.resize(span, 0);
+                                }
+                                self.read_exact_at_file(&mut scratch[..span], start_aligned)?;
+                                buf.copy_from_slice(&scratch[head..head + buf.len()]);
+                                Ok(())
+                            } else {
+                                let mut tmp = vec![0u8; span];
+                                self.read_exact_at_file(&mut tmp, start_aligned)?;
+                                buf.copy_from_slice(&tmp[head..head + buf.len()]);
+                                Ok(())
+                            }
+                        });
+                    }
+
+                    let mut tmp = vec![0u8; span];
+                    self.read_exact_at_file(&mut tmp, start_aligned)?;
                     buf.copy_from_slice(&tmp[head..head + buf.len()]);
                     return Ok(());
                 }
             }
         }
-        read_exact_at(&self.file, buf, offset)
+        self.read_exact_at_file(buf, offset)
     }
 }
 
@@ -254,7 +333,129 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+struct ThreadEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ThreadEvent {
+    fn new() -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: Passing null security attributes and name with manual-reset = 1 and
+        // initial-state = 0 creates an unnamed event handle owned exclusively by this thread.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThreadEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid event handle created by `CreateEventW` and owned by
+            // this `ThreadEvent` instance; no other references outlive this thread-local drop.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static OVERLAPPED_EVENT: RefCell<Option<ThreadEvent>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn read_exact_at_overlapped(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_IO_PENDING};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+
+    // Keep per-call chunk below 2 GiB and 4 KiB-aligned.
+    const MAX_CHUNK: usize = 0x7FFF_F000;
+
+    let file_handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let event = OVERLAPPED_EVENT.with(|cell| -> io::Result<windows_sys::Win32::Foundation::HANDLE> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(ThreadEvent::new()?);
+        }
+        Ok(slot.as_ref().unwrap().0)
+    })?;
+
+    while !buf.is_empty() {
+        let chunk_len = buf.len().min(MAX_CHUNK) as u32;
+        // SAFETY: `OVERLAPPED` is a plain C struct where all-zero is a valid initial state.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.Anonymous.Anonymous.Offset = offset as u32;
+        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        ov.hEvent = event;
+
+        let mut bytes_read: u32 = 0;
+        // SAFETY: `file_handle` is a valid overlapped file handle, `buf` has at least `chunk_len`
+        // writable bytes, and `ov` lives until `GetOverlappedResult` completes (or `ReadFile`
+        // finishes synchronously).
+        let ok = unsafe {
+            ReadFile(
+                file_handle,
+                buf.as_mut_ptr(),
+                chunk_len,
+                &mut bytes_read,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last-error value.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                // SAFETY: `file_handle` and `ov` remain valid while blocking (`bWait = 1`) for the
+                // pending asynchronous read started on this thread to complete.
+                let wait_ok = unsafe { GetOverlappedResult(file_handle, &ov, &mut bytes_read, 1) };
+                if wait_ok == 0 {
+                    let wait_err = unsafe { GetLastError() };
+                    if wait_err == ERROR_HANDLE_EOF {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF during overlapped positional read",
+                        ));
+                    }
+                    return Err(io::Error::from_raw_os_error(wait_err as i32));
+                }
+            } else if err == ERROR_HANDLE_EOF {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during overlapped positional read",
+                ));
+            } else {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+        }
+
+        if bytes_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during overlapped positional read",
+            ));
+        }
+        let n = bytes_read as usize;
+        buf = &mut buf[n..];
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64, overlapped: bool) -> io::Result<()> {
+    if overlapped {
+        return read_exact_at_overlapped(file, buf, offset);
+    }
+
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         match file.seek_read(buf, offset) {
@@ -282,69 +483,131 @@ fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> 
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-struct LruEntry {
-    tick: u64,
+struct LruNode {
+    key: u64,
     data: Arc<[u8]>,
+    prev: usize,
+    next: usize,
 }
 
-struct LruState {
-    next_tick: u64,
-    entries: HashMap<u64, LruEntry>,
-    order: BTreeMap<u64, u64>,
+/// O(1) compact-array intrusive doubly-linked-list LRU shard.
+///
+/// Once warmed up to `max_entries`, both `get` and `insert` perform zero heap allocations
+/// on the node list by reusing evicted slots in place.
+struct ShardLru {
     max_entries: usize,
+    map: HashMap<u64, usize>,
+    nodes: Vec<LruNode>,
+    head: usize,
+    tail: usize,
 }
 
-impl LruState {
+impl ShardLru {
     fn new(max_entries: usize) -> Self {
         Self {
-            next_tick: 1,
-            entries: HashMap::new(),
-            order: BTreeMap::new(),
             max_entries,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            head: SENTINEL,
+            tail: SENTINEL,
         }
     }
 
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    fn detach(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != SENTINEL {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != SENTINEL {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = SENTINEL;
+        self.nodes[idx].next = SENTINEL;
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        self.nodes[idx].prev = SENTINEL;
+        self.nodes[idx].next = old_head;
+        if old_head != SENTINEL {
+            self.nodes[old_head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
     fn get(&mut self, block_idx: u64) -> Option<Arc<[u8]>> {
-        let entry = self.entries.get_mut(&block_idx)?;
-        let old_tick = entry.tick;
-        let new_tick = self.next_tick;
-        self.next_tick = self.next_tick.wrapping_add(1).max(1);
-        entry.tick = new_tick;
-        self.order.remove(&old_tick);
-        self.order.insert(new_tick, block_idx);
-        Some(Arc::clone(&entry.data))
+        let &idx = self.map.get(&block_idx)?;
+        if idx != self.head {
+            self.detach(idx);
+            self.push_front(idx);
+        }
+        Some(Arc::clone(&self.nodes[idx].data))
     }
 
     fn insert(&mut self, block_idx: u64, data: Arc<[u8]>) {
         if self.max_entries == 0 {
             return;
         }
-        if let Some(old) = self.entries.remove(&block_idx) {
-            self.order.remove(&old.tick);
-        }
-        while self.entries.len() >= self.max_entries {
-            if let Some((&oldest_tick, &evict_idx)) = self.order.first_key_value() {
-                self.order.remove(&oldest_tick);
-                self.entries.remove(&evict_idx);
-            } else {
-                break;
+        if let Some(&idx) = self.map.get(&block_idx) {
+            self.nodes[idx].data = data;
+            if idx != self.head {
+                self.detach(idx);
+                self.push_front(idx);
             }
+            return;
         }
-        let tick = self.next_tick;
-        self.next_tick = self.next_tick.wrapping_add(1).max(1);
-        self.order.insert(tick, block_idx);
-        self.entries.insert(block_idx, LruEntry { tick, data });
+        if self.map.len() >= self.max_entries {
+            let evict_idx = self.tail;
+            self.detach(evict_idx);
+            let old_key = self.nodes[evict_idx].key;
+            self.map.remove(&old_key);
+            self.nodes[evict_idx] = LruNode {
+                key: block_idx,
+                data,
+                prev: SENTINEL,
+                next: SENTINEL,
+            };
+            self.push_front(evict_idx);
+            self.map.insert(block_idx, evict_idx);
+            return;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(LruNode {
+            key: block_idx,
+            data,
+            prev: SENTINEL,
+            next: SENTINEL,
+        });
+        self.push_front(idx);
+        self.map.insert(block_idx, idx);
     }
 }
 
-/// Bounded LRU block cache wrapping any `BlockSource`.
+/// Bounded 16-shard LRU block cache wrapping any `BlockSource`.
 ///
-/// Disk reads execute outside the cache mutex so concurrent readers do not block
-/// each other on cache misses.
+/// Disk reads execute outside the shard mutex so concurrent readers do not block
+/// each other on cache misses, and independent blocks hash across 16 shards to
+/// eliminate lock contention under heavy multi-threaded workloads.
 pub struct CachedBlockSource {
     inner: Arc<dyn BlockSource>,
     block_size: usize,
-    lru: Mutex<LruState>,
+    shards: [Mutex<ShardLru>; NUM_SHARDS],
+    shard_mask: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -353,10 +616,27 @@ impl CachedBlockSource {
     pub fn new(inner: Arc<dyn BlockSource>, block_size: usize, max_bytes: usize) -> Self {
         let block_size = block_size.max(4096);
         let max_entries = max_bytes / block_size;
+        let (shard_mask, shards) = if max_entries <= SINGLE_SHARD_THRESHOLD {
+            let shards = std::array::from_fn(|i| {
+                let cap = if i == 0 { max_entries } else { 0 };
+                Mutex::new(ShardLru::new(cap))
+            });
+            (0usize, shards)
+        } else {
+            let base = max_entries / NUM_SHARDS;
+            let rem = max_entries % NUM_SHARDS;
+            let shards = std::array::from_fn(|i| {
+                let cap = base + usize::from(i < rem);
+                Mutex::new(ShardLru::new(cap))
+            });
+            (NUM_SHARDS - 1, shards)
+        };
+
         Self {
             inner,
             block_size,
-            lru: Mutex::new(LruState::new(max_entries)),
+            shards,
+            shard_mask,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -379,16 +659,23 @@ impl CachedBlockSource {
     }
 
     pub fn cached_blocks(&self) -> usize {
-        self.lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .len()
+        let count = self.shard_mask + 1;
+        let mut total = 0usize;
+        for shard in &self.shards[..count] {
+            total += shard.lock().unwrap_or_else(|e| e.into_inner()).len();
+        }
+        total
+    }
+
+    #[inline]
+    fn shard_for(&self, block_idx: u64) -> &Mutex<ShardLru> {
+        &self.shards[(block_idx as usize) & self.shard_mask]
     }
 
     fn fetch_block(&self, block_idx: u64) -> AtlasResult<Arc<[u8]>> {
+        let shard = self.shard_for(block_idx);
         {
-            let mut guard = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(block_idx) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
@@ -408,7 +695,7 @@ impl CachedBlockSource {
         self.inner.read_at(start, &mut buf)?;
         let data: Arc<[u8]> = Arc::from(buf);
         {
-            let mut guard = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(block_idx, Arc::clone(&data));
         }
         Ok(data)
@@ -532,5 +819,37 @@ mod tests {
         cache.read_at(0, &mut big).unwrap();
         assert_eq!(cache.cached_blocks(), 0);
         assert_eq!(cache.cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn sharded_lru_respects_capacity_and_concurrent_reads() {
+        let total_blocks = 200usize;
+        let max_blocks = 80usize; // > SINGLE_SHARD_THRESHOLD => 16 shards
+        let data: Vec<u8> = (0..(4096 * total_blocks))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) % 251) as u8)
+            .collect();
+        let mem: Arc<dyn BlockSource> = Arc::new(MemSource::new(data.clone()));
+        let cache = Arc::new(CachedBlockSource::new(mem, 4096, 4096 * max_blocks));
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let c = Arc::clone(&cache);
+            let expected = data.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 128];
+                for round in 0..4usize {
+                    for blk in (tid..total_blocks).step_by(8) {
+                        let off = (blk * 4096 + (round * 17)) as u64;
+                        c.read_at(off, &mut buf).unwrap();
+                        assert_eq!(&buf[..], &expected[off as usize..off as usize + 128]);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(cache.cached_blocks() <= max_blocks);
+        assert_eq!(cache.cached_blocks(), max_blocks);
     }
 }
