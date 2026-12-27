@@ -1,0 +1,176 @@
+# Cross-compile a trimmed, headless, WHPX-patched qemu-system-x86_64.exe for Windows x64.
+#
+# Uses upstream QEMU tarball + AnyMacFS patch series (qemu/patches/common + windows)
+# + minimal Q35/VirtIO Kconfig (qemu/configs/windows-x86_64.mak) on Fedora 41 MinGW64.
+#
+# Build & export:
+#   ./scripts/build-qemu-windows.sh
+
+FROM registry.fedoraproject.org/fedora:43 AS builder
+
+ARG QEMU_VERSION=11.2.0
+ARG QEMU_SHA256=baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5
+ARG LIBSLIRP_VERSION=4.8.0
+
+RUN dnf install -y \
+        bash \
+        bison \
+        bzip2 \
+        ca-certificates \
+        curl \
+        diffutils \
+        findutils \
+        flex \
+        gcc \
+        git \
+        make \
+        meson \
+        ninja-build \
+        patch \
+        python3 \
+        python3-packaging \
+        python3-setuptools \
+        sed \
+        tar \
+        xz \
+        zstd \
+        mingw64-binutils \
+        mingw64-bzip2 \
+        mingw64-gcc \
+        mingw64-gettext \
+        mingw64-glib2 \
+        mingw64-pixman \
+        mingw64-pkg-config \
+        mingw64-zlib \
+    && dnf clean all
+
+WORKDIR /build
+
+# Build static libslirp for MinGW64 so `ANYMACFS_TRANSPORT=slirp` fallback always works
+# without pulling in extra runtime DLLs.
+RUN curl -fsSL --retry 3 \
+        "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v${LIBSLIRP_VERSION}/libslirp-v${LIBSLIRP_VERSION}.tar.gz" \
+        -o libslirp.tar.gz \
+    && tar -xf libslirp.tar.gz \
+    && rm -f libslirp.tar.gz \
+    && cd "libslirp-v${LIBSLIRP_VERSION}" \
+    && meson setup build \
+        --cross-file=/usr/share/mingw/toolchain-mingw64.meson \
+        --prefix=/usr/x86_64-w64-mingw32/sys-root/mingw \
+        --libdir=lib \
+        --default-library=shared \
+        -Dbuildtype=release \
+    && ninja -C build install \
+    && cd /build \
+    && rm -rf "libslirp-v${LIBSLIRP_VERSION}"
+
+# Fetch & verify upstream QEMU tarball
+RUN curl -fsSL --retry 3 \
+        "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz" \
+        -o qemu.tar.xz \
+    && if [ -n "${QEMU_SHA256}" ]; then \
+        echo "${QEMU_SHA256}  qemu.tar.xz" | sha256sum -c -; \
+    fi \
+    && tar -xf qemu.tar.xz \
+    && rm -f qemu.tar.xz \
+    && mv "qemu-${QEMU_VERSION}" src
+
+# Apply AnyMacFS patch series + minimal Windows Kconfig
+COPY qemu/ /anymacfs-qemu/
+COPY scripts/pack-windows-bundle.py /anymacfs-scripts/pack-windows-bundle.py
+
+RUN python3 /anymacfs-qemu/scripts/apply-patches.py \
+        --source /build/src \
+        --target windows \
+        --patches-dir /anymacfs-qemu/patches \
+    && cp /anymacfs-qemu/configs/windows-x86_64.mak \
+        /build/src/configs/devices/x86_64-softmmu/anymacfs.mak
+
+WORKDIR /build/src/build
+RUN ../configure \
+        --cross-prefix=x86_64-w64-mingw32- \
+        --target-list=x86_64-softmmu \
+        --with-devices-x86_64=anymacfs \
+        --audio-drv-list= \
+        --extra-cflags="-O3 -march=x86-64-v2" \
+        --enable-whpx \
+        --enable-slirp \
+        --enable-bzip2 \
+        --enable-dmg \
+        --disable-fdt \
+        --disable-gtk \
+        --disable-sdl \
+        --disable-spice \
+        --disable-vnc \
+        --disable-opengl \
+        --disable-virglrenderer \
+        --disable-docs \
+        --disable-guest-agent \
+        --disable-capstone \
+        --disable-gnutls \
+        --disable-curses \
+        --disable-spice-protocol \
+        --disable-smartcard \
+        --disable-libusb \
+        --disable-usb-redir \
+        --disable-tpm \
+        --disable-nettle \
+        --disable-gcrypt \
+        --disable-lzo \
+        --disable-snappy \
+        --disable-libssh \
+        --disable-libnfs \
+        --disable-vdi \
+        --disable-vvfat \
+        --disable-qcow1 \
+        --disable-qed \
+        --disable-parallels \
+        --disable-bochs \
+        --disable-cloop \
+        --disable-tools \
+        --disable-werror
+
+RUN ninja -j"$(nproc)" qemu-system-x86_64.exe \
+    && mkdir -p /out/share \
+    && cp qemu-system-x86_64.exe /out/qemu-system-x86_64.exe \
+    && x86_64-w64-mingw32-strip --strip-unneeded /out/qemu-system-x86_64.exe \
+    && for f in bios-256k.bin efi-virtio.rom kvmvapic.bin linuxboot_dma.bin qboot.rom; do \
+        cp "../pc-bios/$f" /out/share/; \
+    done \
+    && python3 - <<'PY'
+import importlib.util
+from pathlib import Path
+import shutil
+
+spec = importlib.util.spec_from_file_location("pack_win", "/anymacfs-scripts/pack-windows-bundle.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+exe = Path("/out/qemu-system-x86_64.exe")
+mingw_bin = Path("/usr/x86_64-w64-mingw32/sys-root/mingw/bin")
+dlls, skipped_sys, missing = mod.resolve_qemu_dlls(exe, [mingw_bin])
+if missing:
+    raise RuntimeError(f"Missing MinGW64 DLL dependencies: {missing}")
+
+for dll in dlls:
+    dst = Path("/out") / dll.name
+    shutil.copy2(dll, dst)
+
+print(f"Collected {len(dlls)} minimal MinGW64 runtime DLL(s):")
+for dll in dlls:
+    print(f"  - {dll.name} ({dll.stat().st_size} bytes)")
+PY
+
+RUN { \
+        echo "QEMU_VERSION=${QEMU_VERSION}"; \
+        echo "TARGET=windows-x86_64"; \
+        echo "CONFIG=qemu/configs/windows-x86_64.mak"; \
+        echo "PATCHES:"; \
+        ls -1 /anymacfs-qemu/patches/common/*.patch /anymacfs-qemu/patches/windows/*.patch 2>/dev/null || true; \
+        echo "FILES:"; \
+        ls -lh /out /out/share; \
+    } > /out/BUILD_INFO.txt \
+    && cat /out/BUILD_INFO.txt
+
+FROM scratch AS export
+COPY --from=builder /out/ /

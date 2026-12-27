@@ -7,13 +7,15 @@ ARG WEBUI_SOURCE=prebuilt
 # -----------------------------------------------------------------------------
 FROM alpine:3.21 AS qemu-builder
 
-ARG QEMU_VERSION=10.2.4
+ARG QEMU_VERSION=11.2.0
+ARG QEMU_SHA256=baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5
 ARG LIBSLIRP_VERSION=4.8.0
 
 RUN apk add --no-cache \
     build-base \
     meson \
     ninja \
+    patch \
     python3 \
     py3-packaging \
     py3-setuptools \
@@ -60,17 +62,30 @@ RUN curl -fsSL "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v${LIBSL
 
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig
 
-RUN curl -fsSL "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz" -o qemu.tar.xz \
+RUN curl -fsSL --retry 3 "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz" -o qemu.tar.xz \
+    && if [ -n "${QEMU_SHA256}" ]; then \
+        echo "${QEMU_SHA256}  qemu.tar.xz" | sha256sum -c -; \
+    fi \
     && tar -xf qemu.tar.xz \
     && rm -f qemu.tar.xz \
     && mv "qemu-${QEMU_VERSION}" src
+
+COPY qemu/ /anymacfs-qemu/
+RUN python3 /anymacfs-qemu/scripts/apply-patches.py \
+        --source /build/src \
+        --target linux \
+        --patches-dir /anymacfs-qemu/patches \
+    && cp /anymacfs-qemu/configs/linux-x86_64.mak \
+        /build/src/configs/devices/x86_64-softmmu/anymacfs.mak
 
 WORKDIR /build/src/build
 RUN ../configure \
     --prefix=/usr/local \
     --static \
     --target-list=x86_64-softmmu \
+    --with-devices-x86_64=anymacfs \
     --audio-drv-list= \
+    --extra-cflags="-O3 -march=x86-64-v2" \
     --disable-fdt \
     --enable-kvm \
     --enable-vhost-net \
@@ -95,14 +110,12 @@ RUN ../configure \
     --disable-virglrenderer \
     --disable-xen \
     --disable-rbd \
-    --disable-glusterfs \
     --disable-brlapi \
     --disable-docs \
     --disable-guest-agent \
     --disable-capstone \
     --disable-gnutls \
     --disable-curses \
-    --disable-gtk-clipboard \
     --disable-spice-protocol \
     --disable-smartcard \
     --disable-libusb \
@@ -126,6 +139,7 @@ RUN ../configure \
     --disable-mpath \
     --disable-passt \
     --disable-auth-pam \
+    --disable-tools \
     --disable-werror
 
 RUN ninja -j"$(nproc)" qemu-system-x86_64 \

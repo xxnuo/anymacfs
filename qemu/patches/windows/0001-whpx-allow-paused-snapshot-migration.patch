@@ -1,0 +1,331 @@
+From: AnyMacFS <anymacfs@users.noreply.github.com>
+Subject: [PATCH] whpx: allow opt-in paused snapshot migration with full vCPU/APIC/XSAVE restore
+
+QEMU 11.2 already synchronizes PAT, compacted XSAVE, TSC, and APIC states on
+WHPX, but paused snapshot save/restore fails due to seven missing pieces:
+1. A static `whpx_migration_blocker` is registered unconditionally.
+2. `whpx_log_sync()` re-dirties all RAM on every pass even while paused.
+3. `whpx_put_apic_state()` writes xAPIC-only LDR/DFR fields when restoring an
+   x2APIC state (`STATUS_HV_INVALID_PARAMETER` / `0xc0350005`).
+4. APs remain stuck in reset-time `StartupSuspend=1` (wait-for-SIPI) after
+   `loadvm` because `WHPX_LEVEL_FULL_STATE` never clears `StartupSuspend`.
+5. `WHvX64RegisterTscDeadline` is neither saved nor restored across migration.
+6. `whpx_set_registers()` calls `lflags_to_rflags(env)` after `loadvm`,
+   clobbering all migrated RFLAGS arithmetic bits with zeroed `lflags`.
+7. `whpx_set_xcrs()` / `whpx_set_xsave_state()` run before CR0/CR4 (OSXSAVE)
+   are committed to WHPX, causing XCR0/XSAVE restoration after reset to fail.
+
+Add an opt-in `-accel whpx,migration=on` boolean property (default off,
+preserving upstream behavior) addressing all seven issues, plus CPUID `0x1F`
+in `cpuidExitList`.
+
+---
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -9,6 +9,7 @@
+     bool ready_for_pic_interrupt;
+     uint64_t tpr;
+     bool interruption_pending;
++    bool need_full_state;
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+ };
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -51,6 +51,8 @@
+ 
+     bool ignore_unknown_msr;
+     bool intercept_msr_gp;
++    bool migration_allowed;
++    bool ram_dirty_since_sync;
+ };
+ 
+ extern struct whpx_state whpx_global;
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -205,6 +205,7 @@
+                                                run_on_cpu_data arg)
+ {
+     cpu->vcpu_dirty = true;
++    cpu->accel->need_full_state = true;
+ }
+ 
+ /*
+@@ -354,6 +355,13 @@
+ {
+ }
+ 
++static void whpx_vm_state_change(void *opaque, bool running, RunState state)
++{
++    if (running) {
++        whpx_global.ram_dirty_since_sync = true;
++    }
++}
++
+ static void whpx_log_sync(MemoryListener *listener,
+                          MemoryRegionSection *section)
+ {
+@@ -363,7 +371,23 @@
+         return;
+     }
+ 
++    /*
++     * WHPX does not implement hardware dirty-page tracking, so while the VM
++     * is paused we must mark all RAM dirty once and then stop re-dirtying on
++     * subsequent passes so migration converges immediately instead of looping.
++     */
++    if (!runstate_is_running() && !whpx_global.ram_dirty_since_sync) {
++        return;
++    }
++
+     memory_region_set_dirty(mr, 0, int128_get64(section->size));
++}
++
++static void whpx_log_global_after_sync(MemoryListener *listener)
++{
++    if (!runstate_is_running()) {
++        whpx_global.ram_dirty_since_sync = false;
++    }
+ }
+ 
+ static MemoryListener whpx_memory_listener = {
+@@ -373,11 +397,14 @@
+     .region_add = whpx_region_add,
+     .region_del = whpx_region_del,
+     .log_sync = whpx_log_sync,
++    .log_global_after_sync = whpx_log_global_after_sync,
+     .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
+ };
+ 
+ void whpx_memory_init(void)
+ {
++    whpx_global.ram_dirty_since_sync = true;
++    qemu_add_vm_change_state_handler(whpx_vm_state_change, NULL);
+     memory_listener_register(&whpx_memory_listener, &address_space_memory);
+ }
+ 
+@@ -507,6 +534,16 @@
+     .is_available = whpx_cpu_accel_is_available,
+     .abstract = true,
+ };
++
++static bool whpx_get_migration(Object *obj, Error **errp)
++{
++    return whpx_global.migration_allowed;
++}
++
++static void whpx_set_migration(Object *obj, bool value, Error **errp)
++{
++    whpx_global.migration_allowed = value;
++}
+ 
+ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
+ {
+@@ -526,6 +563,10 @@
+                                    whpx_set_hyperv);
+     object_class_property_set_description(oc, "hyperv",
+         "Configure Hyper-V enlightenments");
++    object_class_property_add_bool(oc, "migration",
++                                   whpx_get_migration, whpx_set_migration);
++    object_class_property_set_description(oc, "migration",
++        "Allow paused snapshot save/restore migration on WHPX");
+ 
+     whpx_arch_accel_class_init(oc);
+ }
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -588,7 +588,12 @@
+     vcxt.values[idx++].Reg64 = env->eip;
+ 
+     assert(whpx_register_names[idx] == WHvX64RegisterRflags);
+-    lflags_to_rflags(env);
++    if (vcpu->need_full_state) {
++        /* loadvm populates env->eflags directly while lflags stays zeroed. */
++        rflags_to_lflags(env);
++    } else {
++        lflags_to_rflags(env);
++    }
+     vcxt.values[idx++].Reg64 = env->eflags;
+     assert(idx == WHvX64RegisterEs);
+ 
+@@ -636,17 +641,6 @@
+         }
+ 
+         /* 8 Debug Registers - Skipped */
+-
+-        /*
+-         * Extended control registers needs to be handled separately depending
+-         * on whether xsave is supported/enabled or not.
+-         */
+-        whpx_set_xcrs(cpu);
+-
+-        if (whpx_is_xsave_enabled(cpu)) {
+-            whpx_set_xsave_state(cpu);
+-        }
+-        whpx_set_legacy_fp_registers(cpu, level);
+ 
+         /* MSRs */
+         assert(whpx_register_names[idx] == WHvX64RegisterEfer);
+@@ -690,10 +684,42 @@
+                      hr);
+     }
+ 
++    if (level > WHPX_LEVEL_FAST_RUNTIME_STATE) {
++        /*
++         * Apply XCR0 and XSAVE/FP state after CR0/CR4 (OSXSAVE) have been
++         * committed to WHPX, which is required when restoring from reset state.
++         */
++        whpx_set_xcrs(cpu);
++
++        if (whpx_is_xsave_enabled(cpu)) {
++            whpx_set_xsave_state(cpu);
++        }
++        whpx_set_legacy_fp_registers(cpu, level);
++    }
++
+     if (level >= WHPX_LEVEL_FULL_STATE) {
+         WHV_REGISTER_VALUE apic_base = {};
+         apic_base.Reg64 = cpu_get_apic_base(X86_CPU(cpu)->apic_state);
+         whpx_set_reg(cpu, WHvX64RegisterApicBase, apic_base);
++
++        if (vcpu->need_full_state) {
++            /*
++             * After loadvm, wake APs out of the reset-time wait-for-SIPI
++             * suspend state and restore the LAPIC TSC-deadline timer so the
++             * guest scheduler resumes immediately across all vCPUs.
++             */
++            if (whpx_irqchip_in_kernel()) {
++                WHV_REGISTER_VALUE activity = {};
++                whpx_get_reg(cpu, WHvRegisterInternalActivityState, &activity);
++                activity.InternalActivity.StartupSuspend = 0;
++                activity.InternalActivity.HaltSuspend = 0;
++                whpx_set_reg(cpu, WHvRegisterInternalActivityState, activity);
++            }
++            if (env->tsc_deadline != 0) {
++                WHV_REGISTER_VALUE tsc_dl = { .Reg64 = env->tsc_deadline };
++                whpx_set_reg(cpu, WHvX64RegisterTscDeadline, tsc_dl);
++            }
++        }
+     }
+ }
+ 
+@@ -1048,7 +1074,10 @@
+     assert(idx == RTL_NUMBER_OF(whpx_register_names));
+ 
+     if (whpx_irqchip_in_kernel()) {
++        WHV_REGISTER_VALUE tsc_dl = {};
+         whpx_apic_get(x86_cpu->apic_state);
++        whpx_get_reg(cpu, WHvX64RegisterTscDeadline, &tsc_dl);
++        env->tsc_deadline = tsc_dl.Reg64;
+     }
+ 
+     x86_update_hflags(env);
+@@ -2365,7 +2394,10 @@
+ 
+     do {
+         if (cpu->vcpu_dirty) {
+-            whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
++            int level = vcpu->need_full_state ? WHPX_LEVEL_FULL_STATE
++                                              : WHPX_LEVEL_RUNTIME_STATE;
++            whpx_set_registers(cpu, level);
++            vcpu->need_full_state = false;
+             cpu->vcpu_dirty = false;
+         }
+ 
+@@ -2836,9 +2868,10 @@
+     int ret;
+ 
+     /* Add migration blockers for all unsupported features of the
+-     * Windows Hypervisor Platform
++     * Windows Hypervisor Platform unless opted in via `-accel whpx,migration=on`
++     * for paused snapshot save/restore.
+      */
+-    if (whpx_migration_blocker == NULL) {
++    if (!whpx->migration_allowed && whpx_migration_blocker == NULL) {
+         error_setg(&whpx_migration_blocker,
+                "State blocked due to missing dirty memory tracking support,"
+                "And some system register/state save-restore ");
+@@ -3091,7 +3124,7 @@
+     WHV_PROCESSOR_FEATURES_BANKS processor_features;
+     WHV_PROCESSOR_PERFMON_FEATURES perfmon_features;
+ 
+-    UINT32 cpuidExitList[] = {0x0, 0x1, 0x6, 0x7, 0xb, 0xd, 0x14, 0x24, 0x29, 0x1E,
++    UINT32 cpuidExitList[] = {0x0, 0x1, 0x6, 0x7, 0xb, 0xd, 0x14, 0x1f, 0x24, 0x29, 0x1E,
+         0x40000000, 0x40000001, 0x40000010, 0x80000000, 0x80000001,
+         0x80000002, 0x80000003, 0x80000004, 0x80000007, 0x80000008,
+         0x8000000A, 0x80000021, 0x80000022, 0xC0000000, 0xC0000001};
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -28,20 +28,30 @@
+ };
+ 
+ static void whpx_put_apic_state(APICCommonState *s,
+-                                struct whpx_lapic_state *kapic)
++                                struct whpx_lapic_state *kapic,
++                                bool has_baseline)
+ {
+     int i;
+-
+-    memset(kapic, 0, sizeof(*kapic));
+-    if (s->apicbase & MSR_IA32_APICBASE_EXTD) {
++    bool x2apic = (s->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
++
++    if (!has_baseline) {
++        memset(kapic, 0, sizeof(*kapic));
++        kapic->fields[0x3].data = s->version | ((APIC_LVT_NB - 1) << 16);
++    }
++    if (x2apic) {
+         kapic->fields[0x2].data = s->initial_apic_id;
++        /* In x2APIC mode DFR is reserved (must be 0) and LDR is read-only. */
++        kapic->fields[0xe].data = 0;
++        if (!has_baseline) {
++            uint32_t id = s->initial_apic_id;
++            kapic->fields[0xd].data = ((id & 0xffff0U) << 12) | (1U << (id & 0xfU));
++        }
+     } else {
+         kapic->fields[0x2].data = s->id << 24;
+-    }
+-    kapic->fields[0x3].data = s->version | ((APIC_LVT_NB - 1) << 16);
++        kapic->fields[0xd].data = s->log_dest << 24;
++        kapic->fields[0xe].data = s->dest_mode << 28 | 0x0fffffff;
++    }
+     kapic->fields[0x8].data = s->tpr;
+-    kapic->fields[0xd].data = s->log_dest << 24;
+-    kapic->fields[0xe].data = s->dest_mode << 28 | 0x0fffffff;
+     kapic->fields[0xf].data = s->spurious_vec;
+     for (i = 0; i < 8; i++) {
+         kapic->fields[0x10 + i].data = s->isr[i];
+@@ -202,9 +212,17 @@
+     APICCommonState *s = data.host_ptr;
+     struct whpx_lapic_state kapic;
+     HRESULT hr;
++    bool has_baseline;
+ 
+     whpx_put_apic_base(CPU(s->cpu), s->apicbase);
+-    whpx_put_apic_state(s, &kapic);
++    hr = whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2(
++        whpx_global.partition,
++        cs->cpu_index,
++        &kapic,
++        sizeof(kapic),
++        NULL);
++    has_baseline = SUCCEEDED(hr);
++    whpx_put_apic_state(s, &kapic, has_baseline);
+ 
+     hr = whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2(
+         whpx_global.partition,
+@@ -213,8 +231,12 @@
+         sizeof(kapic));
+     if (FAILED(hr)) {
+         fprintf(stderr,
+-            "WHvSetVirtualProcessorInterruptControllerState failed: %08lx\n",
+-             hr);
++            "WHvSetVirtualProcessorInterruptControllerState failed: %08lx "
++            "(apicbase=0x%llx id=0x%x init_id=0x%x ver=0x%x svr=0x%x ldr=0x%x dfr=0x%x icr0=0x%x icr1=0x%x)\n",
++            hr, (unsigned long long)s->apicbase, s->id, s->initial_apic_id,
++            kapic.fields[0x3].data, kapic.fields[0xf].data,
++            kapic.fields[0xd].data, kapic.fields[0xe].data,
++            kapic.fields[0x30].data, kapic.fields[0x31].data);
+ 
+         abort();
+     }

@@ -25,7 +25,7 @@ param(
 
     [switch]$EmbeddedRuntime = $true,
 
-    [string]$QemuDir = 'C:\Program Files\qemu',
+    [string]$QemuDir = '',
 
     [string]$AssetsDir = '',
 
@@ -33,11 +33,15 @@ param(
 
     [string]$DistDir = 'dist',
 
+    [string]$WinFspMsi = '',
+
     [switch]$IncludeAllDlls,
 
     [switch]$SkipBuild,
 
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+
+    [switch]$SkipWinFsp
 )
 
 Set-StrictMode -Version Latest
@@ -117,6 +121,65 @@ function Format-ByteSize {
     return ('{0} B' -f $Bytes)
 }
 
+function Resolve-BundledWinFspMsi {
+    param(
+        [string]$RepoRoot,
+        [string]$TmpDir,
+        [string]$ExplicitPath
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $resolved = Resolve-RepoPath -RepoRoot $RepoRoot -PathValue $ExplicitPath
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            throw "Specified WinFsp MSI not found: $resolved"
+        }
+        return $resolved
+    }
+
+    $manifestPath = Combine-Path @($RepoRoot, 'packaging', 'windows', 'winfsp-manifest.json')
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "WinFsp manifest not found: $manifestPath"
+    }
+
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $cacheDir = Join-Path -Path $TmpDir -ChildPath 'winfsp'
+    if (-not (Test-Path -LiteralPath $cacheDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    }
+    $msiPath = Join-Path -Path $cacheDir -ChildPath $manifest.filename
+    $expectedSha = $manifest.sha256.Trim().ToLowerInvariant()
+
+    if (Test-Path -LiteralPath $msiPath -PathType Leaf) {
+        $actualSha = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -eq $expectedSha) {
+            Write-Host "[release-windows] Using cached WinFsp MSI: $msiPath (sha256 verified)"
+            return $msiPath
+        }
+        Write-Warning "[release-windows] Cached WinFsp MSI SHA-256 mismatch; re-downloading..."
+        Remove-Item -LiteralPath $msiPath -Force
+    }
+
+    Write-Host "[release-windows] Downloading WinFsp $($manifest.version) MSI from $($manifest.url)..."
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+    catch {
+    }
+    $tmpDownload = "$msiPath.download"
+    if (Test-Path -LiteralPath $tmpDownload) {
+        Remove-Item -LiteralPath $tmpDownload -Force
+    }
+    Invoke-WebRequest -Uri $manifest.url -OutFile $tmpDownload -UseBasicParsing
+    $downloadSha = (Get-FileHash -LiteralPath $tmpDownload -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($downloadSha -ne $expectedSha) {
+        Remove-Item -LiteralPath $tmpDownload -Force -ErrorAction SilentlyContinue
+        throw "WinFsp MSI SHA-256 mismatch! expected=$expectedSha actual=$downloadSha"
+    }
+    Move-Item -LiteralPath $tmpDownload -Destination $msiPath -Force
+    Write-Host "[release-windows] Verified WinFsp MSI: $msiPath"
+    return $msiPath
+}
+
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '..'))
 $OutDirAbs = Resolve-RepoPath -RepoRoot $RepoRoot -PathValue $OutDir
 $DistDirAbs = Resolve-RepoPath -RepoRoot $RepoRoot -PathValue $DistDir
@@ -158,8 +221,10 @@ if (-not $SkipBuild.IsPresent) {
     $buildParams = @{
         Profile         = $Profile
         EmbeddedRuntime = $EmbeddedRuntime.IsPresent
-        QemuDir         = $QemuDir
         OutDir          = $OutDirAbs
+    }
+    if (-not [string]::IsNullOrWhiteSpace($QemuDir)) {
+        $buildParams['QemuDir'] = $QemuDir
     }
     if (-not [string]::IsNullOrWhiteSpace($AssetsDir)) {
         $buildParams['AssetsDir'] = $AssetsDir
@@ -230,13 +295,30 @@ if (-not $SkipInstaller.IsPresent) {
         if (-not (Test-Path -LiteralPath $issScript -PathType Leaf)) {
             throw "Inno Setup script not found: $issScript"
         }
+
+        $packagingWinDir = Combine-Path @($RepoRoot, 'packaging', 'windows')
+        $bundledWinFspPath = ''
+        if (-not $SkipWinFsp.IsPresent) {
+            $bundledWinFspPath = Resolve-BundledWinFspMsi -RepoRoot $RepoRoot -TmpDir $TmpDir -ExplicitPath $WinFspMsi
+        }
+        else {
+            Write-Host '[release-windows] Skipping bundled WinFsp MSI (-SkipWinFsp).'
+        }
+
+        $isccArgs = @(
+            "/DMyAppVersion=$CleanVersion",
+            "/DSourceDir=$OutDirAbs",
+            "/DOutputDir=$DistDirAbs",
+            "/DRepoRoot=$RepoRoot",
+            "/DPackagingDir=$packagingWinDir"
+        )
+        if (-not [string]::IsNullOrWhiteSpace($bundledWinFspPath)) {
+            $isccArgs += "/DWinFspMsi=$bundledWinFspPath"
+        }
+        $isccArgs += $issScript
+
         Write-Host "[release-windows] Compiling Inno Setup installer via $isccPath"
-        & $isccPath `
-            "/DMyAppVersion=$CleanVersion" `
-            "/DSourceDir=$OutDirAbs" `
-            "/DOutputDir=$DistDirAbs" `
-            "/DRepoRoot=$RepoRoot" `
-            $issScript
+        & $isccPath @isccArgs
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC.exe failed with exit code $LASTEXITCODE"
         }

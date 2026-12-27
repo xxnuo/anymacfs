@@ -22,6 +22,13 @@ if [[ -z "${CARGO_SPARSE_MIRROR:-}" && -f "$HOME/.cargo/config.toml" ]]; then
 fi
 
 BUILD_ARGS=()
+if [[ -f "$REPO_ROOT/qemu/VERSION" ]]; then
+    # shellcheck disable=SC1091
+    source "$REPO_ROOT/qemu/VERSION"
+    [[ -n "${QEMU_VERSION:-}" ]] && BUILD_ARGS+=(--build-arg "QEMU_VERSION=${QEMU_VERSION}")
+    [[ -n "${QEMU_SHA256:-}" ]] && BUILD_ARGS+=(--build-arg "QEMU_SHA256=${QEMU_SHA256}")
+    [[ -n "${LIBSLIRP_VERSION:-}" ]] && BUILD_ARGS+=(--build-arg "LIBSLIRP_VERSION=${LIBSLIRP_VERSION}")
+fi
 if [[ -n "${CARGO_SPARSE_MIRROR:-}" ]]; then
     echo "[build-standalone] Using CARGO_SPARSE_MIRROR=${CARGO_SPARSE_MIRROR}"
     BUILD_ARGS+=(--build-arg "CARGO_SPARSE_MIRROR=${CARGO_SPARSE_MIRROR}")

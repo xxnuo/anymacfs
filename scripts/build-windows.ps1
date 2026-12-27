@@ -21,7 +21,7 @@ param(
 
     [switch]$EmbeddedRuntime = $true,
 
-    [string]$QemuDir = 'C:\Program Files\qemu',
+    [string]$QemuDir = '',
 
     [string]$AssetsDir = '',
 
@@ -160,6 +160,20 @@ if (-not (Test-Path -LiteralPath $OutDirAbs -PathType Container)) {
 }
 if (-not (Test-Path -LiteralPath $TmpDir -PathType Container)) {
     New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+}
+
+# Resolve QemuDir (prefer locally built trimmed QEMU under .tmp\qemu-windows)
+$TrimmedQemuDefault = Combine-Path @($RepoRoot, '.tmp', 'qemu-windows')
+if ([string]::IsNullOrWhiteSpace($QemuDir)) {
+    if (Test-Path -LiteralPath (Join-Path -Path $TrimmedQemuDefault -ChildPath 'qemu-system-x86_64.exe') -PathType Leaf) {
+        $QemuDir = $TrimmedQemuDefault
+    }
+    else {
+        $QemuDir = 'C:\Program Files\qemu'
+    }
+}
+else {
+    $QemuDir = Resolve-RepoPath -RepoRoot $RepoRoot -PathValue $QemuDir
 }
 
 # Resolve AssetsDir (auto-detect assets or .tmp\win-assets)
