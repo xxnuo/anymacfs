@@ -281,6 +281,7 @@ RUN rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
+COPY thirdparty/atlas-apfs/ ./thirdparty/atlas-apfs/
 COPY assets/ ./assets/
 COPY scripts/pack-runtime-bundle.py ./scripts/
 COPY --from=qemu-builder /out/bin/qemu-system-x86_64 /stage/bin/qemu-system-x86_64

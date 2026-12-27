@@ -218,14 +218,14 @@ fn probe_device_geometry(
     let fd = file.as_raw_fd();
     let mut size_bytes: u64 = 0;
     // SAFETY: `fd` is a valid open block device descriptor and `size_bytes` is a valid u64 out-pointer.
-    let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut size_bytes) };
+    let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64 as libc::Ioctl, &mut size_bytes) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
 
     let mut ssz: libc::c_int = 0;
     // SAFETY: `fd` is a valid open block device descriptor and `ssz` is a valid c_int out-pointer.
-    let ssz_rc = unsafe { libc::ioctl(fd, BLKSSZGET, &mut ssz) };
+    let ssz_rc = unsafe { libc::ioctl(fd, BLKSSZGET as libc::Ioctl, &mut ssz) };
     let sector_size = if ssz_rc == 0 && (512..=65536).contains(&ssz) && (ssz as u32).is_power_of_two()
     {
         ssz as u32

@@ -38,10 +38,9 @@ use crate::winfsp::ffi::{
     FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
     FSP_VOL_FLAG_ALLOW_OPEN_IN_KERNEL_MODE, FSP_VOL_FLAG_CASE_PRESERVED_NAMES,
-    FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
-    FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY, FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY,
-    FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
-    FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME, FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY,
+    FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
+    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     normalize_winfsp_path, nt_success, ro_error_to_ntstatus, sanitize_windows_name,
@@ -168,10 +167,11 @@ struct CachedWinDirEntry {
     file_info: FSP_FSCTL_FILE_INFO,
 }
 
-/// Complete cached directory listing plus `O(1)` case-insensitive lookup table.
+/// Complete cached directory listing plus `O(1)` case-insensitive lookup and marker resume tables.
 struct RoDirIndex {
     entries: Vec<CachedWinDirEntry>,
     by_lower: HashMap<String, (u64, RoAttr, String)>,
+    marker_index: HashMap<Vec<u16>, usize>,
 }
 
 /// Per-open-handle context (`UmFileContextIsUserContext2 = 1`).
@@ -778,7 +778,6 @@ fn mount_and_serve_ro_blocking(
         | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
-        | FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET
         | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY
         | FSP_VOL_FLAG_ALLOW_OPEN_IN_KERNEL_MODE;
     params.set_filesystem_name("AnyMacFS");
@@ -1036,7 +1035,17 @@ fn load_dir_index(vfs: &RoVfs, dir_ino: u64) -> Result<RoDirIndex, RoError> {
         });
     }
 
-    Ok(RoDirIndex { entries, by_lower })
+    let marker_index: HashMap<Vec<u16>, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.name_u16.clone(), idx))
+        .collect();
+
+    Ok(RoDirIndex {
+        entries,
+        by_lower,
+        marker_index,
+    })
 }
 
 // ============================================================================
@@ -1556,20 +1565,34 @@ unsafe extern "C" fn cb_read_directory(
         };
         let entries = &dir_index.entries;
 
-        // With `FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET`, WinFsp passes back the exact
-        // `Padding.NextOffset` written for the previous entry directly in `marker`.
+        // O(1) pagination resume using WinFsp's standard NUL-terminated UTF-16 Marker string.
         let start_idx = if marker.is_null() {
             0
         } else {
-            marker as usize
+            let mut mlen = 0usize;
+            while unsafe { *marker.add(mlen) } != 0 {
+                mlen += 1;
+            }
+            let marker_u16 = unsafe { std::slice::from_raw_parts(marker, mlen) };
+            if let Some(&idx) = dir_index.marker_index.get(marker_u16) {
+                idx + 1
+            } else {
+                let marker_str = String::from_utf16_lossy(marker_u16);
+                entries
+                    .iter()
+                    .position(|e| {
+                        String::from_utf16_lossy(&e.name_u16).eq_ignore_ascii_case(&marker_str)
+                    })
+                    .map(|idx| idx + 1)
+                    .unwrap_or(entries.len())
+            }
         };
 
         // 8-byte aligned stack buffer (640 bytes >= 104 + 255 * 2 = 614 bytes).
         let mut scratch = [0u64; 80];
 
         if start_idx < entries.len() {
-            for (rel_idx, entry) in entries[start_idx..].iter().enumerate() {
-                let idx = start_idx + rel_idx;
+            for entry in &entries[start_idx..] {
                 let name_bytes = entry.name_u16.len() * size_of::<u16>();
                 let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_bytes;
 
@@ -1580,7 +1603,6 @@ unsafe extern "C" fn cb_read_directory(
                     (*dir_info_ptr).Size = total_bytes as u16;
                     (*dir_info_ptr).FileInfo = entry.file_info;
                     (*dir_info_ptr).Padding = Default::default();
-                    (*dir_info_ptr).Padding.NextOffset = (idx + 1) as u64;
                     let dst_name = (*dir_info_ptr).FileNameBuf.as_mut_ptr();
                     std::ptr::copy_nonoverlapping(
                         entry.name_u16.as_ptr(),
@@ -1598,7 +1620,7 @@ unsafe extern "C" fn cb_read_directory(
                     )
                 };
                 if added == 0 {
-                    // Buffer full; WinFsp will resume with Marker set to `Padding.NextOffset`.
+                    // Buffer full; WinFsp will resume with Marker set to the last added entry name.
                     return STATUS_SUCCESS;
                 }
             }

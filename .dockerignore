@@ -1,7 +1,9 @@
 .git
 target
 .tmp
-thirdparty
+thirdparty/*
+!thirdparty/atlas-apfs
+thirdparty/atlas-apfs/target
 ui/target
 ui/.nsh
 *.img

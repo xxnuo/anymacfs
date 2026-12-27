@@ -58,10 +58,10 @@ use crate::winfsp::ffi::{
     FSP_FILE_SYSTEM_INTERFACE, FSP_FSCTL_DIR_INFO, FSP_FSCTL_DISK_DEVICE_NAME, FSP_FSCTL_FILE_INFO,
     FSP_FSCTL_VOLUME_INFO, FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
-    FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET,
-    FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME, FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY,
-    FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
-    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
+    FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY, FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY,
+    FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
+    FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
@@ -266,6 +266,8 @@ struct CachedWinDirEntry {
 #[derive(Clone)]
 struct CachedDirSnapshot {
     entries: Vec<CachedWinDirEntry>,
+    /// O(1) UTF-16 name -> entry index for WinFsp `ReadDirectory` pagination markers.
+    marker_index: HashMap<Vec<u16>, usize>,
     /// When `false`, `children_by_lower` is still authoritative for membership/negative-lookup checks,
     /// while `ReadDirectory` should refresh `entries` from the guest to obtain canonical inodes/order.
     entries_valid: bool,
@@ -286,6 +288,21 @@ fn split_parent_child(rel_path: &str) -> (&str, &str) {
     match rel_path.rsplit_once('/') {
         Some((p, c)) => (p, c),
         None => ("", rel_path),
+    }
+}
+
+/// Normalizes a volume-relative path for case-insensitive cache and pending-create keys.
+///
+/// WinFsp uppercases normalized path components (e.g. `\DIR\FILE.TXT`) in `Rename`,
+/// `Cleanup`, and lookup callbacks on case-insensitive volumes. Keying internal maps by
+/// lowercase prevents `on_rename` / `on_remove` / `sync_pending_path` from missing entries
+/// inserted under original casing.
+#[inline]
+fn cache_path_key(rel_path: &str) -> String {
+    if rel_path.is_ascii() {
+        rel_path.to_ascii_lowercase()
+    } else {
+        rel_path.to_lowercase()
     }
 }
 
@@ -311,7 +328,8 @@ impl RwMetaCache {
 
     fn lookup(&self, vol_id: u32, rel_path: &str, now: Instant) -> MetaLookup {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let key = (vol_id, rel_path.to_string());
+        let norm = cache_path_key(rel_path);
+        let key = (vol_id, norm.clone());
         if let Some((attr, exp)) = g.attrs.get(&key) {
             if now < *exp {
                 return MetaLookup::Hit(*attr);
@@ -323,12 +341,11 @@ impl RwMetaCache {
             }
         }
         // Check known-complete parent directory snapshot for instant O(1) positive/negative answers.
-        if !rel_path.is_empty() {
-            let (parent, child) = split_parent_child(rel_path);
+        if !norm.is_empty() {
+            let (parent, child) = split_parent_child(&norm);
             if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
                 if now < *exp {
-                    let lower = child.to_ascii_lowercase();
-                    if let Some((_, attr)) = snap.children_by_lower.get(&lower) {
+                    if let Some((_, attr)) = snap.children_by_lower.get(child) {
                         return MetaLookup::Hit(*attr);
                     }
                     if snap.known_complete && child.is_ascii() {
@@ -342,7 +359,7 @@ impl RwMetaCache {
 
     fn get_dir(&self, vol_id: u32, dir_rel: &str, now: Instant) -> Option<Arc<CachedDirSnapshot>> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let (snap, exp) = g.dirs.get(&(vol_id, dir_rel.to_string()))?;
+        let (snap, exp) = g.dirs.get(&(vol_id, cache_path_key(dir_rel)))?;
         if now < *exp && snap.entries_valid {
             Some(Arc::clone(snap))
         } else {
@@ -357,7 +374,7 @@ impl RwMetaCache {
         now: Instant,
     ) -> Option<Arc<CachedDirSnapshot>> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let (snap, exp) = g.dirs.get(&(vol_id, dir_rel.to_string()))?;
+        let (snap, exp) = g.dirs.get(&(vol_id, cache_path_key(dir_rel)))?;
         if now < *exp {
             Some(Arc::clone(snap))
         } else {
@@ -387,13 +404,14 @@ impl RwMetaCache {
             return false;
         }
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let key = (vol_id, rel_path.to_string());
+        let norm = cache_path_key(rel_path);
+        let key = (vol_id, norm.clone());
         if let Some((_, exp)) = g.attrs.get(&key) {
             if now < *exp {
                 return false;
             }
         }
-        let (parent, child) = split_parent_child(rel_path);
+        let (parent, child) = split_parent_child(&norm);
         let parent_exists = parent.is_empty()
             || g.attrs
                 .get(&(vol_id, parent.to_string()))
@@ -411,7 +429,7 @@ impl RwMetaCache {
             if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
                 if now < *exp
                     && snap.known_complete
-                    && !snap.children_by_lower.contains_key(&child.to_ascii_lowercase())
+                    && !snap.children_by_lower.contains_key(child)
                 {
                     return true;
                 }
@@ -428,7 +446,7 @@ impl RwMetaCache {
                 g.attrs.clear();
             }
         }
-        let key = (vol_id, rel_path.to_string());
+        let key = (vol_id, cache_path_key(rel_path));
         g.negatives.remove(&key);
         g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
     }
@@ -441,7 +459,7 @@ impl RwMetaCache {
                 g.negatives.clear();
             }
         }
-        let key = (vol_id, rel_path.to_string());
+        let key = (vol_id, cache_path_key(rel_path));
         g.attrs.remove(&key);
         g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
     }
@@ -461,20 +479,22 @@ impl RwMetaCache {
                 g.dirs.clear();
             }
         }
+        let norm_dir = cache_path_key(dir_rel);
         let attr_exp = now + ATTR_CACHE_TTL;
         if g.attrs.len() + raw_children.len() < MAX_ATTR_CACHE_ENTRIES {
             for (child_name, attr) in raw_children {
-                let child_rel = if dir_rel.is_empty() {
-                    child_name.clone()
+                let child_norm = cache_path_key(child_name);
+                let child_rel = if norm_dir.is_empty() {
+                    child_norm
                 } else {
-                    format!("{dir_rel}/{child_name}")
+                    format!("{norm_dir}/{child_norm}")
                 };
                 let key = (vol_id, child_rel);
                 g.negatives.remove(&key);
                 g.attrs.insert(key, (*attr, attr_exp));
             }
         }
-        g.dirs.insert((vol_id, dir_rel.to_string()), (snap, now + DIR_CACHE_TTL));
+        g.dirs.insert((vol_id, norm_dir), (snap, now + DIR_CACHE_TTL));
     }
 
     fn on_create(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
@@ -485,26 +505,28 @@ impl RwMetaCache {
                 g.attrs.clear();
             }
         }
-        let key = (vol_id, rel_path.to_string());
+        let norm = cache_path_key(rel_path);
+        let key = (vol_id, norm.clone());
         g.negatives.remove(&key);
         g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
         let (parent, child) = split_parent_child(rel_path);
+        let norm_parent = cache_path_key(parent);
         // Preserve known-complete parent directory membership across file creation loops so
         // subsequent `GetSecurityByName` probes for new sibling files resolve negative in 0 RTT!
-        if let Some((snap_arc, exp)) = g.dirs.get_mut(&(vol_id, parent.to_string())) {
+        if let Some((snap_arc, exp)) = g.dirs.get_mut(&(vol_id, norm_parent.clone())) {
             if now < *exp && snap_arc.known_complete {
                 let snap = Arc::make_mut(snap_arc);
                 snap.entries_valid = false;
                 let disp = sanitize_windows_name(child);
                 snap.children_by_lower
-                    .insert(child.to_ascii_lowercase(), (disp.clone(), attr));
-                let disp_lower = disp.to_ascii_lowercase();
+                    .insert(cache_path_key(child), (disp.clone(), attr));
+                let disp_lower = cache_path_key(&disp);
                 snap.children_by_lower
                     .entry(disp_lower)
                     .or_insert((disp, attr));
                 *exp = now + DIR_CACHE_TTL;
             } else {
-                g.dirs.remove(&(vol_id, parent.to_string()));
+                g.dirs.remove(&(vol_id, norm_parent));
             }
         }
     }
@@ -522,24 +544,26 @@ impl RwMetaCache {
         }
         let snap = Arc::new(CachedDirSnapshot {
             entries: Vec::new(),
+            marker_index: HashMap::new(),
             entries_valid: false,
             children_by_lower: HashMap::new(),
             known_complete: true,
         });
         g.dirs
-            .insert((vol_id, rel_path.to_string()), (snap, now + DIR_CACHE_TTL));
+            .insert((vol_id, cache_path_key(rel_path)), (snap, now + DIR_CACHE_TTL));
     }
 
     fn on_remove(&self, vol_id: u32, rel_path: &str, is_dir: bool, now: Instant) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let key = (vol_id, rel_path.to_string());
+        let norm = cache_path_key(rel_path);
+        let key = (vol_id, norm.clone());
         g.attrs.remove(&key);
         g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
-        let (parent, _) = split_parent_child(rel_path);
+        let (parent, _) = split_parent_child(&norm);
         g.dirs.remove(&(vol_id, parent.to_string()));
         if is_dir {
-            let prefix = format!("{rel_path}/");
-            g.dirs.remove(&(vol_id, rel_path.to_string()));
+            let prefix = format!("{norm}/");
+            g.dirs.remove(&(vol_id, norm));
             g.dirs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
             g.attrs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
         }
@@ -547,8 +571,10 @@ impl RwMetaCache {
 
     fn on_rename(&self, vol_id: u32, old_rel: &str, new_rel: &str, is_dir: bool, now: Instant) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let (old_parent, _) = split_parent_child(old_rel);
-        let (new_parent, _) = split_parent_child(new_rel);
+        let old_norm = cache_path_key(old_rel);
+        let new_norm = cache_path_key(new_rel);
+        let (old_parent, _) = split_parent_child(&old_norm);
+        let (new_parent, _) = split_parent_child(&new_norm);
         g.dirs.remove(&(vol_id, old_parent.to_string()));
         g.dirs.remove(&(vol_id, new_parent.to_string()));
         if is_dir {
@@ -556,22 +582,27 @@ impl RwMetaCache {
             g.attrs.retain(|(v, _), _| *v != vol_id);
             g.negatives.retain(|(v, _), _| *v != vol_id);
         } else {
-            let old_key = (vol_id, old_rel.to_string());
-            let new_key = (vol_id, new_rel.to_string());
-            let moved = g.attrs.remove(&old_key);
-            g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
-            g.negatives.remove(&new_key);
-            if let Some((attr, _)) = moved {
-                g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
+            let old_key = (vol_id, old_norm);
+            let new_key = (vol_id, new_norm);
+            if old_key == new_key {
+                // Case-only rename on case-insensitive volume: keep attr and clear any negative entry.
+                g.negatives.remove(&new_key);
             } else {
-                g.attrs.remove(&new_key);
+                let moved = g.attrs.remove(&old_key);
+                g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
+                g.negatives.remove(&new_key);
+                if let Some((attr, _)) = moved {
+                    g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
+                } else {
+                    g.attrs.remove(&new_key);
+                }
             }
         }
     }
 
     fn on_write_update(&self, vol_id: u32, rel_path: &str, new_size: u64, mtime_sec: i64, now: Instant) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some((attr, exp)) = g.attrs.get_mut(&(vol_id, rel_path.to_string())) {
+        if let Some((attr, exp)) = g.attrs.get_mut(&(vol_id, cache_path_key(rel_path))) {
             if new_size > attr.size {
                 attr.size = new_size;
                 attr.blocks = new_size.div_ceil(512);
@@ -1116,7 +1147,7 @@ impl WinFspRwFs {
             }
         }
         g.insert(
-            (vol_id, rel_path.to_string()),
+            (vol_id, cache_path_key(rel_path)),
             (Arc::new(data), now + SMALL_DATA_CACHE_TTL),
         );
     }
@@ -1127,7 +1158,7 @@ impl WinFspRwFs {
             .recent_small_data
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let (data, exp) = g.get(&(vol_id, rel_path.to_string()))?;
+        let (data, exp) = g.get(&(vol_id, cache_path_key(rel_path)))?;
         if now < *exp {
             Some(Arc::clone(data))
         } else {
@@ -1143,9 +1174,10 @@ impl WinFspRwFs {
         if g.is_empty() {
             return;
         }
-        g.remove(&(vol_id, rel_path.to_string()));
+        let norm = cache_path_key(rel_path);
+        g.remove(&(vol_id, norm.clone()));
         if is_dir {
-            let prefix = format!("{rel_path}/");
+            let prefix = format!("{norm}/");
             g.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
         }
     }
@@ -1162,7 +1194,7 @@ impl WinFspRwFs {
     fn sync_pending_path(&self, vol_id: u32, rel_path: &str) {
         let slot = {
             let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
-            g.get(&(vol_id, rel_path.to_string())).cloned()
+            g.get(&(vol_id, cache_path_key(rel_path))).cloned()
         };
         if let Some(slot) = slot {
             let _ = self.materialize_slot(&slot);
@@ -1174,10 +1206,11 @@ impl WinFspRwFs {
 
     /// Ensures all deferred creates inside `dir_rel` (or globally) are materialized and flushed.
     fn sync_pending_dir(&self, vol_id: u32, dir_rel: &str) {
+        let norm_dir = cache_path_key(dir_rel);
         let slots: Vec<Arc<PendingCreateSlot>> = {
             let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
             g.iter()
-                .filter(|((v, p), _)| *v == vol_id && split_parent_child(p).0 == dir_rel)
+                .filter(|((v, p), _)| *v == vol_id && split_parent_child(p).0 == norm_dir)
                 .map(|(_, s)| Arc::clone(s))
                 .collect()
         };
@@ -1242,7 +1275,7 @@ impl WinFspRwFs {
                 self.active_pending
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(v, path));
+                    .remove(&(v, cache_path_key(&path)));
                 Ok(Some(handle))
             }
         }
@@ -2027,7 +2060,7 @@ impl WinFspRwFs {
                             );
                             fi.IndexNumber = vol.synth_ino;
                             children_by_lower.insert(
-                                vol.display_name.to_ascii_lowercase(),
+                                cache_path_key(&vol.display_name),
                                 (vol.display_name.clone(), attr),
                             );
                             fi
@@ -2046,8 +2079,14 @@ impl WinFspRwFs {
                         });
                     }
                 }
+                let marker_index: HashMap<Vec<u16>, usize> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| (e.name_u16.clone(), idx))
+                    .collect();
                 Ok(Arc::new(CachedDirSnapshot {
                     entries,
+                    marker_index,
                     entries_valid: true,
                     children_by_lower,
                     known_complete: true,
@@ -2111,10 +2150,10 @@ impl WinFspRwFs {
                         self.ignore_permissions,
                     );
                     children_by_lower.insert(
-                        entry.name.to_ascii_lowercase(),
+                        cache_path_key(&entry.name),
                         (display_name.clone(), entry.attr),
                     );
-                    let disp_lower = display_name.to_ascii_lowercase();
+                    let disp_lower = cache_path_key(&display_name);
                     children_by_lower
                         .entry(disp_lower)
                         .or_insert_with(|| (display_name.clone(), entry.attr));
@@ -2125,8 +2164,14 @@ impl WinFspRwFs {
                     });
                 }
 
+                let marker_index: HashMap<Vec<u16>, usize> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| (e.name_u16.clone(), idx))
+                    .collect();
                 let snap = Arc::new(CachedDirSnapshot {
                     entries,
+                    marker_index,
                     entries_valid: true,
                     children_by_lower,
                     known_complete: true,
@@ -2466,11 +2511,9 @@ fn mount_and_serve_blocking(
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
-        | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
-        | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY
-        | FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET;
+        | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY;
     if global_read_only {
-        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME;
+        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY;
     }
 
     let mut params = FSP_FSCTL_VOLUME_PARAMS::default();
@@ -2479,14 +2522,17 @@ fn mount_and_serve_blocking(
     params.MaxComponentLength = MAX_WIN_COMPONENT_WCHARS as u16;
     params.VolumeCreationTime = session.mount_filetime;
     params.VolumeSerialNumber = serial;
-    params.FileInfoTimeout = if global_read_only { u32::MAX } else { 10_000 };
+    // In R/W mode, keep kernel DirInfo/Security caches disabled (timeout = 0) so rename/unlink
+    // visibility is strictly immediate (our userspace `RwMetaCache` already provides 0-RTT cached
+    // lookups with exact invalidation on create/mkdir/unlink/rename).
+    params.FileInfoTimeout = if global_read_only { u32::MAX } else { 1_000 };
     params.Flags = flags;
     params.AdditionalFlags = FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID
         | FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID
         | FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID;
     params.VolumeInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
-    params.DirInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
-    params.SecurityTimeout = u32::MAX;
+    params.DirInfoTimeout = if global_read_only { u32::MAX } else { 0 };
+    params.SecurityTimeout = if global_read_only { u32::MAX } else { 0 };
     params.set_filesystem_name("AnyMacFS");
 
     let mut fs_ptr: *mut FSP_FILE_SYSTEM = std::ptr::null_mut();
@@ -2903,7 +2949,7 @@ unsafe extern "C" fn cb_create(
                 .active_pending
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&(vol_id, rel_path.clone()));
+                .contains_key(&(vol_id, cache_path_key(&rel_path)));
 
         if can_defer {
             let now_secs = now_epoch_secs();
@@ -2941,7 +2987,7 @@ unsafe extern "C" fn cb_create(
                 .active_pending
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert((vol_id, rel_path.clone()), Arc::clone(&slot));
+                .insert((vol_id, cache_path_key(&rel_path)), Arc::clone(&slot));
             session.meta_cache.on_create(vol_id, &rel_path, attr, now);
 
             let ctx = Box::new(RwFileContext::new_file(
@@ -3330,7 +3376,7 @@ unsafe extern "C" fn cb_cleanup(
                         .active_pending
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(v, p.clone()));
+                        .remove(&(v, cache_path_key(&p)));
                     session.meta_cache.on_remove(v, &p, false, Instant::now());
                     return;
                 }
@@ -3340,7 +3386,7 @@ unsafe extern "C" fn cb_cleanup(
                     .active_pending
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(v, p.clone()));
+                    .remove(&(v, cache_path_key(&p)));
                 let mut wc_flags = WRITE_CLOSE_SET_MTIME;
                 if !data.is_empty() {
                     wc_flags |= WRITE_CLOSE_HAS_DATA;
@@ -3450,7 +3496,7 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                         .active_pending
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(v, p.clone()));
+                        .remove(&(v, cache_path_key(&p)));
                     let mut wc_flags = WRITE_CLOSE_SET_MTIME;
                     if !data.is_empty() {
                         wc_flags |= WRITE_CLOSE_HAS_DATA;
@@ -4818,11 +4864,27 @@ unsafe extern "C" fn cb_read_directory(
             }
         };
 
-        // O(1) pagination using `FSP_VOL_FLAG_DIRECTORY_MARKER_AS_NEXT_OFFSET`.
+        // O(1) pagination resume using WinFsp's standard NUL-terminated UTF-16 Marker string.
         let start_idx = if marker.is_null() {
             0usize
         } else {
-            marker as usize
+            let mut mlen = 0usize;
+            while unsafe { *marker.add(mlen) } != 0 {
+                mlen += 1;
+            }
+            let marker_u16 = unsafe { std::slice::from_raw_parts(marker, mlen) };
+            if let Some(&idx) = snap.marker_index.get(marker_u16) {
+                idx + 1
+            } else {
+                let marker_str = String::from_utf16_lossy(marker_u16);
+                snap.entries
+                    .iter()
+                    .position(|e| {
+                        String::from_utf16_lossy(&e.name_u16).eq_ignore_ascii_case(&marker_str)
+                    })
+                    .map(|idx| idx + 1)
+                    .unwrap_or(snap.entries.len())
+            }
         };
 
         // Stack-allocated 8-byte aligned scratch buffer (640 bytes >= 104 + 255*2 = 614 bytes).
@@ -4832,7 +4894,7 @@ unsafe extern "C" fn cb_read_directory(
         );
         let mut scratch = [0u64; 80];
 
-        for (idx, entry) in snap.entries.iter().enumerate().skip(start_idx) {
+        for entry in snap.entries.iter().skip(start_idx) {
             let name_bytes = entry.name_u16.len() * size_of::<u16>();
             let total_bytes = size_of::<FSP_FSCTL_DIR_INFO>() + name_bytes;
             let words = total_bytes.div_ceil(size_of::<u64>());
@@ -4842,7 +4904,6 @@ unsafe extern "C" fn cb_read_directory(
             unsafe {
                 (*dir_info_ptr).Size = total_bytes as u16;
                 (*dir_info_ptr).FileInfo = entry.file_info;
-                (*dir_info_ptr).Padding.NextOffset = (idx + 1) as u64;
                 let dst_name = (*dir_info_ptr).FileNameBuf.as_mut_ptr();
                 std::ptr::copy_nonoverlapping(
                     entry.name_u16.as_ptr(),
@@ -4997,3 +5058,69 @@ static RW_WINFSP_INTERFACE: FSP_FILE_SYSTEM_INTERFACE = {
     iface.DispatcherStopped = Some(cb_dispatcher_stopped);
     iface
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_attr(ino: u64, mode: u32) -> StatAttr {
+        StatAttr {
+            ino,
+            size: 16,
+            blocks: 1,
+            atime_sec: 1,
+            atime_nsec: 0,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+            ctime_sec: 1,
+            ctime_nsec: 0,
+            crtime_sec: 1,
+            crtime_nsec: 0,
+            mode,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn meta_cache_rename_and_remove_are_case_insensitive() {
+        let cache = RwMetaCache::new();
+        let now = Instant::now();
+        let dir_attr = sample_attr(10, 0o040_755);
+        let file_attr = sample_attr(11, 0o100_644);
+
+        cache.on_mkdir(1, "ren_diag", dir_attr, now);
+        cache.on_create(1, "ren_diag/before.txt", file_attr, now);
+        cache.insert_negative(1, "ren_diag/after.txt", now);
+
+        // WinFsp uppercases normalized path components in Rename callbacks.
+        cache.on_rename(1, "REN_DIAG/BEFORE.TXT", "REN_DIAG/after.txt", false, now);
+
+        assert!(matches!(
+            cache.lookup(1, "ren_diag/before.txt", now),
+            MetaLookup::NotFound
+        ));
+        assert!(matches!(
+            cache.lookup(1, "ren_diag/after.txt", now),
+            MetaLookup::Hit(a) if a.ino == 11
+        ));
+
+        // Case-only rename must keep the entry visible rather than marking it negative.
+        cache.on_rename(1, "REN_DIAG/AFTER.TXT", "REN_DIAG/After.txt", false, now);
+        assert!(matches!(
+            cache.lookup(1, "ren_diag/after.txt", now),
+            MetaLookup::Hit(a) if a.ino == 11
+        ));
+
+        // Uppercase remove clears lowercase entry immediately.
+        cache.on_remove(1, "REN_DIAG/AFTER.TXT", false, now);
+        assert!(matches!(
+            cache.lookup(1, "ren_diag/after.txt", now),
+            MetaLookup::NotFound
+        ));
+    }
+}
