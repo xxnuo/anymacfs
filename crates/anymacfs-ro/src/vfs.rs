@@ -163,7 +163,7 @@ enum ResolvedInode {
 
 /// Read-only POSIX VFS over one or more mounted Apple volumes.
 ///
-/// Inode mapping is deterministic and lock-free for all volumes with `vol_idx < 1023`
+/// Inode mapping is deterministic and lock-free for all volumes with `vol_idx < 511`
 /// and `node_id < 2^54`, keeping memory bounded regardless of directory tree size.
 pub struct RoVfs {
     multi_volume: bool,
@@ -323,12 +323,15 @@ impl RoVfs {
                     return Ok((parent, attr));
                 }
                 if name == ".." {
+                    if self.multi_volume && node == vol.root_node {
+                        return Ok((FUSE_ROOT_ID, self.virtual_root_attr()));
+                    }
                     let attr = self.volume_node_attr(vol_idx, parent, node)?;
                     return Ok((parent, attr));
                 }
                 let child = lookup_nfc_nfd(vol.fs.as_ref(), node, name)?
                     .ok_or_else(|| RoError::NotFound(name.to_string()))?;
-                let child_ino = self.encode_inode(vol_idx, child);
+                let child_ino = self.encode_inode(vol_idx, child, true);
                 let attr = self.volume_node_attr(vol_idx, child_ino, child)?;
                 Ok((child_ino, attr))
             }
@@ -400,7 +403,7 @@ impl RoVfs {
                             continue;
                         }
                         seen += 1;
-                        let child_ino = self.encode_inode(vol_idx, entry.node);
+                        let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
                         let attr = if with_attr {
                             Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
                         } else {
@@ -477,7 +480,7 @@ impl RoVfs {
                         if cur < offset {
                             continue;
                         }
-                        let child_ino = self.encode_inode(vol_idx, entry.node);
+                        let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
                         let attr = if with_attr {
                             Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
                         } else {
@@ -806,7 +809,7 @@ impl RoVfs {
         })
     }
 
-    fn encode_inode(&self, vol_idx: usize, node: NodeId) -> u64 {
+    fn encode_inode(&self, vol_idx: usize, node: NodeId, add_lookup: bool) -> u64 {
         let vol = &self.vols[vol_idx];
         if node == vol.root_node {
             return vol.synth_ino;
@@ -817,8 +820,10 @@ impl RoVfs {
         let mut fb = self.fallback_inodes.lock().unwrap_or_else(|e| e.into_inner());
         let key = (vol_idx, node.0);
         if let Some(&existing) = fb.by_key.get(&key) {
-            if let Some(entry) = fb.by_ino.get_mut(&existing) {
-                entry.nlookup = entry.nlookup.saturating_add(1);
+            if add_lookup {
+                if let Some(entry) = fb.by_ino.get_mut(&existing) {
+                    entry.nlookup = entry.nlookup.saturating_add(1);
+                }
             }
             return existing;
         }
@@ -830,7 +835,7 @@ impl RoVfs {
             FallbackInodeEntry {
                 vol_idx,
                 node,
-                nlookup: 1,
+                nlookup: u64::from(add_lookup),
             },
         );
         ino
@@ -1030,6 +1035,182 @@ fn uuid_prefix_8(uuid: &str, vol_id: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::RoFsKind;
+    use atlas_fs_core::error::{Error as AtlasError, Result as AtlasResult};
+    use atlas_fs_core::fs::{DirEntry, DirStream, EntryFlags, VolumeInfo as AtlasVolumeInfo};
+    use atlas_fs_core::io::block::MemSource;
+
+    struct MockNode {
+        kind: NodeKind,
+        data: Vec<u8>,
+        children: Vec<(String, NodeId)>,
+    }
+
+    struct MockFs {
+        name: String,
+        root: NodeId,
+        nodes: HashMap<NodeId, MockNode>,
+    }
+
+    impl MockFs {
+        fn new(name: &str, root: NodeId) -> Self {
+            let mut nodes = HashMap::new();
+            nodes.insert(
+                root,
+                MockNode {
+                    kind: NodeKind::Directory,
+                    data: Vec::new(),
+                    children: Vec::new(),
+                },
+            );
+            Self {
+                name: name.to_string(),
+                root,
+                nodes,
+            }
+        }
+
+        fn add_file(&mut self, parent: NodeId, id: NodeId, name: &str, data: &[u8]) {
+            self.nodes.insert(
+                id,
+                MockNode {
+                    kind: NodeKind::File,
+                    data: data.to_vec(),
+                    children: Vec::new(),
+                },
+            );
+            self.nodes
+                .get_mut(&parent)
+                .unwrap()
+                .children
+                .push((name.to_string(), id));
+        }
+    }
+
+    struct MockDirStream {
+        entries: Vec<(String, NodeId, NodeKind, Option<u64>)>,
+        pos: usize,
+    }
+
+    impl DirStream for MockDirStream {
+        fn next_batch(&mut self, out: &mut DirBatch, max: usize) -> AtlasResult<DirProgress> {
+            let mut pushed = 0;
+            while self.pos < self.entries.len() && pushed < max {
+                let (ref name, node, kind, size) = self.entries[self.pos];
+                out.push(DirEntry {
+                    node,
+                    name,
+                    kind,
+                    size,
+                    resource_size: None,
+                    modified: None,
+                    flags: EntryFlags::EMPTY,
+                });
+                self.pos += 1;
+                pushed += 1;
+            }
+            if self.pos >= self.entries.len() {
+                Ok(DirProgress::Done)
+            } else {
+                Ok(DirProgress::More)
+            }
+        }
+    }
+
+    impl FileSystem for MockFs {
+        fn info(&self) -> AtlasVolumeInfo {
+            AtlasVolumeInfo::new(self.name.clone())
+        }
+
+        fn root(&self) -> NodeId {
+            self.root
+        }
+
+        fn metadata(&self, node: NodeId) -> AtlasResult<Metadata> {
+            let n = self
+                .nodes
+                .get(&node)
+                .ok_or(AtlasError::NotFound { node: node.0 })?;
+            Ok(Metadata {
+                node,
+                kind: n.kind,
+                size: (n.kind == NodeKind::File).then_some(n.data.len() as u64),
+                resource_size: None,
+                created: None,
+                modified: None,
+                accessed: None,
+                flags: EntryFlags::EMPTY,
+                link_target: None,
+                finder_codes: None,
+                owner: None,
+                attributes: None,
+                finder_info: None,
+            })
+        }
+
+        fn lookup(&self, dir: NodeId, name: &str) -> AtlasResult<Option<NodeId>> {
+            let n = self
+                .nodes
+                .get(&dir)
+                .ok_or(AtlasError::NotFound { node: dir.0 })?;
+            if n.kind != NodeKind::Directory {
+                return Err(AtlasError::NotADirectory { node: dir.0 });
+            }
+            Ok(n.children.iter().find(|(k, _)| k == name).map(|(_, id)| *id))
+        }
+
+        fn read_dir(&self, dir: NodeId) -> AtlasResult<Box<dyn DirStream>> {
+            let n = self
+                .nodes
+                .get(&dir)
+                .ok_or(AtlasError::NotFound { node: dir.0 })?;
+            if n.kind != NodeKind::Directory {
+                return Err(AtlasError::NotADirectory { node: dir.0 });
+            }
+            let entries = n
+                .children
+                .iter()
+                .map(|(name, id)| {
+                    let child = &self.nodes[id];
+                    let size = (child.kind == NodeKind::File).then_some(child.data.len() as u64);
+                    (name.clone(), *id, child.kind, size)
+                })
+                .collect();
+            Ok(Box::new(MockDirStream { entries, pos: 0 }))
+        }
+
+        fn open(&self, node: NodeId, _stream: Stream) -> AtlasResult<Arc<dyn BlockSource>> {
+            let n = self
+                .nodes
+                .get(&node)
+                .ok_or(AtlasError::NotFound { node: node.0 })?;
+            if n.kind == NodeKind::Directory {
+                return Err(AtlasError::IsADirectory { node: node.0 });
+            }
+            Ok(Arc::new(MemSource::new(n.data.clone())))
+        }
+    }
+
+    fn mock_vol_info(vol_id: u32, name: &str, uuid: &str) -> RoVolumeInfo {
+        RoVolumeInfo {
+            vol_id,
+            name: name.to_string(),
+            uuid: uuid.to_string(),
+            fs_type: "apfs".to_string(),
+            role: "Data".to_string(),
+            encrypted: false,
+            locked: false,
+            capacity_bytes: 1024 * 1024,
+            free_bytes: 512 * 1024,
+            block_size: 4096,
+            read_only: true,
+            container_kind: RoFsKind::Apfs,
+            snapshot: None,
+            password_hint: None,
+            cipher: None,
+            dev_id: format!("disk0p1s{vol_id}"),
+        }
+    }
 
     #[test]
     fn inline_inode_bit_layout_never_overflows() {
@@ -1039,5 +1220,174 @@ mod tests {
         assert!(max_inline < FALLBACK_INO_BASE);
         assert_eq!(max_inline >> NODE_ID_BITS, max_tag);
         assert_eq!(max_inline & NODE_ID_MASK, NODE_ID_MASK);
+    }
+
+    #[test]
+    fn fallback_inodes_plain_readdir_does_not_leak_nlookup_and_forget_releases() {
+        let root_id = NodeId(2);
+        let huge_node = NodeId((1u64 << NODE_ID_BITS) + 42);
+        let mut fs = MockFs::new("HugeVol", root_id);
+        fs.add_file(root_id, huge_node, "huge.bin", b"fallback-data");
+
+        let vfs = RoVfs::new(
+            vec![(mock_vol_info(1, "HugeVol", "AAAA1111-0000"), Arc::new(fs))],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+
+        // Plain readdir and read_dir_all(..., false) must NOT increment nlookup
+        let entries1 = vfs.readdir(FUSE_ROOT_ID, 0, 16).unwrap();
+        assert_eq!(entries1.len(), 1);
+        let ino = entries1[0].ino;
+        assert!(ino >= FALLBACK_INO_BASE);
+
+        for _ in 0..5 {
+            let entries = vfs.readdir(FUSE_ROOT_ID, 0, 16).unwrap();
+            assert_eq!(entries[0].ino, ino);
+            let all = vfs.read_dir_all(FUSE_ROOT_ID, false).unwrap();
+            assert_eq!(all[0].ino, ino);
+        }
+        {
+            let fb = vfs.fallback_inodes.lock().unwrap();
+            assert_eq!(fb.by_ino[&ino].nlookup, 0);
+        }
+
+        // lookup increments nlookup from 0 -> 1 and returns same fallback inode
+        let (looked_ino, attr) = vfs.lookup(FUSE_ROOT_ID, "huge.bin").unwrap();
+        assert_eq!(looked_ino, ino);
+        assert_eq!(attr.size, 13);
+
+        // Another plain readdir after lookup still must not increment nlookup
+        let _ = vfs.readdir(FUSE_ROOT_ID, 0, 16).unwrap();
+        {
+            let fb = vfs.fallback_inodes.lock().unwrap();
+            assert_eq!(fb.by_ino[&ino].nlookup, 1);
+        }
+
+        // Open and read works on fallback inode
+        let fh = vfs.open(ino).unwrap();
+        assert_eq!(vfs.read(fh, 0, 64).unwrap(), b"fallback-data");
+        vfs.release(fh);
+
+        // Single forget(ino, 1) releases the fallback entry completely
+        vfs.forget(ino, 1);
+        {
+            let fb = vfs.fallback_inodes.lock().unwrap();
+            assert!(fb.by_ino.is_empty());
+            assert!(fb.by_key.is_empty());
+        }
+        assert!(matches!(vfs.getattr(ino), Err(RoError::NotFound(_))));
+
+        // readdirplus + read_dir_all(..., true) DO increment nlookup (2 refs)
+        let plus = vfs.readdirplus(FUSE_ROOT_ID, 0, 16).unwrap();
+        let ino2 = plus[0].ino;
+        assert!(ino2 >= FALLBACK_INO_BASE);
+        let all_plus = vfs.read_dir_all(FUSE_ROOT_ID, true).unwrap();
+        assert_eq!(all_plus[0].ino, ino2);
+        {
+            let fb = vfs.fallback_inodes.lock().unwrap();
+            assert_eq!(fb.by_ino[&ino2].nlookup, 2);
+        }
+        vfs.forget(ino2, 1);
+        assert!(vfs.getattr(ino2).is_ok());
+        vfs.forget(ino2, 1);
+        assert!(matches!(vfs.getattr(ino2), Err(RoError::NotFound(_))));
+    }
+
+    #[test]
+    fn lookup_dotdot_at_multi_volume_root_returns_fuse_root() {
+        let fs_a = MockFs::new("VolA", NodeId(2));
+        let fs_b = MockFs::new("VolB", NodeId(2));
+        let vfs = RoVfs::new(
+            vec![
+                (mock_vol_info(1, "VolA", "11111111-AAAA"), Arc::new(fs_a)),
+                (mock_vol_info(2, "VolB", "22222222-BBBB"), Arc::new(fs_b)),
+            ],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+        assert!(vfs.is_multi_volume());
+
+        let (vol_a_ino, _) = vfs.lookup(FUSE_ROOT_ID, "VolA").unwrap();
+        assert_ne!(vol_a_ino, FUSE_ROOT_ID);
+
+        // ".." at a volume root in multi-volume mode must return FUSE_ROOT_ID and virtual root attr
+        let (parent_ino, parent_attr) = vfs.lookup(vol_a_ino, "..").unwrap();
+        assert_eq!(parent_ino, FUSE_ROOT_ID);
+        assert_eq!(parent_attr.ino, FUSE_ROOT_ID);
+        assert_eq!(parent_attr.nlink, 4); // 2 + 2 volumes
+
+        // "." at volume root still returns the volume root itself
+        let (self_ino, _) = vfs.lookup(vol_a_ino, ".").unwrap();
+        assert_eq!(self_ino, vol_a_ino);
+
+        // Single-volume mode: ".." at root stays at FUSE_ROOT_ID
+        let single_vfs = RoVfs::new(
+            vec![(
+                mock_vol_info(1, "Solo", "33333333-CCCC"),
+                Arc::new(MockFs::new("Solo", NodeId(2))),
+            )],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+        assert!(!single_vfs.is_multi_volume());
+        let (solo_parent, _) = single_vfs.lookup(FUSE_ROOT_ID, "..").unwrap();
+        assert_eq!(solo_parent, FUSE_ROOT_ID);
+    }
+
+    #[test]
+    fn volume_name_sanitization_and_duplicate_disambiguation() {
+        assert_eq!(sanitize_volume_dir_name("", 1), "Volume_1");
+        assert_eq!(sanitize_volume_dir_name("   ", 2), "Volume_2");
+        assert_eq!(sanitize_volume_dir_name(".", 3), "Volume_3");
+        assert_eq!(sanitize_volume_dir_name("..", 4), "Volume_4");
+        assert_eq!(sanitize_volume_dir_name("Mac/HD\0X", 5), "Mac_HD_X");
+        assert_eq!(sanitize_volume_dir_name(" Macintosh HD ", 6), "Macintosh HD");
+
+        // Multi-volume duplicate & colliding UUID prefix disambiguation
+        let vfs = RoVfs::new(
+            vec![
+                (
+                    mock_vol_info(1, "Data", "AABBCCDD-1111-2222"),
+                    Arc::new(MockFs::new("Data", NodeId(2))),
+                ),
+                (
+                    mock_vol_info(2, "Data", "11223344-5555-6666"),
+                    Arc::new(MockFs::new("Data", NodeId(2))),
+                ),
+                (
+                    mock_vol_info(3, "Data", "AABBCCDD-9999-0000"),
+                    Arc::new(MockFs::new("Data", NodeId(2))),
+                ),
+                (
+                    mock_vol_info(4, "..", "DEADBEEF-0000"),
+                    Arc::new(MockFs::new("..", NodeId(2))),
+                ),
+                (
+                    mock_vol_info(5, "A/B", "CAFEBABE-0000"),
+                    Arc::new(MockFs::new("A/B", NodeId(2))),
+                ),
+            ],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+
+        let entries = vfs.readdir(FUSE_ROOT_ID, 0, 32).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Data_AABBCCDD",
+                "Data_11223344",
+                "Data_AABBCCDD_2",
+                "Volume_4",
+                "A_B",
+            ]
+        );
+        for name in names {
+            let (ino, attr) = vfs.lookup(FUSE_ROOT_ID, name).unwrap();
+            assert_eq!(attr.kind, RoFileKind::Directory);
+            assert_eq!(vfs.lookup(ino, "..").unwrap().0, FUSE_ROOT_ID);
+        }
     }
 }

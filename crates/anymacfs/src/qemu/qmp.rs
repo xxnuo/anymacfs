@@ -414,8 +414,111 @@ pub fn extract_block_node_virtual_size(nodes: &[Value], node_name: &str) -> Opti
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn qmp_client_connect_tcp_negotiates_skips_events_and_handles_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("query-status"));
+            wr.write_all(b"{\"event\":\"RESUME\",\"timestamp\":{\"seconds\":1,\"microseconds\":0}}\n")
+                .await
+                .unwrap();
+            wr.write_all(b"{\"return\":{\"running\":true,\"singlestep\":false,\"status\":\"running\"}}\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("blockdev-del"));
+            wr.write_all(b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Node is busy\"}}\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("quit"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+        });
+
+        let mut client = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let st = client.query_status().await.unwrap();
+        assert!(st.running);
+        assert_eq!(st.status, "running");
+
+        let err = client.blockdev_del("busy_node").await.unwrap_err();
+        match err {
+            QmpError::Command { class, desc } => {
+                assert_eq!(class, "GenericError");
+                assert_eq!(desc, "Node is busy");
+            }
+            other => panic!("expected QmpError::Command, got {other:?}"),
+        }
+
+        client.quit().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qmp_client_connect_parses_tcp_prefix_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("query-status"));
+            wr.write_all(b"{\"return\":{\"running\":false,\"singlestep\":false,\"status\":\"paused\"}}\n")
+                .await
+                .unwrap();
+        });
+
+        let tcp_path = std::path::PathBuf::from(format!("tcp:{addr}"));
+        let mut client = QmpClient::connect(&tcp_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let st = client.query_status().await.unwrap();
+        assert!(!st.running);
+        assert_eq!(st.status, "paused");
+        server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_unix_tests {
     use super::*;
     use std::path::PathBuf;
     use tokio::net::UnixListener;

@@ -1645,4 +1645,185 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn truncated_and_malformed_headers_for_vmdk_vhdx_vpc_dmg_and_qcow() {
+        let dir = make_temp_dir("malformed");
+
+        // --- Truncated QCOW (< 8 bytes) ---
+        let short_qcow = dir.join("short.qcow2");
+        fs::write(&short_qcow, b"QFI\xfb\x00\x00").unwrap();
+        let fmt = probe_image_format(&short_qcow).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Qcow2);
+        assert!(!fmt.supported);
+        assert!(fmt.driver.is_none());
+        assert!(fmt.unsupported_reason.unwrap().contains("头部过短"));
+
+        // --- Truncated & malformed VMDK ---
+        // 4-byte KDMV sparse header (missing version/flags/capacity): safely classified without panic
+        let short_vmdk = dir.join("short.vmdk");
+        fs::write(&short_vmdk, b"KDMV").unwrap();
+        let fmt = probe_image_format(&short_vmdk).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Vmdk);
+        assert_eq!(fmt.driver, Some("vmdk"));
+        assert!(fmt.virtual_size_hint.is_none());
+        assert!(!fmt.force_read_only);
+
+        // 16-byte KDMV sparse header with capacity overflow (u64::MAX sectors)
+        let overflow_vmdk = dir.join("overflow.vmdk");
+        let mut ov = vec![0u8; 20];
+        ov[0..4].copy_from_slice(&VMDK_SPARSE_MAGIC);
+        ov[4..8].copy_from_slice(&1u32.to_le_bytes());
+        ov[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&overflow_vmdk, &ov).unwrap();
+        let fmt = probe_image_format(&overflow_vmdk).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Vmdk);
+        assert!(fmt.virtual_size_hint.is_none());
+
+        // Malformed VMDK descriptor (truncated marker) -> falls back to Raw
+        let bad_desc_vmdk = dir.join("bad_desc.vmdk");
+        fs::write(&bad_desc_vmdk, b"# Disk Descriptor\nversion=1\n").unwrap();
+        let fmt = probe_image_format(&bad_desc_vmdk).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // --- Truncated & minimal VHDX ---
+        // 7-byte truncated magic -> falls back to Raw
+        let short_vhdx = dir.join("short.vhdx");
+        fs::write(&short_vhdx, b"vhdxfil").unwrap();
+        let fmt = probe_image_format(&short_vhdx).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // Exact 8-byte VHDX magic without region/header payload -> recognized without panic
+        let min_vhdx = dir.join("min.vhdx");
+        fs::write(&min_vhdx, b"vhdxfile").unwrap();
+        let fmt = probe_image_format(&min_vhdx).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Vhdx);
+        assert_eq!(fmt.driver, Some("vhdx"));
+        assert!(fmt.supported);
+        assert!(fmt.virtual_size_hint.is_none());
+
+        // --- Truncated & malformed VHD / VPC ---
+        // File shorter than 511 bytes containing conectix magic -> NOT Vpc
+        let short_vpc = dir.join("short.vhd");
+        let mut short_vpc_buf = vec![0u8; 256];
+        short_vpc_buf[0..8].copy_from_slice(&VPC_MAGIC);
+        fs::write(&short_vpc, &short_vpc_buf).unwrap();
+        let fmt = probe_image_format(&short_vpc).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // 512-byte VPC footer with corrupted magic -> falls back to Raw
+        let bad_magic_vpc = dir.join("bad_magic.vhd");
+        let mut bad_vpc_buf = vec![0u8; 512];
+        bad_vpc_buf[0..8].copy_from_slice(b"conectiX");
+        fs::write(&bad_magic_vpc, &bad_vpc_buf).unwrap();
+        let fmt = probe_image_format(&bad_magic_vpc).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // 512-byte VPC footer with unknown disk_type and zero current_size -> Vpc, None hint
+        let unk_vpc = dir.join("unk_type.vhd");
+        let mut unk_vpc_buf = vec![0u8; 512];
+        unk_vpc_buf[0..8].copy_from_slice(&VPC_MAGIC);
+        unk_vpc_buf[60..64].copy_from_slice(&99u32.to_be_bytes());
+        fs::write(&unk_vpc, &unk_vpc_buf).unwrap();
+        let fmt = probe_image_format(&unk_vpc).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Vpc);
+        assert_eq!(fmt.driver, Some("vpc"));
+        assert!(fmt.virtual_size_hint.is_none());
+        assert_eq!(fmt.detail.as_deref(), Some("VHD (VPC)"));
+
+        // --- Truncated & malformed DMG ---
+        // File shorter than KOLY_SIZE (512B) with koly prefix -> Raw fallback
+        let short_dmg = dir.join("short.dmg");
+        fs::write(&short_dmg, b"koly\x00\x00\x00\x04").unwrap();
+        let fmt = probe_image_format(&short_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // koly trailer with invalid version (3 instead of 4) -> not valid UDIF -> Raw fallback
+        let bad_ver_dmg = dir.join("bad_ver.dmg");
+        let mut bad_koly = [0u8; 512];
+        bad_koly[0..4].copy_from_slice(KOLY_MAGIC);
+        bad_koly[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bad_koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+        fs::write(&bad_ver_dmg, &bad_koly).unwrap();
+        let fmt = probe_image_format(&bad_ver_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Raw);
+
+        // koly trailer with xml_length = 0 -> rejected DMG
+        let zero_xml_dmg = dir.join("zero_xml.dmg");
+        let mut koly_zero = [0u8; 512];
+        koly_zero[0..4].copy_from_slice(KOLY_MAGIC);
+        koly_zero[4..8].copy_from_slice(&4u32.to_be_bytes());
+        koly_zero[8..12].copy_from_slice(&512u32.to_be_bytes());
+        fs::write(&zero_xml_dmg, &koly_zero).unwrap();
+        let fmt = probe_image_format(&zero_xml_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Dmg);
+        assert!(!fmt.supported);
+        assert!(fmt.unsupported_reason.unwrap().contains("长度异常"));
+
+        // koly trailer with out-of-bounds xml_offset + xml_length -> rejected DMG
+        let oob_xml_dmg = dir.join("oob_xml.dmg");
+        let mut koly_oob = koly_zero;
+        koly_oob[216..224].copy_from_slice(&100u64.to_be_bytes());
+        koly_oob[224..232].copy_from_slice(&200u64.to_be_bytes());
+        fs::write(&oob_xml_dmg, &koly_oob).unwrap();
+        let fmt = probe_image_format(&oob_xml_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Dmg);
+        assert!(!fmt.supported);
+        assert!(fmt.unsupported_reason.unwrap().contains("越界"));
+
+        // koly trailer pointing to malformed XML plist -> rejected DMG
+        let bad_xml_dmg = dir.join("bad_xml.dmg");
+        let bad_xml = b"<notplist><broken>";
+        let mut bad_xml_file = Vec::new();
+        bad_xml_file.extend_from_slice(bad_xml);
+        let mut koly_bad_xml = koly_zero;
+        koly_bad_xml[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly_bad_xml[224..232].copy_from_slice(&(bad_xml.len() as u64).to_be_bytes());
+        bad_xml_file.extend_from_slice(&koly_bad_xml);
+        fs::write(&bad_xml_dmg, &bad_xml_file).unwrap();
+        let fmt = probe_image_format(&bad_xml_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Dmg);
+        assert!(!fmt.supported);
+        assert!(fmt.unsupported_reason.unwrap().contains("块表失败"));
+        assert!(fmt.detail.unwrap().contains("块表解析失败"));
+
+        // koly trailer with valid plist but missing blkx mish -> rejected DMG
+        let no_mish_dmg = dir.join("no_mish.dmg");
+        let empty_plist = b"<plist version=\"1.0\"><dict><key>foo</key><string>bar</string></dict></plist>";
+        let mut no_mish_file = Vec::new();
+        no_mish_file.extend_from_slice(empty_plist);
+        let mut koly_no_mish = koly_zero;
+        koly_no_mish[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly_no_mish[224..232].copy_from_slice(&(empty_plist.len() as u64).to_be_bytes());
+        no_mish_file.extend_from_slice(&koly_no_mish);
+        fs::write(&no_mish_dmg, &no_mish_file).unwrap();
+        let fmt = probe_image_format(&no_mish_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Dmg);
+        assert!(!fmt.supported);
+        assert!(fmt.unsupported_reason.unwrap().contains("缺少有效"));
+
+        // koly trailer with truncated mish table (declares 5 runs, only 1 present) -> rejected DMG
+        let trunc_mish_dmg = dir.join("trunc_mish.dmg");
+        let mut mish = vec![0u8; MISH_HEADER_SIZE + MISH_RUN_SIZE];
+        mish[0..4].copy_from_slice(MISH_MAGIC);
+        mish[200..204].copy_from_slice(&5u32.to_be_bytes());
+        let b64 = encode_base64(&mish);
+        let xml = format!(
+            "<plist version=\"1.0\"><dict><key>resource-fork</key><dict><key>blkx</key><array><dict><key>Data</key><data>{b64}</data></dict></array></dict></dict></plist>"
+        );
+        let xml_bytes = xml.into_bytes();
+        let mut trunc_mish_file = Vec::new();
+        trunc_mish_file.extend_from_slice(&xml_bytes);
+        let mut koly_trunc = koly_zero;
+        koly_trunc[216..224].copy_from_slice(&0u64.to_be_bytes());
+        koly_trunc[224..232].copy_from_slice(&(xml_bytes.len() as u64).to_be_bytes());
+        trunc_mish_file.extend_from_slice(&koly_trunc);
+        fs::write(&trunc_mish_dmg, &trunc_mish_file).unwrap();
+        let fmt = probe_image_format(&trunc_mish_dmg).unwrap();
+        assert_eq!(fmt.format, ImageFormat::Dmg);
+        assert!(!fmt.supported);
+        assert!(fmt.unsupported_reason.unwrap().contains("被截断"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

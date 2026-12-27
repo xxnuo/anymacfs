@@ -109,6 +109,11 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Result<String> {
     ))
 }
 
+fn parse_key_token(tok: &str) -> Option<&str> {
+    tok.strip_suffix(':')
+        .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// Parses Apple RecoveryImage response supporting both newline-delimited (`OSX-KVM`)
 /// and space-delimited (`dockur-macos`) `KEY: VALUE` records.
 pub fn parse_recovery_response(body: &str, board_id: &str) -> Result<RecoveryImageInfo> {
@@ -116,9 +121,10 @@ pub fn parse_recovery_response(body: &str, board_id: &str) -> Result<RecoveryIma
     let mut tokens = body.split_whitespace().peekable();
 
     while let Some(tok) = tokens.next() {
-        if let Some(key) = tok.strip_suffix(':') {
-            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                if let Some(val) = tokens.next() {
+        if let Some(key) = parse_key_token(tok) {
+            if let Some(&next) = tokens.peek() {
+                if parse_key_token(next).is_none() {
+                    let val = tokens.next().unwrap();
                     kv.insert(key.to_string(), val.to_string());
                 }
             }
@@ -446,11 +452,7 @@ async fn download_asset_resumable(
                 }
                 if let Some(total) = cr.total {
                     total_expected = Some(total);
-                } else if let Some(end) = cr.end {
-                    total_expected = total_expected.or(Some(end + 1));
                 }
-            } else if let Some(cl) = resp.content_length() {
-                total_expected = total_expected.or(Some(written + cl));
             }
 
             let mut f = tokio::fs::OpenOptions::new()
@@ -1741,5 +1743,355 @@ CT: ~expires=1700000000~hmac=cafebabe~chunklist\n";
         assert!(validate_raw_ready_sidecar(&version_dir, MacOsVersion::Sequoia).is_none());
 
         let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    }
+
+    #[test]
+    fn parse_empty_value_before_next_key_does_not_swallow_next_key() {
+        // Optional AP: and AH: have empty values immediately followed by the next KEY: token.
+        let body = "\
+AP:\n\
+AU: https://oscdn.apple.com/a/BaseSystem.dmg\n\
+AH:\n\
+AT: ~expires=1~dmg\n\
+CU: https://oscdn.apple.com/a/BaseSystem.chunklist\n\
+CH:\n\
+CT: ~expires=1~chunklist\n";
+
+        let info = parse_recovery_response(body, "Mac-937A206F2EE63C01").unwrap();
+        assert_eq!(info.product, None);
+        assert_eq!(info.dmg_hash, None);
+        assert_eq!(info.chunklist_hash, None);
+        assert_eq!(info.dmg_url, "https://oscdn.apple.com/a/BaseSystem.dmg");
+        assert_eq!(info.dmg_token, "~expires=1~dmg");
+        assert_eq!(
+            info.chunklist_url,
+            "https://oscdn.apple.com/a/BaseSystem.chunklist"
+        );
+        assert_eq!(info.chunklist_token, "~expires=1~chunklist");
+
+        // Required field AU: with empty value followed by AT: must fail as missing AU,
+        // NOT consume "AT:" as AU's value!
+        let missing_au = "AU:\nAT: ~expires=1~dmg\nCU: https://oscdn.apple.com/c\nCT: ~c\n";
+        let err = parse_recovery_response(missing_au, "Mac-937A206F2EE63C01").unwrap_err();
+        assert!(
+            err.to_string().contains("missing required field 'AU'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_resumable_403_and_410_return_token_expired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (code, reason) in [(403u16, "Forbidden"), (410u16, "Gone")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                let resp = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            });
+
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp/test-dl-expired")
+                .join(format!("{}-{code}", std::process::id()));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let dest = dir.join("asset.dmg");
+
+            let client = build_recovery_client().unwrap();
+            let url = format!("http://{addr}/BaseSystem.dmg");
+            let outcome = download_asset_resumable(&client, &url, "tok", &dest, false, true)
+                .await
+                .unwrap();
+            assert_eq!(outcome, DownloadOutcome::TokenExpired);
+
+            srv.await.unwrap();
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn download_resumable_416_exact_complete_and_mismatched_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-dl-416")
+            .join(format!("{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let client = build_recovery_client().unwrap();
+
+        // Case 1: 416 with Content-Range: bytes */128 matching existing 128-byte file -> Complete(128)
+        {
+            let dest = dir.join("exact.dmg");
+            let existing = vec![0x42u8; 128];
+            tokio::fs::write(&dest, &existing).await.unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                assert!(req_str.contains("range: bytes=128-"));
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */128\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            });
+
+            let url = format!("http://{addr}/exact.dmg");
+            let outcome = download_asset_resumable(&client, &url, "tok", &dest, true, false)
+                .await
+                .unwrap();
+            assert_eq!(outcome, DownloadOutcome::Complete(128));
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), existing);
+            srv.await.unwrap();
+        }
+
+        // Case 2: 416 with mismatched total (bytes */200 while disk has 250) -> restarts from 0
+        {
+            let dest = dir.join("mismatch.dmg");
+            tokio::fs::write(&dest, vec![0xFFu8; 250]).await.unwrap();
+            let fresh_payload: Vec<u8> = (0..200u8).collect();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload_srv = fresh_payload.clone();
+            let srv = tokio::spawn(async move {
+                // Attempt 1: Range: bytes=250- -> 416 bytes */200
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                    assert!(req_str.contains("range: bytes=250-"));
+                    let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+                // Attempt 2: no Range header -> 200 OK full payload
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                    assert!(!req_str.contains("range:"));
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_srv).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+            });
+
+            let url = format!("http://{addr}/mismatch.dmg");
+            let outcome = download_asset_resumable(&client, &url, "tok", &dest, true, false)
+                .await
+                .unwrap();
+            assert_eq!(outcome, DownloadOutcome::Complete(200));
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), fresh_payload);
+            srv.await.unwrap();
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_resumable_429_and_503_transient_retries_succeed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(5)).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            for resp in [
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&payload_srv).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-dl-transient")
+            .join(format!("{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dest = dir.join("asset.dmg");
+
+        let client = build_recovery_client().unwrap();
+        let url = format!("http://{addr}/asset.dmg");
+        let outcome = download_asset_resumable(&client, &url, "tok", &dest, false, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Complete(128));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload);
+
+        srv.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_resumable_206_unknown_total_star_does_not_confuse_chunk_end_with_total() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-dl-206-star")
+            .join(format!("{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let client = build_recovery_client().unwrap();
+
+        // Scenario A: resume_existing=true with 100 bytes on disk (total_expected == None).
+        // Server returns 206 with `Content-Range: bytes 100-199/*` and streams 150 bytes
+        // (past end+1=200). Because cr.total is None, total_expected must NOT be set to 200.
+        {
+            let payload: Vec<u8> = (0..250u32).map(|i| (i % 251) as u8).collect();
+            let dest = dir.join("star_stream.dmg");
+            tokio::fs::write(&dest, &payload[..100]).await.unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload_srv = payload.clone();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                assert!(req_str.contains("range: bytes=100-"));
+                let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-199/*\r\nConnection: close\r\n\r\n";
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&payload_srv[100..]).await.unwrap();
+                sock.shutdown().await.unwrap();
+            });
+
+            let url = format!("http://{addr}/star_stream.dmg");
+            let outcome = download_asset_resumable(&client, &url, "tok", &dest, true, false)
+                .await
+                .expect("206 with unknown total must not error when streaming past chunk end");
+            assert_eq!(outcome, DownloadOutcome::Complete(250));
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload);
+            srv.await.unwrap();
+        }
+
+        // Scenario B: 200 OK advertises 300 bytes and drops at 100 -> 206 returns
+        // `Content-Range: bytes 100-199/*` with 100 bytes -> must NOT finish early at 200;
+        // must request bytes=200- to complete all 300 bytes.
+        {
+            let payload: Vec<u8> = (0..300u32).map(|i| ((i * 3 + 1) % 251) as u8).collect();
+            let dest = dir.join("star_continue.dmg");
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload_srv = payload.clone();
+            let srv = tokio::spawn(async move {
+                // Attempt 1: 200 OK Content-Length: 300, drop after 100 bytes
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let _ = sock.read(&mut req_buf).await.unwrap();
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 300\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_srv[..100]).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+                // Attempt 2: 206 with unknown total bytes 100-199/*
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                    assert!(req_str.contains("range: bytes=100-"));
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-199/*\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_srv[100..200]).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+                // Attempt 3: 206 with remaining 100 bytes
+                {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                    assert!(req_str.contains("range: bytes=200-"));
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 200-299/300\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_srv[200..]).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+            });
+
+            let url = format!("http://{addr}/star_continue.dmg");
+            let outcome = download_asset_resumable(&client, &url, "tok", &dest, false, false)
+                .await
+                .unwrap();
+            assert_eq!(outcome, DownloadOutcome::Complete(300));
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload);
+            srv.await.unwrap();
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_resumable_200_ok_resets_when_server_ignores_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-dl-200-reset")
+            .join(format!("{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dest = dir.join("reset.dmg");
+        // Seed stale partial data on disk
+        tokio::fs::write(&dest, vec![0xAAu8; 100]).await.unwrap();
+
+        let fresh_payload: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = fresh_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+            assert!(req_str.contains("range: bytes=100-"));
+            // Server ignores Range and responds with full 200 OK
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 256\r\nConnection: close\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&payload_srv).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = build_recovery_client().unwrap();
+        let url = format!("http://{addr}/reset.dmg");
+        let outcome = download_asset_resumable(&client, &url, "tok", &dest, true, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Complete(256));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), fresh_payload);
+
+        srv.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

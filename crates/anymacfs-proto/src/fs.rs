@@ -3916,4 +3916,145 @@ mod tests {
             Err(ProtoError::PayloadTooLarge(_))
         ));
     }
+
+    #[test]
+    fn file_kind_mode_and_dirent_mappings() {
+        let cases = [
+            (FileKind::Regular, 1u8, 0o100000u32, 8u32),
+            (FileKind::Directory, 2, 0o040000, 4),
+            (FileKind::Symlink, 3, 0o120000, 10),
+            (FileKind::BlockDevice, 4, 0o060000, 6),
+            (FileKind::CharDevice, 5, 0o020000, 2),
+            (FileKind::Fifo, 6, 0o010000, 1),
+            (FileKind::Socket, 7, 0o140000, 12),
+        ];
+        for (kind, raw, mode_type, dirent_type) in cases {
+            assert_eq!(FileKind::try_from(raw).unwrap(), kind);
+            assert_eq!(kind.to_mode_type(), mode_type);
+            assert_eq!(FileKind::from_mode(mode_type | 0o755), Some(kind));
+            assert_eq!(kind.to_dirent_type(), dirent_type);
+        }
+
+        // Unknown file type bits return None
+        for unknown_mode in [0u32, 0o000644, 0o030000, 0o050000, 0o170000] {
+            assert_eq!(FileKind::from_mode(unknown_mode), None);
+        }
+        assert!(matches!(
+            FileKind::try_from(8),
+            Err(ProtoError::InvalidFileKind(8))
+        ));
+    }
+
+    #[test]
+    fn statfs_req_write_resp_and_readlink_resp_roundtrips() {
+        let sf_req = StatfsReq { vol_id: 0xDEAD_BEEF };
+        let sf_bytes = sf_req.encode();
+        assert_eq!(sf_bytes.len(), StatfsReq::ENCODED_LEN);
+        assert_eq!(StatfsReq::decode(&sf_bytes).unwrap(), sf_req);
+        assert!(matches!(
+            StatfsReq::decode(&sf_bytes[..3]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        let wr_resp = WriteResp { written: 131_072 };
+        let wr_bytes = wr_resp.encode();
+        assert_eq!(wr_bytes.len(), WriteResp::ENCODED_LEN);
+        assert_eq!(WriteResp::decode(&wr_bytes).unwrap(), wr_resp);
+        assert!(matches!(
+            WriteResp::decode(&wr_bytes[..3]),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+
+        for target in ["", "../dir/file.txt", "unicode_\u{65e5}\u{672c}\u{8a9e}"] {
+            let rl = ReadlinkResp {
+                target: target.to_string(),
+            };
+            let bytes = rl.encode().unwrap();
+            assert_eq!(ReadlinkResp::decode(&bytes).unwrap(), rl);
+        }
+        // Truncated ReadlinkResp and invalid UTF-8
+        assert!(matches!(
+            ReadlinkResp::decode(&[0x05, 0x00, b'a', b'b']),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+        assert!(matches!(
+            ReadlinkResp::decode(&[0x02, 0x00, 0xFF, 0xFE]),
+            Err(ProtoError::InvalidUtf8)
+        ));
+        let too_long_rl = ReadlinkResp {
+            target: "x".repeat(u16::MAX as usize + 1),
+        };
+        assert!(matches!(
+            too_long_rl.encode(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn open_flag_translations_auxiliary_bits() {
+        assert_eq!(linux_to_proto_open_flags(0), PROTO_O_RDONLY);
+        assert_eq!(linux_to_proto_open_flags(LINUX_O_RDWR), PROTO_O_RDWR);
+
+        let all_aux = LINUX_O_NONBLOCK
+            | LINUX_O_SYNC
+            | LINUX_O_NOFOLLOW
+            | LINUX_O_DIRECTORY
+            | LINUX_O_DIRECT
+            | LINUX_O_EXCL;
+        let proto = linux_to_proto_open_flags(all_aux);
+        assert_ne!(proto & PROTO_O_NONBLOCK, 0);
+        assert_ne!(proto & PROTO_O_SYNC, 0);
+        assert_ne!(proto & PROTO_O_NOFOLLOW, 0);
+        assert_ne!(proto & PROTO_O_DIRECTORY, 0);
+        assert_ne!(proto & PROTO_O_DIRECT, 0);
+        assert_ne!(proto & PROTO_O_EXCL, 0);
+
+        // O_DSYNC alone also maps to PROTO_O_SYNC -> DARWIN_O_SYNC
+        let dsync_proto = linux_to_proto_open_flags(LINUX_O_DSYNC);
+        assert_eq!(dsync_proto, PROTO_O_SYNC);
+        assert_eq!(proto_to_darwin_open_flags(dsync_proto, true), DARWIN_O_SYNC);
+        assert_eq!(linux_to_darwin_open_flags(LINUX_O_DSYNC, false), DARWIN_O_SYNC);
+
+        // Individual Darwin translations
+        assert_eq!(
+            linux_to_darwin_open_flags(LINUX_O_NONBLOCK, true),
+            DARWIN_O_NONBLOCK
+        );
+        assert_eq!(linux_to_darwin_open_flags(LINUX_O_SYNC, true), DARWIN_O_SYNC);
+        assert_eq!(
+            linux_to_darwin_open_flags(LINUX_O_NOFOLLOW, true),
+            DARWIN_O_NOFOLLOW
+        );
+        assert_eq!(
+            linux_to_darwin_open_flags(LINUX_O_DIRECTORY, true),
+            DARWIN_O_DIRECTORY
+        );
+        assert_eq!(linux_to_darwin_open_flags(LINUX_O_EXCL, true), DARWIN_O_EXCL);
+        // O_DIRECT has no Darwin open(2) bit (handled via F_NOCACHE); must not set unknown bits
+        assert_eq!(
+            linux_to_darwin_open_flags(LINUX_O_DIRECT, true),
+            DARWIN_O_RDONLY
+        );
+        // Combined auxiliary flags
+        let darwin_all = proto_to_darwin_open_flags(proto, false);
+        assert_eq!(
+            darwin_all,
+            DARWIN_O_NONBLOCK
+                | DARWIN_O_SYNC
+                | DARWIN_O_NOFOLLOW
+                | DARWIN_O_DIRECTORY
+                | DARWIN_O_EXCL
+        );
+    }
+
+    #[test]
+    fn darwin_to_linux_errno_unknown_and_negative_fallback() {
+        for val in [-1, -2, -35, i32::MIN, 107, 200, 999, i32::MAX] {
+            assert_eq!(
+                darwin_to_linux_errno(val),
+                5,
+                "expected EIO (5) fallback for darwin_err={val}"
+            );
+        }
+    }
 }

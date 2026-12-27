@@ -852,4 +852,93 @@ mod tests {
         assert!(cache.cached_blocks() <= max_blocks);
         assert_eq!(cache.cached_blocks(), max_blocks);
     }
+
+    #[test]
+    fn host_block_source_temp_file_reads_oob_and_directory_rejection() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-host-block")
+            .join(format!("{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Reject directory
+        let dir_err = HostBlockSource::open(&dir).err().expect("dir open must fail");
+        assert_eq!(dir_err.kind(), io::ErrorKind::IsADirectory);
+
+        // Reject nonexistent file
+        let missing_err = HostBlockSource::open(&dir.join("missing.img"))
+            .err()
+            .expect("missing open must fail");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        // Create regular file with deterministic pattern
+        let file_path = dir.join("disk.img");
+        let payload: Vec<u8> = (0..10_000usize).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let src = HostBlockSource::open(&file_path).unwrap();
+        assert_eq!(src.path(), file_path.as_path());
+        assert_eq!(src.len(), 10_000);
+        assert_eq!(src.sector_size(), 512);
+        assert!(!src.is_block_device());
+
+        // Empty read succeeds
+        src.read_at(0, &mut []).unwrap();
+        src.read_at(10_000, &mut []).unwrap();
+
+        // Unaligned read
+        let mut buf = vec![0u8; 777];
+        src.read_at(13, &mut buf).unwrap();
+        assert_eq!(buf, payload[13..13 + 777]);
+
+        // Tail read
+        let mut tail = vec![0u8; 500];
+        src.read_at(9_500, &mut tail).unwrap();
+        assert_eq!(tail, payload[9_500..10_000]);
+
+        // Out-of-bounds read returns OutOfBounds
+        let mut oob = [0u8; 20];
+        assert!(matches!(
+            src.read_at(9_990, &mut oob),
+            Err(AtlasError::OutOfBounds {
+                offset: 9_990,
+                len: 20,
+                size: 10_000
+            })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_block_source_zero_capacity_and_read_bulk() {
+        let data: Vec<u8> = (0..20_000usize).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let mem: Arc<dyn BlockSource> = Arc::new(MemSource::new(data.clone()));
+
+        // Zero capacity: every read_at misses and nothing is retained in cache
+        let zero_cache = CachedBlockSource::new(Arc::clone(&mem), 4096, 0);
+        assert_eq!(zero_cache.block_size(), 4096);
+        assert_eq!(zero_cache.cached_blocks(), 0);
+        let mut buf = vec![0u8; 256];
+        zero_cache.read_at(100, &mut buf).unwrap();
+        assert_eq!(buf, data[100..356]);
+        zero_cache.read_at(100, &mut buf).unwrap();
+        assert_eq!(buf, data[100..356]);
+        assert_eq!(zero_cache.cached_blocks(), 0);
+        assert_eq!(zero_cache.cache_stats(), (0, 2));
+
+        // read_bulk bypasses cache completely (exact bytes, empty slice, OOB check)
+        let cache = CachedBlockSource::new(mem, 4096, 4096 * 4);
+        cache.read_bulk(0, &mut []).unwrap();
+        let mut bulk_buf = vec![0u8; 10_000];
+        cache.read_bulk(1234, &mut bulk_buf).unwrap();
+        assert_eq!(bulk_buf, data[1234..11_234]);
+        assert_eq!(cache.cached_blocks(), 0);
+        assert_eq!(cache.cache_stats(), (0, 0));
+
+        assert!(matches!(
+            cache.read_bulk(19_990, &mut [0u8; 32]),
+            Err(AtlasError::OutOfBounds { .. })
+        ));
+    }
 }

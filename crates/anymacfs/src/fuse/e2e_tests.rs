@@ -152,8 +152,20 @@ async fn small_file_create_costs_minimal_rpcs_and_stays_consistent() {
     // A directory created on this mount is known-empty: creating names never needs a LOOKUP,
     // close() never needs a guest FLUSH.
     eprintln!("small-file create rpcs ({N} files): {}", m.agent.dump_counts());
-    // Only the single LOOKUP of `d` itself (root is not known-complete) is allowed.
-    assert_eq!(m.agent.count(Opcode::Lookup), 1, "create path must not look up");
+    // Creating files inside `d/` must trigger zero guest LOOKUP RPCs (desktop file monitors may
+    // concurrently probe hidden root dotfiles like `.Trash-1000` or `.xdg-volume-info`, so assert
+    // strictly on paths under `d/` plus the single `d` lookup).
+    let d_lookups: Vec<String> = m
+        .agent
+        .lookup_paths()
+        .into_iter()
+        .filter(|p| p == "d" || p.starts_with("d/"))
+        .collect();
+    assert_eq!(
+        d_lookups,
+        vec!["d".to_string()],
+        "create path inside known-empty dir must not look up children"
+    );
     assert_eq!(m.agent.count(Opcode::Flush), 0, "FLUSH must be served locally");
     assert_eq!(
         m.agent.count(Opcode::Getxattr),

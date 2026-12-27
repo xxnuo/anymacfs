@@ -974,4 +974,110 @@ mod tests {
             Err(ProtoError::InvalidMagic(0xADDE))
         ));
     }
+
+    struct ZeroWriter;
+
+    impl AsyncWrite for ZeroWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn encode_into_and_error_header_helpers() {
+        let err_hdr = FrameHeader::error(Opcode::Lookup, 0xCAFE_BABE, 2);
+        assert!(err_hdr.is_response());
+        assert!(err_hdr.is_error());
+        assert!(!err_hdr.is_readonly());
+        assert!(!err_hdr.is_direct_io());
+        assert_eq!(err_hdr.payload_len, 0);
+        assert_eq!(err_hdr.status_or_aux, 2);
+
+        let mut buf = BytesMut::from(&b"PRE"[..]);
+        err_hdr.encode_into(&mut buf);
+        assert_eq!(buf.len(), 3 + HEADER_LEN);
+        assert_eq!(&buf[..3], b"PRE");
+        assert_eq!(&buf[3..], &err_hdr.to_bytes());
+        assert_eq!(FrameHeader::decode_slice(&buf[3..]).unwrap(), err_hdr);
+    }
+
+    #[tokio::test]
+    async fn discard_payload_handles_zero_multi_chunk_and_eof() {
+        // Multi-chunk (> 8192 scratch) followed by trailing sentinel bytes
+        let mut data = vec![0xA5u8; 20_000];
+        data.extend_from_slice(b"TAIL");
+        let mut cursor = Cursor::new(data);
+
+        // Zero-length discard does not advance
+        discard_payload(&mut cursor, 0).await.unwrap();
+        assert_eq!(cursor.position(), 0);
+
+        // Discard 20_000 bytes, leaving "TAIL" untouched
+        discard_payload(&mut cursor, 20_000).await.unwrap();
+        let mut rest = [0u8; 4];
+        cursor.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"TAIL");
+
+        // Short stream returns UnexpectedEof
+        let mut short = Cursor::new(vec![1u8, 2, 3]);
+        let err = discard_payload(&mut short, 10).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn write_all_vectored_many_slices_empty_and_write_zero() {
+        // >64 slices (100 non-empty slices with empty slices interspersed)
+        let owned: Vec<Vec<u8>> = (0..100u8).map(|i| vec![i; (i as usize % 5) + 1]).collect();
+        let mut expected = Vec::new();
+        let mut slices: Vec<&[u8]> = Vec::new();
+        slices.push(&[]);
+        for (idx, chunk) in owned.iter().enumerate() {
+            expected.extend_from_slice(chunk);
+            slices.push(chunk.as_slice());
+            if idx % 3 == 0 {
+                slices.push(&[]);
+            }
+        }
+
+        let mut writer = PartialWriter {
+            inner: Vec::new(),
+            max_chunk: 13,
+        };
+        write_all_vectored(&mut writer, &mut slices).await.unwrap();
+        assert_eq!(writer.inner, expected);
+
+        // All-empty slices should succeed without writing anything
+        let mut empty_slices: Vec<&[u8]> = vec![&[], &[], &[]];
+        let mut zero_writer = ZeroWriter;
+        write_all_vectored(&mut zero_writer, &mut empty_slices)
+            .await
+            .unwrap();
+
+        // Non-empty slice against writer returning 0 bytes -> WriteZero
+        let mut non_empty: [&[u8]; 2] = [&[], b"abc"];
+        let err = write_all_vectored(&mut zero_writer, &mut non_empty)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
 }

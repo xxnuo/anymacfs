@@ -1993,6 +1993,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn sync_all_dirty_clears_dirty_across_volumes_and_preserves_dirty_on_error() {
+        let dir = crate_test_dir("fd_pool_sync_all_dirty");
+        let f1 = dir.join("v1_dirty.bin");
+        let f2 = dir.join("v2_dirty.bin");
+        let f3 = dir.join("v1_clean.bin");
+        std::fs::write(&f1, b"dirty1").unwrap();
+        std::fs::write(&f2, b"dirty2").unwrap();
+        std::fs::write(&f3, b"clean").unwrap();
+
+        let open_rw = |p: &std::path::Path| -> RawFd {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(p)
+                .unwrap()
+                .into_raw_fd()
+        };
+
+        let pool = FdPool::with_buffer_pool(1, 2);
+        let fh1 = pool.active_fds.insert(1, open_rw(&f1), true, false);
+        let fh2 = pool.active_fds.insert(2, open_rw(&f2), true, false);
+        let fh3 = pool.active_fds.insert(1, open_rw(&f3), true, false);
+        pool.active_fds.get(1, fh1).unwrap().mark_dirty();
+        pool.active_fds.get(2, fh2).unwrap().mark_dirty();
+
+        pool.sync_all_dirty().unwrap();
+        assert_eq!(pool.active_fds.len(), 3, "sync_all_dirty must keep all handles open");
+        assert!(!pool.active_fds.get(1, fh1).unwrap().is_dirty());
+        assert!(!pool.active_fds.get(2, fh2).unwrap().is_dirty());
+        assert!(!pool.active_fds.get(1, fh3).unwrap().is_dirty());
+
+        // Add a dirty pipe FD (fsync on pipe deterministically returns EINVAL on Unix)
+        // alongside a dirty regular FD: valid handle gets synced, failed handle stays dirty,
+        // error is returned, and no handle is closed.
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(pipe_fds[0]) };
+        let fh_pipe = pool.active_fds.insert(3, pipe_fds[1], true, false);
+        pool.active_fds.get(1, fh1).unwrap().mark_dirty();
+        pool.active_fds.get(3, fh_pipe).unwrap().mark_dirty();
+
+        let err = pool.sync_all_dirty().unwrap_err();
+        assert_eq!(err, os_errno_to_linux(libc::EINVAL));
+        assert_eq!(pool.active_fds.len(), 4);
+        assert!(!pool.active_fds.get(1, fh1).unwrap().is_dirty());
+        assert!(
+            pool.active_fds.get(3, fh_pipe).unwrap().is_dirty(),
+            "failed fsync must restore dirty flag"
+        );
+
+        let _ = pool.active_fds.remove(3, fh_pipe);
+        pool.drain_and_sync_all().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_and_sync_all_empties_all_tables_even_when_sync_fails() {
+        let dir = crate_test_dir("fd_pool_drain_sync_err");
+        let f1 = dir.join("a.bin");
+        let sub = dir.join("sub");
+        std::fs::write(&f1, b"abc").unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let pool = FdPool::with_buffer_pool(1, 2);
+        let fh_ok = pool.active_fds.insert(
+            1,
+            File::options()
+                .read(true)
+                .write(true)
+                .open(&f1)
+                .unwrap()
+                .into_raw_fd(),
+            true,
+            false,
+        );
+        pool.active_fds.get(1, fh_ok).unwrap().mark_dirty();
+
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(pipe_fds[0]) };
+        let fh_pipe = pool.active_fds.insert(2, pipe_fds[1], true, false);
+        pool.active_fds.get(2, fh_pipe).unwrap().mark_dirty();
+
+        let dh = pool.open_dirs.insert(1, Vec::new());
+        pool.lru_pool
+            .insert(1, "a.bin".into(), File::open(&f1).unwrap().into_raw_fd());
+        let c_sub = std::ffi::CString::new(sub.as_os_str().as_encoded_bytes()).unwrap();
+        let dir_fd = unsafe {
+            libc::open(
+                c_sub.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_fd >= 0);
+        pool.dir_fd_cache.insert(1, "sub".into(), dir_fd);
+
+        let err = pool.drain_and_sync_all().unwrap_err();
+        assert_eq!(err, os_errno_to_linux(libc::EINVAL));
+        assert_eq!(pool.active_fds.len(), 0);
+        assert_eq!(pool.open_dirs.len(), 0);
+        assert_eq!(pool.lru_pool.len(), 0);
+        assert_eq!(pool.dir_fd_cache.len(), 0);
+        assert!(pool.active_fds.get(1, fh_ok).is_err());
+        assert!(pool.open_dirs.get(1, dh).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_order_gate_abort_wakes_waiters_cleanly_without_deadlock() {
+        let gate = Arc::new(WriteOrderGate::new());
+
+        // Start offset 0 -> expected_write_off = Some(0).
+        gate.begin(0);
+        assert_eq!(*gate.expected_write_off.lock().unwrap(), Some(0));
+
+        // Non-matching abort must not clobber expected_write_off.
+        gate.abort(4096);
+        assert_eq!(*gate.expected_write_off.lock().unwrap(), Some(0));
+
+        // Spawn two waiters ahead of offset 0; barrier ensures both are racing into the gate.
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for chunk in 1u64..=2 {
+            let g = Arc::clone(&gate);
+            let b = Arc::clone(&barrier);
+            let d = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                g.begin_with_len(chunk * 1024 * 1024, 1024 * 1024);
+                d.fetch_add(1, Ordering::AcqRel);
+                g.finish(chunk * 1024 * 1024, 1024 * 1024);
+            }));
+        }
+
+        barrier.wait();
+        // Matching abort clears expected_write_off to None and wakes all waiters cleanly.
+        gate.abort(0);
+
+        for h in handles {
+            h.join().expect("waiter thread must not panic or deadlock");
+        }
+        assert_eq!(done.load(Ordering::Acquire), 2);
+        assert_eq!(
+            *gate.expected_write_off.lock().unwrap(),
+            Some(3 * 1024 * 1024)
+        );
+    }
+
     fn crate_test_dir(tag: &str) -> std::path::PathBuf {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp")

@@ -10,6 +10,7 @@
 //! - [`ro`]: (`#[cfg(target_os = "windows")]`) read-only WinFsp filesystem engine backed by
 //!   `anymacfs_ro::RoVfs`.
 
+pub(crate) mod core;
 pub mod ffi;
 #[cfg(target_os = "windows")]
 pub mod ro;

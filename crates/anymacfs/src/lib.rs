@@ -2857,6 +2857,28 @@ fn map_discovered_to_host_disk(d: DiscoveredDisk) -> HostDiskInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetExistence {
+    Exists,
+    NotFound,
+    PermissionDenied,
+    OtherError,
+}
+
+/// Classifies `try_exists` results without collapsing `PermissionDenied` into `NotFound`,
+/// so Windows `\\.\PhysicalDriveN` and restricted block devices reach the actionable permission path.
+pub(crate) fn classify_try_exists_result(res: std::io::Result<bool>) -> TargetExistence {
+    match res {
+        Ok(true) => TargetExistence::Exists,
+        Ok(false) => TargetExistence::NotFound,
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => TargetExistence::NotFound,
+        Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            TargetExistence::PermissionDenied
+        }
+        Err(_) => TargetExistence::OtherError,
+    }
+}
+
 impl MountController for LiveWebController {
     fn list_disks(&self) -> BoxFuture<'_, Result<DiskListResult, WebControllerError>> {
         Box::pin(async move {
@@ -2909,7 +2931,9 @@ impl MountController for LiveWebController {
             let target_path = PathBuf::from(&target_str);
             let canon_target = canonical_target_string(&target_str).await;
 
-            if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            if classify_try_exists_result(tokio::fs::try_exists(&target_path).await)
+                == TargetExistence::NotFound
+            {
                 return Err(WebControllerError::BadRequest(format!(
                     "目标磁盘或镜像不存在: {}",
                     target_path.display()
@@ -2923,6 +2947,12 @@ impl MountController for LiveWebController {
             .await
             {
                 Ok(Ok(fmt)) => fmt,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(WebControllerError::Forbidden(format!(
+                        "无权访问 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                        target_path.display()
+                    )));
+                }
                 Ok(Err(e)) => {
                     return Err(WebControllerError::BadRequest(format!(
                         "无法读取目标磁盘或镜像 {}: {e}",
@@ -3927,7 +3957,7 @@ impl MountController for LiveWebController {
             };
 
             if targets.is_empty() {
-                self.maybe_shutdown_shared_vm_if_empty(true).await;
+                self.maybe_shutdown_shared_vm_if_empty(params.stop_vm).await;
                 return Ok(UnmountResult {
                     ok: true,
                     message: "当前未找到匹配的已挂载磁盘".to_string(),
@@ -3953,7 +3983,7 @@ impl MountController for LiveWebController {
                 warnings.extend(w);
             }
 
-            self.maybe_shutdown_shared_vm_if_empty(true).await;
+            self.maybe_shutdown_shared_vm_if_empty(params.stop_vm).await;
 
             let message = if all_pending_cancel {
                 "已取消挂载".to_string()
@@ -5119,6 +5149,79 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn classify_try_exists_distinguishes_not_found_and_permission_denied() {
+        assert_eq!(classify_try_exists_result(Ok(true)), TargetExistence::Exists);
+        assert_eq!(
+            classify_try_exists_result(Ok(false)),
+            TargetExistence::NotFound
+        );
+        assert_eq!(
+            classify_try_exists_result(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            ))),
+            TargetExistence::NotFound
+        );
+        assert_eq!(
+            classify_try_exists_result(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "access denied"
+            ))),
+            TargetExistence::PermissionDenied
+        );
+        assert_ne!(
+            classify_try_exists_result(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                r"\\.\PhysicalDrive0"
+            ))),
+            TargetExistence::NotFound
+        );
+        assert_eq!(
+            classify_try_exists_result(Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "sharing violation"
+            ))),
+            TargetExistence::OtherError
+        );
+
+        let dir = PathBuf::from(format!(".tmp/test-target-exists-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("disk.img");
+        fs::write(&present, b"x").unwrap();
+        let absent = dir.join("does-not-exist.img");
+
+        assert_eq!(
+            classify_try_exists_result(present.try_exists()),
+            TargetExistence::Exists
+        );
+        assert_eq!(
+            classify_try_exists_result(absent.try_exists()),
+            TargetExistence::NotFound
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.join("no-exec");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let hidden = locked_dir.join("raw.img");
+            fs::write(&hidden, b"x").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root ignores DAC permissions; only assert PermissionDenied when running non-root.
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(
+                    classify_try_exists_result(hidden.try_exists()),
+                    TargetExistence::PermissionDenied
+                );
+            }
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

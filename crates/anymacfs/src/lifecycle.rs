@@ -2779,7 +2779,9 @@ pub async fn run_native_ro_mount_flow(
         return Err(LifecycleError::MissingTarget);
     };
     let target_path = PathBuf::from(target_str);
-    if !target_path.exists() {
+    if crate::classify_try_exists_result(target_path.try_exists())
+        == crate::TargetExistence::NotFound
+    {
         return Err(LifecycleError::TargetNotFound(target_path));
     }
 
@@ -3304,7 +3306,9 @@ where
         return Err(LifecycleError::MissingTarget);
     };
     let target_path = PathBuf::from(target_str);
-    if !target_path.exists() {
+    if crate::classify_try_exists_result(target_path.try_exists())
+        == crate::TargetExistence::NotFound
+    {
         return Err(LifecycleError::TargetNotFound(target_path));
     }
     let detected_fmt = crate::disk::format::probe_image_format(&target_path)?;

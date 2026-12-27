@@ -14,13 +14,14 @@ use anymacfs_proto::fs::{
     BatchCreateWriteCloseReq, BatchCreateWriteCloseResp, BatchCreateWriteCloseResult,
     BatchOpendirItem, BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchReleaseResp,
     BatchUnlinkReq, BatchUnlinkResp, BatchWriteCloseReq, BatchWriteCloseResp, CopyFileRangeReq,
-    CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, GetattrReq, LinkReq, MkdirReq,
-    NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
-    ReaddirPlusResp, ReleaseReq, ReleasedirReq, RenameReq, SetattrReq, StatAttr, StatFsInfo,
-    WriteCloseHeader, WriteCloseResp, WriteHeader, WriteResp, PROTO_FALLOC_KEEP_SIZE,
-    PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE, PROTO_RENAME_NOREPLACE,
-    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA,
-    WRITE_CLOSE_SET_MTIME,
+    CopyFileRangeResp, DirEntryPlus, FallocateReq, FileKind, GetattrReq, GetxattrReq,
+    GetxattrResp, LinkReq, ListxattrReq, ListxattrResp, MkdirReq, MknodReq, NodeTarget, OpenReq,
+    OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReadlinkResp,
+    ReleaseReq, ReleasedirReq, RemovexattrReq, RenameReq, SetattrReq, SetxattrReq, StatAttr,
+    StatFsInfo, SymlinkReq, WriteCloseHeader, WriteCloseResp, WriteHeader, WriteResp,
+    PROTO_FALLOC_KEEP_SIZE, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_TRUNC, PROTO_RENAME_EXCHANGE,
+    PROTO_RENAME_NOREPLACE, PROTO_XATTR_CREATE, PROTO_XATTR_REPLACE, SETATTR_MODE, SETATTR_MTIME,
+    SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::{read_frame, write_frame, FrameHeader, Opcode};
 use tokio::io::AsyncWriteExt;
@@ -42,6 +43,7 @@ struct Node {
     crtime_sec: i64,
     crtime_nsec: u32,
     flags: u32,
+    xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Node {
@@ -64,6 +66,7 @@ pub struct MockFs {
     batch_create_write_close_items: usize,
     batch_unlink_paths: usize,
     batch_opendir_batches: Vec<Vec<String>>,
+    lookup_paths: Vec<String>,
 }
 
 impl MockFs {
@@ -84,6 +87,7 @@ impl MockFs {
                 crtime_sec: fs.clock,
                 crtime_nsec: 0,
                 flags: 0,
+                xattrs: BTreeMap::new(),
             },
         );
         fs
@@ -158,6 +162,7 @@ impl MockFs {
             crtime_sec: mtime,
             crtime_nsec: 0,
             flags: 0,
+            xattrs: BTreeMap::new(),
         };
         let attr = self.attr(&node);
         self.nodes.insert(path.to_string(), node);
@@ -235,6 +240,11 @@ impl MockAgent {
         fs.batch_write_close_items = 0;
         fs.batch_create_write_close_items = 0;
         fs.batch_unlink_paths = 0;
+        fs.lookup_paths.clear();
+    }
+
+    pub fn lookup_paths(&self) -> Vec<String> {
+        self.fs.lock().unwrap().lookup_paths.clone()
     }
 
     pub fn batch_opendir_batches(&self) -> Vec<Vec<String>> {
@@ -284,6 +294,7 @@ impl MockAgent {
                         crtime_sec: mtime,
                         crtime_nsec: 0,
                         flags: 0,
+                        xattrs: BTreeMap::new(),
                     },
                 );
             }
@@ -410,6 +421,7 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
         .map_err(|_| libc::EIO),
         Opcode::Lookup => {
             let pt = PathTarget::decode(payload).map_err(|_| libc::EINVAL)?;
+            fs.lookup_paths.push(pt.rel_path.clone());
             let n = fs.nodes.get(&pt.rel_path).ok_or(libc::ENOENT)?;
             Ok(fs.attr(n).encode().to_vec())
         }
@@ -448,6 +460,36 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
             let req = MkdirReq::decode(payload).map_err(|_| libc::EINVAL)?;
             fs.create(&req.rel_path, 0o040000 | (req.mode & 0o7777), true)
                 .map(|a| a.encode().to_vec())
+        }
+        Opcode::Mknod => {
+            let req = MknodReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let file_type = req.mode & 0o170000;
+            let perms = (req.mode & 0o7777) & !(req.umask & 0o777);
+            let eff_mode = if file_type == 0 {
+                0o100000 | perms
+            } else {
+                file_type | perms
+            };
+            fs.create(&req.rel_path, eff_mode, true)
+                .map(|a| a.encode().to_vec())
+        }
+        Opcode::Symlink => {
+            let req = SymlinkReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            fs.create(&req.link_path, 0o120777, true)?;
+            if let Some(n) = fs.nodes.get_mut(&req.link_path) {
+                n.data = req.target.into_bytes();
+            }
+            let attr = fs.attr(fs.nodes.get(&req.link_path).unwrap());
+            Ok(attr.encode().to_vec())
+        }
+        Opcode::Readlink => {
+            let pt = PathTarget::decode(payload).map_err(|_| libc::EINVAL)?;
+            let n = fs.nodes.get(&pt.rel_path).ok_or(libc::ENOENT)?;
+            if (n.mode & 0o170000) != 0o120000 {
+                return Err(libc::EINVAL);
+            }
+            let target = String::from_utf8(n.data.clone()).map_err(|_| libc::EIO)?;
+            ReadlinkResp { target }.encode().map_err(|_| libc::EIO)
         }
         Opcode::Unlink | Opcode::Rmdir => {
             let pt = PathTarget::decode(payload).map_err(|_| libc::EINVAL)?;
@@ -885,7 +927,75 @@ fn handle(fs: &Mutex<MockFs>, op: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32
         }
         .encode()
         .to_vec()),
-        Opcode::Getxattr => Err(libc::ENODATA),
+        Opcode::Getxattr => {
+            let req = GetxattrReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let n = fs.nodes.get(&req.rel_path).ok_or(libc::ENOENT)?;
+            let val = n.xattrs.get(&req.name).ok_or(libc::ENODATA)?;
+            let total_size = u32::try_from(val.len()).map_err(|_| libc::E2BIG)?;
+            if req.max_size == 0 {
+                GetxattrResp {
+                    total_size,
+                    data: Vec::new(),
+                }
+                .encode()
+                .map_err(|_| libc::EIO)
+            } else if val.len() > req.max_size as usize {
+                Err(libc::ERANGE)
+            } else {
+                GetxattrResp {
+                    total_size,
+                    data: val.clone(),
+                }
+                .encode()
+                .map_err(|_| libc::EIO)
+            }
+        }
+        Opcode::Listxattr => {
+            let req = ListxattrReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let n = fs.nodes.get(&req.rel_path).ok_or(libc::ENOENT)?;
+            let mut raw = Vec::new();
+            for name in n.xattrs.keys() {
+                raw.extend_from_slice(name.as_bytes());
+                raw.push(0);
+            }
+            let total_size = u32::try_from(raw.len()).map_err(|_| libc::E2BIG)?;
+            if req.max_size == 0 {
+                ListxattrResp {
+                    total_size,
+                    data: Vec::new(),
+                }
+                .encode()
+                .map_err(|_| libc::EIO)
+            } else if raw.len() > req.max_size as usize {
+                Err(libc::ERANGE)
+            } else {
+                ListxattrResp {
+                    total_size,
+                    data: raw,
+                }
+                .encode()
+                .map_err(|_| libc::EIO)
+            }
+        }
+        Opcode::Setxattr => {
+            let req = SetxattrReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let n = fs.nodes.get_mut(&req.rel_path).ok_or(libc::ENOENT)?;
+            let exists = n.xattrs.contains_key(&req.name);
+            if (req.flags & PROTO_XATTR_CREATE) != 0 && exists {
+                return Err(libc::EEXIST);
+            }
+            if (req.flags & PROTO_XATTR_REPLACE) != 0 && !exists {
+                return Err(libc::ENODATA);
+            }
+            n.xattrs.insert(req.name, req.value);
+            Ok(Vec::new())
+        }
+        Opcode::Removexattr => {
+            let req = RemovexattrReq::decode(payload).map_err(|_| libc::EINVAL)?;
+            let n = fs.nodes.get_mut(&req.rel_path).ok_or(libc::ENOENT)?;
+            n.xattrs.remove(&req.name).ok_or(libc::ENODATA)?;
+            Ok(Vec::new())
+        }
         _ => Err(libc::ENOSYS),
     }
 }

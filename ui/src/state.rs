@@ -1746,3 +1746,197 @@ impl AppStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::Size as Viewport;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    #[test]
+    fn theme_preference_cycles_and_volume_key_priority() {
+        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
+        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
+        for pref in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            assert!(!pref.label(Lang::Zh).is_empty());
+            assert!(!pref.label(Lang::En).is_empty());
+        }
+
+        let mut vol = MountedVolumeStatus {
+            vol_id: 7,
+            dev: " disk2s1 ".into(),
+            uuid: "UUID-1".into(),
+            name: "Data".into(),
+            ..Default::default()
+        };
+        assert_eq!(volume_key(&vol), "disk2s1");
+        vol.dev.clear();
+        assert_eq!(volume_key(&vol), "UUID-1");
+        vol.uuid.clear();
+        assert_eq!(volume_key(&vol), "Data");
+        vol.name.clear();
+        assert_eq!(volume_key(&vol), "vol-7");
+    }
+
+    #[test]
+    fn disk_and_image_target_classification_rules() {
+        let mut disk = HostDiskInfo {
+            path: "/dev/sdb".into(),
+            size_bytes: 512 * 1024 * 1024,
+            usb_external: true,
+            ..Default::default()
+        };
+        assert!(!is_apple_candidate_disk(&disk));
+        disk.has_apple_fs = true;
+        assert!(is_apple_candidate_disk(&disk));
+        disk.is_system_disk = true;
+        assert!(!is_apple_candidate_disk(&disk));
+
+        // Unreadable external unmounted disk >= 64 MiB is an Apple candidate (prompt to elevate).
+        let locked_ext = HostDiskInfo {
+            path: r"\\.\PhysicalDrive2".into(),
+            size_bytes: 128 * 1024 * 1024,
+            usb_external: true,
+            access_denied: true,
+            ..Default::default()
+        };
+        assert!(is_apple_candidate_disk(&locked_ext));
+
+        let tiny_locked = HostDiskInfo {
+            size_bytes: 16 * 1024 * 1024,
+            ..locked_ext
+        };
+        assert!(!is_apple_candidate_disk(&tiny_locked));
+
+        assert!(!is_image_target(""));
+        assert!(!is_image_target("/dev/sdb"));
+        assert!(!is_image_target(r"\\.\PhysicalDrive1"));
+        assert!(!is_image_target(r"\\?\Harddisk0Partition1"));
+        assert!(is_image_target("/home/user/mac.dmg"));
+        assert!(is_image_target(r"C:\images\disk.qcow2"));
+        assert!(is_image_target("/dev/shm/test.img"));
+
+        assert!(is_readonly_image_extension("Archive.DMG"));
+        assert!(is_readonly_image_extension("installer.iso"));
+        assert!(is_readonly_image_extension("master.cdr"));
+        assert!(!is_readonly_image_extension("disk.qcow2"));
+    }
+
+    #[test]
+    fn app_store_state_transitions_engine_selection_and_hotplug_dismissal() {
+        #[component]
+        fn StateTestHarness() -> impl IntoElement {
+            let store = AppStore::create();
+
+            // 1. Engine selection defaults to snapshot.default_engine, then honors explicit override.
+            assert_eq!(store.effective_engine_mode(), EngineMode::Auto);
+            store.status.update(|s| {
+                s.default_engine = Some("vm".into());
+            });
+            assert_eq!(store.effective_engine_mode(), EngineMode::Vm);
+            store.set_engine_mode(EngineMode::Native);
+            assert_eq!(store.effective_engine_mode(), EngineMode::Native);
+
+            // 2. Sticky RO preference and hardware RO override.
+            assert!(!store.is_ro_preferred("/dev/sdb", false));
+            assert!(store.is_ro_preferred("/dev/sdb", true));
+            store.set_ro_preferred("/dev/sdb".into(), true);
+            assert!(store.is_ro_preferred("/dev/sdb", false));
+
+            // 3. Status pill & mounted_count transitions across Idle -> Booting -> Mounted -> AutoSlept.
+            store.lang.set(Lang::En);
+            assert_eq!(store.status_pill_text(), "Standby · RAM freed");
+            store.status.update(|s| {
+                s.phase = SessionPhase::Booting;
+            });
+            assert!(store.has_transitional_activity());
+            assert_eq!(store.status_pill_text(), "Working...");
+
+            store.status.update(|s| {
+                s.phase = SessionPhase::Mounted;
+                s.mounts = vec![
+                    MountedDiskEntry {
+                        mount_id: "m-1".into(),
+                        phase: SessionPhase::Mounted,
+                        target: "/dev/sdb".into(),
+                        display_name: "ExternalSSD".into(),
+                        ..Default::default()
+                    },
+                    MountedDiskEntry {
+                        mount_id: "m-err".into(),
+                        phase: SessionPhase::Error,
+                        target: "/tmp/bad.img".into(),
+                        display_name: "BadImg".into(),
+                        error: Some("boom".into()),
+                        ..Default::default()
+                    },
+                ];
+            });
+            assert!(!store.has_transitional_activity());
+            assert_eq!(store.mounted_count(), 1);
+            assert_eq!(store.status_pill_text(), "1 mounted");
+            assert_eq!(store.mounted_devices().len(), 1);
+            assert_eq!(store.mounted_images().len(), 1);
+
+            // Dismissing error mount hides it from active_mounts.
+            store.dismiss_error_mount("m-err".into());
+            assert_eq!(store.active_mounts().len(), 1);
+            assert_eq!(store.mounted_images().len(), 0);
+            assert_eq!(
+                store.effective_selection(),
+                Some(SelectedItem::Mount("m-1".into()))
+            );
+
+            // 4. Hotplug event filtering & dismissal.
+            store.status.update(|s| {
+                s.recent_hotplug_event = Some(HotplugPromptEvent {
+                    seq: 5,
+                    device: "/dev/sdc".into(),
+                    model: "USB SSD".into(),
+                    size_bytes: 500_000_000_000,
+                    has_apple_fs: true,
+                    fs_summary: "APFS".into(),
+                    detected_at_ms: 1000,
+                });
+            });
+            assert_eq!(
+                store.active_hotplug_event().map(|e| e.seq),
+                Some(5)
+            );
+            store.dismiss_hotplug(5);
+            assert!(store.active_hotplug_event().is_none());
+
+            // 5. Confirm modal & theme/lang toggles.
+            store.request_unmount_disk("m-1".into(), "ExternalSSD".into());
+            assert!(matches!(
+                store.confirm_modal.get().map(|m| m.action),
+                Some(ConfirmAction::UnmountDisk { .. })
+            ));
+            store.dismiss_confirm_modal();
+            assert!(store.confirm_modal.get().is_none());
+
+            store.toggle_lang();
+            assert_eq!(store.lang.get(), Lang::Zh);
+            store.toggle_theme();
+            assert_eq!(store.theme_pref.get(), ThemePreference::Light);
+
+            view().child(text("state-tests-ok"))
+        }
+
+        let mut config = EngineConfig {
+            viewport: Viewport::new(px(400.0), px(300.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<StateTestHarness>())
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:state-tests-ok").unwrap();
+    }
+}

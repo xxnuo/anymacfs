@@ -450,6 +450,115 @@ mod tests {
             .expect_err("unsigned chunklist must fail");
         assert!(err.to_string().contains("missing digital signature"));
 
+        // Truncated DMG (missing trailing bytes) must fail chunk read
+        let trunc_dmg = &dmg_bytes[..dmg_bytes.len() - 1];
+        std::fs::write(&dmg_path, trunc_dmg).unwrap();
+        let err = verify_dmg_with_chunklist_and_modulus(&dmg_path, &cnk_path, &modulus_be)
+            .expect_err("truncated dmg must fail");
+        assert!(err.to_string().contains("failed to read"));
+
+        // Oversized DMG (extra trailing byte past chunklist total) must fail
+        let mut oversized_dmg = dmg_bytes.clone();
+        oversized_dmg.push(0x99);
+        std::fs::write(&dmg_path, &oversized_dmg).unwrap();
+        let err = verify_dmg_with_chunklist_and_modulus(&dmg_path, &cnk_path, &modulus_be)
+            .expect_err("oversized dmg must fail");
+        assert!(err.to_string().contains("DMG is larger than chunklist"));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_chunklist_header_fields_rejected() {
+        let dummy_mod = [0xFFu8; 256];
+
+        // Helper building a structurally valid 1-chunk header + entry + dummy 256-byte sig
+        let valid_skeleton = || -> Vec<u8> {
+            let chunk_count = 1u64;
+            let chunk_offset = CNKL_HEADER_SIZE as u64;
+            let sig_offset = chunk_offset + chunk_count * (CNKL_ENTRY_SIZE as u64);
+            let mut buf = Vec::new();
+            buf.extend_from_slice(CNKL_MAGIC);
+            buf.extend_from_slice(&(CNKL_HEADER_SIZE as u32).to_le_bytes());
+            buf.push(1); // file_version
+            buf.push(1); // chunk_method
+            buf.push(1); // signature_method
+            buf.push(0); // padding
+            buf.extend_from_slice(&chunk_count.to_le_bytes());
+            buf.extend_from_slice(&chunk_offset.to_le_bytes());
+            buf.extend_from_slice(&sig_offset.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CNKL_ENTRY_SIZE]);
+            buf.extend_from_slice(&[0u8; CNKL_SIGNATURE_SIZE]);
+            buf
+        };
+
+        // Too small (< CNKL_HEADER_SIZE)
+        let err = parse_and_verify_chunklist_with_modulus(&[0u8; 10], &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("too small"));
+
+        // Invalid magic
+        let mut bad_magic = valid_skeleton();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        let err = parse_and_verify_chunklist_with_modulus(&bad_magic, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("invalid CNKL magic"));
+
+        // Unexpected header_size
+        let mut bad_hdr_size = valid_skeleton();
+        bad_hdr_size[4..8].copy_from_slice(&32u32.to_le_bytes());
+        let err = parse_and_verify_chunklist_with_modulus(&bad_hdr_size, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("unexpected header size"));
+
+        // Unsupported file_version
+        let mut bad_ver = valid_skeleton();
+        bad_ver[8] = 2;
+        let err = parse_and_verify_chunklist_with_modulus(&bad_ver, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("unsupported file version"));
+
+        // Unsupported chunk_method
+        let mut bad_cm = valid_skeleton();
+        bad_cm[9] = 9;
+        let err = parse_and_verify_chunklist_with_modulus(&bad_cm, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("unsupported chunk method"));
+
+        // Zero chunk_count
+        let mut zero_chunks = valid_skeleton();
+        zero_chunks[12..20].copy_from_slice(&0u64.to_le_bytes());
+        zero_chunks[28..36].copy_from_slice(&(CNKL_HEADER_SIZE as u64).to_le_bytes());
+        let err = parse_and_verify_chunklist_with_modulus(&zero_chunks, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("chunk_count must be > 0"));
+
+        // Unexpected chunk_offset
+        let mut bad_co = valid_skeleton();
+        bad_co[20..28].copy_from_slice(&40u64.to_le_bytes());
+        let err = parse_and_verify_chunklist_with_modulus(&bad_co, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("unexpected chunk_offset"));
+
+        // signature_offset mismatch
+        let mut bad_so = valid_skeleton();
+        bad_so[28..36].copy_from_slice(&999u64.to_le_bytes());
+        let err = parse_and_verify_chunklist_with_modulus(&bad_so, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("signature_offset mismatch"));
+
+        // Unsupported signature_method (3)
+        let mut bad_sm = valid_skeleton();
+        bad_sm[10] = 3;
+        let err = parse_and_verify_chunklist_with_modulus(&bad_sm, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("unsupported signature_method"));
+
+        // Length mismatch (short & trailing)
+        let mut short_len = valid_skeleton();
+        short_len.pop();
+        let err = parse_and_verify_chunklist_with_modulus(&short_len, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("chunklist length mismatch"));
+
+        let mut long_len = valid_skeleton();
+        long_len.push(0);
+        let err = parse_and_verify_chunklist_with_modulus(&long_len, &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains("chunklist length mismatch"));
+
+        // RSA signature >= modulus rejected
+        let sig_ge_mod = [0xFFu8; CNKL_SIGNATURE_SIZE];
+        let err = verify_rsa2048_pkcs1v15_le(&sig_ge_mod, &[0u8; 32], &dummy_mod).unwrap_err();
+        assert!(err.to_string().contains(">= modulus"));
     }
 }

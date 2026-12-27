@@ -10883,4 +10883,873 @@ mod tests {
             .expect("flush_pending_writes_for_inode racing with deferred-create op_release must never deadlock");
         assert_eq!(fs.drain_closes(Duration::from_secs(2)).await, 0);
     }
+
+    async fn make_mock_fs(
+        agent: &crate::fuse::mock_agent::MockAgent,
+        cfg: FuseMountConfig,
+        volumes: &[MountedVolume],
+    ) -> AnymacFs {
+        let (pool, _) = AgentPool::wait_and_connect(
+            agent.addr,
+            agent.token,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        AnymacFs::new(
+            Arc::new(pool),
+            cfg,
+            volumes,
+            Arc::new(FuseCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    }
+
+    fn parse_dirents(buf: &[u8]) -> Vec<(u64, u64, u32, String)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let hdr_sz = size_of::<FuseDirent>();
+        while pos + hdr_sz <= buf.len() {
+            let d = read_pod::<FuseDirent>(&buf[pos..]).unwrap();
+            let name_start = pos + hdr_sz;
+            let name_end = name_start + d.namelen as usize;
+            let name = std::str::from_utf8(&buf[name_start..name_end])
+                .unwrap()
+                .to_string();
+            out.push((d.ino, d.off, d.typ, name));
+            pos = name_start + dirent_align(d.namelen as usize);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn mock_mknod_fifo_and_symlink_readlink_roundtrip() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("plain.txt", b"data");
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // 1. FUSE_MKNOD FIFO with umask applied.
+        let mut mknod_body = as_bytes(&FuseMknodIn {
+            mode: (libc::S_IFIFO | 0o660) as u32,
+            rdev: 0,
+            umask: 0o020,
+            padding: 0,
+        })
+        .to_vec();
+        mknod_body.extend_from_slice(b"my_fifo\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_MKNOD, FUSE_ROOT_ID, 1), &mknod_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let fifo_entry = read_pod::<FuseEntryOut>(&resp).unwrap();
+        assert_eq!(fifo_entry.attr.mode & (libc::S_IFMT as u32), libc::S_IFIFO as u32);
+        assert_eq!(fifo_entry.attr.mode & 0o777, 0o640);
+
+        // Duplicate FIFO returns EEXIST.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_MKNOD, FUSE_ROOT_ID, 2), &mknod_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EEXIST
+        ));
+
+        // Lookup + Getattr confirm FIFO.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 3), b"my_fifo\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let looked = read_pod::<FuseEntryOut>(&resp).unwrap();
+        assert_eq!(looked.nodeid, fifo_entry.nodeid);
+        assert_eq!(looked.attr.mode & (libc::S_IFMT as u32), libc::S_IFIFO as u32);
+
+        // 2. FUSE_SYMLINK + FUSE_READLINK roundtrip.
+        let mut sym_body = b"sym_link\0".to_vec();
+        sym_body.extend_from_slice(b"/some/target/path\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_SYMLINK, FUSE_ROOT_ID, 4), &sym_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let sym_entry = read_pod::<FuseEntryOut>(&resp).unwrap();
+        assert_eq!(sym_entry.attr.mode & (libc::S_IFMT as u32), libc::S_IFLNK as u32);
+
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_READLINK, sym_entry.nodeid, 5), &[], &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), b"/some/target/path");
+
+        // FUSE_READLINK on regular file returns EINVAL.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 6), b"plain.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let plain_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_READLINK, plain_ino, 7), &[], &mut resp, &mut scratch).await,
+            FuseReply::Errno(e) if e == libc::EINVAL
+        ));
+    }
+
+    #[tokio::test]
+    async fn mock_rename_noreplace_and_exchange() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("a.txt", b"alpha");
+        agent.seed("b.txt", b"beta");
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let make_rename2 = |newdir: u64, flags: u32, old_name: &str, new_name: &str| {
+            let mut body = as_bytes(&FuseRename2In {
+                newdir,
+                flags,
+                padding: 0,
+            })
+            .to_vec();
+            body.extend_from_slice(old_name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(new_name.as_bytes());
+            body.push(0);
+            body
+        };
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Lookup both files to populate InodeTable.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"a.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino_a = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 2), b"b.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino_b = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // RENAME_NOREPLACE onto existing file -> EEXIST, both files unchanged.
+        let body_collide = make_rename2(FUSE_ROOT_ID, libc::RENAME_NOREPLACE, "a.txt", "b.txt");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME2, FUSE_ROOT_ID, 3), &body_collide, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EEXIST
+        ));
+        assert_eq!(agent.file_data("a.txt").as_deref(), Some(b"alpha".as_slice()));
+        assert_eq!(agent.file_data("b.txt").as_deref(), Some(b"beta".as_slice()));
+
+        // RENAME_NOREPLACE onto absent target -> Ok.
+        let body_move = make_rename2(FUSE_ROOT_ID, libc::RENAME_NOREPLACE, "a.txt", "c.txt");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME2, FUSE_ROOT_ID, 4), &body_move, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.file_data("a.txt"), None);
+        assert_eq!(agent.file_data("c.txt").as_deref(), Some(b"alpha".as_slice()));
+        assert_eq!(fs.inodes.read().unwrap().ino_for_path(1, "c.txt"), Some(ino_a));
+
+        // RENAME_EXCHANGE swaps c.txt and b.txt in both guest and InodeTable.
+        let body_swap = make_rename2(FUSE_ROOT_ID, libc::RENAME_EXCHANGE, "c.txt", "b.txt");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME2, FUSE_ROOT_ID, 5), &body_swap, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.file_data("c.txt").as_deref(), Some(b"beta".as_slice()));
+        assert_eq!(agent.file_data("b.txt").as_deref(), Some(b"alpha".as_slice()));
+        assert_eq!(fs.inodes.read().unwrap().ino_for_path(1, "c.txt"), Some(ino_b));
+        assert_eq!(fs.inodes.read().unwrap().ino_for_path(1, "b.txt"), Some(ino_a));
+
+        // Unsupported RENAME2 flag (e.g. RENAME_WHITEOUT) -> EOPNOTSUPP/EINVAL with no RPC.
+        let before = agent.count(Opcode::Rename);
+        let body_bad = make_rename2(FUSE_ROOT_ID, libc::RENAME_WHITEOUT, "c.txt", "d.txt");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME2, FUSE_ROOT_ID, 6), &body_bad, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EOPNOTSUPP || e == libc::EINVAL
+        ));
+        assert_eq!(agent.count(Opcode::Rename), before);
+    }
+
+    #[tokio::test]
+    async fn mock_cross_volume_rename_link_copy_file_range_return_exdev() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("src.txt", b"hello-vol1");
+        agent.seed("dst.txt", b"");
+
+        let vol1 = MountedVolume {
+            vol_id: 1,
+            name: "VolA".into(),
+            uuid: "AAAAAAAA-1111-2222".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s1".into(),
+            guest_mount_path: "/Volumes/VolA".into(),
+            capacity_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            block_size: 4096,
+            read_only: false,
+        };
+        let vol2 = MountedVolume {
+            vol_id: 2,
+            name: "VolB".into(),
+            uuid: "BBBBBBBB-3333-4444".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s2".into(),
+            guest_mount_path: "/Volumes/VolB".into(),
+            capacity_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            block_size: 4096,
+            read_only: false,
+        };
+
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[vol1, vol2]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Lookup synthetic volume roots under VirtualRoot.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"VolA\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let vol_a_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 2), b"VolB\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let vol_b_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // Lookup files on separate volumes and open handles for copy_file_range.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, vol_a_ino, 3), b"src.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let src_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, vol_b_ino, 4), b"dst.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let dst_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, src_ino, 5),
+                as_bytes(&FuseOpenIn { flags: libc::O_RDONLY as u32, open_flags: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let src_fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, dst_ino, 6),
+                as_bytes(&FuseOpenIn { flags: libc::O_RDWR as u32, open_flags: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let dst_fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        agent.reset_counts();
+
+        // Cross-volume FUSE_RENAME -> EXDEV (0 Rename RPCs).
+        let mut ren_body = as_bytes(&FuseRenameIn { newdir: vol_b_ino }).to_vec();
+        ren_body.extend_from_slice(b"src.txt\0moved.txt\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME, vol_a_ino, 10), &ren_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EXDEV
+        ));
+
+        // Cross-volume FUSE_RENAME2 -> EXDEV.
+        let mut ren2_body = as_bytes(&FuseRename2In {
+            newdir: vol_b_ino,
+            flags: libc::RENAME_NOREPLACE,
+            padding: 0,
+        })
+        .to_vec();
+        ren2_body.extend_from_slice(b"src.txt\0moved.txt\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_RENAME2, vol_a_ino, 11), &ren2_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EXDEV
+        ));
+        assert_eq!(agent.count(Opcode::Rename), 0);
+
+        // Cross-volume FUSE_LINK -> EXDEV (0 Link RPCs).
+        let mut link_body = as_bytes(&FuseLinkIn { oldnodeid: src_ino }).to_vec();
+        link_body.extend_from_slice(b"linked.txt\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LINK, vol_b_ino, 12), &link_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EXDEV
+        ));
+        assert_eq!(agent.count(Opcode::Link), 0);
+
+        // Cross-volume FUSE_COPY_FILE_RANGE & FUSE_COPY_FILE_RANGE_64 -> EXDEV (0 RPCs).
+        let cfr = FuseCopyFileRangeIn {
+            fh_in: src_fh,
+            off_in: 0,
+            nodeid_out: dst_ino,
+            fh_out: dst_fh,
+            off_out: 0,
+            len: 10,
+            flags: 0,
+        };
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_COPY_FILE_RANGE, src_ino, 13),
+                as_bytes(&cfr),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EXDEV
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_COPY_FILE_RANGE_64, src_ino, 14),
+                as_bytes(&cfr),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EXDEV
+        ));
+        assert_eq!(agent.count(Opcode::CopyFileRange), 0);
+    }
+
+    #[tokio::test]
+    async fn mock_non_virtual_guest_xattrs_roundtrip() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("xfile.txt", b"payload");
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let make_setxattr = |name: &str, value: &[u8], flags: u32| {
+            let mut body = as_bytes(&FuseSetxattrInCompat {
+                size: value.len() as u32,
+                flags,
+            })
+            .to_vec();
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(value);
+            body
+        };
+        let make_getxattr = |name: &str, size: u32| {
+            let mut body = as_bytes(&FuseGetxattrIn { size, padding: 0 }).to_vec();
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body
+        };
+
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"xfile.txt\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // Initially absent -> ENODATA.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_GETXATTR, ino, 2),
+                &make_getxattr("user.tag", 0),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+
+        // XATTR_REPLACE on absent attribute -> ENODATA.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETXATTR, ino, 3),
+                &make_setxattr("user.tag", b"v1", libc::XATTR_REPLACE as u32),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+
+        // Set two guest xattrs.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETXATTR, ino, 4),
+                &make_setxattr("user.tag", b"hello-xattr", 0),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETXATTR, ino, 5),
+                &make_setxattr("user.second", b"v2", libc::XATTR_CREATE as u32),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+
+        // XATTR_CREATE on existing attribute -> EEXIST.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETXATTR, ino, 6),
+                &make_setxattr("user.tag", b"dup", libc::XATTR_CREATE as u32),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EEXIST
+        ));
+
+        // GETXATTR size probe, ERANGE on short buffer, and full value read.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_GETXATTR, ino, 7),
+                &make_getxattr("user.tag", 0),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(read_pod::<FuseGetxattrOut>(&resp).unwrap().size, 11);
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_GETXATTR, ino, 8),
+                &make_getxattr("user.tag", 4),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::ERANGE
+        ));
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_GETXATTR, ino, 9),
+                &make_getxattr("user.tag", 64),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), b"hello-xattr");
+
+        // LISTXATTR size probe, ERANGE on short buffer, and full list read.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_LISTXATTR, ino, 10),
+                as_bytes(&FuseGetxattrIn { size: 0, padding: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let expected_list = b"user.second\0user.tag\0";
+        assert_eq!(
+            read_pod::<FuseGetxattrOut>(&resp).unwrap().size as usize,
+            expected_list.len()
+        );
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_LISTXATTR, ino, 11),
+                as_bytes(&FuseGetxattrIn { size: 4, padding: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::ERANGE
+        ));
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_LISTXATTR, ino, 12),
+                as_bytes(&FuseGetxattrIn { size: 128, padding: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), expected_list);
+
+        // REMOVEXATTR removes attribute; subsequent GETXATTR/REMOVEXATTR return ENODATA.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_REMOVEXATTR, ino, 13), b"user.tag\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_GETXATTR, ino, 14),
+                &make_getxattr("user.tag", 64),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_REMOVEXATTR, ino, 15), b"user.tag\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+
+        // Virtual apple xattrs remain read-only (EOPNOTSUPP on set/remove).
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETXATTR, ino, 16),
+                &make_setxattr(VIRTUAL_XATTR_CRTIME_NS, b"0", 0),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EOPNOTSUPP
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_REMOVEXATTR, ino, 17),
+                format!("{VIRTUAL_XATTR_BSD_FLAGS}\0").as_bytes(),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EOPNOTSUPP
+        ));
+    }
+
+    #[tokio::test]
+    async fn mock_readdir_rewind_and_non_contiguous_seek() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        for i in 0..6 {
+            agent.seed(&format!("dir/f{i}.txt"), b"x");
+        }
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"dir\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let dir_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // Open dir and paginate with a small buffer size (forces multiple FUSE_READDIR pages).
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_OPENDIR, dir_ino, 2), &[], &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let dh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        let mut all_entries = Vec::new();
+        let mut off = 0u64;
+        let mut uid = 10u64;
+        loop {
+            assert!(matches!(
+                fs.dispatch(
+                    &make_hdr(FUSE_READDIR, dir_ino, uid),
+                    as_bytes(&FuseReadIn {
+                        fh: dh,
+                        offset: off,
+                        size: 96, // fits ~2-3 FuseDirent entries per page
+                        ..Default::default()
+                    }),
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+                FuseReply::Ok
+            ));
+            uid += 1;
+            if resp.is_empty() {
+                break;
+            }
+            let page = parse_dirents(&resp);
+            assert!(!page.is_empty());
+            off = page.last().unwrap().1;
+            all_entries.extend(page);
+        }
+        let names: Vec<&str> = all_entries.iter().map(|e| e.3.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![".", "..", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"]
+        );
+        let f2_cookie = all_entries.iter().find(|e| e.3 == "f2.txt").unwrap().1;
+
+        // 1. Rewind to offset=0 on the SAME open dir handle after EOF returns full listing again.
+        let mut rewound = Vec::new();
+        off = 0;
+        loop {
+            assert!(matches!(
+                fs.dispatch(
+                    &make_hdr(FUSE_READDIR, dir_ino, uid),
+                    as_bytes(&FuseReadIn {
+                        fh: dh,
+                        offset: off,
+                        size: 4096,
+                        ..Default::default()
+                    }),
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+                FuseReply::Ok
+            ));
+            uid += 1;
+            if resp.is_empty() {
+                break;
+            }
+            let page = parse_dirents(&resp);
+            off = page.last().unwrap().1;
+            rewound.extend(page.into_iter().map(|e| e.3));
+        }
+        assert_eq!(
+            rewound,
+            vec![".", "..", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"]
+        );
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_RELEASEDIR, dir_ino, uid),
+                as_bytes(&FuseReleaseIn { fh: dh, ..Default::default() }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        uid += 1;
+
+        // 2. Non-contiguous seek on a fresh dir handle (without prior complete_dirs state):
+        //    skip directly to f2_cookie -> yields f3..f5 and must NOT mark dir complete.
+        fs.cache.write().unwrap().drop_dir_state(dir_ino);
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_OPENDIR, dir_ino, uid), &[], &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        uid += 1;
+        let dh2 = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_READDIR, dir_ino, uid),
+                as_bytes(&FuseReadIn {
+                    fh: dh2,
+                    offset: f2_cookie,
+                    size: 4096,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        uid += 1;
+        let tail_names: Vec<String> = parse_dirents(&resp).into_iter().map(|e| e.3).collect();
+        assert_eq!(tail_names, vec!["f3.txt", "f4.txt", "f5.txt"]);
+        assert!(
+            !fs.cache.read().unwrap().is_dir_complete(dir_ino, Instant::now()),
+            "non-contiguous seek to EOF must not promote directory to complete_dirs"
+        );
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_RELEASEDIR, dir_ino, uid),
+                as_bytes(&FuseReleaseIn { fh: dh2, ..Default::default() }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+    }
+
+    #[tokio::test]
+    async fn mock_fallocate_modes_and_error_handling() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("alloc.bin", b"abcd");
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"alloc.bin\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, ino, 2),
+                as_bytes(&FuseOpenIn { flags: libc::O_RDWR as u32, open_flags: 0 }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        // Mode 0 (default): extends file size to 1024 and invalidates cached attr.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_FALLOCATE, ino, 3),
+                as_bytes(&FuseFallocateIn {
+                    fh,
+                    offset: 0,
+                    length: 1024,
+                    mode: 0,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.file_data("alloc.bin").unwrap().len(), 1024);
+        assert!(fs.cache.read().unwrap().get_attr(ino, Instant::now()).is_none());
+
+        // Mode 1 (FALLOC_FL_KEEP_SIZE): succeeds without growing logical size.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_FALLOCATE, ino, 4),
+                as_bytes(&FuseFallocateIn {
+                    fh,
+                    offset: 0,
+                    length: 4096,
+                    mode: 1,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(agent.file_data("alloc.bin").unwrap().len(), 1024);
+
+        // Unsupported mode (e.g. FALLOC_FL_PUNCH_HOLE = 2 or 3) -> EOPNOTSUPP with 0 RPCs.
+        let before = agent.count(Opcode::Fallocate);
+        for bad_mode in [2u32, 3u32, 0x10u32] {
+            assert!(matches!(
+                fs.dispatch(
+                    &make_hdr(FUSE_FALLOCATE, ino, 10 + bad_mode as u64),
+                    as_bytes(&FuseFallocateIn {
+                        fh,
+                        offset: 0,
+                        length: 512,
+                        mode: bad_mode,
+                        padding: 0,
+                    }),
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+                FuseReply::Errno(e) if e == libc::EOPNOTSUPP
+            ));
+        }
+        assert_eq!(agent.count(Opcode::Fallocate), before);
+
+        // Read-only mount rejects FUSE_FALLOCATE with EROFS and 0 RPCs.
+        let ro_cfg = FuseMountConfig {
+            read_only: true,
+            ..FuseMountConfig::default()
+        };
+        let ro_fs = make_mock_fs(&agent, ro_cfg, &[test_volume()]).await;
+        assert!(matches!(
+            ro_fs
+                .dispatch(
+                    &make_hdr(FUSE_FALLOCATE, FUSE_ROOT_ID, 20),
+                    as_bytes(&FuseFallocateIn {
+                        fh: 1,
+                        offset: 0,
+                        length: 64,
+                        mode: 0,
+                        padding: 0,
+                    }),
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert_eq!(agent.count(Opcode::Fallocate), before);
+    }
 }

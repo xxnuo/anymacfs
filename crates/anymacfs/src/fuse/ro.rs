@@ -2106,4 +2106,293 @@ mod tests {
 
         guard.unmount().await;
     }
+
+    /// Synthesizes a minimal valid 32 KiB HFS+ volume image (8 x 4096-byte blocks) purely in
+    /// Rust so `RoVfs` unit tests never require `/dev/fuse` or external `.img` fixtures.
+    fn build_minimal_hfsplus_image() -> Vec<u8> {
+        const BS: usize = 4096;
+        const TOTAL_BLOCKS: u32 = 8;
+        const HFS_EPOCH: u32 = 2_082_844_800;
+
+        let put16 = |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_be_bytes());
+        let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_be_bytes());
+
+        let encode_node = |kind: u8, height: u8, records: &[&[u8]]| -> Vec<u8> {
+            let mut node = vec![0u8; BS];
+            node[8] = kind;
+            node[9] = height;
+            put16(&mut node, 10, records.len() as u16);
+            let mut at = 14usize;
+            for (i, rec) in records.iter().enumerate() {
+                node[at..at + rec.len()].copy_from_slice(rec);
+                put16(&mut node, BS - (i + 1) * 2, at as u16);
+                at += rec.len();
+            }
+            put16(&mut node, BS - (records.len() + 1) * 2, at as u16);
+            node
+        };
+
+        let encode_header_node =
+            |depth: u16, root_node: u32, leaf_records: u32, first_leaf: u32, last_leaf: u32, max_key: u16, total_nodes: u32, free_nodes: u32, attrs: u32| -> Vec<u8> {
+                let mut hdr = vec![0u8; 106];
+                put16(&mut hdr, 0, depth);
+                put32(&mut hdr, 2, root_node);
+                put32(&mut hdr, 6, leaf_records);
+                put32(&mut hdr, 10, first_leaf);
+                put32(&mut hdr, 14, last_leaf);
+                put16(&mut hdr, 18, BS as u16);
+                put16(&mut hdr, 20, max_key);
+                put32(&mut hdr, 22, total_nodes);
+                put32(&mut hdr, 26, free_nodes);
+                put32(&mut hdr, 38, attrs);
+                let user = vec![0u8; 128];
+                let map_len = BS - (14 + 106 + 128) - 8;
+                let mut map = vec![0u8; map_len];
+                for n in 0..(total_nodes - free_nodes) as usize {
+                    map[n >> 3] |= 0x80 >> (n & 7);
+                }
+                encode_node(1, 0, &[&hdr, &user, &map])
+            };
+
+        let mut img = vec![0u8; BS * TOTAL_BLOCKS as usize];
+
+        // Block 1: Allocation bitmap (blocks 0..5 and block 7 marked used).
+        img[BS] = 0b1111_1001;
+
+        // Block 2: Empty extents overflow B-tree (1 node).
+        let ext_hdr = encode_header_node(0, 0, 0, 0, 0, 10, 1, 0, 0x2);
+        img[2 * BS..3 * BS].copy_from_slice(&ext_hdr);
+
+        // Blocks 3..5: Catalog B-tree (node 0 = header, node 1 = leaf with root folder + thread).
+        let cat_hdr = encode_header_node(1, 1, 2, 1, 1, 516, 2, 0, 0x6);
+        img[3 * BS..4 * BS].copy_from_slice(&cat_hdr);
+
+        let name_units: [u16; 4] = [b'T' as u16, b'e' as u16, b's' as u16, b't' as u16];
+        let cat_key = |parent: u32, units: &[u16]| -> Vec<u8> {
+            let mut k = Vec::new();
+            let klen = (6 + units.len() * 2) as u16;
+            k.extend_from_slice(&klen.to_be_bytes());
+            k.extend_from_slice(&parent.to_be_bytes());
+            k.extend_from_slice(&(units.len() as u16).to_be_bytes());
+            for &u in units {
+                k.extend_from_slice(&u.to_be_bytes());
+            }
+            k
+        };
+
+        // Record 1: Root folder (parent=1, name="Test", folder_id=2, mode=0o040755).
+        let mut r1 = cat_key(1, &name_units);
+        let mut folder = vec![0u8; 88];
+        put16(&mut folder, 0, 1); // kHFSPlusFolderRecord
+        put32(&mut folder, 8, 2); // CNID 2 = root folder
+        put32(&mut folder, 12, HFS_EPOCH + 1000);
+        put32(&mut folder, 16, HFS_EPOCH + 1000);
+        put32(&mut folder, 20, HFS_EPOCH + 1000);
+        put32(&mut folder, 24, HFS_EPOCH + 1000);
+        put16(&mut folder, 42, 0o040_755);
+        r1.extend_from_slice(&folder);
+
+        // Record 2: Root folder thread (parent=2, name="", points to parent=1, name="Test").
+        let mut r2 = cat_key(2, &[]);
+        r2.extend_from_slice(&3u16.to_be_bytes()); // kHFSPlusFolderThreadRecord
+        r2.extend_from_slice(&[0, 0]);
+        r2.extend_from_slice(&1u32.to_be_bytes());
+        r2.extend_from_slice(&(name_units.len() as u16).to_be_bytes());
+        for &u in &name_units {
+            r2.extend_from_slice(&u.to_be_bytes());
+        }
+
+        let cat_leaf = encode_node(0xFF, 1, &[&r1, &r2]);
+        img[4 * BS..5 * BS].copy_from_slice(&cat_leaf);
+
+        // Volume Header at byte 1024 and Alternate Volume Header at len - 1024.
+        let mut vh = vec![0u8; 512];
+        vh[0..2].copy_from_slice(b"H+");
+        put16(&mut vh, 2, 4); // version
+        put32(&mut vh, 4, 1 << 8); // kHFSVolumeUnmountedBit
+        put32(&mut vh, 8, 0x382E_3000); // lastMountedVersion
+        put32(&mut vh, 16, HFS_EPOCH + 500);
+        put32(&mut vh, 20, HFS_EPOCH + 1000);
+        put32(&mut vh, 40, BS as u32);
+        put32(&mut vh, 44, TOTAL_BLOCKS);
+        put32(&mut vh, 48, 2); // freeBlocks
+        put32(&mut vh, 52, 5); // nextAllocation
+        put32(&mut vh, 56, BS as u32);
+        put32(&mut vh, 60, BS as u32);
+        put32(&mut vh, 64, 16); // nextCatalogID
+        put32(&mut vh, 68, 1); // writeCount
+
+        let put_fork = |vh: &mut [u8], at: usize, logical: u64, start: u32, blocks: u32| {
+            put64(vh, at, logical);
+            put32(vh, at + 12, blocks);
+            put32(vh, at + 16, start);
+            put32(vh, at + 20, blocks);
+        };
+        put_fork(&mut vh, 112, BS as u64, 1, 1); // allocationFile
+        put_fork(&mut vh, 192, BS as u64, 2, 1); // extentsFile
+        put_fork(&mut vh, 272, (2 * BS) as u64, 3, 2); // catalogFile
+
+        img[1024..1536].copy_from_slice(&vh);
+        let len = img.len();
+        img[len - 1024..len - 512].copy_from_slice(&vh);
+        img
+    }
+
+    fn build_fixtureless_ro_vfs(tag: &str) -> (RoVfs, PathBuf) {
+        let dir = repo_root().join(".tmp").join(format!(
+            "fuse_ro_unit_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("tiny_hfsplus.img");
+        fs::write(&img_path, build_minimal_hfsplus_image()).unwrap();
+        let session = RoDiskSession::open(&img_path, &RoOpenOptions::default())
+            .expect("open synthesized HFS+ image");
+        let vfs = session
+            .build_vfs(
+                None,
+                RoVfsOptions {
+                    ignore_permissions: true,
+                    puid: unsafe { libc::geteuid() },
+                    pgid: unsafe { libc::getegid() },
+                    max_open_handles: 0,
+                },
+            )
+            .expect("build RoVfs from synthesized HFS+ image");
+        (vfs, dir)
+    }
+
+    #[test]
+    fn op_access_w_ok_returns_erofs_without_fixtures() {
+        let (vfs, tmp_dir) = build_fixtureless_ro_vfs("access");
+        let counters = FuseCounters::new();
+        let mut resp = Vec::new();
+
+        // W_OK alone and combined with R_OK/X_OK must return EROFS.
+        for mask in [
+            libc::W_OK as u32,
+            (libc::R_OK | libc::W_OK) as u32,
+            (libc::R_OK | libc::W_OK | libc::X_OK) as u32,
+        ] {
+            let acc = FuseAccessIn { mask, padding: 0 };
+            let hdr = make_hdr(FUSE_ACCESS, FUSE_ROOT_ID, 1);
+            assert_eq!(
+                op_access(&vfs, &hdr, as_bytes(&acc)),
+                Err(libc::EROFS),
+                "op_access mask={mask:#x} must return EROFS"
+            );
+            assert!(matches!(
+                dispatch_ro_request(&vfs, &hdr, as_bytes(&acc), &counters, 64 * 1024, &mut resp),
+                RoReply::Errno(e) if e == libc::EROFS
+            ));
+        }
+
+        // Read/execute/existence checks on root succeed.
+        for mask in [libc::F_OK as u32, libc::R_OK as u32, (libc::R_OK | libc::X_OK) as u32] {
+            let acc = FuseAccessIn { mask, padding: 0 };
+            let hdr = make_hdr(FUSE_ACCESS, FUSE_ROOT_ID, 2);
+            assert_eq!(op_access(&vfs, &hdr, as_bytes(&acc)), Ok(()));
+        }
+
+        // Truncated FuseAccessIn body returns EINVAL.
+        let hdr = make_hdr(FUSE_ACCESS, FUSE_ROOT_ID, 3);
+        assert_eq!(op_access(&vfs, &hdr, &[0u8; 2]), Err(libc::EINVAL));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fuse_batch_forget_dispatch_inline_and_blocking_without_fixtures() {
+        let (vfs, tmp_dir) = build_fixtureless_ro_vfs("batch_forget");
+        let counters = FuseCounters::new();
+        let mut resp = Vec::new();
+
+        // Build valid FUSE_BATCH_FORGET payload with 3 entries.
+        let mut body = as_bytes(&FuseBatchForgetIn { count: 3, dummy: 0 }).to_vec();
+        for (nodeid, nlookup) in [(100u64, 1u64), (200, 2), (1u64 << 63, 5)] {
+            body.extend_from_slice(as_bytes(&FuseForgetOne { nodeid, nlookup }));
+        }
+
+        // 1. Inline fast-path dispatch returns NoReply and increments ops counter.
+        let hdr = make_hdr(FUSE_BATCH_FORGET, 0, 10);
+        assert!(matches!(
+            try_dispatch_ro_inline(&vfs, &hdr, &body, &counters),
+            Some(RoReply::NoReply)
+        ));
+        assert_eq!(counters.snapshot().ops_total, 1);
+
+        // 2. Full dispatch_ro_request also returns NoReply and increments ops counter.
+        assert!(matches!(
+            dispatch_ro_request(&vfs, &hdr, &body, &counters, 64 * 1024, &mut resp),
+            RoReply::NoReply
+        ));
+        assert_eq!(counters.snapshot().ops_total, 2);
+
+        // 3. Oversized count exceeding payload length is safely clamped (no panic/OOB).
+        let mut over_body = as_bytes(&FuseBatchForgetIn {
+            count: 1000,
+            dummy: 0,
+        })
+        .to_vec();
+        over_body.extend_from_slice(as_bytes(&FuseForgetOne {
+            nodeid: 999,
+            nlookup: 1,
+        }));
+        assert!(matches!(
+            try_dispatch_ro_inline(&vfs, &hdr, &over_body, &counters),
+            Some(RoReply::NoReply)
+        ));
+
+        // 4. Truncated body (< size_of::<FuseBatchForgetIn>()) returns NoReply safely.
+        assert!(matches!(
+            dispatch_ro_request(&vfs, &hdr, &[0u8; 3], &counters, 64 * 1024, &mut resp),
+            RoReply::NoReply
+        ));
+        assert_eq!(counters.snapshot().ops_total, 4);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ro_ctx_pool_evicts_excess_contexts_above_24_cap() {
+        assert_eq!(MAX_RO_FREE_CONTEXTS, 24);
+        let pool = RoCtxPool::new();
+
+        // Allocate 30 distinct contexts with tag bytes in req_buf[0] so we can observe exact eviction.
+        let mut ctxs: Vec<RoReqCtx> = (0..30u8)
+            .map(|i| {
+                let mut c = pool.take();
+                c.req_buf[0] = i;
+                c.resp_buf.extend_from_slice(&[i; 32]);
+                c
+            })
+            .collect();
+
+        // Return first 24 -> all 24 are retained.
+        for c in ctxs.drain(..24) {
+            pool.put(c);
+        }
+        assert_eq!(pool.free.lock().unwrap().len(), 24);
+
+        // Return 6 more (tags 24..30) -> all 6 must be evicted, pool size stays capped at 24.
+        for c in ctxs {
+            pool.put(c);
+        }
+        assert_eq!(pool.free.lock().unwrap().len(), 24);
+
+        // Draining the pool yields tags 23 down to 0 (LIFO) with cleared resp_bufs; none of 24..30.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            let c = pool.take();
+            assert!(c.resp_buf.is_empty());
+            assert_eq!(c.req_buf.len(), RO_FUSE_REQ_BUF_SIZE);
+            seen.push(c.req_buf[0]);
+        }
+        assert_eq!(pool.free.lock().unwrap().len(), 0);
+        let expected: Vec<u8> = (0..24u8).rev().collect();
+        assert_eq!(seen, expected);
+    }
 }

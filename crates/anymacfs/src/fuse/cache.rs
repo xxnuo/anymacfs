@@ -2879,4 +2879,271 @@ mod tests {
         let (same, _) = table.lookup_or_insert_with_guest(1, "dst_link.bin", 900, true);
         assert_eq!(same, ino);
     }
+
+    #[test]
+    fn exchange_paths_updates_directory_descendants() {
+        let vols = vec![make_vol(1, "Vol", "12345678")];
+        let mut table = InodeTable::new(&vols).unwrap();
+
+        let (dir_a, _) = table.lookup_or_insert(1, "dir_a", true);
+        let (a_file, _) = table.lookup_or_insert(1, "dir_a/file1.txt", true);
+        let (a_deep, _) = table.lookup_or_insert(1, "dir_a/sub/deep.txt", true);
+
+        let (dir_b, _) = table.lookup_or_insert(1, "dir_b", true);
+        let (b_file, _) = table.lookup_or_insert(1, "dir_b/file2.txt", true);
+
+        // No-op when swapping a path with itself.
+        table.exchange_paths(1, "dir_a", "dir_a");
+        assert_eq!(table.ino_for_path(1, "dir_a"), Some(dir_a));
+
+        table.exchange_paths(1, "dir_a", "dir_b");
+
+        assert_eq!(table.ino_for_path(1, "dir_a"), Some(dir_b));
+        assert_eq!(table.ino_for_path(1, "dir_b"), Some(dir_a));
+        assert_eq!(table.ino_for_path(1, "dir_b/file1.txt"), Some(a_file));
+        assert_eq!(table.ino_for_path(1, "dir_b/sub/deep.txt"), Some(a_deep));
+        assert_eq!(table.ino_for_path(1, "dir_a/file2.txt"), Some(b_file));
+
+        assert!(table.ino_for_path(1, "dir_a/file1.txt").is_none());
+        assert!(table.ino_for_path(1, "dir_a/sub/deep.txt").is_none());
+        assert!(table.ino_for_path(1, "dir_b/file2.txt").is_none());
+
+        assert_eq!(
+            table.get(a_deep),
+            Some(&NodeIdentity::VolumePath {
+                vol_id: 1,
+                rel_path: "dir_b/sub/deep.txt".to_string(),
+            })
+        );
+        assert_eq!(
+            table.get(b_file),
+            Some(&NodeIdentity::VolumePath {
+                vol_id: 1,
+                rel_path: "dir_a/file2.txt".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn rename_path_overwriting_existing_directory_detaches_descendants() {
+        let vols = vec![make_vol(1, "Vol", "12345678")];
+        let mut table = InodeTable::new(&vols).unwrap();
+
+        let (src_dir, _) = table.lookup_or_insert(1, "src", true);
+        let (src_child, _) = table.lookup_or_insert(1, "src/new_child.txt", true);
+
+        let (dst_dir, _) = table.lookup_or_insert(1, "dst", true);
+        let (dst_old_child, _) = table.lookup_or_insert(1, "dst/old_child.txt", true);
+        let (dst_old_deep, _) = table.lookup_or_insert(1, "dst/old_sub/leaf.txt", true);
+
+        table.rename_path(1, "src", "dst");
+
+        // Source paths moved to destination.
+        assert!(table.ino_for_path(1, "src").is_none());
+        assert!(table.ino_for_path(1, "src/new_child.txt").is_none());
+        assert_eq!(table.ino_for_path(1, "dst"), Some(src_dir));
+        assert_eq!(table.ino_for_path(1, "dst/new_child.txt"), Some(src_child));
+
+        // Overwritten destination descendants are detached from path_to_ino.
+        assert!(table.ino_for_path(1, "dst/old_child.txt").is_none());
+        assert!(table.ino_for_path(1, "dst/old_sub/leaf.txt").is_none());
+
+        // Overwritten inodes stay alive until FUSE_FORGET drops nlookup to 0.
+        assert!(table.get(dst_dir).is_some());
+        assert!(table.get(dst_old_child).is_some());
+        assert!(table.get(dst_old_deep).is_some());
+
+        table.forget(dst_dir, 1);
+        table.forget(dst_old_child, 1);
+        table.forget(dst_old_deep, 1);
+        assert!(table.get(dst_dir).is_none());
+        assert!(table.get(dst_old_child).is_none());
+        assert!(table.get(dst_old_deep).is_none());
+
+        // Surviving moved nodes are unaffected by forgetting overwritten nodes.
+        assert_eq!(table.ino_for_path(1, "dst"), Some(src_dir));
+        assert_eq!(table.ino_for_path(1, "dst/new_child.txt"), Some(src_child));
+    }
+
+    #[test]
+    fn metadata_cache_maybe_prune_threshold_and_hard_cap_eviction() {
+        let mut cache = MetadataCache::new();
+        let t0 = Instant::now();
+        let attr = StatAttr {
+            ino: 1,
+            size: 16,
+            mode: 0o100644,
+            ..Default::default()
+        };
+
+        // 1. Prune threshold (> 16_384): expired entries are evicted while fresh entry survives.
+        for i in 0..=(CACHE_PRUNE_THRESHOLD as u64) {
+            cache.dentry_cache.insert(
+                (1, format!("exp_{i}")),
+                CachedDentry {
+                    ino: 10_000 + i,
+                    expires_at: t0 + ENTRY_TTL,
+                },
+            );
+            cache.attr_cache.insert(
+                10_000 + i,
+                CachedAttr {
+                    attr,
+                    expires_at: t0 + ATTR_TTL,
+                    stale: false,
+                    perm_valid: true,
+                },
+            );
+            cache
+                .negative_cache
+                .insert((1, format!("neg_{i}")), vec![(format!("neg_{i}"), t0 + NEGATIVE_TTL)]);
+        }
+        assert!(cache.dentry_cache.len() > CACHE_PRUNE_THRESHOLD);
+        assert!(cache.attr_cache.len() > CACHE_PRUNE_THRESHOLD);
+        assert!(cache.negative_cache.len() > CACHE_PRUNE_THRESHOLD);
+
+        let after_ttl = t0 + ENTRY_TTL + Duration::from_secs(1);
+        cache.insert_dentry(1, "fresh.txt", 999_999, attr, after_ttl);
+        assert_eq!(cache.dentry_cache.len(), 1);
+        assert_eq!(cache.attr_cache.len(), 1);
+        assert_eq!(cache.negative_cache.len(), 0);
+        assert_eq!(cache.get_dentry(1, "fresh.txt", after_ttl).unwrap().0, 999_999);
+
+        // 2. Hard cap (> 65_536): even unexpired entries are cleared when exceeding CACHE_HARD_CAP.
+        let mut cap_cache = MetadataCache::new();
+        let now = Instant::now();
+        for i in 0..=(CACHE_HARD_CAP as u64) {
+            cap_cache.dentry_cache.insert(
+                (1, format!("live_{i}")),
+                CachedDentry {
+                    ino: 20_000 + i,
+                    expires_at: now + ENTRY_TTL,
+                },
+            );
+            cap_cache.attr_cache.insert(
+                20_000 + i,
+                CachedAttr {
+                    attr,
+                    expires_at: now + ATTR_TTL,
+                    stale: false,
+                    perm_valid: true,
+                },
+            );
+            cap_cache.negative_cache.insert(
+                (1, format!("liveneg_{i}")),
+                vec![(format!("liveneg_{i}"), now + NEGATIVE_TTL)],
+            );
+        }
+        assert!(cap_cache.dentry_cache.len() > CACHE_HARD_CAP);
+        assert!(cap_cache.attr_cache.len() > CACHE_HARD_CAP);
+        assert!(cap_cache.negative_cache.len() > CACHE_HARD_CAP);
+
+        // Inserting one more dentry triggers maybe_prune -> clears all > 65_536 tables, then inserts.
+        cap_cache.insert_dentry(1, "survivor.txt", 777_777, attr, now);
+        assert_eq!(cap_cache.dentry_cache.len(), 1);
+        assert_eq!(cap_cache.attr_cache.len(), 1);
+        assert_eq!(cap_cache.negative_cache.len(), 0);
+        assert_eq!(cap_cache.get_dentry(1, "survivor.txt", now).unwrap().0, 777_777);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn handle_read_prefetch_concurrent_abort_and_invalidate_safety() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(PrefetchBufPool::new());
+        let pf = Arc::new(HandleReadPrefetch::new(
+            Arc::clone(&active),
+            Arc::clone(&pool),
+        ));
+        let file_size = 16 * 1024 * 1024u64;
+
+        // 1. Verify WaitInflight waiter wakes cleanly on abort_prefetch without hanging.
+        assert!(matches!(
+            pf.lookup_or_plan(0, 128 * 1024, Some(file_size)),
+            PrefetchLookup::PassThrough
+        ));
+        let PrefetchLookup::FetchPrefetch { offset, .. } =
+            pf.lookup_or_plan(128 * 1024, 128 * 1024, Some(file_size))
+        else {
+            panic!("expected FetchPrefetch");
+        };
+        assert_eq!(offset, 128 * 1024);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let pf_wait = Arc::clone(&pf);
+        let waiter = tokio::spawn(async move {
+            let notified = pf_wait.inflight_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            assert!(matches!(
+                pf_wait.lookup_or_plan(256 * 1024, 128 * 1024, Some(file_size)),
+                PrefetchLookup::WaitInflight
+            ));
+            let _ = ready_tx.send(());
+            notified.await;
+        });
+
+        ready_rx.await.unwrap();
+        pf.abort_prefetch(128 * 1024);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must wake on abort_prefetch")
+            .unwrap();
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+
+        // 2. Concurrent stress: readers, prefetchers (completing or aborting), and invalidators
+        //    running simultaneously across stripes must never panic, deadlock, or leak active slots.
+        let mut tasks = Vec::new();
+        for tid in 0..4u64 {
+            let pf_c = Arc::clone(&pf);
+            let pool_c = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                for iter in 0..200u64 {
+                    let stripe = (iter + tid * 3) % 12;
+                    let off = stripe * READ_PREFETCH_WINDOW as u64 + ((iter % 4) * 128 * 1024);
+                    let _ = pf_c.try_lookup_hit(off, 128 * 1024);
+                    match pf_c.lookup_or_plan(off, 128 * 1024, Some(file_size)) {
+                        PrefetchLookup::FetchPrefetch { offset: foff, len } => {
+                            if (iter + tid) % 2 == 0 {
+                                pf_c.abort_prefetch(foff);
+                            } else {
+                                let mut b = pool_c.take();
+                                b.resize(len, (iter & 0xff) as u8);
+                                pf_c.complete_prefetch(foff, len, b, (iter % 3) != 0);
+                            }
+                        }
+                        PrefetchLookup::WaitInflight => {
+                            tokio::task::yield_now().await;
+                        }
+                        PrefetchLookup::Hit(_) | PrefetchLookup::PassThrough => {}
+                    }
+                    let ahead = pf_c.reserve_ahead_stripes(stripe, true, Some(file_size));
+                    for (aoff, alen) in ahead {
+                        if (aoff / READ_PREFETCH_WINDOW as u64) % 2 == 0 {
+                            pf_c.abort_prefetch(aoff);
+                        } else {
+                            let mut b = pool_c.take();
+                            b.resize(alen, 0xCC);
+                            pf_c.complete_prefetch(aoff, alen, b, true);
+                        }
+                    }
+                    if iter % 7 == 0 {
+                        pf_c.invalidate();
+                    }
+                }
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent prefetch abort/invalidate stress must not deadlock");
+
+        pf.invalidate();
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        drop(pf);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
 }

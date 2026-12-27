@@ -380,3 +380,267 @@ pub fn non_mac_section_title(lang: Lang, count: usize) -> String {
         format!("Other Non-Mac Disks ({count})")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    #[test]
+    fn lang_metadata_and_toggle() {
+        assert_eq!(Lang::Zh.bcp47(), "zh-CN");
+        assert_eq!(Lang::En.bcp47(), "en-US");
+        assert!(Lang::Zh.is_zh());
+        assert!(!Lang::En.is_zh());
+        assert_eq!(Lang::Zh.toggle(), Lang::En);
+        assert_eq!(Lang::En.toggle(), Lang::Zh);
+        assert_eq!(Lang::Zh.pick("中", "EN"), "中");
+        assert_eq!(Lang::En.pick("中", "EN"), "EN");
+        assert!(has_cjk(Lang::Zh.switcher_label()));
+        assert!(!has_cjk(Lang::En.switcher_label()));
+        assert!(has_cjk(Lang::Zh.switcher_a11y()));
+        assert!(!has_cjk(Lang::En.switcher_a11y()));
+    }
+
+    #[test]
+    fn locale_completeness_en_and_zh_cn_all_helpers() {
+        let pairs: Vec<(&str, String, String)> = vec![
+            (
+                "mounted_count_pill(1)",
+                mounted_count_pill(Lang::Zh, 1),
+                mounted_count_pill(Lang::En, 1),
+            ),
+            (
+                "mounted_count_pill(3)",
+                mounted_count_pill(Lang::Zh, 3),
+                mounted_count_pill(Lang::En, 3),
+            ),
+            (
+                "partition_count(1)",
+                partition_count(Lang::Zh, 1),
+                partition_count(Lang::En, 1),
+            ),
+            (
+                "partition_count(2)",
+                partition_count(Lang::Zh, 2),
+                partition_count(Lang::En, 2),
+            ),
+            (
+                "partition_count_value",
+                partition_count_value(Lang::Zh, 4),
+                partition_count_value(Lang::En, 4),
+            ),
+            (
+                "tray_tooltip_mounted(1)",
+                tray_tooltip_mounted(Lang::Zh, 1),
+                tray_tooltip_mounted(Lang::En, 1),
+            ),
+            (
+                "tray_tooltip_mounted(2)",
+                tray_tooltip_mounted(Lang::Zh, 2),
+                tray_tooltip_mounted(Lang::En, 2),
+            ),
+            (
+                "hotplug_banner_title",
+                hotplug_banner_title(Lang::Zh, "SSD", "1 TB", "APFS"),
+                hotplug_banner_title(Lang::En, "SSD", "1 TB", "APFS"),
+            ),
+            (
+                "tray_hotplug_title",
+                tray_hotplug_title(Lang::Zh, "SSD", "1 TB"),
+                tray_hotplug_title(Lang::En, "SSD", "1 TB"),
+            ),
+            (
+                "copied_toast",
+                copied_toast(Lang::Zh, "path"),
+                copied_toast(Lang::En, "path"),
+            ),
+            (
+                "eject_done_toast",
+                eject_done_toast(Lang::Zh, "MacSSD"),
+                eject_done_toast(Lang::En, "MacSSD"),
+            ),
+            (
+                "idle_updated_toast",
+                idle_updated_toast(Lang::Zh, "5 min"),
+                idle_updated_toast(Lang::En, "5 min"),
+            ),
+            (
+                "file_picker_error",
+                file_picker_error(Lang::Zh, "cancelled"),
+                file_picker_error(Lang::En, "cancelled"),
+            ),
+            (
+                "snapshot_created_toast",
+                snapshot_created_toast(Lang::Zh, "snap1"),
+                snapshot_created_toast(Lang::En, "snap1"),
+            ),
+            (
+                "snapshot_mounted_toast",
+                snapshot_mounted_toast(Lang::Zh, "snap1"),
+                snapshot_mounted_toast(Lang::En, "snap1"),
+            ),
+            (
+                "snapshot_mode_title",
+                snapshot_mode_title(Lang::Zh, "snap1"),
+                snapshot_mode_title(Lang::En, "snap1"),
+            ),
+            (
+                "unencrypted_volumes_hint",
+                unencrypted_volumes_hint(Lang::Zh, "Data"),
+                unencrypted_volumes_hint(Lang::En, "Data"),
+            ),
+            (
+                "storage_summary_text",
+                storage_summary_text(Lang::Zh, "10 GiB", "100 GiB", "90 GiB"),
+                storage_summary_text(Lang::En, "10 GiB", "100 GiB", "90 GiB"),
+            ),
+            (
+                "volume_used_of_total",
+                volume_used_of_total(Lang::Zh, "10 GiB", "100 GiB"),
+                volume_used_of_total(Lang::En, "10 GiB", "100 GiB"),
+            ),
+            (
+                "volume_free_text",
+                volume_free_text(Lang::Zh, "90 GiB"),
+                volume_free_text(Lang::En, "90 GiB"),
+            ),
+            (
+                "access_denied_desc",
+                access_denied_desc(Lang::Zh, "/dev/sdb"),
+                access_denied_desc(Lang::En, "/dev/sdb"),
+            ),
+            (
+                "format_readonly_desc(Some)",
+                format_readonly_desc(Lang::Zh, Some("UDZO")),
+                format_readonly_desc(Lang::En, Some("UDZO")),
+            ),
+            (
+                "format_readonly_desc(None)",
+                format_readonly_desc(Lang::Zh, None),
+                format_readonly_desc(Lang::En, None),
+            ),
+            (
+                "eject_confirm_message",
+                eject_confirm_message(Lang::Zh, "MacSSD"),
+                eject_confirm_message(Lang::En, "MacSSD"),
+            ),
+            (
+                "cancel_confirm_message",
+                cancel_confirm_message(Lang::Zh, "MacSSD"),
+                cancel_confirm_message(Lang::En, "MacSSD"),
+            ),
+            (
+                "force_unmount_confirm_message",
+                force_unmount_confirm_message(Lang::Zh, "MacSSD"),
+                force_unmount_confirm_message(Lang::En, "MacSSD"),
+            ),
+            (
+                "mount_system_disk_confirm_message",
+                mount_system_disk_confirm_message(Lang::Zh, "nvme0n1"),
+                mount_system_disk_confirm_message(Lang::En, "nvme0n1"),
+            ),
+            (
+                "mount_other_disk_confirm_message",
+                mount_other_disk_confirm_message(Lang::Zh, "sda"),
+                mount_other_disk_confirm_message(Lang::En, "sda"),
+            ),
+            (
+                "notify_mounted_body",
+                notify_mounted_body(Lang::Zh, "MacSSD"),
+                notify_mounted_body(Lang::En, "MacSSD"),
+            ),
+            (
+                "notify_locked_body",
+                notify_locked_body(Lang::Zh, "MacSSD"),
+                notify_locked_body(Lang::En, "MacSSD"),
+            ),
+            (
+                "images_section_title(0)",
+                images_section_title(Lang::Zh, 0),
+                images_section_title(Lang::En, 0),
+            ),
+            (
+                "images_section_title(2)",
+                images_section_title(Lang::Zh, 2),
+                images_section_title(Lang::En, 2),
+            ),
+            (
+                "non_mac_section_title",
+                non_mac_section_title(Lang::Zh, 1),
+                non_mac_section_title(Lang::En, 1),
+            ),
+        ];
+
+        for (name, zh, en) in pairs {
+            assert!(!zh.is_empty(), "{name}: zh empty");
+            assert!(!en.is_empty(), "{name}: en empty");
+            assert_ne!(zh, en, "{name}: zh and en must differ");
+            assert!(has_cjk(&zh), "{name}: expected Chinese characters in `{zh}`");
+            assert!(
+                !has_cjk(&en),
+                "{name}: unexpected Chinese characters leaked into English `{en}`"
+            );
+        }
+
+        // English singular/plural grammar checks.
+        assert_eq!(partition_count(Lang::En, 1), "1 volume");
+        assert_eq!(partition_count(Lang::En, 2), "2 volumes");
+        assert_eq!(tray_tooltip_mounted(Lang::En, 1), "AnyMacFS - 1 drive mounted");
+        assert_eq!(tray_tooltip_mounted(Lang::En, 3), "AnyMacFS - 3 drives mounted");
+    }
+
+    #[test]
+    fn localize_backend_text_translates_known_chinese_messages_to_english() {
+        let cases = [
+            ("未探测", "Unprobed"),
+            ("未格式化", "Unformatted"),
+            ("外置磁盘", "External Disk"),
+            ("已弹出", "Ejected"),
+            ("已安全弹出", "Safely ejected"),
+            ("已取消挂载", "Connection cancelled"),
+            (
+                "已跳过加密卷，正在挂载未加密卷",
+                "Skipped encrypted volume; mounting unencrypted volumes",
+            ),
+            (
+                "正在同步缓存并安全弹出...",
+                "Syncing cache and safely ejecting...",
+            ),
+            (
+                "正在准备虚拟机并挂载文件系统...",
+                "Preparing VM and mounting filesystems...",
+            ),
+            ("正在连接...", "Connecting..."),
+            ("正在处理...", "Processing..."),
+            ("挂载失败", "Mount failed"),
+            ("未知错误", "Unknown error"),
+            (
+                "已开始挂载流程，请轮询 /api/v1/status",
+                "Connecting drive, please wait...",
+            ),
+            (
+                "静态 QEMU 未编译 vdi 驱动",
+                "Static QEMU does not include the vdi driver",
+            ),
+            ("MacSSD 已安全弹出", "MacSSD safely ejected"),
+            (
+                "检测到关联分区已挂载，需确认后安全卸载",
+                "Host-mounted partitions detected; confirm to safely unmount them first.",
+            ),
+            ("网络请求失败: timeout", "Network error: timeout"),
+            ("响应解析失败: eof", "Response parse error: eof"),
+            ("请求失败 (HTTP 500)", "Request failed (HTTP 500)"),
+        ];
+
+        for (raw, expected_en) in cases {
+            assert_eq!(localize_backend_text(Lang::Zh, raw), raw);
+            let en = localize_backend_text(Lang::En, raw);
+            assert_eq!(en, expected_en, "raw={raw}");
+            assert!(!has_cjk(&en), "CJK leaked into English for `{raw}`: `{en}`");
+        }
+    }
+}

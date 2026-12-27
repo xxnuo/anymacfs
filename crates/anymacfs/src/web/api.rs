@@ -1767,6 +1767,21 @@ pub async fn post_system_open_folder(
     State(state): State<WebAppState>,
     body: Bytes,
 ) -> Response {
+    let req: OpenFolderBody = if body.is_empty() {
+        OpenFolderBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("无效的 JSON 请求体: {e}"),
+                );
+            }
+        }
+    };
+
     if !crate::config::has_desktop_gui_session() {
         return err_response(
             StatusCode::BAD_REQUEST,
@@ -1774,12 +1789,6 @@ pub async fn post_system_open_folder(
             "当前运行于无图形桌面或容器环境，无法打开系统文件管理器",
         );
     }
-
-    let req: OpenFolderBody = if body.is_empty() {
-        OpenFolderBody::default()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
-    };
 
     let mount_id_opt = req
         .mount_id

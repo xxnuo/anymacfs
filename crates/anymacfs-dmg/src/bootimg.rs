@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -239,7 +240,13 @@ pub fn load_or_create_identity(
     let tmp_dir = cache_dir.join(".tmp");
     fs::create_dir_all(&tmp_dir)?;
     crate::try_set_nocow(&tmp_dir);
-    let tmp_file = tmp_dir.join(format!("identity-{}.json.tmp", std::process::id()));
+    static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce: u64 = rand::random();
+    let tmp_file = tmp_dir.join(format!(
+        "identity-{}-{seq}-{nonce:016x}.json.tmp",
+        std::process::id()
+    ));
     let json = serde_json::to_vec_pretty(&identity)?;
     fs::write(&tmp_file, json)?;
     fs::rename(&tmp_file, &identity_path)?;
@@ -1532,6 +1539,291 @@ mod tests {
             let n = slice.read(&mut buf).unwrap();
             assert_eq!(n, 16);
             assert_eq!(&buf[..4], b"TAIL");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn validate_identity_error_branches() {
+        let valid = Identity {
+            model: "iMacPro1,1".to_string(),
+            serial: "C02TEST12345".to_string(),
+            mlb: "C02TEST1234567890".to_string(),
+            uuid: "12345678-1234-4123-8123-123456789ABC".to_string(),
+            mac: "00:16:CB:AA:BB:CC".to_string(),
+        };
+        validate_identity(&valid).unwrap();
+
+        // Empty/whitespace model
+        let mut bad_model = valid.clone();
+        bad_model.model = "   ".to_string();
+        assert!(validate_identity(&bad_model).unwrap_err().to_string().contains("model"));
+
+        // Serial too short, too long, lowercase, invalid char
+        for bad_sn in ["C02SHORT", "C02TOOLONG123", "c02test12345", "C02TEST-1234"] {
+            let mut id = valid.clone();
+            id.serial = bad_sn.to_string();
+            assert!(
+                validate_identity(&id).unwrap_err().to_string().contains("serial"),
+                "expected serial error for '{bad_sn}'"
+            );
+        }
+
+        // MLB too short, too long, lowercase, invalid char
+        for bad_mlb in ["C02SHORT1234", "C02TOOLONG12345678", "c02test1234567890", "C02TEST_123456789"] {
+            let mut id = valid.clone();
+            id.mlb = bad_mlb.to_string();
+            assert!(
+                validate_identity(&id).unwrap_err().to_string().contains("MLB"),
+                "expected MLB error for '{bad_mlb}'"
+            );
+        }
+
+        // Invalid UUID
+        let mut bad_uuid = valid.clone();
+        bad_uuid.uuid = "not-a-valid-uuid".to_string();
+        assert!(validate_identity(&bad_uuid).unwrap_err().to_string().contains("UUID"));
+
+        // Invalid MAC
+        for bad_mac in ["00:16:CB:AA", "00:16:CB:AA:BB:CC:DD", "ZZ:16:CB:AA:BB:CC"] {
+            let mut id = valid.clone();
+            id.mac = bad_mac.to_string();
+            assert!(
+                validate_identity(&id).unwrap_err().to_string().contains("MAC"),
+                "expected MAC error for '{bad_mac}'"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_synthetic_serial_pair_and_derive_apple_mac() {
+        for _ in 0..16 {
+            let (sn, mlb) = generate_synthetic_serial_pair();
+            assert_eq!(sn.len(), 12);
+            assert_eq!(mlb.len(), 17);
+            assert!(sn.starts_with("C02"));
+            assert!(mlb.starts_with("C02"));
+            assert!(!sn.contains('I') && !sn.contains('O'));
+            assert!(!mlb.contains('I') && !mlb.contains('O'));
+
+            let uuid = Uuid::new_v4().to_string().to_uppercase();
+            let mac = derive_apple_mac_from_uuid(&uuid);
+            assert!(mac.starts_with("00:16:CB:"));
+            assert_eq!(mac.len(), 17);
+            let parsed_mac = parse_mac_bytes(&mac).unwrap();
+            assert_eq!(&parsed_mac[..3], &[0x00, 0x16, 0xCB]);
+
+            let id = Identity {
+                model: DEFAULT_MODEL.to_string(),
+                serial: sn,
+                mlb,
+                uuid,
+                mac,
+            };
+            validate_identity(&id).unwrap();
+        }
+
+        // Deterministic derivation for same UUID, distinct for different UUIDs
+        let m1 = derive_apple_mac_from_uuid("12345678-1234-4123-8123-123456789ABC");
+        let m2 = derive_apple_mac_from_uuid("12345678-1234-4123-8123-123456789ABC");
+        let m3 = derive_apple_mac_from_uuid("87654321-4321-4321-8321-CBA987654321");
+        assert_eq!(m1, m2);
+        assert_ne!(m1, m3);
+    }
+
+    #[test]
+    fn fixup_fat32_updates_fsinfo_and_fixes_root_dotdot_cluster() {
+        let tmp_base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-fixup-fat32")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+        fs::create_dir_all(&tmp_base).unwrap();
+        let img_path = tmp_base.join("fat32.img");
+
+        // 36 MiB with 512-byte sectors and 1 sector/cluster yields >65525 data clusters (valid FAT32)
+        let part_len: u64 = 36 * 1024 * 1024;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&img_path)
+            .unwrap();
+        file.set_len(part_len).unwrap();
+
+        {
+            let mut slice = PartitionSlice::new(&mut file, 0, part_len);
+            let opts = fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat32)
+                .bytes_per_sector(512)
+                .bytes_per_cluster(512)
+                .volume_label(*b"TESTFAT    ");
+            fatfs::format_volume(&mut slice, opts).unwrap();
+        }
+
+        {
+            let fat_fs = fatfs::FileSystem::new(
+                PartitionSlice::new(&mut file, 0, part_len),
+                fatfs::FsOptions::new(),
+            )
+            .unwrap();
+            {
+                let root = fat_fs.root_dir();
+                let efi = root.create_dir("EFI").unwrap();
+                let boot = efi.create_dir("BOOT").unwrap();
+                let mut f = boot.create_file("BOOTx64.efi").unwrap();
+                f.write_all(b"HELLO-EFI").unwrap();
+                f.flush().unwrap();
+            }
+            fat_fs.unmount().unwrap();
+        }
+
+        // Read BPB geometry
+        let mut bpb = [0u8; 512];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut bpb).unwrap();
+        let bps = u16::from_le_bytes(bpb[11..13].try_into().unwrap()) as u64;
+        let spc = bpb[13] as u64;
+        let rsvd = u16::from_le_bytes(bpb[14..16].try_into().unwrap()) as u64;
+        let nfats = bpb[16] as u64;
+        let tot_sec32 = u32::from_le_bytes(bpb[32..36].try_into().unwrap()) as u64;
+        let fat_sz32 = u32::from_le_bytes(bpb[36..40].try_into().unwrap()) as u64;
+        let root_clus = u32::from_le_bytes(bpb[44..48].try_into().unwrap());
+        let fsinfo_sec = u16::from_le_bytes(bpb[48..50].try_into().unwrap()) as u64;
+        let cluster_bytes = (spc * bps) as usize;
+        let fat0_offset = rsvd * bps;
+        let data_offset = (rsvd + nfats * fat_sz32) * bps;
+        let max_cluster = ((tot_sec32 - (rsvd + nfats * fat_sz32)) / spc) as u32 + 1;
+
+        // Force FSInfo free_count and nxt_free to unknown (0xFFFF_FFFF) before fixup
+        let fsinfo_offset = fsinfo_sec * bps;
+        let mut fsinfo_before = [0u8; 512];
+        file.seek(SeekFrom::Start(fsinfo_offset)).unwrap();
+        file.read_exact(&mut fsinfo_before).unwrap();
+        fsinfo_before[488..496].fill(0xFF);
+        file.seek(SeekFrom::Start(fsinfo_offset)).unwrap();
+        file.write_all(&fsinfo_before).unwrap();
+
+        fixup_fat32_after_unmount(&mut file, 0).unwrap();
+
+        // Verify FSInfo matches exact FAT0 scan
+        let mut fat0 = vec![0u8; (fat_sz32 * bps) as usize];
+        file.seek(SeekFrom::Start(fat0_offset)).unwrap();
+        file.read_exact(&mut fat0).unwrap();
+        let mut expected_free: u32 = 0;
+        let mut expected_nxt: Option<u32> = None;
+        for c in 2..=max_cluster {
+            let off = (c as usize) * 4;
+            let val = u32::from_le_bytes(fat0[off..off + 4].try_into().unwrap()) & 0x0FFF_FFFF;
+            if val == 0 {
+                expected_free += 1;
+                if expected_nxt.is_none() {
+                    expected_nxt = Some(c);
+                }
+            }
+        }
+
+        let mut fsinfo_after = [0u8; 512];
+        file.seek(SeekFrom::Start(fsinfo_offset)).unwrap();
+        file.read_exact(&mut fsinfo_after).unwrap();
+        let got_free = u32::from_le_bytes(fsinfo_after[488..492].try_into().unwrap());
+        let got_nxt = u32::from_le_bytes(fsinfo_after[492..496].try_into().unwrap());
+        assert_eq!(got_free, expected_free);
+        assert_eq!(got_nxt, expected_nxt.unwrap());
+        assert_ne!(got_free, 0xFFFF_FFFF);
+        assert_ne!(got_nxt, 0xFFFF_FFFF);
+
+        // Locate EFI cluster from root directory
+        let read_cluster = |f: &mut File, clus: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; cluster_bytes];
+            let off = data_offset + ((clus - 2) as u64) * (cluster_bytes as u64);
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.read_exact(&mut buf).unwrap();
+            buf
+        };
+        let entry_cluster = |slot: &[u8]| -> u32 {
+            let hi = u16::from_le_bytes([slot[20], slot[21]]) as u32;
+            let lo = u16::from_le_bytes([slot[26], slot[27]]) as u32;
+            (hi << 16) | lo
+        };
+
+        let root_buf = read_cluster(&mut file, root_clus);
+        let efi_slot = root_buf
+            .chunks_exact(32)
+            .find(|s| &s[0..11] == b"EFI        ")
+            .expect("EFI entry in root");
+        let efi_clus = entry_cluster(efi_slot);
+        assert!(efi_clus >= 2);
+
+        // EFI (direct child of root): slot 0 == ".", slot 1 == ".." with cluster == 0
+        let efi_buf = read_cluster(&mut file, efi_clus);
+        assert_eq!(&efi_buf[0..11], b".          ");
+        assert_eq!(entry_cluster(&efi_buf[0..32]), efi_clus);
+        assert_eq!(&efi_buf[32..43], b"..         ");
+        assert_eq!(
+            entry_cluster(&efi_buf[32..64]),
+            0,
+            "direct child of root must have '..' cluster == 0"
+        );
+
+        // EFI/BOOT (nested subdir): slot 0 == ".", slot 1 == ".." with cluster == efi_clus
+        let boot_slot = efi_buf
+            .chunks_exact(32)
+            .find(|s| &s[0..11] == b"BOOT       ")
+            .expect("BOOT entry in EFI");
+        let boot_clus = entry_cluster(boot_slot);
+        let boot_buf = read_cluster(&mut file, boot_clus);
+        assert_eq!(&boot_buf[0..11], b".          ");
+        assert_eq!(&boot_buf[32..43], b"..         ");
+        assert_eq!(entry_cluster(&boot_buf[32..64]), efi_clus);
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn concurrent_load_or_create_identity_is_thread_safe() {
+        let tmp_base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-concurrent-identity")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+        fs::create_dir_all(&tmp_base).unwrap();
+
+        let threads = 16usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for _ in 0..threads {
+            let dir = tmp_base.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_identity(&dir, Some("iMacPro1,1"), None)
+            }));
+        }
+
+        for h in handles {
+            let id = h
+                .join()
+                .expect("thread must not panic")
+                .expect("concurrent load_or_create_identity must not fail");
+            validate_identity(&id).unwrap();
+            assert_eq!(id.model, "iMacPro1,1");
+        }
+
+        // Resulting identity.json on disk is valid and no leftover temp files remain
+        let persisted: Identity =
+            serde_json::from_slice(&fs::read(tmp_base.join("identity.json")).unwrap()).unwrap();
+        validate_identity(&persisted).unwrap();
+        if tmp_base.join(".tmp").exists() {
+            let leftovers: Vec<_> = fs::read_dir(tmp_base.join(".tmp"))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                leftovers.is_empty(),
+                "expected no leftover temp files, found: {leftovers:?}"
+            );
         }
 
         let _ = fs::remove_dir_all(&tmp_base);

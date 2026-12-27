@@ -2102,6 +2102,7 @@ mod tests {
         snapshot: Arc<RwLock<WebSessionSnapshot>>,
         mount_called: AtomicBool,
         unmount_called: AtomicBool,
+        unmount_calls: tokio::sync::Mutex<Vec<UnmountParams>>,
         snapshots: tokio::sync::Mutex<Vec<anymacfs_proto::control::ApfsSnapshotInfo>>,
     }
 
@@ -2112,6 +2113,7 @@ mod tests {
                 snapshot,
                 mount_called: AtomicBool::new(false),
                 unmount_called: AtomicBool::new(false),
+                unmount_calls: tokio::sync::Mutex::new(Vec::new()),
                 snapshots: tokio::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2258,10 +2260,11 @@ mod tests {
 
         fn unmount(
             &self,
-            _params: UnmountParams,
+            params: UnmountParams,
         ) -> BoxFuture<'_, Result<UnmountResult, WebControllerError>> {
             self.unmount_called.store(true, Ordering::SeqCst);
-            Box::pin(async {
+            Box::pin(async move {
+                self.unmount_calls.lock().await.push(params);
                 Ok(UnmountResult {
                     ok: true,
                     message: "安全弹出完成，可安全拔出硬盘".into(),
@@ -3477,5 +3480,162 @@ mod tests {
         assert_eq!(st_after["engine"], "native");
         assert_eq!(st_after["mounts"][0]["read_only"], true);
         assert_eq!(st_after["mounts"][0]["engine"], "native");
+    }
+
+    #[tokio::test]
+    async fn router_health_usage_busy_snapshots_stop_vm_false_and_open_folder_malformed_json() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, true);
+        let (addr, state, ctrl) = spawn_test_server(cfg).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/v1/health
+        let health_resp = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health: serde_json::Value =
+            serde_json::from_slice(&health_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["auth_required"], false);
+
+        // 2. GET /api/v1/usage
+        let usage_resp = client
+            .get(format!("{base}/api/v1/usage"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(usage_resp.status(), StatusCode::OK);
+        let usage: serde_json::Value =
+            serde_json::from_slice(&usage_resp.bytes().await.unwrap()).unwrap();
+        assert!(!usage["title_en"].as_str().unwrap().is_empty());
+        assert!(!usage["commands"].as_array().unwrap().is_empty());
+
+        // 3. GET /api/v1/mount/busy while idle -> ok: true, busy: false
+        let busy_idle_resp = client
+            .get(format!("{base}/api/v1/mount/busy"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(busy_idle_resp.status(), StatusCode::OK);
+        let busy_idle: serde_json::Value =
+            serde_json::from_slice(&busy_idle_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(busy_idle["ok"], true);
+        assert_eq!(busy_idle["busy"], false);
+        assert!(busy_idle["busy_processes"].as_array().unwrap().is_empty());
+
+        // 4. POST /api/v1/system/open-folder with malformed JSON -> 400 bad_request
+        let bad_open = client
+            .post(format!("{base}/api/v1/system/open-folder"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_open.status(), StatusCode::BAD_REQUEST);
+        let bad_open_json: serde_json::Value =
+            serde_json::from_slice(&bad_open.bytes().await.unwrap()).unwrap();
+        assert_eq!(bad_open_json["ok"], false);
+        assert_eq!(bad_open_json["error"], "bad_request");
+
+        // 5. Mount a disk so we can test busy query, snapshot creation, and snapshot mount.
+        let mount_resp = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "target": "/dev/sdb" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mount_resp.status(), StatusCode::ACCEPTED);
+        let mount_json: serde_json::Value =
+            serde_json::from_slice(&mount_resp.bytes().await.unwrap()).unwrap();
+        let mount_id = mount_json["mount_id"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let busy_mounted_resp = client
+            .get(format!("{base}/api/v1/mount/busy?mount_id={mount_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(busy_mounted_resp.status(), StatusCode::OK);
+        let busy_mounted: serde_json::Value =
+            serde_json::from_slice(&busy_mounted_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(busy_mounted["ok"], true);
+        assert_eq!(busy_mounted["mount_id"], mount_id);
+
+        // 6. POST /api/v1/snapshots/create rejects invalid snapshot name containing '/'
+        let bad_snap = client
+            .post(format!("{base}/api/v1/snapshots/create"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "bad/name"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_snap.status(), StatusCode::BAD_REQUEST);
+
+        // Valid POST /api/v1/snapshots/create -> 200 OK
+        let create_snap = client
+            .post(format!("{base}/api/v1/snapshots/create"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "warm_vm_snap"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_snap.status(), StatusCode::OK);
+        let create_json: serde_json::Value =
+            serde_json::from_slice(&create_snap.bytes().await.unwrap()).unwrap();
+        assert_eq!(create_json["ok"], true);
+        assert_eq!(create_json["created"], true);
+        assert_eq!(create_json["snapshot_name"], "warm_vm_snap");
+
+        // 7. POST /api/v1/snapshots/mount must pass `stop_vm: false` to controller.unmount()
+        ctrl.unmount_calls.lock().await.clear();
+        let mount_snap = client
+            .post(format!("{base}/api/v1/snapshots/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "warm_vm_snap"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mount_snap.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let calls = ctrl.unmount_calls.lock().await;
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected exactly one unmount call before snapshot remount"
+        );
+        assert!(
+            !calls[0].stop_vm,
+            "post_snapshots_mount MUST pass stop_vm=false to keep shared VM warm, got {:?}",
+            calls[0]
+        );
+        assert_eq!(calls[0].mount_id.as_deref(), Some(mount_id.as_str()));
+        drop(calls);
+
+        let snap = state.snapshot.read().await;
+        assert_eq!(snap.active_snapshot.as_deref(), Some("warm_vm_snap"));
+        assert!(snap.read_only);
     }
 }

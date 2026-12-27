@@ -526,12 +526,14 @@ impl QemuVm {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = cfg!(target_os = "linux") && cfg.fast_boot;
+            let attach_hotplug_bus =
+                should_attach_hotplug_bus(attach_initial_target, cfg.target.is_some());
             let vm = Self::launch_internal(
                 cfg,
                 recovery,
                 boot_img,
                 !attach_initial_target,
-                false,
+                attach_hotplug_bus,
                 hotplug_bus,
                 raw_target_sector_size,
                 None,
@@ -2050,12 +2052,14 @@ async fn detach_target_disk_on_qmp(
         qmp.device_del(dev_id).await?;
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut blockdev_err: Option<QmpError> = None;
     loop {
         match qmp.blockdev_del(&slot.fmt_node).await {
             Ok(()) => break,
             Err(e) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(QemuError::Qmp(e));
+                    blockdev_err = Some(e);
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2064,12 +2068,21 @@ async fn detach_target_disk_on_qmp(
     if let Some(usb_port) = slot.usb_port {
         slots.usb_tree.release_port(usb_port, false);
     }
+    if let Some(err) = blockdev_err {
+        return Err(QemuError::Qmp(err));
+    }
     info!(
         serial = %slot.serial_tag,
         usb_dev_id = ?slot.usb_dev_id,
         "detached USB overflow disk and recycled port"
     );
     Ok(())
+}
+
+#[allow(dead_code)]
+#[inline]
+fn should_attach_hotplug_bus(attach_initial_target: bool, has_target: bool) -> bool {
+    !attach_initial_target || !has_target
 }
 
 async fn hotplug_target_on_qmp(
@@ -3421,5 +3434,210 @@ mod tests {
         server.await.unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detach_target_disk_on_qmp_releases_usb_port_even_when_blockdev_del_fails() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            let mut saw_device_del = false;
+            let mut blockdev_del_attempts = 0usize;
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match v["execute"].as_str() {
+                    Some("qmp_capabilities") => {
+                        wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    Some("device_del") => {
+                        assert_eq!(v["arguments"]["id"], "usb_d_1");
+                        saw_device_del = true;
+                        wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    Some("blockdev-del") => {
+                        assert_eq!(v["arguments"]["node-name"], "d_fmt_1");
+                        blockdev_del_attempts += 1;
+                        wr.write_all(
+                            b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Node 'd_fmt_1' is in use\"}}\n",
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    other => panic!("unexpected QMP command: {other:?}"),
+                }
+            }
+            assert!(saw_device_del, "expected device_del to be sent");
+            assert!(
+                blockdev_del_attempts >= 2,
+                "expected blockdev-del retries before timeout, got {blockdev_del_attempts}"
+            );
+        });
+
+        let mut qmp = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut slots = SlotTable::new(HotplugBus::VirtioBlkSwap);
+        let allocated_port = match slots.usb_tree.plan_allocate().unwrap() {
+            UsbAllocPlan::Existing(p) => p,
+            other => panic!("expected direct USB port 1, got {other:?}"),
+        };
+        assert_eq!(allocated_port.bus, "xhci.0");
+        assert_eq!(allocated_port.port, "1");
+
+        // Drain the remaining 13 direct ports (2..=14) so port 1 is only available again if released.
+        for expected in 2..=14 {
+            match slots.usb_tree.plan_allocate().unwrap() {
+                UsbAllocPlan::Existing(p) => assert_eq!(p.port, expected.to_string()),
+                other => panic!("expected direct port {expected}, got {other:?}"),
+            }
+        }
+
+        let slot = AttachedDiskSlot {
+            slot_index: None,
+            serial_tag: "ANYMACFS-U01".into(),
+            bus: DiskBus::Usb,
+            fast_disk_bus: false,
+            fmt_node: "d_fmt_1".into(),
+            overlay_node: None,
+            ro_overlay_path: None,
+            usb_dev_id: Some("usb_d_1".into()),
+            usb_port: Some(allocated_port.clone()),
+        };
+
+        let err = detach_target_disk_on_qmp(&mut qmp, &mut slots, slot)
+            .await
+            .expect_err("blockdev-del failure must still propagate");
+        assert!(
+            matches!(err, QemuError::Qmp(QmpError::Command { .. })),
+            "expected QMP command error, got {err:?}"
+        );
+
+        // Critical invariant: USB port 1 must be recycled into direct_free instead of leaking!
+        assert_eq!(
+            slots.usb_tree.plan_allocate().unwrap(),
+            UsbAllocPlan::Existing(allocated_port)
+        );
+
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn hotplug_boot_args_generated_when_omit_target_and_fast_boot_enabled() {
+        assert!(should_attach_hotplug_bus(false, true));
+        assert!(should_attach_hotplug_bus(true, false));
+        assert!(should_attach_hotplug_bus(false, false));
+        assert!(!should_attach_hotplug_bus(true, true));
+
+        let probes = HostProbes {
+            kvm_available: false,
+            ignore_msrs: None,
+            clocksource: None,
+            io_uring_allowed: false,
+            linux_aio_allowed: false,
+            hugepages_available: false,
+            hugepages_free_mib: 0,
+            cpu: args::HostCpuInfo {
+                vendor: args::CpuVendor::Intel,
+                flags: HashSet::new(),
+            },
+        };
+
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".tmp")
+            .join(format!("test-qemu-hotplug-args-{}", std::process::id()));
+        let share_9p = tmp_dir.join("9p");
+        fs::create_dir_all(&share_9p).unwrap();
+        let ovmf_code = tmp_dir.join("OVMF_CODE.fd");
+        let ovmf_vars = tmp_dir.join("OVMF_VARS.fd");
+        let boot_img = tmp_dir.join("boot.img");
+        let recovery_dmg = tmp_dir.join("recovery.dmg");
+        for p in [&ovmf_code, &ovmf_vars, &boot_img, &recovery_dmg] {
+            fs::write(p, b"test").unwrap();
+        }
+
+        let make_spec = |fast_boot: bool, hotplug_bus: HotplugBus| QemuLaunchSpec {
+            macos_version: anymacfs_dmg::MacOsVersion::Sequoia,
+            cpu_cores: 4,
+            ram_mib: 4096,
+            mac_address: "52:54:00:aa:bb:cc".into(),
+            ovmf_code: ovmf_code.clone(),
+            ovmf_vars: ovmf_vars.clone(),
+            boot_img: boot_img.clone(),
+            recovery_dmg: recovery_dmg.clone(),
+            recovery_raw: None,
+            recovery_bus: crate::config::RecoveryBus::VirtioBlk,
+            share_9p_dir: share_9p.clone(),
+            qmp_sock: PathBuf::from("tcp:127.0.0.1:4444"),
+            serial_log: tmp_dir.join("serial.log"),
+            net_mode: NetMode::Slirp {
+                host_ip: "10.0.2.2".into(),
+                host_port: 19999,
+                guest_ip: "10.0.2.15".into(),
+                guest_port: 19999,
+                netmask: "255.255.255.0".into(),
+                mtu: 1500,
+            },
+            target: None, // omit_target = true (idle shared VM)
+            target_logical_block_size: 512,
+            hotplug_bus,
+            fast_boot,
+            incoming_exec: None,
+            ram_file: None,
+            qemu_datadir: None,
+            debug: false,
+        };
+
+        // Idle shared VM with VirtioBlkSwap hotplug bus attaches all 16 fast slots + xHCI.
+        let swap_args = build_qemu_args(&make_spec(true, HotplugBus::VirtioBlkSwap), &probes)
+            .unwrap()
+            .join(" ");
+        assert!(swap_args.contains("slot_s0"), "expected slot_s0 in {swap_args}");
+        assert!(swap_args.contains("slot_s15"), "expected slot_s15 in {swap_args}");
+        assert!(
+            swap_args.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"),
+            "expected xhci controller in {swap_args}"
+        );
+
+        // Idle shared VM with USB hotplug bus attaches nec-usb-xhci.
+        let usb_args = build_qemu_args(&make_spec(true, HotplugBus::UsbStorage), &probes)
+            .unwrap()
+            .join(" ");
+        assert!(
+            usb_args.contains("nec-usb-xhci,id=xhci"),
+            "expected xhci controller in {usb_args}"
+        );
+
+        // Without fast_boot and with target=None, neither fast slots nor xHCI are attached.
+        let cold_no_target = build_qemu_args(&make_spec(false, HotplugBus::VirtioBlkSwap), &probes)
+            .unwrap()
+            .join(" ");
+        assert!(!cold_no_target.contains("slot_s0"));
+        assert!(!cold_no_target.contains("nec-usb-xhci"));
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -238,12 +238,8 @@ EOF
 }
 
 run_tests() {
-    echo "[release] Running workspace and UI test suites..."
-    cargo test --workspace -- --test-threads=4
-    cargo test --manifest-path "$REPO_ROOT/ui/Cargo.toml"
-    if [[ "$(uname -s)" == "Linux" ]] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4; then
-        cargo test --manifest-path "$REPO_ROOT/ui/Cargo.toml" --features native-engine
-    fi
+    echo "[release] Running unified workspace, integration, UI, and cross-target test suites..."
+    bash "$REPO_ROOT/scripts/run-test-suite.sh" --profile full
 }
 
 package_tarballs() {

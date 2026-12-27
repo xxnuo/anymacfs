@@ -12,6 +12,16 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+fn skip_or_fail_missing_fixture(reason: &str) {
+    if std::env::var("ANYMACFS_STRICT_FIXTURES")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+    {
+        panic!("ANYMACFS_STRICT_FIXTURES=1: required fixture missing ({reason})");
+    }
+    eprintln!("skipping: {reason}");
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -215,7 +225,7 @@ fn verify_rich_fixture(vfs: &RoVfs, gt: &GroundTruth, check_slices: bool, is_hfs
 fn rich_apfs_plain_full_verification() {
     let img = repo_root().join(".tmp/ro-smoke-test/fixtures/rich_apfs_plain.img");
     if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
     let gt = load_ground_truth();
@@ -250,7 +260,7 @@ fn rich_apfs_filevault_unlock_and_full_verification() {
     let img = repo_root().join(".tmp/ro-smoke-test/fixtures/rich_apfs_fv.img");
     let keyfile = repo_root().join(".tmp/test-disks/fv.keyfile");
     if !img.exists() || !keyfile.exists() {
-        eprintln!("skipping: FV fixture missing");
+        skip_or_fail_missing_fixture("FV fixture missing");
         return;
     }
     let gt = load_ground_truth();
@@ -304,7 +314,7 @@ fn rich_apfs_filevault_unlock_and_full_verification() {
 fn rich_hfs_plain_full_verification() {
     let img = repo_root().join(".tmp/ro-smoke-test/fixtures/rich_hfs_plain.img");
     if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
     let gt = load_ground_truth();
@@ -332,7 +342,7 @@ fn rich_hfs_plain_full_verification() {
 fn apfs_local_snapshot_r3_snap_1() {
     let img = repo_root().join(".tmp/verify-r3/disk_r3.img");
     if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
     let session = RoDiskSession::open(&img, &RoOpenOptions::default()).expect("open disk_r3.img");
@@ -363,11 +373,10 @@ fn apfs_local_snapshot_r3_snap_1() {
 
 #[test]
 fn sequoia_basesystem_raw_hfs_plus() {
-    let img = PathBuf::from("/home/xxnuo/.cache/anymacfs/sequoia/BaseSystem.raw");
-    if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+    let Some(img) = find_basesystem_artifact("BaseSystem.raw") else {
+        skip_or_fail_missing_fixture("no BaseSystem.raw found in candidate paths");
         return;
-    }
+    };
     let session = RoDiskSession::open(&img, &RoOpenOptions::default()).expect("open BaseSystem.raw");
     let vols = session.volumes();
     assert!(!vols.is_empty());
@@ -440,6 +449,7 @@ fn unsupported_image_formats_return_named_unsupported() {
 fn open_handle_limit_is_enforced() {
     let img = repo_root().join(".tmp/ro-smoke-test/fixtures/rich_apfs_plain.img");
     if !img.exists() {
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
     let session = RoDiskSession::open(&img, &RoOpenOptions::default()).unwrap();
@@ -467,7 +477,7 @@ fn open_handle_limit_is_enforced() {
 fn apfs_multivol_routing_and_volume_filter() {
     let img = repo_root().join(".tmp/test-disks/apfs_multivol.img");
     if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
     let session = RoDiskSession::open(&img, &RoOpenOptions::default()).expect("open multivol APFS");
@@ -520,7 +530,7 @@ fn find_basesystem_artifact(filename: &str) -> Option<PathBuf> {
 #[test]
 fn dmg_image_opens_read_only_if_present() {
     let Some(dmg) = find_basesystem_artifact("BaseSystem.dmg") else {
-        eprintln!("skipping: no BaseSystem.dmg found in candidate paths");
+        skip_or_fail_missing_fixture("no BaseSystem.dmg found in candidate paths");
         return;
     };
     eprintln!("testing real BaseSystem.dmg: {}", dmg.display());
@@ -584,7 +594,7 @@ fn bare_partition_without_gpt_opens_read_only() {
 
     let img = repo_root().join(".tmp/test-disks/apfs_plain.img");
     if !img.exists() {
-        eprintln!("skipping: {} not found", img.display());
+        skip_or_fail_missing_fixture(&format!("{} not found", img.display()));
         return;
     }
 

@@ -1034,3 +1034,99 @@ fn find_slot_index(slots: &[VolumeSlot], target: &str, prefer_locked: bool) -> R
         .position(|s| matches_volume(&s.info, target))
         .ok_or_else(|| RoError::NotFound(format!("volume '{target}'")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_disk_image_formats_rejected_with_named_errors() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-unsupported-containers")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let opts = RoOpenOptions::default();
+
+        // 1. Empty image
+        let empty = dir.join("empty.img");
+        fs::write(&empty, b"").unwrap();
+        let err = RoDiskSession::open(&empty, &opts).err().expect("empty must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("empty")));
+
+        // 2. QCOW2
+        let qcow2 = dir.join("disk.qcow2");
+        let mut qcow2_bytes = vec![0u8; 512];
+        qcow2_bytes[0..4].copy_from_slice(b"QFI\xfb");
+        fs::write(&qcow2, &qcow2_bytes).unwrap();
+        let err = RoDiskSession::open(&qcow2, &opts).err().expect("qcow2 must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("QCOW2")));
+
+        // 3. VMDK binary sparse header ("KDMV")
+        let vmdk_bin = dir.join("sparse.vmdk");
+        let mut vmdk_bin_bytes = vec![0u8; 512];
+        vmdk_bin_bytes[0..4].copy_from_slice(b"KDMV");
+        fs::write(&vmdk_bin, &vmdk_bin_bytes).unwrap();
+        let err = RoDiskSession::open(&vmdk_bin, &opts).err().expect("vmdk bin must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("VMDK")));
+
+        // 4. VMDK text descriptor ("# Disk DescriptorFile")
+        let vmdk_txt = dir.join("desc.vmdk");
+        fs::write(
+            &vmdk_txt,
+            b"# Disk DescriptorFile\nversion=1\nCID=fffffffe\ncreateType=\"monolithicFlat\"\n",
+        )
+        .unwrap();
+        let err = RoDiskSession::open(&vmdk_txt, &opts).err().expect("vmdk desc must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("VMDK")));
+
+        // 5. VHDX ("vhdxfile")
+        let vhdx = dir.join("disk.vhdx");
+        let mut vhdx_bytes = vec![0u8; 512];
+        vhdx_bytes[0..8].copy_from_slice(b"vhdxfile");
+        fs::write(&vhdx, &vhdx_bytes).unwrap();
+        let err = RoDiskSession::open(&vhdx, &opts).err().expect("vhdx must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("VHDX")));
+
+        // 6. VDI (signature 0xBEDA107F LE at offset 64..68)
+        let vdi = dir.join("disk.vdi");
+        let mut vdi_bytes = vec![0u8; 512];
+        vdi_bytes[0..38].copy_from_slice(b"<<< Oracle VM VirtualBox Disk Image >>>"[..38].as_ref());
+        vdi_bytes[64..68].copy_from_slice(&[0x7F, 0x10, 0xDA, 0xBE]);
+        fs::write(&vdi, &vdi_bytes).unwrap();
+        let err = RoDiskSession::open(&vdi, &opts).err().expect("vdi must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("VDI")));
+
+        // 7. VHD ("conectix" footer in last 512 bytes)
+        let vhd = dir.join("disk.vhd");
+        let mut vhd_bytes = vec![0u8; 1024];
+        vhd_bytes[512..520].copy_from_slice(b"conectix");
+        fs::write(&vhd, &vhd_bytes).unwrap();
+        let err = RoDiskSession::open(&vhd, &opts).err().expect("vhd must fail");
+        assert!(matches!(err, RoError::Unsupported(ref m) if m.contains("VHD")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ro_open_options_debug_redacts_passphrase() {
+        let with_pw = RoOpenOptions {
+            passphrase: Some("my-top-secret-filevault-key".to_string()),
+            key_file: Some(PathBuf::from("/path/to/key.txt")),
+            volume_filter: Some("Macintosh HD".to_string()),
+            snapshot: Some("snap-1".to_string()),
+            cache_bytes: Some(8 * 1024 * 1024),
+        };
+        let dbg_with_pw = format!("{with_pw:?}");
+        assert!(dbg_with_pw.contains("<redacted>"));
+        assert!(!dbg_with_pw.contains("my-top-secret-filevault-key"));
+        assert!(dbg_with_pw.contains("Macintosh HD"));
+        assert!(dbg_with_pw.contains("snap-1"));
+
+        let without_pw = RoOpenOptions::default();
+        let dbg_without_pw = format!("{without_pw:?}");
+        assert!(dbg_without_pw.contains("passphrase: None"));
+        assert!(!dbg_without_pw.contains("<redacted>"));
+    }
+}

@@ -813,4 +813,32 @@ mod tests {
             Err(ProtoError::InvalidUtf8)
         ));
     }
+
+    #[test]
+    fn unlock_volume_dev_id_length_boundary() {
+        let max_req = UnlockVolumeRequest::new("d".repeat(u16::MAX as usize), b"pw".to_vec());
+        let encoded = max_req.encode_binary().unwrap();
+        let decoded = UnlockVolumeRequest::decode_binary(&encoded).unwrap();
+        assert_eq!(decoded.dev_id.len(), u16::MAX as usize);
+        assert_eq!(decoded.passphrase, b"pw");
+
+        let too_long = UnlockVolumeRequest::new("d".repeat(u16::MAX as usize + 1), b"pw".to_vec());
+        assert!(matches!(
+            too_long.encode_binary(),
+            Err(ProtoError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn shell_resize_decode_truncation_and_trailing_bytes() {
+        for bad in [&[][..], &[1], &[1, 2], &[1, 2, 3], &[1, 2, 3, 4, 5], &[0; 8]] {
+            assert!(
+                matches!(ShellResize::decode(bad), Err(ProtoError::MalformedPayload(_))),
+                "expected MalformedPayload for len {}",
+                bad.len()
+            );
+        }
+        let ok = ShellResize::decode(&[80, 0, 24, 0]).unwrap();
+        assert_eq!(ok, ShellResize { cols: 80, rows: 24 });
+    }
 }

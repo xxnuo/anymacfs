@@ -4478,4 +4478,258 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn auth_rejects_wrong_first_opcode_malformed_payload_bad_token_and_reauth() {
+        let token = Zeroizing::new([0x77u8; 32]);
+        let state = Arc::new(AgentState::new(token.clone(), "en0".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = run_server(listener, srv_state).await;
+        });
+
+        let eacces = darwin_to_linux_errno(darwin_errno::EACCES);
+        let einval = darwin_to_linux_errno(darwin_errno::EINVAL);
+
+        // 1. Wrong first opcode (Ping before Auth) -> EACCES + close.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Ping, 1, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+            let (rh, _) = read_frame(&mut client).await.unwrap();
+            assert!(rh.is_error());
+            assert_eq!(rh.opcode, Opcode::Ping);
+            assert_eq!(rh.status_or_aux, eacces);
+            assert!(read_frame(&mut client).await.is_err());
+        }
+
+        // 2. Malformed OP_AUTH payload (truncated) -> EINVAL + close.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let bad_payload = [0xAAu8; 10];
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 2, bad_payload.len() as u32, 0),
+                &bad_payload,
+            )
+            .await
+            .unwrap();
+            let (rh, _) = read_frame(&mut client).await.unwrap();
+            assert!(rh.is_error());
+            assert_eq!(rh.opcode, Opcode::Auth);
+            assert_eq!(rh.status_or_aux, einval);
+            assert!(read_frame(&mut client).await.is_err());
+        }
+
+        // 3. Bad token -> EACCES + close.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let bad_auth = AuthRequest::new([0x11u8; 32], ChannelRole::Ctrl).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 3, bad_auth.len() as u32, 0),
+                &bad_auth,
+            )
+            .await
+            .unwrap();
+            let (rh, _) = read_frame(&mut client).await.unwrap();
+            assert!(rh.is_error());
+            assert_eq!(rh.opcode, Opcode::Auth);
+            assert_eq!(rh.status_or_aux, eacces);
+            assert!(read_frame(&mut client).await.is_err());
+        }
+
+        // 4. Re-auth attempt after already authenticated -> EINVAL, connection stays usable.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let good_auth = AuthRequest::new(*token, ChannelRole::Ctrl).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 4, good_auth.len() as u32, 0),
+                &good_auth,
+            )
+            .await
+            .unwrap();
+            let (ah, ab) = read_frame(&mut client).await.unwrap();
+            assert!(!ah.is_error());
+            let resp: AuthResponse = decode_json(&ab).unwrap();
+            assert!(resp.accepted);
+            assert_eq!(resp.role, ChannelRole::Ctrl);
+
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 5, good_auth.len() as u32, 0),
+                &good_auth,
+            )
+            .await
+            .unwrap();
+            let (reauth_hdr, _) = read_frame(&mut client).await.unwrap();
+            assert!(reauth_hdr.is_error());
+            assert_eq!(reauth_hdr.opcode, Opcode::Auth);
+            assert_eq!(reauth_hdr.status_or_aux, einval);
+
+            // Connection remains alive after rejected re-auth.
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Ping, 6, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+            let (ph, _) = read_frame(&mut client).await.unwrap();
+            assert!(!ph.is_error());
+            assert_eq!(ph.opcode, Opcode::Ping);
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn op_shutdown_replies_ok_and_closes_connection_gracefully() {
+        let token = Zeroizing::new([0x88u8; 32]);
+        let state = Arc::new(AgentState::new(token.clone(), "en0".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = run_server(listener, srv_state).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let auth = AuthRequest::new(*token, ChannelRole::Ctrl).encode();
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let (ah, _) = read_frame(&mut client).await.unwrap();
+        assert!(!ah.is_error());
+
+        write_frame(
+            &mut client,
+            &FrameHeader::request(Opcode::Shutdown, 42, 0, 0),
+            &[],
+        )
+        .await
+        .unwrap();
+        let (sh, sb) = read_frame(&mut client).await.unwrap();
+        assert!(!sh.is_error());
+        assert_eq!(sh.opcode, Opcode::Shutdown);
+        assert_eq!(sh.request_id, 42);
+        assert!(sb.is_empty());
+
+        // Server exits its serial RPC loop cleanly after OP_SHUTDOWN, closing the stream.
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client))
+            .await
+            .expect("shutdown close timed out");
+        assert!(
+            matches!(
+                eof_res,
+                Err(anymacfs_proto::ProtoError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "expected clean UnexpectedEof after OP_SHUTDOWN, got {:?}",
+            eof_res
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn shell_pty_rejected_outside_shell_role() {
+        let token = Zeroizing::new([0x99u8; 32]);
+        let state = Arc::new(AgentState::new(token.clone(), "en0".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = run_server(listener, srv_state).await;
+        });
+
+        let eacces = darwin_to_linux_errno(darwin_errno::EACCES);
+
+        // Ctrl channel rejects ShellPty / ShellResize / ShellExit with EACCES.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new(*token, ChannelRole::Ctrl).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let (ah, _) = read_frame(&mut client).await.unwrap();
+            assert!(!ah.is_error());
+
+            for (idx, op) in [Opcode::ShellPty, Opcode::ShellResize, Opcode::ShellExit]
+                .into_iter()
+                .enumerate()
+            {
+                let req_id = 10 + idx as u64;
+                write_frame(
+                    &mut client,
+                    &FrameHeader::request(op, req_id, 0, 0),
+                    &[],
+                )
+                .await
+                .unwrap();
+                let (rh, _) = read_frame(&mut client).await.unwrap();
+                assert!(rh.is_error(), "{op:?} must fail on Ctrl channel");
+                assert_eq!(rh.opcode, op);
+                assert_eq!(rh.request_id, req_id);
+                assert_eq!(rh.status_or_aux, eacces);
+            }
+
+            // Channel remains healthy for legitimate control opcodes.
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Ping, 20, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+            let (ph, _) = read_frame(&mut client).await.unwrap();
+            assert!(!ph.is_error());
+        }
+
+        // Data channel (Meta) also rejects ShellPty with EACCES.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let auth = AuthRequest::new(*token, ChannelRole::Meta).encode();
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::Auth, 1, auth.len() as u32, 0),
+                &auth,
+            )
+            .await
+            .unwrap();
+            let (ah, _) = read_frame(&mut client).await.unwrap();
+            assert!(!ah.is_error());
+
+            write_frame(
+                &mut client,
+                &FrameHeader::request(Opcode::ShellPty, 30, 0, 0),
+                &[],
+            )
+            .await
+            .unwrap();
+            let (rh, _) = read_frame(&mut client).await.unwrap();
+            assert!(rh.is_error(), "ShellPty must fail on Meta data channel");
+            assert_eq!(rh.opcode, Opcode::ShellPty);
+            assert_eq!(rh.request_id, 30);
+            assert_eq!(rh.status_or_aux, eacces);
+        }
+
+        srv.abort();
+    }
 }

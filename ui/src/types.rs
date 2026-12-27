@@ -641,3 +641,163 @@ pub fn format_disk_size_decimal(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Lang;
+
+    #[test]
+    fn session_phase_serde_and_unknown_fallback() {
+        for (phase, wire) in [
+            (SessionPhase::Idle, "\"idle\""),
+            (SessionPhase::Booting, "\"booting\""),
+            (SessionPhase::Locked, "\"locked\""),
+            (SessionPhase::Mounted, "\"mounted\""),
+            (SessionPhase::Unmounting, "\"unmounting\""),
+            (SessionPhase::Error, "\"error\""),
+        ] {
+            let json = serde_json::to_string(&phase).unwrap();
+            assert_eq!(json, wire);
+            let parsed: SessionPhase = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, phase);
+            assert!(!phase.label(Lang::Zh).is_empty());
+            assert!(!phase.label(Lang::En).is_empty());
+        }
+
+        let future_phase: SessionPhase = serde_json::from_str("\"migrating_v2\"").unwrap();
+        assert_eq!(future_phase, SessionPhase::Unknown);
+        assert!(SessionPhase::Booting.is_transitional());
+        assert!(SessionPhase::Locked.is_transitional());
+        assert!(SessionPhase::Unmounting.is_transitional());
+        assert!(!SessionPhase::Idle.is_transitional());
+        assert!(!SessionPhase::Mounted.is_transitional());
+        assert!(!SessionPhase::Error.is_transitional());
+    }
+
+    #[test]
+    fn engine_mode_roundtrip_labels_and_helpers() {
+        for mode in EngineMode::ALL {
+            let wire = serde_json::to_string(&mode).unwrap();
+            let parsed: EngineMode = serde_json::from_str(&wire).unwrap();
+            assert_eq!(parsed, mode);
+            assert_eq!(EngineMode::from_api_str(Some(mode.as_api_str())), mode);
+            assert!(!mode.label(Lang::Zh).is_empty());
+            assert!(!mode.label(Lang::En).is_empty());
+            assert!(!mode.short_label(Lang::Zh).is_empty());
+            assert!(!mode.short_label(Lang::En).is_empty());
+            assert!(!mode.description(Lang::Zh).is_empty());
+            assert!(!mode.description(Lang::En).is_empty());
+        }
+
+        assert_eq!(EngineMode::from_api_str(Some(" NATIVE ")), EngineMode::Native);
+        assert_eq!(EngineMode::from_api_str(Some("VM")), EngineMode::Vm);
+        assert_eq!(EngineMode::from_api_str(Some("unknown")), EngineMode::Auto);
+        assert_eq!(EngineMode::from_api_str(None), EngineMode::Auto);
+
+        assert_eq!(engine_badge_label(Some("native"), Lang::Zh), Some("原生只读"));
+        assert_eq!(engine_badge_label(Some("native"), Lang::En), Some("Native RO"));
+        assert_eq!(engine_badge_label(Some("vm"), Lang::En), Some("macOS VM"));
+        assert_eq!(engine_badge_label(Some("mixed"), Lang::Zh), Some("混合引擎"));
+        assert_eq!(engine_badge_label(Some("mixed"), Lang::En), Some("Mixed"));
+        assert_eq!(engine_badge_label(Some("other"), Lang::En), None);
+        assert!(is_native_engine(Some(" Native ")));
+        assert!(!is_native_engine(Some("vm")));
+        assert!(!is_native_engine(None));
+    }
+
+    #[test]
+    fn web_session_snapshot_and_request_serde_roundtrips() {
+        let snap = WebSessionSnapshot {
+            state: SessionPhase::Mounted,
+            phase: SessionPhase::Mounted,
+            pid: 4242,
+            target: Some("/dev/sdb".into()),
+            mount_point: "/mnt/apfs".into(),
+            read_only: true,
+            default_engine: Some("auto".into()),
+            engine: Some("native".into()),
+            fast_boot: true,
+            active_snapshot: Some("snap-1".into()),
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-1".into(),
+                engine: Some("native".into()),
+                phase: SessionPhase::Mounted,
+                target: "/dev/sdb".into(),
+                display_name: "MacSSD".into(),
+                mount_point: "/mnt/apfs/MacSSD".into(),
+                read_only: true,
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-1".into()),
+                    name: "Macintosh HD".into(),
+                    dev: "disk2s1".into(),
+                    fs_type: "apfs".into(),
+                    capacity_bytes: 500_000_000_000,
+                    free_bytes: 120_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            resources: ResourceUsageSnapshot {
+                cpu_pct_x10: 125,
+                memory_rss_bytes: 64 * 1024 * 1024,
+                memory_total_bytes: 16 * 1024 * 1024 * 1024,
+                io_read_bytes_per_sec: 1024 * 1024,
+                io_write_bytes_per_sec: 0,
+                process_count: 1,
+                vm_running: false,
+            },
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: WebSessionSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, snap);
+
+        // Partial JSON deserializes cleanly via #[serde(default)]
+        let partial: WebSessionSnapshot = serde_json::from_str(r#"{"phase":"idle"}"#).unwrap();
+        assert_eq!(partial.phase, SessionPhase::Idle);
+        assert!(partial.mounts.is_empty());
+
+        // MountRequest omits None/false optional fields and roundtrips cleanly.
+        let req = MountRequest {
+            target: "/tmp/test.dmg".into(),
+            read_only: Some(true),
+            engine: Some("native".into()),
+            auto_unmount_host_conflicts: false,
+            ..Default::default()
+        };
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_val["target"], "/tmp/test.dmg");
+        assert_eq!(req_val["read_only"], true);
+        assert_eq!(req_val["engine"], "native");
+        assert!(req_val.get("passphrase").is_none());
+        assert!(req_val.get("auto_unmount_host_conflicts").is_none());
+        let req_back: MountRequest = serde_json::from_value(req_val).unwrap();
+        assert_eq!(req_back.target, req.target);
+        assert_eq!(req_back.engine, req.engine);
+    }
+
+    #[test]
+    fn byte_and_rate_formatters_cover_all_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+        assert_eq!(format_bytes(2u64 << 40), "2.00 TiB");
+
+        assert_eq!(format_io_rate(0), "0 B/s");
+        assert_eq!(format_io_rate(500), "500 B/s");
+        assert_eq!(format_io_rate(10 * 1024), "10.0 KiB/s");
+        assert_eq!(format_io_rate(256 * 1024), "256 KiB/s");
+        assert_eq!(format_io_rate(12 * 1024 * 1024), "12.0 MiB/s");
+        assert_eq!(format_io_rate(250 * 1024 * 1024), "250 MiB/s");
+        assert_eq!(format_io_rate(2 * 1024 * 1024 * 1024), "2.0 GiB/s");
+
+        assert_eq!(format_disk_size_decimal(999), "999 B");
+        assert_eq!(format_disk_size_decimal(500_000_000_000), "500.0 GB");
+        assert_eq!(format_disk_size_decimal(2_000_000_000_000), "2.00 TB");
+    }
+}

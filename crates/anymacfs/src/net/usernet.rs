@@ -550,8 +550,7 @@ impl BridgeEngine {
         let mut device = VirtualEthernetDevice::new(mtu, Rc::clone(&pool));
 
         let g = guest_ip.octets();
-        let host_last = if g[3] == 1 { 2 } else { 1 };
-        let host_ip = Ipv4Address::new(g[0], g[1], g[2], host_last);
+        let host_ip = derive_host_ip(guest_ip);
         let host_cidr = Ipv4Cidr::new(host_ip, 24);
         let guest_ip_smol = Ipv4Address::new(g[0], g[1], g[2], g[3]);
 
@@ -1125,6 +1124,16 @@ impl BridgeEngine {
 // Cross-platform socket tuning & zero-CPU OS poll (Unix poll / Windows WSAPoll)
 // ============================================================================
 
+/// Derives the virtual host IP in the same `/24` subnet as `guest_ip`,
+/// picking `.2` when the guest uses `.1` and `.1` otherwise.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn derive_host_ip(guest_ip: Ipv4Addr) -> Ipv4Address {
+    let g = guest_ip.octets();
+    let host_last = if g[3] == 1 { 2 } else { 1 };
+    Ipv4Address::new(g[0], g[1], g[2], host_last)
+}
+
 fn configure_fast_tcp(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_nonblocking(true)?;
@@ -1614,5 +1623,130 @@ mod tests {
         bridge.shutdown();
         guest_stop.store(true, Ordering::Release);
         guest_thread.join().expect("guest thread clean exit");
+    }
+
+    #[test]
+    fn derive_host_ip_edge_cases_and_start_validation() {
+        // Normal guest (.2) -> host gets .1
+        assert_eq!(
+            derive_host_ip(Ipv4Addr::new(10, 99, 0, 2)),
+            Ipv4Address::new(10, 99, 0, 1)
+        );
+        // Guest occupies .1 -> host shifts to .2 to avoid IP collision
+        assert_eq!(
+            derive_host_ip(Ipv4Addr::new(10, 99, 0, 1)),
+            Ipv4Address::new(10, 99, 0, 2)
+        );
+        // Boundary octets (.0, .254, .255) -> host gets .1
+        assert_eq!(
+            derive_host_ip(Ipv4Addr::new(172, 16, 5, 0)),
+            Ipv4Address::new(172, 16, 5, 1)
+        );
+        assert_eq!(
+            derive_host_ip(Ipv4Addr::new(192, 168, 42, 254)),
+            Ipv4Address::new(192, 168, 42, 1)
+        );
+        assert_eq!(
+            derive_host_ip(Ipv4Addr::new(10, 0, 0, 255)),
+            Ipv4Address::new(10, 0, 0, 1)
+        );
+
+        // Start validation rejects invalid MTU (< 68 or > MAX_FRAME_LEN - 14) and port 0.
+        assert_eq!(
+            UserNetBridge::start(Ipv4Addr::new(10, 99, 0, 2), 19999, 67)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let too_large_mtu = (MAX_FRAME_LEN - ETHERNET_HEADER_LEN + 1) as u16;
+        assert_eq!(
+            UserNetBridge::start(Ipv4Addr::new(10, 99, 0, 2), 19999, too_large_mtu)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            UserNetBridge::start(Ipv4Addr::new(10, 99, 0, 2), 0, DEFAULT_MTU)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn proxy_stream_disconnect_and_qemu_stream_drop_cleanup() {
+        let mut bridge = UserNetBridge::start(Ipv4Addr::new(10, 99, 0, 2), 19999, DEFAULT_MTU)
+            .expect("UserNetBridge::start");
+
+        // 1. Attach a mock QEMU stream, connect two proxy clients, then drop the QEMU stream.
+        let mut qemu_stream =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.stream_port())).expect("attach qemu");
+        qemu_stream.set_nodelay(true).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let proxy_a =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.proxy_port())).expect("proxy_a");
+        let mut proxy_b =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.proxy_port())).expect("proxy_b");
+        proxy_a
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        proxy_b
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        // Give the bridge loop a moment to accept both proxy sockets and emit SYN frames.
+        thread::sleep(Duration::from_millis(30));
+
+        // Drop proxy_a abruptly from the client side first to exercise client-side disconnect cleanup.
+        drop(proxy_a);
+        thread::sleep(Duration::from_millis(20));
+
+        // Now send a corrupted frame length on the QEMU stream to force `drop_qemu_stream()`,
+        // which must clean up all remaining proxy connections (including proxy_b).
+        let _ = qemu_stream.write_all(&0u32.to_be_bytes());
+        drop(qemu_stream);
+
+        let mut buf = [0u8; 16];
+        match proxy_b.read(&mut buf) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("expected proxy_b to be closed after QEMU stream drop, got {other:?}"),
+        }
+
+        // 2. Verify a new QEMU stream can reconnect cleanly after cleanup and accept new proxy conns.
+        let mut qemu_stream_2 =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.stream_port())).expect("reattach qemu");
+        qemu_stream_2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let proxy_c =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.proxy_port())).expect("proxy_c");
+        // Connecting proxy_c should cause smoltcp to emit an ARP/SYN Ethernet frame onto qemu_stream_2.
+        let mut hdr = [0u8; 4];
+        qemu_stream_2
+            .read_exact(&mut hdr)
+            .expect("expected outgoing Ethernet frame length after reconnect");
+        let frame_len = u32::from_be_bytes(hdr) as usize;
+        assert!(
+            (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame_len),
+            "unexpected frame length {frame_len}"
+        );
+        let mut frame = vec![0u8; frame_len];
+        qemu_stream_2
+            .read_exact(&mut frame)
+            .expect("expected full outgoing Ethernet frame");
+
+        drop(proxy_c);
+        drop(qemu_stream_2);
+        bridge.shutdown();
     }
 }

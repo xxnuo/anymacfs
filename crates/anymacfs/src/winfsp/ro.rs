@@ -32,6 +32,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::fuse::{
     FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute,
 };
+use crate::winfsp::core::{
+    build_marker_index, compute_volume_serial_from_uuid, copy_sd_bytes, parse_drive_letter_spec,
+    resolve_marker_start_idx, ro_attr_to_file_info as attr_to_file_info,
+    ro_attr_to_win_attributes as attr_to_win_attributes, CachedWinDirEntry, ALLOCATION_UNIT,
+    FALLBACK_SELF_RELATIVE_SD, MAX_WIN_COMPONENT_WCHARS,
+};
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_FILE_SYSTEM, FSP_FILE_SYSTEM_INTERFACE,
     FSP_FSCTL_DIR_INFO, FSP_FSCTL_DISK_DEVICE_NAME, FSP_FSCTL_FILE_INFO, FSP_FSCTL_VOLUME_INFO,
@@ -45,19 +51,14 @@ use crate::winfsp::ffi::{
 use crate::winfsp::util::{
     normalize_winfsp_path, nt_success, ro_error_to_ntstatus, sanitize_windows_name,
     str_to_utf16_nul, unix_to_filetime, unsanitize_windows_name, utf16_to_string, NTSTATUS,
-    STATUS_BUFFER_OVERFLOW, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INTERNAL_ERROR,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_SUCCESS,
+    STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INTERNAL_ERROR, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
 };
 
 /// Alias for telemetry counters matching Linux FUSE stats.
 pub type FuseStats = FuseCounters;
 
-/// Allocation unit size advertised to Windows (4 KiB).
-const ALLOCATION_UNIT: u64 = 4096;
-/// Max UTF-16 code units copied into `FSP_FSCTL_DIR_INFO::FileNameBuf`.
-const MAX_WIN_COMPONENT_WCHARS: usize = 255;
 /// Maximum number of cached directory indices retained in memory.
 const MAX_DIR_INDEX_CACHE: usize = 2048;
 /// Maximum number of cached path lookups (positive and negative) retained in memory.
@@ -81,35 +82,6 @@ const READ_DATA_ACCESS_MASK: u32 = FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ 
 const SDDL_REVISION_1: u32 = 1;
 /// Permissive self-relative security descriptor string (`O:BAG:BAD:P(A;;FA;;;WD)`).
 const DEFAULT_RO_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;WD)";
-
-/// Pre-encoded 80-byte self-relative Windows `SECURITY_DESCRIPTOR` equivalent to
-/// `O:BAG:BAD:P(A;;FA;;;WD)` (Owner/Group = BUILTIN\Administrators `S-1-5-32-544`,
-/// Protected DACL allowing `FILE_ALL_ACCESS` to Everyone `S-1-1-0`).
-/// Used as a zero-failure fallback if `ConvertStringSecurityDescriptorToSecurityDescriptorW` fails.
-const FALLBACK_SELF_RELATIVE_SD: [u8; 80] = [
-    // SECURITY_DESCRIPTOR_RELATIVE header (20 bytes)
-    0x01, 0x00, // Revision=1, Sbz1=0
-    0x04, 0x90, // Control = SE_DACL_PRESENT | SE_DACL_PROTECTED | SE_SELF_RELATIVE (0x9004)
-    0x30, 0x00, 0x00, 0x00, // Owner offset = 48
-    0x40, 0x00, 0x00, 0x00, // Group offset = 64
-    0x00, 0x00, 0x00, 0x00, // Sacl offset = 0
-    0x14, 0x00, 0x00, 0x00, // Dacl offset = 20
-    // DACL header (8 bytes, offset 20..28)
-    0x02, 0x00, // AclRevision=2, Sbz1=0
-    0x1C, 0x00, // AclSize = 28
-    0x01, 0x00, // AceCount = 1
-    0x00, 0x00, // Sbz2 = 0
-    // ACCESS_ALLOWED_ACE (20 bytes, offset 28..48)
-    0x00, 0x00, // AceType = ACCESS_ALLOWED_ACE_TYPE, AceFlags = 0
-    0x14, 0x00, // AceSize = 20
-    0xFF, 0x01, 0x1F, 0x00, // Mask = FILE_ALL_ACCESS (0x001F01FF)
-    // SID Everyone S-1-1-0 (12 bytes)
-    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-    // Owner SID BUILTIN\Administrators S-1-5-32-544 (16 bytes, offset 48..64)
-    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
-    // Group SID BUILTIN\Administrators S-1-5-32-544 (16 bytes, offset 64..80)
-    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
-];
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -159,12 +131,6 @@ fn now_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Cached directory entry prepared for WinFsp `ReadDirectory` pagination.
-struct CachedWinDirEntry {
-    name_u16: Vec<u16>,
-    file_info: FSP_FSCTL_FILE_INFO,
 }
 
 /// Complete cached directory listing plus `O(1)` case-insensitive lookup and marker resume tables.
@@ -444,27 +410,20 @@ impl WinFspRoSession {
         if p_size.is_null() {
             return STATUS_SUCCESS;
         }
-        let sd_len = self.sd_bytes.len();
         let in_len = unsafe { *p_size };
-        if sd_len > in_len {
-            unsafe {
-                *p_size = sd_len;
-            }
-            return STATUS_BUFFER_OVERFLOW;
-        }
+        let out_slice = if !security_descriptor.is_null() && self.sd_bytes.len() <= in_len {
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(security_descriptor as *mut u8, in_len)
+            })
+        } else {
+            None
+        };
+        let mut size = in_len;
+        let st = copy_sd_bytes(&self.sd_bytes, out_slice, &mut size);
         unsafe {
-            *p_size = sd_len;
+            *p_size = size;
         }
-        if !security_descriptor.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.sd_bytes.as_ptr(),
-                    security_descriptor as *mut u8,
-                    sd_len,
-                );
-            }
-        }
-        STATUS_SUCCESS
+        st
     }
 }
 
@@ -630,22 +589,6 @@ impl PreparedMountPoint {
     }
 }
 
-fn parse_drive_letter_spec(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
-    }
-    if bytes.len() == 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
-    }
-    None
-}
-
 fn prepare_mount_point(raw_path: &Path) -> Result<PreparedMountPoint, FuseError> {
     let raw_str = raw_path.to_string_lossy().trim().to_string();
     if raw_str.is_empty() || raw_str == "*" || raw_str == "*:" {
@@ -719,17 +662,7 @@ fn prepare_mount_point(raw_path: &Path) -> Result<PreparedMountPoint, FuseError>
 }
 
 fn compute_volume_serial(vfs: &RoVfs) -> u32 {
-    if let Some(vol) = vfs.volumes().first() {
-        let mut hash: u32 = 0x811C_9DC5;
-        for b in vol.uuid.as_bytes() {
-            hash ^= u32::from(*b);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        if hash != 0 {
-            return hash;
-        }
-    }
-    0x414D_4653 // "AMFS"
+    compute_volume_serial_from_uuid(vfs.volumes().first().map(|v| v.uuid.as_str()))
 }
 
 fn mount_and_serve_ro_blocking(
@@ -949,40 +882,6 @@ fn build_routed_volumes(vfs: &RoVfs, volumes: &[MountedVolume]) -> Vec<MountedVo
 // Attribute & path resolution helpers
 // ============================================================================
 
-fn attr_to_win_attributes(attr: &RoAttr) -> u32 {
-    match attr.kind {
-        RoFileKind::Directory => FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY,
-        _ => FILE_ATTRIBUTE_READONLY,
-    }
-}
-
-fn attr_to_file_info(attr: &RoAttr) -> FSP_FSCTL_FILE_INFO {
-    let is_dir = attr.kind == RoFileKind::Directory;
-    let file_size = if is_dir { 0 } else { attr.size };
-    let allocation_size = if is_dir || file_size == 0 {
-        0
-    } else {
-        file_size
-            .saturating_add(ALLOCATION_UNIT - 1)
-            / ALLOCATION_UNIT
-            * ALLOCATION_UNIT
-    };
-
-    FSP_FSCTL_FILE_INFO {
-        FileAttributes: attr_to_win_attributes(attr),
-        ReparseTag: 0,
-        AllocationSize: allocation_size,
-        FileSize: file_size,
-        CreationTime: unix_to_filetime(attr.crtime, attr.crtime_nsec),
-        LastAccessTime: unix_to_filetime(attr.atime, attr.atime_nsec),
-        LastWriteTime: unix_to_filetime(attr.mtime, attr.mtime_nsec),
-        ChangeTime: unix_to_filetime(attr.ctime, attr.ctime_nsec),
-        IndexNumber: attr.ino,
-        HardLinks: 0,
-        EaSize: 0,
-    }
-}
-
 fn load_dir_index(vfs: &RoVfs, dir_ino: u64) -> Result<RoDirIndex, RoError> {
     let raw_entries = vfs.read_dir_all(dir_ino, true)?;
     let extra = if dir_ino != FUSE_ROOT_ID { 2 } else { 0 };
@@ -1035,11 +934,7 @@ fn load_dir_index(vfs: &RoVfs, dir_ino: u64) -> Result<RoDirIndex, RoError> {
         });
     }
 
-    let marker_index: HashMap<Vec<u16>, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, e)| (e.name_u16.clone(), idx))
-        .collect();
+    let marker_index = build_marker_index(&entries);
 
     Ok(RoDirIndex {
         entries,
@@ -1574,18 +1469,7 @@ unsafe extern "C" fn cb_read_directory(
                 mlen += 1;
             }
             let marker_u16 = unsafe { std::slice::from_raw_parts(marker, mlen) };
-            if let Some(&idx) = dir_index.marker_index.get(marker_u16) {
-                idx + 1
-            } else {
-                let marker_str = String::from_utf16_lossy(marker_u16);
-                entries
-                    .iter()
-                    .position(|e| {
-                        String::from_utf16_lossy(&e.name_u16).eq_ignore_ascii_case(&marker_str)
-                    })
-                    .map(|idx| idx + 1)
-                    .unwrap_or(entries.len())
-            }
+            resolve_marker_start_idx(entries, &dir_index.marker_index, Some(marker_u16))
         };
 
         // 8-byte aligned stack buffer (640 bytes >= 104 + 255 * 2 = 614 bytes).

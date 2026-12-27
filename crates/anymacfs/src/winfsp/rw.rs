@@ -28,13 +28,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::{
-    BatchCreateWriteCloseItem, BatchCreateWriteCloseReq, BatchReleaseReq, DirEntryPlus, FileKind,
-    FlushReq, FsyncReq, GetattrReq, HandleTarget, MkdirReq, NodeTarget, OpenReq, OpenResp,
-    OpendirResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp, ReadlinkResp, ReleaseReq,
-    ReleasedirReq, RenameReq, SetattrReq, StatAttr, StatFsInfo, StatfsReq, WriteCloseHeader,
-    WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_RDWR,
-    PROTO_RENAME_NOREPLACE, SETATTR_ATIME, SETATTR_CRTIME, SETATTR_MODE, SETATTR_MTIME,
-    SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
+    BatchCreateWriteCloseItem, BatchCreateWriteCloseReq, BatchCreateWriteCloseResp,
+    BatchReleaseReq, DirEntryPlus, FileKind, FlushReq, FsyncReq, GetattrReq, HandleTarget,
+    MkdirReq, NodeTarget, OpenReq, OpenResp, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
+    ReaddirPlusResp, ReadlinkResp, ReleaseReq, ReleasedirReq, RenameReq, SetattrReq, StatAttr,
+    StatFsInfo, StatfsReq, WriteCloseHeader, WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL,
+    PROTO_O_RDONLY, PROTO_O_RDWR, PROTO_RENAME_NOREPLACE, SETATTR_ATIME, SETATTR_CRTIME,
+    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA,
+    WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::Opcode;
 use tokio::runtime::Handle as TokioHandle;
@@ -42,7 +43,7 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
 
 use crate::fuse::cache::{
@@ -52,7 +53,14 @@ use crate::fuse::cache::{
 use crate::fuse::{
     FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute,
 };
-use crate::net::pool::{AgentPool, RpcError};
+use crate::net::pool::AgentPool;
+use crate::winfsp::core::{
+    build_marker_index, cache_path_key, compute_volume_serial_from_uuid, copy_sd_bytes,
+    is_case_only_rename, is_valid_set_filetime, parse_drive_letter_spec, resolve_marker_start_idx,
+    rpc_error_to_ntstatus, split_parent_child, stat_attr_to_file_info,
+    stat_attr_to_win_attributes, CachedDirSnapshot, CachedWinDirEntry, MetaLookup, RwMetaCache,
+    ALLOCATION_UNIT, FALLBACK_SELF_RELATIVE_SD, MAX_WIN_COMPONENT_WCHARS, STATUS_NOT_SAME_DEVICE,
+};
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_CLEANUP_DELETE, FSP_FILE_SYSTEM,
     FSP_FILE_SYSTEM_INTERFACE, FSP_FSCTL_DIR_INFO, FSP_FSCTL_DISK_DEVICE_NAME, FSP_FSCTL_FILE_INFO,
@@ -66,12 +74,12 @@ use crate::winfsp::ffi::{
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
     sanitize_windows_name, str_to_utf16_nul, unix_to_filetime, unsanitize_windows_name,
-    utf16_to_string, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_CANNOT_DELETE,
+    utf16_to_string, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE,
     STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INTERNAL_ERROR, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
     STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    STATUS_SUCCESS,
 };
 
 /// Alias matching [`crate::winfsp::ro::FuseStats`].
@@ -79,14 +87,10 @@ pub type FuseStats = FuseCounters;
 /// Convenience alias matching [`crate::winfsp::ro::WinFspRoSession`].
 pub type WinFspRwSession = WinFspRwFs;
 
-/// Allocation unit size advertised to Windows (4 KiB).
-const ALLOCATION_UNIT: u64 = 4096;
 /// Maximum payload chunk per `OP_READ` / `OP_WRITE` RPC (4 MiB).
 const MAX_IO_CHUNK: usize = 4 * 1024 * 1024;
 /// Maximum byte budget per `OP_READDIRPLUS` pagination RPC (1 MiB, aligned with Linux FUSE).
 const READDIRPLUS_MAX_BYTES: u32 = 1024 * 1024;
-/// Maximum UTF-16 code units copied into `FSP_FSCTL_DIR_INFO::FileNameBuf`.
-const MAX_WIN_COMPONENT_WCHARS: usize = 255;
 
 /// Coalesced sequential write chunk threshold per handle (1 MiB).
 const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
@@ -97,14 +101,6 @@ const PENDING_CREATE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum total payload bytes per `OP_BATCH_CREATE_WRITE_CLOSE` batch (2 MiB).
 const CREATE_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Metadata cache TTLs and capacity bounds (exclusive mount guarantees host owns mutations).
-const ATTR_CACHE_TTL: Duration = Duration::from_secs(30);
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
-const DIR_CACHE_TTL: Duration = Duration::from_secs(30);
-const STATFS_CACHE_TTL: Duration = Duration::from_secs(5);
-const MAX_ATTR_CACHE_ENTRIES: usize = 65_536;
-const MAX_NEG_CACHE_ENTRIES: usize = 32_768;
-const MAX_DIR_CACHE_ENTRIES: usize = 1_024;
 const MAX_SMALL_DATA_CACHE_ENTRIES: usize = 512;
 const SMALL_DATA_CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -112,9 +108,6 @@ thread_local! {
     /// Reusable per-dispatcher-thread scratch buffer for non-prefetch reads and small RPC replies.
     static THREAD_IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
-
-/// NTSTATUS `STATUS_NOT_SAME_DEVICE` (`0xC00000D4`), returned on cross-volume renames.
-const STATUS_NOT_SAME_DEVICE: NTSTATUS = 0xC000_00D4u32 as i32;
 
 // NT CreateOptions bits.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -138,35 +131,6 @@ const READ_DATA_ACCESS_MASK: u32 = FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ 
 const SDDL_REVISION_1: u32 = 1;
 /// Permissive self-relative security descriptor string (`O:BAG:BAD:P(A;;FA;;;WD)`).
 const DEFAULT_RW_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;WD)";
-
-/// Pre-encoded 80-byte self-relative Windows `SECURITY_DESCRIPTOR` equivalent to
-/// `O:BAG:BAD:P(A;;FA;;;WD)` (Owner/Group = BUILTIN\Administrators `S-1-5-32-544`,
-/// Protected DACL allowing `FILE_ALL_ACCESS` to Everyone `S-1-1-0`).
-/// Used as a zero-failure fallback if `ConvertStringSecurityDescriptorToSecurityDescriptorW` fails.
-const FALLBACK_SELF_RELATIVE_SD: [u8; 80] = [
-    // SECURITY_DESCRIPTOR_RELATIVE header (20 bytes)
-    0x01, 0x00, // Revision=1, Sbz1=0
-    0x04, 0x90, // Control = SE_DACL_PRESENT | SE_DACL_PROTECTED | SE_SELF_RELATIVE (0x9004)
-    0x30, 0x00, 0x00, 0x00, // Owner offset = 48
-    0x40, 0x00, 0x00, 0x00, // Group offset = 64
-    0x00, 0x00, 0x00, 0x00, // Sacl offset = 0
-    0x14, 0x00, 0x00, 0x00, // Dacl offset = 20
-    // DACL header (8 bytes, offset 20..28)
-    0x02, 0x00, // AclRevision=2, Sbz1=0
-    0x1C, 0x00, // AclSize = 28
-    0x01, 0x00, // AceCount = 1
-    0x00, 0x00, // Sbz2 = 0
-    // ACCESS_ALLOWED_ACE (20 bytes, offset 28..48)
-    0x00, 0x00, // AceType = ACCESS_ALLOWED_ACE_TYPE, AceFlags = 0
-    0x14, 0x00, // AceSize = 20
-    0xFF, 0x01, 0x1F, 0x00, // Mask = FILE_ALL_ACCESS (0x001F01FF)
-    // SID Everyone S-1-1-0 (12 bytes)
-    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-    // Owner SID BUILTIN\Administrators S-1-5-32-544 (16 bytes, offset 48..64)
-    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
-    // Group SID BUILTIN\Administrators S-1-5-32-544 (16 bytes, offset 64..80)
-    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
-];
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -253,367 +217,6 @@ struct OpenGuestHandle {
     vol_id: u32,
     fh: u64,
     writable: bool,
-}
-
-/// Cached directory entry prepared for WinFsp `ReadDirectory` pagination.
-#[derive(Clone)]
-struct CachedWinDirEntry {
-    name_u16: Vec<u16>,
-    file_info: FSP_FSCTL_FILE_INFO,
-}
-
-/// Cached complete directory snapshot shared across handles and used for O(1) lookups & negative hits.
-#[derive(Clone)]
-struct CachedDirSnapshot {
-    entries: Vec<CachedWinDirEntry>,
-    /// O(1) UTF-16 name -> entry index for WinFsp `ReadDirectory` pagination markers.
-    marker_index: HashMap<Vec<u16>, usize>,
-    /// When `false`, `children_by_lower` is still authoritative for membership/negative-lookup checks,
-    /// while `ReadDirectory` should refresh `entries` from the guest to obtain canonical inodes/order.
-    entries_valid: bool,
-    /// Lowercase name (both raw POSIX and Windows-sanitized) -> (display_name, StatAttr).
-    children_by_lower: HashMap<String, (String, StatAttr)>,
-    known_complete: bool,
-}
-
-enum MetaLookup {
-    Hit(StatAttr),
-    NotFound,
-    Miss,
-}
-
-/// Splits `rel_path` (`"a/b/c"`) into `(parent, child)` (`("a/b", "c")`); top-level `"c"` -> `("", "c")`.
-#[inline]
-fn split_parent_child(rel_path: &str) -> (&str, &str) {
-    match rel_path.rsplit_once('/') {
-        Some((p, c)) => (p, c),
-        None => ("", rel_path),
-    }
-}
-
-/// Normalizes a volume-relative path for case-insensitive cache and pending-create keys.
-///
-/// WinFsp uppercases normalized path components (e.g. `\DIR\FILE.TXT`) in `Rename`,
-/// `Cleanup`, and lookup callbacks on case-insensitive volumes. Keying internal maps by
-/// lowercase prevents `on_rename` / `on_remove` / `sync_pending_path` from missing entries
-/// inserted under original casing.
-#[inline]
-fn cache_path_key(rel_path: &str) -> String {
-    if rel_path.is_ascii() {
-        rel_path.to_ascii_lowercase()
-    } else {
-        rel_path.to_lowercase()
-    }
-}
-
-#[derive(Default)]
-struct RwMetaCacheInner {
-    attrs: HashMap<(u32, String), (StatAttr, Instant)>,
-    negatives: HashMap<(u32, String), Instant>,
-    dirs: HashMap<(u32, String), (Arc<CachedDirSnapshot>, Instant)>,
-    statfs: HashMap<u32, (StatFsInfo, Instant)>,
-}
-
-/// Thread-safe, exclusive-mount metadata, negative-lookup, directory-snapshot, and statfs cache.
-struct RwMetaCache {
-    inner: RwLock<RwMetaCacheInner>,
-}
-
-impl RwMetaCache {
-    fn new() -> Self {
-        Self {
-            inner: RwLock::new(RwMetaCacheInner::default()),
-        }
-    }
-
-    fn lookup(&self, vol_id: u32, rel_path: &str, now: Instant) -> MetaLookup {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let norm = cache_path_key(rel_path);
-        let key = (vol_id, norm.clone());
-        if let Some((attr, exp)) = g.attrs.get(&key) {
-            if now < *exp {
-                return MetaLookup::Hit(*attr);
-            }
-        }
-        if let Some(exp) = g.negatives.get(&key) {
-            if now < *exp {
-                return MetaLookup::NotFound;
-            }
-        }
-        // Check known-complete parent directory snapshot for instant O(1) positive/negative answers.
-        if !norm.is_empty() {
-            let (parent, child) = split_parent_child(&norm);
-            if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
-                if now < *exp {
-                    if let Some((_, attr)) = snap.children_by_lower.get(child) {
-                        return MetaLookup::Hit(*attr);
-                    }
-                    if snap.known_complete && child.is_ascii() {
-                        return MetaLookup::NotFound;
-                    }
-                }
-            }
-        }
-        MetaLookup::Miss
-    }
-
-    fn get_dir(&self, vol_id: u32, dir_rel: &str, now: Instant) -> Option<Arc<CachedDirSnapshot>> {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let (snap, exp) = g.dirs.get(&(vol_id, cache_path_key(dir_rel)))?;
-        if now < *exp && snap.entries_valid {
-            Some(Arc::clone(snap))
-        } else {
-            None
-        }
-    }
-
-    fn get_dir_membership(
-        &self,
-        vol_id: u32,
-        dir_rel: &str,
-        now: Instant,
-    ) -> Option<Arc<CachedDirSnapshot>> {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let (snap, exp) = g.dirs.get(&(vol_id, cache_path_key(dir_rel)))?;
-        if now < *exp {
-            Some(Arc::clone(snap))
-        } else {
-            None
-        }
-    }
-
-    fn get_statfs(&self, vol_id: u32, now: Instant) -> Option<StatFsInfo> {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let (info, exp) = g.statfs.get(&vol_id)?;
-        if now < *exp {
-            Some(*info)
-        } else {
-            None
-        }
-    }
-
-    fn insert_statfs(&self, vol_id: u32, info: StatFsInfo, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        g.statfs.insert(vol_id, (info, now + STATFS_CACHE_TTL));
-    }
-
-    /// Returns `true` when the parent directory of `rel_path` is known to exist and be a directory,
-    /// AND `rel_path` itself is known not to exist (via negative cache or complete parent listing).
-    fn can_defer_create(&self, vol_id: u32, rel_path: &str, now: Instant) -> bool {
-        if rel_path.is_empty() {
-            return false;
-        }
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let norm = cache_path_key(rel_path);
-        let key = (vol_id, norm.clone());
-        if let Some((_, exp)) = g.attrs.get(&key) {
-            if now < *exp {
-                return false;
-            }
-        }
-        let (parent, child) = split_parent_child(&norm);
-        let parent_exists = parent.is_empty()
-            || g.attrs
-                .get(&(vol_id, parent.to_string()))
-                .is_some_and(|(a, exp)| now < *exp && FileKind::from_mode(a.mode) == Some(FileKind::Directory))
-            || g.dirs
-                .get(&(vol_id, parent.to_string()))
-                .is_some_and(|(_, exp)| now < *exp);
-        if !parent_exists {
-            return false;
-        }
-        if g.negatives.get(&key).is_some_and(|exp| now < *exp) {
-            return true;
-        }
-        if child.is_ascii() {
-            if let Some((snap, exp)) = g.dirs.get(&(vol_id, parent.to_string())) {
-                if now < *exp
-                    && snap.known_complete
-                    && !snap.children_by_lower.contains_key(child)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn insert_attr(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
-            g.attrs.retain(|_, (_, exp)| now < *exp);
-            if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
-                g.attrs.clear();
-            }
-        }
-        let key = (vol_id, cache_path_key(rel_path));
-        g.negatives.remove(&key);
-        g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
-    }
-
-    fn insert_negative(&self, vol_id: u32, rel_path: &str, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.negatives.len() >= MAX_NEG_CACHE_ENTRIES {
-            g.negatives.retain(|_, exp| now < *exp);
-            if g.negatives.len() >= MAX_NEG_CACHE_ENTRIES {
-                g.negatives.clear();
-            }
-        }
-        let key = (vol_id, cache_path_key(rel_path));
-        g.attrs.remove(&key);
-        g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
-    }
-
-    fn insert_dir_snapshot(
-        &self,
-        vol_id: u32,
-        dir_rel: &str,
-        snap: Arc<CachedDirSnapshot>,
-        raw_children: &[(String, StatAttr)],
-        now: Instant,
-    ) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
-            g.dirs.retain(|_, (_, exp)| now < *exp);
-            if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
-                g.dirs.clear();
-            }
-        }
-        let norm_dir = cache_path_key(dir_rel);
-        let attr_exp = now + ATTR_CACHE_TTL;
-        if g.attrs.len() + raw_children.len() < MAX_ATTR_CACHE_ENTRIES {
-            for (child_name, attr) in raw_children {
-                let child_norm = cache_path_key(child_name);
-                let child_rel = if norm_dir.is_empty() {
-                    child_norm
-                } else {
-                    format!("{norm_dir}/{child_norm}")
-                };
-                let key = (vol_id, child_rel);
-                g.negatives.remove(&key);
-                g.attrs.insert(key, (*attr, attr_exp));
-            }
-        }
-        g.dirs.insert((vol_id, norm_dir), (snap, now + DIR_CACHE_TTL));
-    }
-
-    fn on_create(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
-            g.attrs.retain(|_, (_, exp)| now < *exp);
-            if g.attrs.len() >= MAX_ATTR_CACHE_ENTRIES {
-                g.attrs.clear();
-            }
-        }
-        let norm = cache_path_key(rel_path);
-        let key = (vol_id, norm.clone());
-        g.negatives.remove(&key);
-        g.attrs.insert(key, (attr, now + ATTR_CACHE_TTL));
-        let (parent, child) = split_parent_child(rel_path);
-        let norm_parent = cache_path_key(parent);
-        // Preserve known-complete parent directory membership across file creation loops so
-        // subsequent `GetSecurityByName` probes for new sibling files resolve negative in 0 RTT!
-        if let Some((snap_arc, exp)) = g.dirs.get_mut(&(vol_id, norm_parent.clone())) {
-            if now < *exp && snap_arc.known_complete {
-                let snap = Arc::make_mut(snap_arc);
-                snap.entries_valid = false;
-                let disp = sanitize_windows_name(child);
-                snap.children_by_lower
-                    .insert(cache_path_key(child), (disp.clone(), attr));
-                let disp_lower = cache_path_key(&disp);
-                snap.children_by_lower
-                    .entry(disp_lower)
-                    .or_insert((disp, attr));
-                *exp = now + DIR_CACHE_TTL;
-            } else {
-                g.dirs.remove(&(vol_id, norm_parent));
-            }
-        }
-    }
-
-    /// Registers a newly created empty directory as `known_complete: true` so immediate
-    /// small-file creation bursts inside it hit 0-RTT negative lookups and deferred batch creation.
-    fn on_mkdir(&self, vol_id: u32, rel_path: &str, attr: StatAttr, now: Instant) {
-        self.on_create(vol_id, rel_path, attr, now);
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
-            g.dirs.retain(|_, (_, exp)| now < *exp);
-            if g.dirs.len() >= MAX_DIR_CACHE_ENTRIES {
-                g.dirs.clear();
-            }
-        }
-        let snap = Arc::new(CachedDirSnapshot {
-            entries: Vec::new(),
-            marker_index: HashMap::new(),
-            entries_valid: false,
-            children_by_lower: HashMap::new(),
-            known_complete: true,
-        });
-        g.dirs
-            .insert((vol_id, cache_path_key(rel_path)), (snap, now + DIR_CACHE_TTL));
-    }
-
-    fn on_remove(&self, vol_id: u32, rel_path: &str, is_dir: bool, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let norm = cache_path_key(rel_path);
-        let key = (vol_id, norm.clone());
-        g.attrs.remove(&key);
-        g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
-        let (parent, _) = split_parent_child(&norm);
-        g.dirs.remove(&(vol_id, parent.to_string()));
-        if is_dir {
-            let prefix = format!("{norm}/");
-            g.dirs.remove(&(vol_id, norm));
-            g.dirs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
-            g.attrs.retain(|(v, p), _| *v != vol_id || !p.starts_with(&prefix));
-        }
-    }
-
-    fn on_rename(&self, vol_id: u32, old_rel: &str, new_rel: &str, is_dir: bool, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let old_norm = cache_path_key(old_rel);
-        let new_norm = cache_path_key(new_rel);
-        let (old_parent, _) = split_parent_child(&old_norm);
-        let (new_parent, _) = split_parent_child(&new_norm);
-        g.dirs.remove(&(vol_id, old_parent.to_string()));
-        g.dirs.remove(&(vol_id, new_parent.to_string()));
-        if is_dir {
-            g.dirs.retain(|(v, _), _| *v != vol_id);
-            g.attrs.retain(|(v, _), _| *v != vol_id);
-            g.negatives.retain(|(v, _), _| *v != vol_id);
-        } else {
-            let old_key = (vol_id, old_norm);
-            let new_key = (vol_id, new_norm);
-            if old_key == new_key {
-                // Case-only rename on case-insensitive volume: keep attr and clear any negative entry.
-                g.negatives.remove(&new_key);
-            } else {
-                let moved = g.attrs.remove(&old_key);
-                g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
-                g.negatives.remove(&new_key);
-                if let Some((attr, _)) = moved {
-                    g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
-                } else {
-                    g.attrs.remove(&new_key);
-                }
-            }
-        }
-    }
-
-    fn on_write_update(&self, vol_id: u32, rel_path: &str, new_size: u64, mtime_sec: i64, now: Instant) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some((attr, exp)) = g.attrs.get_mut(&(vol_id, cache_path_key(rel_path))) {
-            if new_size > attr.size {
-                attr.size = new_size;
-                attr.blocks = new_size.div_ceil(512);
-            }
-            attr.mtime_sec = mtime_sec;
-            attr.mtime_nsec = 0;
-            attr.ctime_sec = mtime_sec;
-            attr.ctime_nsec = 0;
-            *exp = now + ATTR_CACHE_TTL;
-        }
-    }
 }
 
 /// Coalesced sequential write buffer and bounded async in-flight write pipeline per handle.
@@ -791,19 +394,43 @@ impl WinCreateBatcher {
             };
 
             if let Some((vol_id, items)) = batch_opt {
+                let paths: Vec<String> = items.iter().map(|it| it.rel_path.clone()).collect();
                 let req = BatchCreateWriteCloseReq { vol_id, items };
                 match req.encode() {
                     Ok(encoded) => {
-                        if let Err(e) = pool
+                        match pool
                             .write_conn_for_size(encoded.len())
                             .call(Opcode::BatchCreateWriteClose, 0, &encoded)
                             .await
                         {
-                            warn!(
-                                vol_id,
-                                error = %e,
-                                "OP_BATCH_CREATE_WRITE_CLOSE failed in WinFsp background batcher"
-                            );
+                            Ok((_, payload)) => match BatchCreateWriteCloseResp::decode(&payload) {
+                                Ok(resp) => {
+                                    for (idx, res) in resp.results.iter().enumerate() {
+                                        if res.errno != 0 {
+                                            warn!(
+                                                vol_id,
+                                                rel_path = paths.get(idx).map(|s| s.as_str()).unwrap_or("<unknown>"),
+                                                errno = res.errno,
+                                                "OP_BATCH_CREATE_WRITE_CLOSE item failed in WinFsp background batcher"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        vol_id,
+                                        error = %e,
+                                        "failed to decode OP_BATCH_CREATE_WRITE_CLOSE response in WinFsp batcher"
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                warn!(
+                                    vol_id,
+                                    error = %e,
+                                    "OP_BATCH_CREATE_WRITE_CLOSE failed in WinFsp background batcher"
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -1518,27 +1145,20 @@ impl WinFspRwFs {
         if p_size.is_null() {
             return STATUS_SUCCESS;
         }
-        let sd_len = self.sd_bytes.len();
         let in_len = unsafe { *p_size };
-        if sd_len > in_len {
-            unsafe {
-                *p_size = sd_len;
-            }
-            return STATUS_BUFFER_OVERFLOW;
-        }
+        let out_slice = if !security_descriptor.is_null() && self.sd_bytes.len() <= in_len {
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(security_descriptor as *mut u8, in_len)
+            })
+        } else {
+            None
+        };
+        let mut size = in_len;
+        let st = copy_sd_bytes(&self.sd_bytes, out_slice, &mut size);
         unsafe {
-            *p_size = sd_len;
+            *p_size = size;
         }
-        if !security_descriptor.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.sd_bytes.as_ptr(),
-                    security_descriptor as *mut u8,
-                    sd_len,
-                );
-            }
-        }
-        STATUS_SUCCESS
+        st
     }
 
     fn find_volume_by_component(&self, comp: &str) -> Option<&VolumeMeta> {
@@ -2164,11 +1784,7 @@ impl WinFspRwFs {
                     });
                 }
 
-                let marker_index: HashMap<Vec<u16>, usize> = entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, e)| (e.name_u16.clone(), idx))
-                    .collect();
+                let marker_index = build_marker_index(&entries);
                 let snap = Arc::new(CachedDirSnapshot {
                     entries,
                     marker_index,
@@ -2353,22 +1969,6 @@ impl PreparedMountPoint {
     }
 }
 
-fn parse_drive_letter_spec(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
-    }
-    if bytes.len() == 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
-    }
-    None
-}
-
 fn prepare_mount_point(raw_path: &Path) -> Result<PreparedMountPoint, FuseError> {
     let raw_str = raw_path.to_string_lossy().trim().to_string();
     if raw_str.is_empty() || raw_str == "*" || raw_str == "*:" {
@@ -2439,17 +2039,7 @@ fn prepare_mount_point(raw_path: &Path) -> Result<PreparedMountPoint, FuseError>
 }
 
 fn compute_volume_serial(volumes: &[VolumeMeta]) -> u32 {
-    if let Some(vol) = volumes.first() {
-        let mut hash: u32 = 0x811C_9DC5;
-        for b in vol.uuid.as_bytes() {
-            hash ^= u32::from(*b);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        if hash != 0 {
-            return hash;
-        }
-    }
-    0x414D_4653 // "AMFS"
+    compute_volume_serial_from_uuid(volumes.first().map(|v| v.uuid.as_str()))
 }
 
 fn mount_and_serve_blocking(
@@ -2631,97 +2221,6 @@ fn mount_and_serve_blocking(
             lib,
         })),
     })
-}
-
-// ============================================================================
-// Attribute & Error Conversion Helpers
-// ============================================================================
-
-fn rpc_error_to_ntstatus(err: &RpcError) -> NTSTATUS {
-    match err {
-        RpcError::RemoteErrno { errno, .. } => {
-            let code = errno.saturating_abs();
-            match code {
-                18 => STATUS_NOT_SAME_DEVICE, // EXDEV
-                116 => STATUS_OBJECT_NAME_NOT_FOUND, // ESTALE
-                _ => posix_errno_to_ntstatus(code),
-            }
-        }
-        RpcError::Io(io_err) => match io_err.kind() {
-            std::io::ErrorKind::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
-            std::io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED,
-            std::io::ErrorKind::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
-            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
-                STATUS_INVALID_PARAMETER
-            }
-            _ => STATUS_IO_DEVICE_ERROR,
-        },
-        RpcError::AuthFailed { .. } => STATUS_ACCESS_DENIED,
-        RpcError::Timeout(_)
-        | RpcError::Proto(_)
-        | RpcError::RequestIdMismatch { .. }
-        | RpcError::OpcodeMismatch { .. } => STATUS_IO_DEVICE_ERROR,
-        RpcError::Aborted(_) => STATUS_UNSUCCESSFUL,
-    }
-}
-
-fn stat_attr_to_win_attributes(attr: &StatAttr, read_only: bool, ignore_permissions: bool) -> u32 {
-    let is_dir = FileKind::from_mode(attr.mode) == Some(FileKind::Directory);
-    if is_dir {
-        if read_only {
-            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY
-        } else {
-            FILE_ATTRIBUTE_DIRECTORY
-        }
-    } else if read_only {
-        FILE_ATTRIBUTE_READONLY
-    } else if !ignore_permissions && (attr.mode & 0o222) == 0 {
-        FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY
-    } else {
-        FILE_ATTRIBUTE_ARCHIVE
-    }
-}
-
-fn stat_attr_to_file_info(
-    attr: &StatAttr,
-    read_only: bool,
-    ignore_permissions: bool,
-) -> FSP_FSCTL_FILE_INFO {
-    let is_dir = FileKind::from_mode(attr.mode) == Some(FileKind::Directory);
-    let file_size = if is_dir { 0 } else { attr.size };
-    let allocation_size = if is_dir || file_size == 0 {
-        0
-    } else {
-        file_size
-            .saturating_add(ALLOCATION_UNIT - 1)
-            / ALLOCATION_UNIT
-            * ALLOCATION_UNIT
-    };
-    let crtime = if attr.crtime_sec != 0 || attr.crtime_nsec != 0 {
-        unix_to_filetime(attr.crtime_sec, attr.crtime_nsec)
-    } else {
-        unix_to_filetime(attr.mtime_sec, attr.mtime_nsec)
-    };
-
-    FSP_FSCTL_FILE_INFO {
-        FileAttributes: stat_attr_to_win_attributes(attr, read_only, ignore_permissions),
-        ReparseTag: 0,
-        AllocationSize: allocation_size,
-        FileSize: file_size,
-        CreationTime: crtime,
-        LastAccessTime: unix_to_filetime(attr.atime_sec, attr.atime_nsec),
-        LastWriteTime: unix_to_filetime(attr.mtime_sec, attr.mtime_nsec),
-        ChangeTime: unix_to_filetime(attr.ctime_sec, attr.ctime_nsec),
-        IndexNumber: attr.ino,
-        HardLinks: 0,
-        EaSize: 0,
-    }
-}
-
-#[inline]
-fn is_valid_set_filetime(ft: u64) -> bool {
-    // 0, -1 (0xFFFF..FFFF), and -2 (0xFFFF..FFFE) are Windows sentinel "do not change" values.
-    ft != 0 && (ft as i64) > 0
 }
 
 // ============================================================================
@@ -3010,6 +2509,7 @@ unsafe extern "C" fn cb_create(
             return STATUS_SUCCESS;
         }
 
+        session.invalidate_recent_small_data(vol_id, &rel_path, false);
         session.sync_pending_path(vol_id, &rel_path);
         let open_resp = match session.rpc_open(
             vol_id,
@@ -4756,7 +4256,7 @@ unsafe extern "C" fn cb_rename(
         session.sync_pending_path(new_vol, &new_rel);
 
         // Allow case-only renames on case-insensitive APFS/HFS+ even when ReplaceIfExists == 0.
-        let flags = if replace_if_exists == 0 && !old_rel.eq_ignore_ascii_case(&new_rel) {
+        let flags = if replace_if_exists == 0 && !is_case_only_rename(&old_rel, &new_rel) {
             PROTO_RENAME_NOREPLACE
         } else {
             0
@@ -4873,18 +4373,7 @@ unsafe extern "C" fn cb_read_directory(
                 mlen += 1;
             }
             let marker_u16 = unsafe { std::slice::from_raw_parts(marker, mlen) };
-            if let Some(&idx) = snap.marker_index.get(marker_u16) {
-                idx + 1
-            } else {
-                let marker_str = String::from_utf16_lossy(marker_u16);
-                snap.entries
-                    .iter()
-                    .position(|e| {
-                        String::from_utf16_lossy(&e.name_u16).eq_ignore_ascii_case(&marker_str)
-                    })
-                    .map(|idx| idx + 1)
-                    .unwrap_or(snap.entries.len())
-            }
+            resolve_marker_start_idx(&snap.entries, &snap.marker_index, Some(marker_u16))
         };
 
         // Stack-allocated 8-byte aligned scratch buffer (640 bytes >= 104 + 255*2 = 614 bytes).

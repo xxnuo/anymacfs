@@ -155,3 +155,129 @@ impl From<AtlasError> for RoError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atlas_fs_core::error::{CorruptKind, Corruption, IoContext, Location};
+
+    #[test]
+    fn to_errno_covers_all_ro_error_variants() {
+        assert_eq!(RoError::Unsupported("x".into()).to_errno(), ENOTSUP);
+        assert_eq!(RoError::WrongPassword.to_errno(), EACCES);
+        assert_eq!(
+            RoError::Locked {
+                volume: "Data".into()
+            }
+            .to_errno(),
+            EACCES
+        );
+        assert_eq!(RoError::NotFound("x".into()).to_errno(), ENOENT);
+        assert_eq!(RoError::NotADirectory(42).to_errno(), ENOTDIR);
+        assert_eq!(RoError::IsADirectory(42).to_errno(), EISDIR);
+        assert_eq!(RoError::ReadOnly.to_errno(), EROFS);
+        assert_eq!(RoError::InvalidArgument("x".into()).to_errno(), EINVAL);
+        assert_eq!(RoError::Corrupt("x".into()).to_errno(), EIO);
+        assert_eq!(RoError::PermissionDenied("x".into()).to_errno(), EACCES);
+        assert_eq!(
+            RoError::OutOfBounds {
+                offset: 10,
+                len: 5,
+                size: 12
+            }
+            .to_errno(),
+            EIO
+        );
+        assert_eq!(
+            RoError::BufferTooSmall { needed: 64, max: 8 }.to_errno(),
+            ERANGE
+        );
+        assert_eq!(RoError::TooManyOpenFiles(4096).to_errno(), EMFILE);
+        assert_eq!(
+            RoError::Io(io::Error::from_raw_os_error(16)).to_errno(),
+            16
+        );
+        assert_eq!(RoError::Io(io::Error::other("synthetic")).to_errno(), EIO);
+    }
+
+    #[test]
+    fn from_atlas_error_maps_all_variants() {
+        assert!(matches!(
+            RoError::from(AtlasError::unsupported("lzvn")),
+            RoError::Unsupported(s) if s == "lzvn"
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::WrongPassword),
+            RoError::WrongPassword
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::PasswordRequired),
+            RoError::Locked { volume } if volume.is_empty()
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::NotFound { node: 9 }),
+            RoError::NotFound(s) if s.contains("9")
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::NotADirectory { node: 10 }),
+            RoError::NotADirectory(10)
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::IsADirectory { node: 11 }),
+            RoError::IsADirectory(11)
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::NoSuchStream { node: 12 }),
+            RoError::NotFound(s) if s.contains("12")
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::AccessDenied {
+                context: IoContext::Read { offset: 0, len: 512 }
+            }),
+            RoError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::OutOfBounds {
+                offset: 100,
+                len: 50,
+                size: 120
+            }),
+            RoError::OutOfBounds {
+                offset: 100,
+                len: 50,
+                size: 120
+            }
+        ));
+        let corrupt = Corruption::new(
+            "btree",
+            Location::Block(3),
+            CorruptKind::Other("bad magic"),
+        );
+        assert!(matches!(
+            RoError::from(AtlasError::Corrupt(corrupt)),
+            RoError::Corrupt(s) if s.contains("bad magic")
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::ReadOnly {
+                reason: "locked".into()
+            }),
+            RoError::ReadOnly
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::Io {
+                context: IoContext::Read { offset: 0, len: 16 },
+                source: io::Error::other("disk error")
+            }),
+            RoError::Io(_)
+        ));
+        // Unmapped AtlasError variants fall back to RoError::Corrupt
+        assert!(matches!(
+            RoError::from(AtlasError::InvalidCursor),
+            RoError::Corrupt(_)
+        ));
+        assert!(matches!(
+            RoError::from(AtlasError::NotEmpty),
+            RoError::Corrupt(_)
+        ));
+    }
+}

@@ -4526,4 +4526,180 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn read_larger_than_buffer_size_uses_heap_path_and_truncates_at_eof() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_large_read", false);
+        let total_len = BUFFER_SIZE + 65_536;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i >> 10) as u8).wrapping_mul(31).wrapping_add(i as u8))
+            .collect();
+        std::fs::write(root.join("big.bin"), &payload).unwrap();
+
+        let opened = fs
+            .open(
+                &reg,
+                &OpenReq {
+                    vol_id,
+                    flags: PROTO_O_RDONLY,
+                    mode: 0,
+                    rel_path: "big.bin".into(),
+                },
+            )
+            .unwrap();
+
+        // Exact BUFFER_SIZE takes the pooled path.
+        let pooled = fs
+            .read(&ReadReq {
+                vol_id,
+                fh: opened.fh,
+                offset: 0,
+                size: BUFFER_SIZE as u32,
+            })
+            .unwrap();
+        assert!(matches!(pooled, ReadData::Pooled { len, .. } if len == BUFFER_SIZE));
+        assert_eq!(pooled.as_slice(), &payload[..BUFFER_SIZE]);
+
+        // Request > BUFFER_SIZE takes the heap allocation path and returns all bytes.
+        let heap_full = fs
+            .read(&ReadReq {
+                vol_id,
+                fh: opened.fh,
+                offset: 0,
+                size: total_len as u32,
+            })
+            .unwrap();
+        assert!(matches!(heap_full, ReadData::Heap(ref v) if v.len() == total_len));
+        assert_eq!(heap_full.as_slice(), payload.as_slice());
+
+        // Request > BUFFER_SIZE near EOF truncates the heap buffer cleanly to remaining bytes.
+        let heap_tail = fs
+            .read(&ReadReq {
+                vol_id,
+                fh: opened.fh,
+                offset: BUFFER_SIZE as u64,
+                size: total_len as u32,
+            })
+            .unwrap();
+        assert!(matches!(heap_tail, ReadData::Heap(ref v) if v.len() == 65_536));
+        assert_eq!(heap_tail.as_slice(), &payload[BUFFER_SIZE..]);
+
+        fs.release(&ReleaseReq {
+            vol_id,
+            fh: opened.fh,
+            flags: 0,
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mknod_fifo_creation_stat_and_errors() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_mknod_fifo", false);
+
+        let attr = fs
+            .mknod(
+                &reg,
+                &MknodReq {
+                    vol_id,
+                    rel_path: "pipe0".into(),
+                    mode: 0o010666,
+                    rdev: 0,
+                    umask: 0o022,
+                },
+            )
+            .unwrap();
+        assert_eq!(attr.mode & 0o170000, 0o010000);
+        assert_eq!(attr.mode & 0o777, 0o644);
+        assert_eq!(FileKind::from_mode(attr.mode), Some(FileKind::Fifo));
+
+        let looked = fs
+            .lookup(
+                &reg,
+                &LookupReq {
+                    vol_id,
+                    rel_path: "pipe0".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(looked.ino, attr.ino);
+        assert_eq!(looked.mode & 0o170000, 0o010000);
+
+        let st = fs
+            .getattr(
+                &reg,
+                &GetattrReq {
+                    target: NodeTarget::Path(PathTarget::new(vol_id, "pipe0")),
+                },
+            )
+            .unwrap();
+        assert_eq!(st.ino, attr.ino);
+        assert_eq!(FileKind::from_mode(st.mode), Some(FileKind::Fifo));
+
+        // Duplicate FIFO name returns EEXIST.
+        let dup_err = fs
+            .mknod(
+                &reg,
+                &MknodReq {
+                    vol_id,
+                    rel_path: "pipe0".into(),
+                    mode: 0o010644,
+                    rdev: 0,
+                    umask: 0,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(dup_err, os_errno_to_linux(libc::EEXIST));
+
+        // Read-only volume rejects mknod with EROFS.
+        let (ro_root, ro_reg, ro_fs, ro_vol_id) = make_test_env("fs_ops_mknod_ro", true);
+        let ro_err = ro_fs
+            .mknod(
+                &ro_reg,
+                &MknodReq {
+                    vol_id: ro_vol_id,
+                    rel_path: "ro_fifo".into(),
+                    mode: 0o010644,
+                    rdev: 0,
+                    umask: 0,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(ro_err, os_errno_to_linux(libc::EROFS));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ro_root);
+    }
+
+    #[test]
+    fn unlink_and_rmdir_on_volume_root_return_ebusy_and_preserve_root() {
+        let (root, reg, fs, vol_id) = make_test_env("fs_ops_root_protect", false);
+        std::fs::write(root.join("keep.txt"), b"stay").unwrap();
+
+        let ebusy = os_errno_to_linux(libc::EBUSY);
+        let einval = os_errno_to_linux(libc::EINVAL);
+
+        for root_alias in ["", "/", ".", "./", "a/.."] {
+            let unlink_err = fs
+                .unlink(&reg, &PathTarget::new(vol_id, root_alias))
+                .unwrap_err();
+            assert!(
+                unlink_err == ebusy || unlink_err == einval,
+                "unlink({root_alias:?}) expected EBUSY/EINVAL, got {unlink_err}"
+            );
+
+            let rmdir_err = fs
+                .rmdir(&reg, &PathTarget::new(vol_id, root_alias))
+                .unwrap_err();
+            assert!(
+                rmdir_err == ebusy || rmdir_err == einval,
+                "rmdir({root_alias:?}) expected EBUSY/EINVAL, got {rmdir_err}"
+            );
+        }
+
+        assert!(root.exists() && root.is_dir(), "volume root must not be removed");
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"stay");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
