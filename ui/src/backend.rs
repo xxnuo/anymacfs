@@ -45,8 +45,7 @@ pub fn native_backend() -> Option<Arc<dyn NativeBackend>> {
     NATIVE_BACKEND.read().ok().and_then(|slot| slot.clone())
 }
 
-#[cfg(test)]
-pub(crate) fn clear_native_backend() {
+pub fn clear_native_backend() {
     if let Ok(mut slot) = NATIVE_BACKEND.write() {
         *slot = None;
     }

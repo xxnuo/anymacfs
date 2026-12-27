@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Automated end-to-end UI functional test suite powered by `nsh_testing::Headless`.
+//!
+//! Covers real multi-step user journeys (click, type, dialog confirm, polling,
+//! layout/viewport assertions) across both stateful mock backends and the real
+//! embedded `anymacfs::NativeEngineHandle` engine.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anymacfs_ui::backend::{
+    BackendReply, NativeBackend, clear_native_backend, register_native_backend,
+};
+use anymacfs_ui::types::{
+    ApfsSnapshotInfo, DiskListResult, HotplugPromptEvent, MountRequest, MountedDiskEntry,
+    MountedVolumeStatus, SessionPhase, UnmountRequest, WebSessionSnapshot,
+};
+use anymacfs_ui::AnymacfsApp;
+use nsh_core::{Size as Viewport, platform::Os, prelude::*};
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+use serde_json::{Value, json};
+
+struct BackendGuard;
+impl Drop for BackendGuard {
+    fn drop(&mut self) {
+        clear_native_backend();
+    }
+}
+
+fn json_reply(status: u16, value: Value) -> BackendReply {
+    BackendReply {
+        status,
+        content_type: "application/json".to_owned(),
+        body: serde_json::to_vec(&value).unwrap(),
+    }
+}
+
+fn start_ui(os: Os, locale_tag: &str, viewport: Viewport<nsh_core::Points>) -> Headless {
+    let mut config = EngineConfig {
+        viewport,
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AnymacfsApp>())
+    };
+    config.environment.os = os;
+    let loc = nsh_core::platform::Locale::parse(locale_tag).unwrap();
+    config.environment.locale = loc;
+    config.environment.locale_settings.languages = nsh_core::platform::Languages::one(loc);
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.settle();
+    app
+}
+
+fn wait_for_any(app: &mut Headless, selectors: &[&str]) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        app.settle();
+        for &sel in selectors {
+            if app.screen().matches(sel).unwrap_or(false) {
+                return sel.to_owned();
+            }
+        }
+        let _ = app.fast_forward(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "timed out waiting for any of {selectors:?}; texts={:?}",
+        app.screen().texts()
+    );
+}
+
+#[derive(Default)]
+struct MockServerState {
+    status: WebSessionSnapshot,
+    disks: DiskListResult,
+    snapshots: Vec<ApfsSnapshotInfo>,
+    unlock_password: String,
+    mount_requests: Vec<MountRequest>,
+    unmount_requests: Vec<UnmountRequest>,
+    snapshot_mount_calls: Vec<(Option<String>, Option<String>)>,
+    opened_paths: Vec<String>,
+    next_unmount_busy: bool,
+    retry_mount_succeeds: bool,
+    hotplug_queue: VecDeque<HotplugPromptEvent>,
+}
+
+struct StatefulFunctionalBackend {
+    state: Arc<Mutex<MockServerState>>,
+}
+
+impl StatefulFunctionalBackend {
+    fn new(initial: MockServerState) -> (Arc<Self>, Arc<Mutex<MockServerState>>) {
+        let state = Arc::new(Mutex::new(initial));
+        (
+            Arc::new(Self {
+                state: Arc::clone(&state),
+            }),
+            state,
+        )
+    }
+}
+
+impl NativeBackend for StatefulFunctionalBackend {
+    fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<BackendReply, String> {
+        let mut st = self.state.lock().unwrap();
+
+        if method == "GET" && path_and_query == "/api/v1/status" {
+            if let Some(ev) = st.hotplug_queue.pop_front() {
+                st.status.recent_hotplug_event = Some(ev);
+            }
+            return Ok(json_reply(200, serde_json::to_value(&st.status).unwrap()));
+        }
+
+        if method == "GET" && path_and_query == "/api/v1/disks" {
+            return Ok(json_reply(200, serde_json::to_value(&st.disks).unwrap()));
+        }
+
+        if method == "GET" && path_and_query == "/api/v1/usage" {
+            return Ok(json_reply(
+                200,
+                json!({
+                    "mount_point": "/mnt/anymacfs",
+                    "commands": [],
+                    "tips": []
+                }),
+            ));
+        }
+
+        if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
+            return Ok(json_reply(
+                200,
+                json!({ "lines": ["INFO functional ui test ready"] }),
+            ));
+        }
+
+        if method == "GET" && path_and_query.starts_with("/api/v1/snapshots") {
+            return Ok(json_reply(
+                200,
+                json!({
+                    "dev_id": "disk4s1",
+                    "snapshots": st.snapshots,
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/snapshots/create" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let name = req["snapshot_name"].as_str().unwrap_or("").to_owned();
+            let next_idx = st.snapshots.len() + 1;
+            st.snapshots.push(ApfsSnapshotInfo {
+                name: name.clone(),
+                uuid: format!("SNAP-UUID-{next_idx}"),
+                xid: Some(100 + next_idx as u64),
+                purgeable: Some(false),
+            });
+            return Ok(json_reply(
+                200,
+                json!({
+                    "ok": true,
+                    "dev_id": "disk4s1",
+                    "snapshot_name": name,
+                    "created": true
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/snapshots/mount" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let device = req["device"].as_str().map(|s| s.to_owned());
+            let snap_name = req["snapshot_name"].as_str().map(|s| s.to_owned());
+            st.snapshot_mount_calls
+                .push((device.clone(), snap_name.clone()));
+            st.status.active_snapshot = snap_name.clone();
+            if let Some(m) = st.status.mounts.first_mut() {
+                m.active_snapshot = snap_name.clone();
+                m.read_only = snap_name.is_some();
+                if let Some(v) = m.volumes.first_mut() {
+                    v.read_only = snap_name.is_some();
+                }
+            }
+            return Ok(json_reply(
+                202,
+                json!({
+                    "ok": true,
+                    "state": "mounted",
+                    "active_snapshot": snap_name,
+                    "message": "switched"
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/unlock" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let pw = req["passphrase"].as_str().unwrap_or("");
+            if pw != st.unlock_password {
+                return Ok(json_reply(
+                    401,
+                    json!({
+                        "ok": false,
+                        "error": "wrong_password",
+                        "message": "磁盘密码错误，请重新输入"
+                    }),
+                ));
+            }
+            st.status.phase = SessionPhase::Mounted;
+            st.status.state = SessionPhase::Mounted;
+            if let Some(m) = st.status.mounts.first_mut() {
+                m.phase = SessionPhase::Mounted;
+                m.locked_devices.clear();
+                m.volumes = vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some(m.mount_id.clone()),
+                    target: Some(m.target.clone()),
+                    mount_point: Some(m.mount_point.clone()),
+                    finder_path: Some("/VaultDisk/MacSecret".to_owned()),
+                    name: "MacSecret".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    uuid: "VOL-FV-1".to_owned(),
+                    capacity_bytes: 500_000_000_000,
+                    free_bytes: 250_000_000_000,
+                    encrypted: true,
+                    locked: false,
+                    read_only: false,
+                    mount_subpath: "/mnt/vault/MacSecret".to_owned(),
+                    ..Default::default()
+                }];
+            }
+            return Ok(json_reply(
+                200,
+                json!({
+                    "ok": true,
+                    "unlocked": true,
+                    "skipped": false,
+                    "device": "disk4s1",
+                    "message": "已解锁"
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/mount" {
+            let req: MountRequest = serde_json::from_slice(&body).unwrap();
+            st.mount_requests.push(req.clone());
+            let target = if req.target.is_empty() {
+                "/tmp/image.dmg".to_owned()
+            } else {
+                req.target.clone()
+            };
+            let read_only =
+                req.read_only.unwrap_or(false) || req.engine.as_deref() == Some("native");
+            let engine = req.engine.clone().or_else(|| Some("vm".to_owned()));
+
+            if st.retry_mount_succeeds {
+                if let Some(existing) = st.status.mounts.iter_mut().find(|m| m.target == target) {
+                    let existing_id = existing.mount_id.clone();
+                    existing.phase = SessionPhase::Mounted;
+                    existing.error = None;
+                    existing.volumes = vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some(existing_id.clone()),
+                        target: Some(existing.target.clone()),
+                        mount_point: Some(existing.mount_point.clone()),
+                        finder_path: Some("/Recovered/RecoveredVol".to_owned()),
+                        name: "RecoveredVol".to_owned(),
+                        dev: "disk5s1".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        uuid: "VOL-REC-1".to_owned(),
+                        capacity_bytes: 100_000_000_000,
+                        free_bytes: 80_000_000_000,
+                        read_only,
+                        mount_subpath: "/mnt/recovered".to_owned(),
+                        ..Default::default()
+                    }];
+                    st.status.phase = SessionPhase::Mounted;
+                    st.status.state = SessionPhase::Mounted;
+                    return Ok(json_reply(
+                        202,
+                        json!({
+                            "ok": true,
+                            "mount_id": existing_id,
+                            "state": "mounted",
+                            "message": "已重试挂载"
+                        }),
+                    ));
+                }
+            }
+
+            let mount_id = format!("m-{}", st.status.mounts.len() + 1);
+            let display_name = std::path::Path::new(&target)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("MountedImage")
+                .to_owned();
+            st.status.phase = SessionPhase::Mounted;
+            st.status.state = SessionPhase::Mounted;
+            st.status.recent_hotplug_event = None;
+            st.status.mounts.push(MountedDiskEntry {
+                mount_id: mount_id.clone(),
+                display_name: display_name.clone(),
+                target: target.clone(),
+                mount_point: format!("/mnt/{mount_id}"),
+                finder_root: format!("/{display_name}"),
+                phase: SessionPhase::Mounted,
+                read_only,
+                engine,
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some(mount_id.clone()),
+                    target: Some(target.clone()),
+                    mount_point: Some(format!("/mnt/{mount_id}")),
+                    finder_path: Some(format!("/{display_name}/MacData")),
+                    name: "MacData".to_owned(),
+                    dev: "disk6s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    uuid: "VOL-IMG-1".to_owned(),
+                    capacity_bytes: 64_000_000_000,
+                    free_bytes: 32_000_000_000,
+                    read_only,
+                    mount_subpath: format!("/mnt/{mount_id}/MacData"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            return Ok(json_reply(
+                202,
+                json!({
+                    "ok": true,
+                    "mount_id": mount_id,
+                    "state": "mounted",
+                    "message": "已挂载"
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/unmount" {
+            let req: UnmountRequest = serde_json::from_slice(&body).unwrap_or_default();
+            st.unmount_requests.push(req.clone());
+
+            if st.next_unmount_busy && !req.force {
+                return Ok(json_reply(
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "mount_busy",
+                        "message": "硬盘正被占用",
+                        "busy_processes": [
+                            { "pid": 7788, "comm": "rsync", "kind": "fd", "user": "xxnuo" }
+                        ]
+                    }),
+                ));
+            }
+
+            if req.all {
+                st.status.mounts.clear();
+            } else if let Some(ref mid) = req.mount_id {
+                st.status.mounts.retain(|m| &m.mount_id != mid);
+            } else if let Some(ref t) = req.target {
+                st.status.mounts.retain(|m| &m.target != t);
+            } else {
+                st.status.mounts.clear();
+            }
+            if st.status.mounts.is_empty() {
+                st.status.phase = SessionPhase::Idle;
+                st.status.state = SessionPhase::Idle;
+            }
+            return Ok(json_reply(
+                200,
+                json!({ "ok": true, "message": "安全弹出完成" }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/system/open-folder" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(p) = req["path"].as_str() {
+                st.opened_paths.push(p.to_owned());
+            }
+            return Ok(json_reply(200, json!({ "ok": true, "message": "opened" })));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/settings/idle" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let secs = req["idle_timeout_secs"].as_u64().unwrap_or(300);
+            st.status.idle_timeout_secs = secs;
+            return Ok(json_reply(
+                200,
+                json!({ "ok": true, "idle_timeout_secs": secs }),
+            ));
+        }
+
+        Err(format!("unexpected mock request: {method} {path_and_query}"))
+    }
+
+    fn open_path(&self, path: &str) -> Result<(), String> {
+        self.state.lock().unwrap().opened_paths.push(path.to_owned());
+        Ok(())
+    }
+}
+
+#[test]
+fn e2e_encrypted_drive_wrong_password_then_unlock_success() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        unlock_password: "correct-mac-password".to_owned(),
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Locked,
+            state: SessionPhase::Locked,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-fv".to_owned(),
+                display_name: "VaultDisk".to_owned(),
+                target: "/dev/sdc".to_owned(),
+                mount_point: "/mnt/vault".to_owned(),
+                phase: SessionPhase::Locked,
+                locked_devices: vec!["disk4s1".to_owned()],
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 0,
+                    mount_id: Some("m-fv".to_owned()),
+                    name: "MacSecret".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    encrypted: true,
+                    locked: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:硬盘已加密，请输入密码").unwrap();
+
+    // 1. Enter wrong password -> verify inline error and still locked.
+    app.type_text("text:请输入你在 Mac 上设置的磁盘密码", "wrong-pass")
+        .unwrap();
+    app.press("text:解锁硬盘").unwrap();
+    app.wait_for("text:磁盘密码错误，请重新输入").unwrap();
+    app.wait_for("text:硬盘已加密，请输入密码").unwrap();
+
+    // 2. Clear and enter correct password -> verify unlocked mounted volume renders.
+    app.clear("text:wrong-pass").unwrap();
+    app.type_text("text:请输入你在 Mac 上设置的磁盘密码", "correct-mac-password")
+        .unwrap();
+    app.press("text:解锁硬盘").unwrap();
+    app.wait_for("text:MacSecret").unwrap();
+    app.wait_for("text:安全弹出").unwrap();
+}
+
+#[test]
+fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            desktop_gui: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    // Use Web environment so "选择镜像文件" opens the path input modal directly.
+    let mut app = start_ui(Os::Web, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:选择镜像文件").unwrap();
+    app.press("text:选择镜像文件").unwrap();
+    app.wait_for("text:挂载磁盘镜像").unwrap();
+
+    // Type custom path, select "原生只读" (forces RO), then submit.
+    app.type_text("text:/macos-disk\\.dmg/", "/data/backup.dmg")
+        .unwrap();
+    app.press("role:radio[原生只读] >> nth=0").unwrap();
+    app.wait_for("text:原生只读引擎：免启动虚拟机、仅只读挂载。")
+        .unwrap();
+    app.press("text:挂载镜像").unwrap();
+
+    // Verify mounted disk view & mount request payload.
+    app.wait_for("text:MacData").unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.mount_requests.len(), 1);
+        assert_eq!(st.mount_requests[0].target, "/data/backup.dmg");
+        assert_eq!(st.mount_requests[0].engine.as_deref(), Some("native"));
+        assert_eq!(st.mount_requests[0].read_only, Some(true));
+    }
+
+    // Click "打开" on volume row -> verify open-folder request recorded.
+    app.press("text:打开").unwrap();
+    app.settle();
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.opened_paths.is_empty(),
+            "expected open-folder path to be triggered"
+        );
+    }
+
+    // Safe eject -> confirm modal -> returns to idle empty state.
+    app.press("text:安全弹出").unwrap();
+    app.wait_for("text:确认安全弹出硬盘？").unwrap();
+    app.press("text:确认弹出").unwrap();
+    app.wait_for("text:选择镜像文件").unwrap();
+    assert_eq!(state.lock().unwrap().unmount_requests.len(), 1);
+}
+
+#[test]
+fn e2e_apfs_snapshots_create_mount_and_return_to_live_volume() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        snapshots: vec![ApfsSnapshotInfo {
+            name: "com.apple.os.update-001".to_owned(),
+            uuid: "SNAP-001".to_owned(),
+            xid: Some(42),
+            purgeable: Some(false),
+        }],
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-apfs".to_owned(),
+                display_name: "ApfsMain".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/apfs".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: false,
+                engine: Some("vm".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-apfs".to_owned()),
+                    name: "MacHD".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    uuid: "VOL-APFS-1".to_owned(),
+                    capacity_bytes: 256_000_000_000,
+                    free_bytes: 128_000_000_000,
+                    mount_subpath: "/mnt/apfs/MacHD".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:MacHD").unwrap();
+
+    // Select the APFS volume in the sidebar to open volume detail with APFS Snapshots panel.
+    app.press("text:MacHD >> nth=0").unwrap();
+    app.wait_for("text:APFS 快照").unwrap();
+    app.press("text:APFS 快照").unwrap();
+    app.wait_for("text:com.apple.os.update-001").unwrap();
+
+    // Create a new APFS snapshot via input + button.
+    app.type_text("text:新快照名称", "pre-upgrade-snap").unwrap();
+    app.press("text:创建快照").unwrap();
+    app.wait_for("text:pre-upgrade-snap").unwrap();
+
+    // Mount the first snapshot read-only -> verify snapshot mode warning banner appears.
+    app.press("text:只读挂载 >> nth=0").unwrap();
+    app.press("text:ApfsMain >> nth=0").unwrap();
+    app.wait_for("text:切回实时可读写卷").unwrap();
+
+    // Return to live RW volume.
+    app.press("text:切回实时可读写卷").unwrap();
+    app.wait_for_gone("text:切回实时可读写卷", Duration::from_secs(2))
+        .unwrap();
+
+    let calls = &state.lock().unwrap().snapshot_mount_calls;
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].1.is_some());
+    assert_eq!(calls[1].1, None);
+}
+
+#[test]
+fn e2e_multidisk_switching_hotplug_banner_and_eject_all() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            recent_hotplug_event: Some(HotplugPromptEvent {
+                seq: 1,
+                device: "/dev/sdd".to_owned(),
+                model: "Samsung T7".to_owned(),
+                size_bytes: 1_000_000_000_000,
+                has_apple_fs: true,
+                fs_summary: "APFS".to_owned(),
+                detected_at_ms: 1_700_000_000_000,
+            }),
+            mounts: vec![
+                MountedDiskEntry {
+                    mount_id: "m-1".to_owned(),
+                    display_name: "DiskAlpha".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/alpha".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-1".to_owned()),
+                        name: "AlphaVol".to_owned(),
+                        dev: "disk4s1".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        mount_subpath: "/mnt/alpha/AlphaVol".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                MountedDiskEntry {
+                    mount_id: "m-2".to_owned(),
+                    display_name: "DiskBeta".to_owned(),
+                    target: "/dev/sdc".to_owned(),
+                    mount_point: "/mnt/beta".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-2".to_owned()),
+                        name: "BetaVol".to_owned(),
+                        dev: "disk5s1".to_owned(),
+                        fs_type: "hfs".to_owned(),
+                        mount_subpath: "/mnt/beta/BetaVol".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:DiskAlpha").unwrap();
+    app.wait_for("text:DiskBeta").unwrap();
+    app.wait_for("text:全部弹出").unwrap();
+
+    // Hotplug banner shows "只读挂载" -> click to mount Samsung T7 read-only.
+    app.wait_for("text:立即挂载").unwrap();
+    app.press("text:只读挂载").unwrap();
+    app.wait_for("text:sdd").unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.mount_requests.len(), 1);
+        assert_eq!(st.mount_requests[0].target, "/dev/sdd");
+        assert_eq!(st.mount_requests[0].read_only, Some(true));
+    }
+
+    // Switch sidebar to DiskBeta -> detail shows BetaVol.
+    app.press("text:DiskBeta >> nth=0").unwrap();
+    app.wait_for("text:BetaVol").unwrap();
+
+    // Dismiss the floating "已挂载" toast over the header so top-bar "全部弹出" is clickable.
+    app.wait_for("text:已挂载").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("text:已挂载", Duration::from_millis(500))
+        .unwrap();
+
+    // Top-bar Eject All -> confirm -> clears all mounts.
+    app.press("text:全部弹出").unwrap();
+    app.wait_for("text:确认弹出全部硬盘？").unwrap();
+    app.press("role:button[全部弹出] >> nth=0").unwrap();
+    app.wait_for("text:选择镜像文件").unwrap();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .unmount_requests
+            .iter()
+            .any(|r| r.all)
+    );
+}
+
+#[test]
+fn e2e_error_retry_and_busy_force_eject_escalation() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        retry_mount_succeeds: true,
+        next_unmount_busy: true,
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Error,
+            state: SessionPhase::Error,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-err".to_owned(),
+                display_name: "FlakyDisk".to_owned(),
+                target: "/dev/sde".to_owned(),
+                mount_point: "/mnt/flaky".to_owned(),
+                phase: SessionPhase::Error,
+                error: Some("临时通信超时".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:挂载失败").unwrap();
+    app.wait_for("text:临时通信超时").unwrap();
+
+    // 1. Click "重试挂载" -> transitions to Mounted with RecoveredVol.
+    app.press("text:重试挂载").unwrap();
+    app.wait_for("text:RecoveredVol").unwrap();
+
+    // 2. Attempt safe eject -> 409 busy dialog shows PID 7788 rsync -> escalate to force eject.
+    app.press("text:安全弹出").unwrap();
+    app.wait_for("text:确认安全弹出硬盘？").unwrap();
+    app.press("text:确认弹出").unwrap();
+    app.wait_for("text:硬盘正被程序占用").unwrap();
+    app.wait_for("text:rsync").unwrap();
+
+    app.press("text:强制弹出").unwrap();
+    app.wait_for("text:确认强制弹出？").unwrap();
+    app.press("text:仍然强制弹出").unwrap();
+    app.wait_for("text:选择镜像文件").unwrap();
+
+    let reqs = &state.lock().unwrap().unmount_requests;
+    assert_eq!(reqs.len(), 2);
+    assert!(!reqs[0].force);
+    assert!(reqs[1].force);
+}
+
+#[test]
+fn e2e_windows_os_english_locale_and_responsive_viewport_layout() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            desktop_gui: true,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-win".to_owned(),
+                display_name: "MacWinDrive".to_owned(),
+                target: r"\\.\PhysicalDrive2".to_owned(),
+                mount_point: r"M:\".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-win".to_owned()),
+                    name: "Macintosh HD".to_owned(),
+                    dev: "disk2s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    read_only: true,
+                    mount_subpath: r"M:\".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Windows, "en-US", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:MacWinDrive").unwrap();
+    app.wait_for("text:Macintosh HD").unwrap();
+    app.wait_for("text:Safely Eject").unwrap();
+    app.wait_for("text:M:\\").unwrap();
+
+    // Verify sidebar and detail header sit side-by-side without horizontal overlap.
+    let sidebar_rect = app
+        .screen()
+        .layout("text:AnyMacFS")
+        .unwrap()
+        .expect("sidebar brand rect");
+    let eject_rect = app
+        .screen()
+        .layout("text:Safely Eject")
+        .unwrap()
+        .expect("eject button rect");
+    assert!(
+        eject_rect.bounds.origin.x.0
+            > sidebar_rect.bounds.origin.x.0 + sidebar_rect.bounds.size.width.0,
+        "detail action button must not overlap sidebar: sidebar={:?}, eject={:?}",
+        sidebar_rect.bounds,
+        eject_rect.bounds
+    );
+
+    // Resize to compact desktop viewport (840x580) and verify controls remain visible and non-overlapping.
+    app.set_viewport(Viewport::new(px(840.0), px(580.0)))
+        .unwrap();
+    app.settle();
+    let compact_sidebar = app
+        .screen()
+        .layout("text:AnyMacFS")
+        .unwrap()
+        .expect("compact sidebar");
+    let compact_eject = app
+        .screen()
+        .layout("text:Safely Eject")
+        .unwrap()
+        .expect("compact eject");
+    assert!(compact_eject.bounds.origin.x.0 > compact_sidebar.bounds.origin.x.0);
+    assert!(
+        compact_eject.bounds.origin.x.0 + compact_eject.bounds.size.width.0 <= 845.0,
+        "eject button clipped off compact viewport: {:?}",
+        compact_eject.bounds
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+#[test]
+fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use anymacfs::{InProcessRequest, NativeEngineHandle, NativeEngineOptions};
+
+    struct RealEngineAdapter {
+        handle: Mutex<Option<NativeEngineHandle>>,
+    }
+
+    impl NativeBackend for RealEngineAdapter {
+        fn request(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            body: Vec<u8>,
+        ) -> Result<BackendReply, String> {
+            let guard = self.handle.lock().unwrap();
+            let handle = guard.as_ref().ok_or_else(|| "engine stopped".to_owned())?;
+            let reply = handle.call_in_process_sync(InProcessRequest {
+                method: method.to_owned(),
+                path_and_query: path_and_query.to_owned(),
+                body,
+            });
+            Ok(BackendReply {
+                status: reply.status,
+                content_type: reply.content_type,
+                body: reply.body,
+            })
+        }
+
+        fn shutdown(&self) {
+            if let Some(h) = self.handle.lock().unwrap().take() {
+                h.shutdown();
+            }
+        }
+    }
+
+    let _guard = BackendGuard;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(".tmp")
+        .join(format!("ui-real-engine-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Prepare a synthetic QCOW2 image that the real native RO engine must reject cleanly.
+    let fake_qcow2 = tmp_dir.join("unsupported.qcow2");
+    let mut qcow2_bytes = vec![0u8; 4096];
+    qcow2_bytes[0..4].copy_from_slice(b"QFI\xfb");
+    qcow2_bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+    fs::write(&fake_qcow2, &qcow2_bytes).unwrap();
+
+    let engine = NativeEngineHandle::start_with_options(NativeEngineOptions {
+        cache_dir: Some(tmp_dir.join("cache")),
+        run_dir: Some(tmp_dir.join("run")),
+        mount_point: Some(tmp_dir.join("mnt")),
+        assets_dir: None,
+        idle_timeout_secs: Some(300),
+    })
+    .expect("start real NativeEngineHandle");
+
+    let adapter = Arc::new(RealEngineAdapter {
+        handle: Mutex::new(Some(engine)),
+    });
+    register_native_backend(Arc::clone(&adapter) as Arc<dyn NativeBackend>);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:AnyMacFS").unwrap();
+    app.wait_for("text:选择镜像文件").unwrap();
+
+    // 1. Open Settings -> switch idle timeout to 15 minutes -> persists in real NativeEngineHandle!
+    app.press("text:设置与日志").unwrap();
+    app.wait_for("text:15 分钟").unwrap();
+    app.press("role:radio[15 分钟]").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut persisted = 0u64;
+    while std::time::Instant::now() < deadline {
+        app.settle();
+        let status_reply = adapter
+            .request("GET", "/api/v1/status", Vec::new())
+            .expect("real engine status");
+        let status_json: Value = serde_json::from_slice(&status_reply.body).unwrap();
+        persisted = status_json["idle_timeout_secs"].as_u64().unwrap_or(0);
+        if persisted == 900 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(persisted, 900);
+
+    // Return from Settings and dismiss the settings-updated toast before opening mount modal.
+    app.press("text:返回").unwrap();
+    app.wait_for("text:自动释放设置已更新: 15 分钟").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone(
+        "text:自动释放设置已更新: 15 分钟",
+        Duration::from_millis(500),
+    )
+    .unwrap();
+
+    // 2. Pick synthetic QCOW2 via native file picker -> select Native RO -> submit ->
+    //    real engine transitions mount asynchronously to Error -> UI displays real backend error!
+    app.on_pick_paths(vec![fake_qcow2.clone()]);
+    app.press("text:磁盘镜像").unwrap();
+    app.wait_for("text:+ 挂载镜像文件").unwrap();
+    app.press("text:+ 挂载镜像文件").unwrap();
+    app.wait_for("text:挂载磁盘镜像").unwrap();
+    app.press("role:radio[原生只读] >> nth=0").unwrap();
+    app.press("text:挂载镜像").unwrap();
+
+    // Poll manual clock so UI fetches real async error state from NativeEngineHandle.
+    wait_for_any(&mut app, &["text:挂载失败"]);
+    app.wait_for("text:/QCOW2/").unwrap();
+
+    // 3. Dismiss failed mount entry cleanly.
+    app.press("text:移除").unwrap();
+    app.wait_for_gone("text:挂载失败", Duration::from_secs(2))
+        .unwrap();
+
+    adapter.shutdown();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

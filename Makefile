@@ -30,7 +30,7 @@ WEBUI_SOURCE ?= prebuilt
 
 BUNDLE_INPUTS := crates/anymacfs-agent crates/anymacfs-proto assets scripts/pack-runtime-bundle.py docker/Dockerfile.standalone
 
-.PHONY: help dev dev-web build build-web build-bundle build-desktop build-server build-docker release test test-fast test-cross test-e2e test-all clean clean-all
+.PHONY: help dev dev-web build build-web build-bundle build-desktop build-server build-docker release test test-fast test-ui test-ui-web test-cross test-e2e test-all clean clean-all
 
 help:
 	@echo "AnyMacFS 可用 Make 目标:"
@@ -38,8 +38,10 @@ help:
 	@echo "  make dev-web           启动开发版 Web 控制台 ($(DEV_BIND):$(DEV_PORT))"
 	@echo "  make build             构建当前平台发布产物到 $(DIST_DIR)/"
 	@echo "  make release           CI 全量构建与多格式打包到 $(RELEASE_DIR)/"
-	@echo "  make test              运行完整标准测试集 (单元 + 集成 + UI + musl/Win/WASM 交叉检查)"
-	@echo "  make test-fast         快速运行单元 + 非 VM 集成 + UI 测试"
+	@echo "  make test              运行完整标准测试集 (单元 + 集成 + UI 无头/真浏览器 + 交叉检查)"
+	@echo "  make test-fast         快速运行单元 + 非 VM 集成 + UI 无头/真浏览器测试"
+	@echo "  make test-ui           仅运行自动化 UI 功能测试 (Headless 全流程 + 真浏览器 WebUI)"
+	@echo "  make test-ui-web       仅运行真浏览器 WebUI (WASM + Chrome CDP) 端到端测试"
 	@echo "  make test-cross        仅运行跨平台交叉编译检查 (musl / Windows / WASM)"
 	@echo "  make test-e2e          运行隔离目录真机 QEMU + FUSE 全链路端到端测试"
 	@echo "  make test-all          运行全部测试集 (含真机 KVM + FUSE E2E)"
@@ -258,6 +260,12 @@ test:
 
 test-fast:
 	@bash scripts/run-test-suite.sh --profile fast
+
+test-ui:
+	@bash scripts/run-test-suite.sh --only ui-unit,ui-web --strict-targets
+
+test-ui-web:
+	@bash scripts/run-test-suite.sh --only ui-web --strict-targets
 
 test-cross:
 	@bash scripts/run-test-suite.sh --profile cross --strict-targets

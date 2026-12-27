@@ -31,7 +31,7 @@ Profiles:
 
 Options:
   --only <list>       Comma-separated tier names to run:
-                      workspace-unit,workspace-integration,ui-unit,
+                      workspace-unit,workspace-integration,ui-unit,ui-web,
                       cross-musl,cross-windows,cross-wasm,real-machine-e2e
   --strict-targets    Fail if a cross-compilation rustup target is not installed
   --strict-fixtures   Set ANYMACFS_STRICT_FIXTURES=1 so fixture tests fail if missing
@@ -86,19 +86,19 @@ if [[ -n "$ONLY_TIERS" ]]; then
 else
     case "$PROFILE" in
         fast)
-            TIERS=(workspace-unit workspace-integration ui-unit)
+            TIERS=(workspace-unit workspace-integration ui-unit ui-web)
             ;;
         cross)
             TIERS=(cross-musl cross-windows cross-wasm)
             ;;
         full)
-            TIERS=(workspace-unit workspace-integration ui-unit cross-musl cross-windows cross-wasm)
+            TIERS=(workspace-unit workspace-integration ui-unit ui-web cross-musl cross-windows cross-wasm)
             ;;
         e2e)
             TIERS=(real-machine-e2e)
             ;;
         all)
-            TIERS=(workspace-unit workspace-integration ui-unit cross-musl cross-windows cross-wasm real-machine-e2e)
+            TIERS=(workspace-unit workspace-integration ui-unit ui-web cross-musl cross-windows cross-wasm real-machine-e2e)
             ;;
         *)
             echo "[test-suite] ERROR: unsupported profile: $PROFILE" >&2
@@ -114,6 +114,15 @@ has_rust_target() {
 
 has_gtk4() {
     [[ "$(uname -s)" == "Linux" ]] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4
+}
+
+has_chrome() {
+    [[ -n "${CHROME_BIN:-}" && -x "${CHROME_BIN}" ]] \
+        || command -v google-chrome-stable >/dev/null 2>&1 \
+        || command -v google-chrome >/dev/null 2>&1 \
+        || command -v chromium >/dev/null 2>&1 \
+        || command -v chromium-browser >/dev/null 2>&1 \
+        || [[ -x /opt/google/chrome/google-chrome ]]
 }
 
 declare -a RESULT_NAMES=()
@@ -171,6 +180,14 @@ run_ui_unit() {
     fi
 }
 
+run_ui_web() {
+    if command -v uv >/dev/null 2>&1; then
+        uv run python tests/webui_e2e.py
+    else
+        python3 tests/webui_e2e.py
+    fi
+}
+
 run_cross_musl() {
     cargo check --workspace --target x86_64-unknown-linux-musl --tests
 }
@@ -196,7 +213,24 @@ for tier in "${TIERS[@]}"; do
             run_tier_cmd "$tier" "dmg + ro + host_integration suites" run_workspace_integration
             ;;
         ui-unit)
-            run_tier_cmd "$tier" "UI default + thin-client (+ gtk4 bin)" run_ui_unit
+            run_tier_cmd "$tier" "UI unit + Headless functional E2E (default & thin)" run_ui_unit
+            ;;
+        ui-web)
+            if [[ ! -s "$REPO_ROOT/ui/dist-web/index.html" ]]; then
+                if [[ "$STRICT_TARGETS" == "1" ]]; then
+                    record_result "$tier" "FAIL" "0s" "missing ui/dist-web/index.html (run make build-web)"
+                else
+                    record_result "$tier" "SKIP" "0s" "ui/dist-web not built"
+                fi
+            elif ! has_chrome; then
+                if [[ "$STRICT_TARGETS" == "1" ]]; then
+                    record_result "$tier" "FAIL" "0s" "Chrome/Chromium not installed"
+                else
+                    record_result "$tier" "SKIP" "0s" "Chrome/Chromium not installed"
+                fi
+            else
+                run_tier_cmd "$tier" "Real-browser WebUI (WASM + Chrome CDP) E2E" run_ui_web
+            fi
             ;;
         cross-musl)
             if has_rust_target "x86_64-unknown-linux-musl"; then
