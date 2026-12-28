@@ -3324,7 +3324,7 @@ where
     // 1) Cross-container advisory flock in `$CACHE_DIR/.locks/`
     // 2) Host `/proc/mounts` & `/proc/self/mountinfo` conflict rejection
     // 3) Stale `ENOTCONN` FUSE mountpoint self-healing
-    let lock_guard = crate::disk::acquire_target_lock(
+    let mut lock_guard = crate::disk::acquire_target_lock(
         &cfg.cache_dir,
         target_str,
         cfg.read_only,
@@ -3371,6 +3371,7 @@ where
                     "已按确认安全卸载宿主机冲突分区"
                 );
             }
+            lock_guard.attach_host_volume_locks(unmounted_conflicts);
         } else {
             crate::disk::check_host_mount_conflicts(
                 target_str,
@@ -3450,20 +3451,28 @@ where
     } else {
         false
     };
-    if effective_fast_boot && has_snapshot {
+    if cfg!(target_os = "linux") && effective_fast_boot && has_snapshot {
         coordinator.set_stage(
             "restoring_snapshot",
             "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
             52,
         );
-    } else if effective_fast_boot {
+    } else if cfg!(target_os = "linux") && effective_fast_boot {
         coordinator.set_stage(
             "building_snapshot",
             "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
             48,
         );
     } else {
-        coordinator.set_stage("booting_vm", "正在冷启动 macOS 原版存储引擎...", 48);
+        coordinator.set_stage(
+            "booting_vm",
+            if cfg!(target_os = "windows") {
+                "正在启动 macOS 存储引擎（首次约 1~2 分钟）..."
+            } else {
+                "正在冷启动 macOS 原版存储引擎..."
+            },
+            48,
+        );
     }
     if let Some(ref obs) = opts.observer {
         obs.on_status_changed(coordinator.snapshot_status());
@@ -3485,11 +3494,16 @@ where
                 return Err(LifecycleError::from(e));
             }
         };
-        if used_snapshot {
+        let timeout = if used_snapshot {
             info!("FAST_BOOT=1 QMP 快照恢复完成，正在连接热插拔后 Agent");
-        } else {
+            Duration::from_secs(30)
+        } else if cfg!(target_os = "linux") {
             info!("FAST_BOOT=1 首次冷启动快照已保存并热插拔目标盘，正在重连 Agent");
-        }
+            Duration::from_secs(30)
+        } else {
+            info!("虚拟机已冷启动，正在等待 macOS Recovery Agent 就绪");
+            COLD_BOOT_RETRY_TIMEOUT
+        };
         let freed = anymacfs_dmg::recovery::prune_redundant_recovery_dmg(
             &cfg.cache_dir,
             cfg.macos_version,
@@ -3501,7 +3515,7 @@ where
                 "已清理冗余 BaseSystem.dmg / BaseSystem.chunklist 缓存"
             );
         }
-        (Some(vm), Duration::from_secs(30))
+        (Some(vm), timeout)
     } else {
         let vm = match QemuVm::launch(cfg, &recovery, &boot_img).await {
             Ok(vm) => vm,

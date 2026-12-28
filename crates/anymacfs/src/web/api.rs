@@ -10,8 +10,8 @@ use tracing::{error, info};
 
 use crate::lifecycle::{IoStatsSnapshot, MountedDiskEntry, SessionPhase};
 use crate::web::{
-    detect_busy_processes_for_mountpoints, format_host_usage_hint, MountParams, UnlockParams,
-    UnmountParams, WebAppState, WebControllerError,
+    detect_busy_processes_for_mountpoints, format_host_usage_hint_for_mode, MountParams,
+    UnlockParams, UnmountParams, WebAppState, WebControllerError,
 };
 
 async fn canonical_target_key(raw: &str) -> String {
@@ -26,12 +26,7 @@ fn derive_display_name(target: &str) -> String {
     if let Some(model) = crate::resolve_host_block_display_name(target) {
         return model;
     }
-    let p = Path::new(target.trim());
-    p.file_stem()
-        .or_else(|| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| target.trim().to_string())
+    crate::derive_target_display_name(target)
 }
 
 fn mark_mount_error(
@@ -212,14 +207,16 @@ pub async fn post_mount(
 
     // Pre-flight host partition conflict check before creating any Booting placeholder.
     // Never silently unmount host partitions without explicit user confirmation.
-    let target_check = target.clone();
-    let conflict_check = tokio::task::spawn_blocking(move || {
-        crate::disk::inspect_host_mount_conflicts(&target_check, effective_ro, allow_shared_ro)
-    })
-    .await;
-    if let Ok(Ok(report)) = conflict_check {
-        if !report.conflicts.is_empty() {
-            if !auto_unmount_confirmed {
+    // When confirmed (`auto_unmount_confirmed == true`), defer the single lock+dismount step
+    // to `controller.mount_with_id` under the target lock so Windows volumes are not dismounted twice.
+    if !auto_unmount_confirmed {
+        let target_check = target.clone();
+        let conflict_check = tokio::task::spawn_blocking(move || {
+            crate::disk::inspect_host_mount_conflicts(&target_check, effective_ro, allow_shared_ro)
+        })
+        .await;
+        if let Ok(Ok(report)) = conflict_check {
+            if !report.conflicts.is_empty() {
                 let msg = if report.can_auto_unmount {
                     format!(
                         "检测到目标 {} 的关联分区已在宿主机挂载，需您确认后才能安全卸载并继续挂载",
@@ -245,56 +242,6 @@ pub async fn post_mount(
                     })),
                 )
                     .into_response();
-            }
-
-            let target_unmount = target.clone();
-            let resolve_res = tokio::task::spawn_blocking(move || {
-                crate::disk::resolve_host_mount_conflicts(
-                    &target_unmount,
-                    effective_ro,
-                    allow_shared_ro,
-                )
-            })
-            .await;
-            match resolve_res {
-                Ok(Ok(unmounted)) => {
-                    if !unmounted.is_empty() {
-                        let summary: Vec<String> = unmounted
-                            .iter()
-                            .map(|u| format!("{} ({}, {})", u.source, u.mount_point, u.fstype))
-                            .collect();
-                        let msg =
-                            format!("已按用户确认安全卸载宿主机冲突分区: {}", summary.join(", "));
-                        info!(target = %target, "{msg}");
-                        state.push_log(msg).await;
-                    }
-                }
-                Ok(Err(crate::disk::DiskSafetyError::HostMountBusy {
-                    detail,
-                    busy_processes,
-                    ..
-                })) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "ok": false,
-                            "error": "mount_busy",
-                            "message": detail,
-                            "busy_processes": busy_processes,
-                        })),
-                    )
-                        .into_response();
-                }
-                Ok(Err(e)) => {
-                    return err_response(StatusCode::CONFLICT, "conflict", e.to_string());
-                }
-                Err(e) => {
-                    return err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        format!("卸载宿主机冲突分区任务异常: {e}"),
-                    );
-                }
             }
         }
     }
@@ -358,7 +305,7 @@ pub async fn post_mount(
             .disk_bus
             .clone()
             .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
-        let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+        let hint = format_host_usage_hint_for_mode(&snap.runtime_mode, &entry_mp, effective_ro);
 
         snap.mounts.push(MountedDiskEntry {
             mount_id: mount_id.clone(),
@@ -1265,7 +1212,11 @@ pub async fn post_snapshots_mount(
             .disk_bus
             .clone()
             .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
-        let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+        let hint = format_host_usage_hint_for_mode(
+            &snap.runtime_mode,
+            &entry_mp,
+            remount_params.read_only.unwrap_or(false),
+        );
         snap.mounts.push(MountedDiskEntry {
             mount_id: new_mount_id.clone(),
             canon_target,
@@ -1616,7 +1567,11 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
                 .disk_bus
                 .clone()
                 .unwrap_or_else(|| state.config.disk_bus.resolve_effective().as_str().to_string());
-            let hint = format_host_usage_hint(&snap.runtime_mode, &entry_mp);
+            let hint = format_host_usage_hint_for_mode(
+                &snap.runtime_mode,
+                &entry_mp,
+                params.read_only.unwrap_or(state.config.read_only),
+            );
             snap.mounts.push(MountedDiskEntry {
                 mount_id: mount_id.clone(),
                 canon_target: canon_target.clone(),

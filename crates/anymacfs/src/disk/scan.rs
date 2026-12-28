@@ -1817,11 +1817,23 @@ fn finalize_disk_summary(disk: &mut DiscoveredDisk) {
     if disk.unsupported_reason.is_some() {
         disk.mount_command = None;
     } else if disk.has_apple_fs || disk.kind == DiskKind::DmgImage {
-        let quoted = shell_quote(&disk.path);
-        if disk.format_read_only || disk.read_only {
-            disk.mount_command = Some(format!("anymacfs mount --read-only {quoted} /mnt/apfs"));
-        } else {
-            disk.mount_command = Some(format!("anymacfs mount {quoted} /mnt/apfs"));
+        #[cfg(target_os = "windows")]
+        {
+            let quoted = format!("\"{}\"", disk.path);
+            if disk.format_read_only || disk.read_only {
+                disk.mount_command = Some(format!("anymacfs-cli mount --read-only {quoted} M:"));
+            } else {
+                disk.mount_command = Some(format!("anymacfs-cli mount {quoted} M:"));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let quoted = shell_quote(&disk.path);
+            if disk.format_read_only || disk.read_only {
+                disk.mount_command = Some(format!("anymacfs mount --read-only {quoted} /mnt/apfs"));
+            } else {
+                disk.mount_command = Some(format!("anymacfs mount {quoted} /mnt/apfs"));
+            }
         }
     }
 }
@@ -2137,6 +2149,11 @@ fn query_block_size_bytes(file: &File) -> Option<u64> {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn query_windows_physical_drive_model(target: &str) -> Option<String> {
+    win_disk::query_windows_physical_drive_model(target)
+}
+
+#[cfg(target_os = "windows")]
 mod win_disk {
     use super::*;
     use std::ffi::OsStr;
@@ -2359,6 +2376,25 @@ mod win_disk {
             removable,
             usb_external: removable || bus_external,
         })
+    }
+
+    pub(super) fn query_windows_physical_drive_model(target: &str) -> Option<String> {
+        let trimmed = target.trim();
+        if !is_windows_raw_device_path(Path::new(trimmed)) {
+            return None;
+        }
+        let file = open_device_handle(trimmed, GENERIC_READ).ok()?;
+        let props = query_storage_device_property(file.as_raw_handle() as HANDLE)?;
+        let model = match (props.vendor.as_deref(), props.model.as_deref()) {
+            (Some(v), Some(m)) if !m.to_ascii_lowercase().starts_with(&v.to_ascii_lowercase()) => {
+                format!("{v} {m}")
+            }
+            (_, Some(m)) => m.to_string(),
+            (Some(v), None) => v.to_string(),
+            (None, None) => return None,
+        };
+        let cleaned = model.trim().to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
     }
 
     fn query_is_read_only(handle: HANDLE) -> bool {
@@ -2822,6 +2858,9 @@ mod tests {
         let table = format_disk_table(&disks);
         assert!(table.contains("APFS"));
         assert!(table.contains("NXSB"));
+        #[cfg(target_os = "windows")]
+        assert!(table.contains("anymacfs-cli mount"));
+        #[cfg(not(target_os = "windows"))]
         assert!(table.contains("anymacfs mount"));
 
         let _ = fs::remove_dir_all(&dir);

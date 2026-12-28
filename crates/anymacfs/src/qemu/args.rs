@@ -1307,12 +1307,25 @@ pub const FAST_BOOT_TARGET_SERIAL: &str = "ANYMACFS-TGT";
 /// 64 TiB (`null-co`, 0 bytes on host disk) so one snapshot covers any target disk up to 64 TiB.
 pub const FAST_BOOT_PLACEHOLDER_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024;
 
-/// Number of pre-attached 512B logical-sector `virtio-blk-pci` fast slots (`0..12`).
+/// Number of pre-attached 512B logical-sector `virtio-blk-pci` fast slots.
+/// Windows limits `WaitForMultipleObjects` in QEMU's `aio-win32.c` to `MAXIMUM_WAIT_OBJECTS = 64`
+/// per `iothread`; keep total `(slots * FAST_SLOT_NUM_QUEUES)` well under 64 (8 * 2 = 16).
+#[cfg(not(target_os = "windows"))]
 pub const FAST_SLOT_512_COUNT: usize = 12;
-/// Number of pre-attached 4Kn (`4096/4096`) `virtio-blk-pci` fast slots (`12..16`).
+#[cfg(target_os = "windows")]
+pub const FAST_SLOT_512_COUNT: usize = 6;
+/// Number of pre-attached 4Kn (`4096/4096`) `virtio-blk-pci` fast slots.
+#[cfg(not(target_os = "windows"))]
 pub const FAST_SLOT_4KN_COUNT: usize = 4;
+#[cfg(target_os = "windows")]
+pub const FAST_SLOT_4KN_COUNT: usize = 2;
 /// Total pre-attached `virtio-blk-pci` fast slots in the shared VM snapshot.
 pub const FAST_SLOT_TOTAL_COUNT: usize = FAST_SLOT_512_COUNT + FAST_SLOT_4KN_COUNT;
+/// VirtIO queue count per pre-attached fast slot (`io0` shares all fast slots).
+#[cfg(not(target_os = "windows"))]
+pub const FAST_SLOT_NUM_QUEUES: u32 = 4;
+#[cfg(target_os = "windows")]
+pub const FAST_SLOT_NUM_QUEUES: u32 = 2;
 
 const QCOW2_MAGIC: u32 = 0x5146_49fb;
 const QCOW2_VERSION: u32 = 3;
@@ -1799,7 +1812,7 @@ pub fn hotplug_boot_args_with_sector_size(
                 ));
                 args.push("-device".into());
                 args.push(format!(
-                    "virtio-blk-pci,id={dev_id},drive={raw_node},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues=4,queue-size=256,serial={serial}{block_props}"
+                    "virtio-blk-pci,id={dev_id},drive={raw_node},iothread={FAST_BOOT_TARGET_IOTHREAD},num-queues={FAST_SLOT_NUM_QUEUES},queue-size=256,serial={serial}{block_props}"
                 ));
             }
             args.push("-device".into());
@@ -2960,9 +2973,19 @@ mod tests {
         assert!(!save_joined.contains("memory-backend-memfd"));
         assert!(!save_joined.contains("/dev/hugepages"));
         assert!(save_joined.contains("iothread,id=io0"));
-        assert_eq!(FAST_SLOT_512_COUNT, 12);
-        assert_eq!(FAST_SLOT_4KN_COUNT, 4);
-        assert_eq!(FAST_SLOT_TOTAL_COUNT, 16);
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(FAST_SLOT_512_COUNT, 12);
+            assert_eq!(FAST_SLOT_4KN_COUNT, 4);
+            assert_eq!(FAST_SLOT_TOTAL_COUNT, 16);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(FAST_SLOT_512_COUNT, 6);
+            assert_eq!(FAST_SLOT_4KN_COUNT, 2);
+            assert_eq!(FAST_SLOT_TOTAL_COUNT, 8);
+            assert!(FAST_SLOT_TOTAL_COUNT * (FAST_SLOT_NUM_QUEUES as usize) <= 32);
+        }
         assert_eq!(fast_slot_serial(0), "ANYMACFS-S00");
         assert_eq!(fast_slot_serial(9), "ANYMACFS-S09");
         assert_eq!(fast_slot_serial(12), "ANYMACFS-S12");
@@ -2983,7 +3006,7 @@ mod tests {
                 ""
             };
             assert!(save_joined.contains(&format!(
-                "virtio-blk-pci,id={},drive={},iothread=io0,num-queues=4,queue-size=256,serial={}{extra}",
+                "virtio-blk-pci,id={},drive={},iothread=io0,num-queues={FAST_SLOT_NUM_QUEUES},queue-size=256,serial={}{extra}",
                 fast_slot_device_id(i),
                 fast_slot_raw_node(i),
                 fast_slot_serial(i)
@@ -3193,15 +3216,23 @@ mod tests {
             fs::write(f, b"dummy").unwrap();
         }
 
-        // Multi-slot VirtioBlkSwap emits all 12x512B + 4x4Kn slots identically for 512 and 4096.
+        // Multi-slot VirtioBlkSwap emits all 512B + 4Kn slots identically for 512 and 4096.
         let boot_512 = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 512).join(" ");
         let boot_4kn = hotplug_boot_args_with_sector_size(HotplugBus::VirtioBlkSwap, 4096).join(" ");
         assert_eq!(boot_512, boot_4kn);
+        let last_512_serial = fast_slot_serial(FAST_SLOT_512_COUNT - 1);
+        let first_4kn_idx = FAST_SLOT_512_COUNT;
+        let first_4kn_serial = fast_slot_serial(first_4kn_idx);
+        let last_4kn_serial = fast_slot_serial(FAST_SLOT_TOTAL_COUNT - 1);
         assert!(boot_512.contains("serial=ANYMACFS-S00"));
-        assert!(boot_512.contains("serial=ANYMACFS-S11"));
-        assert!(!boot_512.contains("serial=ANYMACFS-S11,logical_block_size=4096"));
-        assert!(boot_512.contains("serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"));
-        assert!(boot_512.contains("serial=ANYMACFS-S15,logical_block_size=4096,physical_block_size=4096"));
+        assert!(boot_512.contains(&format!("serial={last_512_serial}")));
+        assert!(!boot_512.contains(&format!("serial={last_512_serial},logical_block_size=4096")));
+        assert!(boot_512.contains(&format!(
+            "serial={first_4kn_serial},logical_block_size=4096,physical_block_size=4096"
+        )));
+        assert!(boot_512.contains(&format!(
+            "serial={last_4kn_serial},logical_block_size=4096,physical_block_size=4096"
+        )));
         assert!(boot_512.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"));
 
         let probes = HostProbes {
@@ -3244,10 +3275,14 @@ mod tests {
         };
 
         let save_joined = build_qemu_args(&save_spec, &probes).unwrap().join(" ");
-        assert!(save_joined.contains("driver=null-co,node-name=null_s12"));
-        assert!(save_joined.contains(
-            "virtio-blk-pci,id=vblk_s12,drive=slot_s12,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"
-        ));
+        let first_4kn_null = fast_slot_null_node(first_4kn_idx);
+        let first_4kn_dev = fast_slot_device_id(first_4kn_idx);
+        let first_4kn_raw = fast_slot_raw_node(first_4kn_idx);
+        let expected_4kn_dev = format!(
+            "virtio-blk-pci,id={first_4kn_dev},drive={first_4kn_raw},iothread=io0,num-queues={FAST_SLOT_NUM_QUEUES},queue-size=256,serial={first_4kn_serial},logical_block_size=4096,physical_block_size=4096"
+        );
+        assert!(save_joined.contains(&format!("driver=null-co,node-name={first_4kn_null}")));
+        assert!(save_joined.contains(&expected_4kn_dev));
 
         let mut restore_spec = save_spec.clone();
         restore_spec.incoming_exec = Some("defer".into());
@@ -3265,10 +3300,8 @@ mod tests {
 
         let restore_joined = build_qemu_args(&restore_spec, &probes).unwrap().join(" ");
         assert!(!restore_joined.contains("id=target,"));
-        assert!(restore_joined.contains("driver=null-co,node-name=null_s12"));
-        assert!(restore_joined.contains(
-            "virtio-blk-pci,id=vblk_s12,drive=slot_s12,iothread=io0,num-queues=4,queue-size=256,serial=ANYMACFS-S12,logical_block_size=4096,physical_block_size=4096"
-        ));
+        assert!(restore_joined.contains(&format!("driver=null-co,node-name={first_4kn_null}")));
+        assert!(restore_joined.contains(&expected_4kn_dev));
 
         let _ = fs::remove_dir_all(&dir);
     }

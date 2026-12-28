@@ -427,11 +427,20 @@ pub fn detect_runtime_mode() -> String {
 }
 
 pub fn format_host_usage_hint(runtime_mode: &str, mount_point: &std::path::Path) -> String {
+    format_host_usage_hint_for_mode(runtime_mode, mount_point, false)
+}
+
+pub fn format_host_usage_hint_for_mode(
+    runtime_mode: &str,
+    mount_point: &std::path::Path,
+    read_only: bool,
+) -> String {
+    let verb = if read_only { "只读访问" } else { "读写" };
     if runtime_mode == "native" {
-        format!("宿主机可直接原生读写 {}", mount_point.display())
+        format!("宿主机可直接原生{verb} {}", mount_point.display())
     } else {
         format!(
-            "宿主机可直接读写 {}（Docker 部署需使用 :rshared 挂载传播）",
+            "宿主机可直接{verb} {}（Docker 部署需使用 :rshared 挂载传播）",
             mount_point.display()
         )
     }

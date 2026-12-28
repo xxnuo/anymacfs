@@ -310,9 +310,12 @@ pub fn render_config_plist(tmpl_bytes: &[u8], identity: &Identity, debug: bool) 
         dbg.insert("AppleDebug".into(), plist::Value::Boolean(debug));
         dbg.insert("ApplePanic".into(), plist::Value::Boolean(debug));
         dbg.insert("DisableWatchDog".into(), plist::Value::Boolean(debug));
+        // Bit 0 (1) = enable logging, bit 1 (2) = basic console, bit 4 (16) = serial.
+        // Never set bit 6 (64 = save to file): `boot.img` is attached read-only (`readonly=on`),
+        // so bit 64 causes OpenCore to abort with `OCL: There is no place to write log file to - Not Found`.
         dbg.insert(
             "Target".into(),
-            plist::Value::Integer(if debug { 67 } else { 0 }.into()),
+            plist::Value::Integer(if debug { 19 } else { 0 }.into()),
         );
         dbg.insert(
             "DisplayLevel".into(),
@@ -1206,7 +1209,7 @@ mod tests {
 
         let misc = root.get("Misc").unwrap().as_dictionary().unwrap();
         let dbg = misc.get("Debug").unwrap().as_dictionary().unwrap();
-        assert_eq!(dbg.get("Target").unwrap().as_signed_integer(), Some(67));
+        assert_eq!(dbg.get("Target").unwrap().as_signed_integer(), Some(19));
         assert_eq!(dbg.get("DisableWatchDog").unwrap().as_boolean(), Some(true));
         let serial = misc.get("Serial").unwrap().as_dictionary().unwrap();
         assert_eq!(serial.get("Init").unwrap().as_boolean(), Some(true));

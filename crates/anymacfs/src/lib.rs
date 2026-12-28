@@ -110,9 +110,9 @@ use lifecycle::{
 use net::{AgentPool, RpcError};
 use qemu::{AttachedDiskSlot, QemuVm};
 use web::{
-    format_host_usage_hint, serve_web_with_listener, BoxFuture, DiskListResult, HostDiskInfo,
-    HostPartitionInfo, MountController, MountParams, UnlockParams, UnmountParams, UnmountResult,
-    WebAppState, WebControllerError,
+    format_host_usage_hint_for_mode, serve_web_with_listener, BoxFuture, DiskListResult,
+    HostDiskInfo, HostPartitionInfo, MountController, MountParams, UnlockParams, UnmountParams,
+    UnmountResult, WebAppState, WebControllerError,
 };
 
 pub fn run_cli_from_env() -> Result<()> {
@@ -1091,7 +1091,11 @@ pub(crate) fn resolve_host_block_display_name(target: &str) -> Option<String> {
         let trimmed_fmt = formatted.trim();
         (!trimmed_fmt.is_empty()).then(|| trimmed_fmt.to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::disk::scan::query_windows_physical_drive_model(target)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = target;
         None
@@ -1108,7 +1112,9 @@ fn derive_mount_slug(
         return sanitize_mount_slug(&mounted_volumes[0].name);
     }
     let target_path = Path::new(target_str);
-    if target_path.extension().is_some() {
+    if !crate::disk::format::is_windows_raw_device_path(target_path)
+        && target_path.extension().is_some()
+    {
         if let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) {
             if !stem.trim().is_empty() {
                 return sanitize_mount_slug(stem);
@@ -1130,13 +1136,26 @@ fn derive_mount_slug(
     sanitize_mount_slug(&selection.disk.dev_id)
 }
 
-fn derive_target_display_name(target: &str) -> String {
-    let p = Path::new(target.trim());
+pub(crate) fn derive_target_display_name(target: &str) -> String {
+    let trimmed = target.trim();
+    // On Windows, `Path::new(r"\\.\PhysicalDrive2").file_name()` returns `None` because
+    // the whole string is parsed as a `DeviceNS` prefix. Strip the `\\.\` / `\\?\` prefix so
+    // display names and `finder_root` never contain raw device backslashes.
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\.\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+    {
+        let clean = rest.trim_matches(|c| c == '\\' || c == '/');
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    let p = Path::new(trimmed);
     p.file_stem()
         .or_else(|| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| target.trim().to_string())
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 pub(crate) fn selection_for_disk_id(
@@ -1556,10 +1575,11 @@ impl LiveWebController {
         })
         .map_err(|e| WebControllerError::Internal(format!("准备启动引导镜像失败: {e}")))?;
 
-        let has_snapshot = qemu::snapshot::list_snapshots(&mount_cfg.cache_dir)
-            .ok()
-            .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
-        if mount_cfg.fast_boot && has_snapshot {
+        let has_snapshot = cfg!(target_os = "linux")
+            && qemu::snapshot::list_snapshots(&mount_cfg.cache_dir)
+                .ok()
+                .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
+        if cfg!(target_os = "linux") && mount_cfg.fast_boot && has_snapshot {
             self.set_session_stage(
                 session,
                 "restoring_snapshot",
@@ -1567,7 +1587,7 @@ impl LiveWebController {
                 45,
             )
             .await;
-        } else if mount_cfg.fast_boot {
+        } else if cfg!(target_os = "linux") && mount_cfg.fast_boot {
             self.set_session_stage(
                 session,
                 "building_snapshot",
@@ -1576,22 +1596,36 @@ impl LiveWebController {
             )
             .await;
         } else {
-            self.set_session_stage(session, "booting_vm", "正在冷启动 macOS 原版存储引擎...", 42)
-                .await;
+            self.set_session_stage(
+                session,
+                "booting_vm",
+                if cfg!(target_os = "windows") {
+                    "正在启动 macOS 存储引擎（首次约 1~2 分钟，后续热插拔硬盘仅需数秒）..."
+                } else {
+                    "正在冷启动 macOS 原版存储引擎..."
+                },
+                42,
+            )
+            .await;
         }
 
         let mut vm_cfg = mount_cfg.clone();
         vm_cfg.target = None;
 
-        let (mut vm, first_timeout) = if vm_cfg.fast_boot {
+        let (mut vm, first_timeout, allow_cold_retry) = if vm_cfg.fast_boot {
             let (vm, used_snapshot) = QemuVm::launch_fast_boot_idle(&vm_cfg, &recovery, &boot_img)
                 .await
                 .map_err(|e| WebControllerError::Internal(format!("启动共享虚拟机失败: {e}")))?;
-            if used_snapshot {
+            let (timeout, retry) = if used_snapshot {
                 info!("共享 FAST_BOOT 虚拟机快照热恢复完成（空槽位待挂载）");
-            } else {
+                (Duration::from_secs(30), false)
+            } else if cfg!(target_os = "linux") {
                 info!("共享 FAST_BOOT 虚拟机首次冷启动并保存快照完成");
-            }
+                (Duration::from_secs(30), false)
+            } else {
+                info!("共享虚拟机已冷启动，正在等待 macOS Recovery 存储引擎就绪");
+                (COLD_BOOT_RETRY_TIMEOUT, true)
+            };
             let freed = anymacfs_dmg::recovery::prune_redundant_recovery_dmg(
                 &vm_cfg.cache_dir,
                 vm_cfg.macos_version,
@@ -1602,25 +1636,30 @@ impl LiveWebController {
                     "已清理冗余 BaseSystem.dmg 缓存"
                 );
             }
-            (vm, Duration::from_secs(30))
+            (vm, timeout, retry)
         } else {
             let vm = QemuVm::launch(&vm_cfg, &recovery, &boot_img)
                 .await
                 .map_err(|e| WebControllerError::Internal(format!("冷启动共享虚拟机失败: {e}")))?;
-            (vm, COLD_BOOT_RETRY_TIMEOUT)
+            (vm, COLD_BOOT_RETRY_TIMEOUT, true)
         };
 
         let mut wait_res = vm.wait_for_agent(first_timeout).await;
-        if !vm_cfg.fast_boot {
+        if allow_cold_retry {
             if let Err(qemu::QemuError::AgentRpc(RpcError::Timeout(ref reason))) = wait_res {
                 warn!(
                     reason = %reason,
                     "共享虚拟机冷启动等待 Agent 超时，清理后自动重试一次"
                 );
                 vm.shutdown(None).await;
-                vm = QemuVm::launch(&vm_cfg, &recovery, &boot_img)
-                    .await
-                    .map_err(|e| WebControllerError::Internal(format!("重试启动共享虚拟机失败: {e}")))?;
+                vm = if vm_cfg.fast_boot {
+                    QemuVm::launch_fast_boot_idle(&vm_cfg, &recovery, &boot_img)
+                        .await
+                        .map(|(v, _)| v)
+                } else {
+                    QemuVm::launch(&vm_cfg, &recovery, &boot_img).await
+                }
+                .map_err(|e| WebControllerError::Internal(format!("重试启动共享虚拟机失败: {e}")))?;
                 wait_res = vm.wait_for_agent(AGENT_READY_TIMEOUT).await;
             }
         }
@@ -2322,7 +2361,7 @@ impl LiveWebController {
             e.display_name = display_name;
             e.mount_point = host_mp.clone();
             e.finder_root = finder_root.clone();
-            e.host_usage_hint = Some(format_host_usage_hint(runtime_mode, &host_mp));
+            e.host_usage_hint = Some(format_host_usage_hint_for_mode(runtime_mode, &host_mp, true));
             e.read_only = true;
             e.locked_devices.clear();
             e.stage = None;
@@ -3046,9 +3085,10 @@ impl MountController for LiveWebController {
                     display_name: initial_display.clone(),
                     mount_point: mount_cfg.mount_point.clone(),
                     finder_root: format!("/{initial_display}"),
-                    host_usage_hint: Some(format_host_usage_hint(
+                    host_usage_hint: Some(format_host_usage_hint_for_mode(
                         runtime_mode,
                         &mount_cfg.mount_point,
+                        effective_ro,
                     )),
                     read_only: effective_ro,
                     ignore_permissions: mount_cfg.ignore_permissions,
@@ -3117,7 +3157,7 @@ impl MountController for LiveWebController {
             .await
             .map_err(|e| WebControllerError::Internal(format!("安全锁检查任务异常: {e}")));
 
-            let (lock_guard, auto_unmounted) = match lock_res {
+            let (mut lock_guard, auto_unmounted) = match lock_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(crate::disk::DiskSafetyError::HostMountBusy {
                     detail,
@@ -3153,6 +3193,7 @@ impl MountController for LiveWebController {
                 if let Some(state) = self.web_state.get() {
                     state.push_log(msg).await;
                 }
+                lock_guard.attach_host_volume_locks(auto_unmounted);
             }
             *session.target_lock.lock().await = Some(lock_guard);
 
@@ -3640,7 +3681,11 @@ impl MountController for LiveWebController {
                 e.display_name = display_name;
                 e.mount_point = host_mp.clone();
                 e.finder_root = finder_root.clone();
-                e.host_usage_hint = Some(format_host_usage_hint(runtime_mode, &host_mp));
+                e.host_usage_hint = Some(format_host_usage_hint_for_mode(
+                    runtime_mode,
+                    &host_mp,
+                    effective_ro,
+                ));
                 e.read_only = effective_ro;
                 e.locked_devices.clear();
                 e.stage = None;
@@ -4416,7 +4461,20 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
     let Some(ref target) = cfg.target else {
         bail!("未指定 TARGET。请传入目标块设备或镜像路径（或使用 `anymacfs web` 启动管理面板，或 `anymacfs probe` 进行无盘引导探测）。");
     };
-    if !Path::new(target).exists() {
+    let target_path = Path::new(target);
+    if crate::disk::format::is_windows_raw_device_path(target_path) {
+        if let Err(err) = std::fs::OpenOptions::new().read(true).open(target_path) {
+            match err.kind() {
+                std::io::ErrorKind::NotFound => bail!("目标设备或镜像不存在: {target}"),
+                std::io::ErrorKind::PermissionDenied => {
+                    bail!("无权访问物理磁盘 {target}（请以管理员身份运行）")
+                }
+                _ => {}
+            }
+        }
+    } else if classify_try_exists_result(target_path.try_exists())
+        == TargetExistence::NotFound
+    {
         bail!("目标设备或镜像不存在: {target}");
     }
 
@@ -5004,6 +5062,18 @@ mod tests {
         assert_eq!(
             derive_mount_slug("/dev/sdb", Some("NVME USB 3.2"), &sel, &multi[..1]),
             "APFS_PLAIN"
+        );
+        assert_eq!(derive_target_display_name(r"\\.\PhysicalDrive2"), "PhysicalDrive2");
+        assert_eq!(derive_target_display_name(r"\\?\PhysicalDrive0"), "PhysicalDrive0");
+        assert_eq!(
+            derive_mount_slug(r"\\.\PhysicalDrive2", None, &sel, &multi),
+            "PhysicalDrive2"
+        );
+        assert!(
+            format_host_usage_hint_for_mode("native", Path::new("M:"), true).contains("只读访问")
+        );
+        assert!(
+            format_host_usage_hint_for_mode("native", Path::new("M:"), false).contains("读写")
         );
     }
 

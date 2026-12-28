@@ -73,6 +73,7 @@ pub struct TargetLockGuard {
     lock_path: PathBuf,
     target: String,
     shared: bool,
+    host_volume_locks: Vec<AutoUnmountedHostMount>,
 }
 
 impl TargetLockGuard {
@@ -87,16 +88,67 @@ impl TargetLockGuard {
     pub fn is_shared(&self) -> bool {
         self.shared
     }
+
+    /// Retains host volume lock handles (e.g. Windows `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`
+    /// handles) until this target lock is dropped on unmount/rollback/process exit.
+    pub fn attach_host_volume_locks(&mut self, locks: Vec<AutoUnmountedHostMount>) {
+        self.host_volume_locks.extend(locks);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct WindowsLockedVolume {
+    source: String,
+    file: File,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsLockedVolume {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_UNLOCK_VOLUME;
+
+        let handle = self.file.as_raw_handle() as HANDLE;
+        let mut returned: u32 = 0;
+        let _ = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_UNLOCK_VOLUME,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        tracing::debug!(source = %self.source, "已释放 Windows 冲突卷锁并恢复联机");
+    }
 }
 
 /// Record describing a non-system host partition mount cleanly unmounted before attaching
 /// a target disk to macOS Recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AutoUnmountedHostMount {
     pub source: String,
     pub mount_point: String,
     pub fstype: String,
+    #[cfg(target_os = "windows")]
+    volume_lock: Option<std::sync::Arc<WindowsLockedVolume>>,
 }
+
+impl PartialEq for AutoUnmountedHostMount {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.mount_point == other.mount_point
+            && self.fstype == other.fstype
+    }
+}
+
+impl Eq for AutoUnmountedHostMount {}
 
 /// Public summary of a conflicting host/container mount detected on a target disk.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,6 +353,7 @@ pub fn acquire_target_lock(
         lock_path,
         target: target.to_string(),
         shared,
+        host_volume_locks: Vec::new(),
     })
 }
 
@@ -1891,6 +1944,7 @@ mod windows_impl {
             lock_path,
             target: target.to_string(),
             shared,
+            host_volume_locks: Vec::new(),
         })
     }
 
@@ -2098,13 +2152,22 @@ mod windows_impl {
                 continue;
             }
             let (fstype, vol_ro) = query_volume_fs_info(letter);
-            if read_only && allow_shared_ro && vol_ro {
-                debug!(
-                    target,
-                    volume = %vol_dev,
-                    "目标卷在宿主机以只读模式挂载且允许共享只读 (ALLOW_SHARED_RO=true)，放行"
-                );
-                continue;
+            if read_only {
+                // In read-only mode (native Rust RO or QEMU readonly=on + ephemeral overlay),
+                // anymacfs never writes to the physical disk. Co-resident Windows partitions
+                // (e.g. exFAT/NTFS E: alongside APFS partitions on the same USB SSD) can stay
+                // mounted without forcing the user to dismount them.
+                if parse_windows_physical_drive_number(target).is_some()
+                    || (allow_shared_ro && vol_ro)
+                {
+                    debug!(
+                        target,
+                        volume = %vol_dev,
+                        fstype = %fstype,
+                        "只读模式放行宿主机同盘卷"
+                    );
+                    continue;
+                }
             }
             conflicts.push(WinMountConflict {
                 letter,
@@ -2327,21 +2390,20 @@ mod windows_impl {
                 )
             };
 
-            let _ = unsafe {
-                DeviceIoControl(
-                    handle,
-                    FSCTL_UNLOCK_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-
             if dismount_ok == 0 {
                 let err = std::io::Error::last_os_error();
+                let _ = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        FSCTL_UNLOCK_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
                 return Err(DiskSafetyError::HostMountConflict {
                     target: target.to_string(),
                     mount_point: c.mount_point.clone(),
@@ -2354,12 +2416,20 @@ mod windows_impl {
                 source = %c.source,
                 mount_point = %c.mount_point,
                 fstype = %c.fstype,
-                "已通过 FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME 安全脱机冲突卷"
+                "已通过 FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME 安全脱机并持有卷锁（卸载后自动恢复）"
             );
+            // Keep `vol_file` open and locked until the session unmounts; unlocking early allows
+            // Explorer or disk polling (`GetVolumeInformationW`) to remount the volume while macOS
+            // has the physical disk open read-write.
+            let volume_lock = Some(std::sync::Arc::new(WindowsLockedVolume {
+                source: c.source.clone(),
+                file: vol_file,
+            }));
             unmounted.push(AutoUnmountedHostMount {
                 source: c.source,
                 mount_point: c.mount_point,
                 fstype: c.fstype,
+                volume_lock,
             });
         }
 

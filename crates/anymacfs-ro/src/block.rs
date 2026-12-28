@@ -63,16 +63,43 @@ impl HostBlockSource {
     /// reads bypass Windows `FILE_OBJECT->Lock` serialization (falling back to the
     /// synchronous handle if overlapped open fails).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let sync_file = File::open(path)?;
-        let meta = sync_file.metadata()?;
-        if meta.is_dir() {
+        #[cfg(target_os = "windows")]
+        if !is_windows_raw_device_path(path) && path.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
                 format!("{} is a directory", path.display()),
             ));
         }
 
-        let (len, sector_size, is_block_device) = probe_device_geometry(&sync_file, path, &meta)?;
+        let sync_file = File::open(path)?;
+
+        #[cfg(target_os = "windows")]
+        let (len, sector_size, is_block_device) = if is_windows_raw_device_path(path) {
+            // `File::metadata()` invokes `GetFileInformationByHandle`, which returns
+            // `ERROR_INVALID_FUNCTION` (os error 1) on Windows raw disk handles (`\\.\PhysicalDriveN`).
+            probe_windows_raw_device_geometry(&sync_file)?
+        } else {
+            let meta = sync_file.metadata()?;
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!("{} is a directory", path.display()),
+                ));
+            }
+            probe_device_geometry(&sync_file, path, &meta)?
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (len, sector_size, is_block_device) = {
+            let meta = sync_file.metadata()?;
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!("{} is a directory", path.display()),
+                ));
+            }
+            probe_device_geometry(&sync_file, path, &meta)?
+        };
 
         #[cfg(target_os = "windows")]
         let (file, overlapped) = {
@@ -249,21 +276,13 @@ fn is_windows_raw_device_path(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_device_geometry(
-    file: &File,
-    path: &Path,
-    meta: &std::fs::Metadata,
-) -> io::Result<(u64, u32, bool)> {
+fn probe_windows_raw_device_geometry(file: &File) -> io::Result<(u64, u32, bool)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
         DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
         IOCTL_DISK_GET_LENGTH_INFO,
     };
-
-    if !is_windows_raw_device_path(path) && meta.len() > 0 {
-        return Ok((meta.len(), 512, false));
-    }
 
     let handle = file.as_raw_handle() as _;
     let mut length_info: GET_LENGTH_INFORMATION = unsafe { std::mem::zeroed() };
@@ -280,11 +299,7 @@ fn probe_device_geometry(
             std::ptr::null_mut(),
         )
     };
-
     if ok_len == 0 {
-        if !is_windows_raw_device_path(path) {
-            return Ok((meta.len(), 512, false));
-        }
         return Err(io::Error::last_os_error());
     }
 
@@ -315,6 +330,28 @@ fn probe_device_geometry(
     };
 
     Ok((size_bytes, sector_size, true))
+}
+
+#[cfg(target_os = "windows")]
+fn probe_device_geometry(
+    file: &File,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<(u64, u32, bool)> {
+    if !is_windows_raw_device_path(path) && meta.len() > 0 {
+        return Ok((meta.len(), 512, false));
+    }
+
+    match probe_windows_raw_device_geometry(file) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            if !is_windows_raw_device_path(path) {
+                Ok((meta.len(), 512, false))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]

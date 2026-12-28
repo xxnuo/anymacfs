@@ -3207,10 +3207,12 @@ mod tests {
         assert_eq!(table.alloc_fast_slot(512), None);
 
         // Freed slot rests at the back of the FIFO queue.
-        table.release_fast_slot(3, false);
-        table.release_fast_slot(7, false);
-        assert_eq!(table.alloc_fast_slot(512), Some(3));
-        assert_eq!(table.alloc_fast_slot(512), Some(7));
+        let freed_a = 1usize.min(FAST_SLOT_512_COUNT - 1);
+        let freed_b = FAST_SLOT_512_COUNT - 1;
+        table.release_fast_slot(freed_a, false);
+        table.release_fast_slot(freed_b, false);
+        assert_eq!(table.alloc_fast_slot(512), Some(freed_a));
+        assert_eq!(table.alloc_fast_slot(512), Some(freed_b));
         assert_eq!(table.alloc_fast_slot(512), None);
 
         for expected in FAST_SLOT_512_COUNT..FAST_SLOT_TOTAL_COUNT {
@@ -3220,11 +3222,13 @@ mod tests {
         assert_eq!(table.alloc_fast_slot(2048), None);
 
         // Rollback pushes back to the front for immediate retry.
-        table.release_fast_slot(12, true);
-        table.release_fast_slot(15, false);
-        assert_eq!(table.alloc_fast_slot(4096), Some(12));
-        assert_eq!(table.alloc_fast_slot(4096), Some(15));
-        assert_eq!(allocated_512.len(), 12);
+        let first_4kn = FAST_SLOT_512_COUNT;
+        let last_4kn = FAST_SLOT_TOTAL_COUNT - 1;
+        table.release_fast_slot(first_4kn, true);
+        table.release_fast_slot(last_4kn, false);
+        assert_eq!(table.alloc_fast_slot(4096), Some(first_4kn));
+        assert_eq!(table.alloc_fast_slot(4096), Some(last_4kn));
+        assert_eq!(allocated_512.len(), FAST_SLOT_512_COUNT);
     }
 
     #[test]
@@ -3612,12 +3616,13 @@ mod tests {
             debug: false,
         };
 
-        // Idle shared VM with VirtioBlkSwap hotplug bus attaches all 16 fast slots + xHCI.
+        // Idle shared VM with VirtioBlkSwap hotplug bus attaches all platform fast slots + xHCI.
         let swap_args = build_qemu_args(&make_spec(true, HotplugBus::VirtioBlkSwap), &probes)
             .unwrap()
             .join(" ");
+        let last_slot = format!("slot_s{}", FAST_SLOT_TOTAL_COUNT - 1);
         assert!(swap_args.contains("slot_s0"), "expected slot_s0 in {swap_args}");
-        assert!(swap_args.contains("slot_s15"), "expected slot_s15 in {swap_args}");
+        assert!(swap_args.contains(&last_slot), "expected {last_slot} in {swap_args}");
         assert!(
             swap_args.contains("nec-usb-xhci,id=xhci,p2=15,p3=15"),
             "expected xhci controller in {swap_args}"
