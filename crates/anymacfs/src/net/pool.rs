@@ -38,7 +38,16 @@ pub const SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB
 /// Each data channel is fully multiplexed (many in-flight requests per socket); several sockets
 /// per role spread transport/CPU work across cores on both ends.
 pub const DEFAULT_META_CONNS: usize = 4;
+// On Windows `usernet-stream`, all channels share a single in-process `smoltcp` event loop
+// over one QEMU stream socket; 4 multiplexed channels per direction (1 eager + 3 bulk) saturate
+// the link while halving `WSAPoll` / `SocketSet` scan cost and TCP buffer RAM.
+#[cfg(target_os = "windows")]
+pub const DEFAULT_READ_CONNS: usize = 4;
+#[cfg(not(target_os = "windows"))]
 pub const DEFAULT_READ_CONNS: usize = 8;
+#[cfg(target_os = "windows")]
+pub const DEFAULT_WRITE_CONNS: usize = 4;
+#[cfg(not(target_os = "windows"))]
 pub const DEFAULT_WRITE_CONNS: usize = 8;
 /// Requests at or below this payload size prefer the dedicated eager (low-latency) lane when
 /// callers use `read_conn_for_size` / `write_conn_for_size`, avoiding bulk-frame head-of-line

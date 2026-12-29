@@ -1382,12 +1382,20 @@ impl MetadataCache {
 /// Default host-RAM prefetch window (`1 MiB`) fetched in one RPC once a sequential read stream
 /// is detected (coalesces eight non-root `128 KiB` kernel `FUSE_READ` requests into one RPC).
 pub const READ_PREFETCH_WINDOW: usize = 1024 * 1024;
-/// Minimum read chunk size (`64 KiB`) that participates in sequential stream detection.
+/// Minimum read chunk size that participates in sequential stream detection.
+/// On Windows, WinFsp's 64 KiB transaction buffer caps non-cached `cb_read` chunks at 60 KiB
+/// (`61,440` bytes), so the threshold is 32 KiB (still well above 4K random reads).
+#[cfg(target_os = "windows")]
+pub const READ_PREFETCH_MIN_CHUNK: usize = 32 * 1024;
+#[cfg(not(target_os = "windows"))]
 pub const READ_PREFETCH_MIN_CHUNK: usize = 64 * 1024;
-/// Consecutive contiguous `>= 64 KiB` reads on the same stripe required to arm prefetching.
+/// Consecutive contiguous reads on the same stripe required to arm prefetching.
 pub const READ_PREFETCH_SEQ_THRESHOLD: u32 = 2;
-/// Minimum contiguous sequential bytes required before arming stripe-0 prefetch (`256 KiB`,
-/// i.e. the 2nd sequential `128 KiB` read; keeps single random `4K`/`128K` reads un-amplified).
+/// Minimum contiguous sequential bytes required before arming stripe-0 prefetch
+/// (2nd sequential `60 KiB` WinFsp read on Windows, or 2nd `128 KiB` read on Linux).
+#[cfg(target_os = "windows")]
+pub const READ_PREFETCH_ARM_BYTES: u64 = 120 * 1024;
+#[cfg(not(target_os = "windows"))]
 pub const READ_PREFETCH_ARM_BYTES: u64 = 256 * 1024;
 /// Number of 1 MiB stripe-indexed prefetch slots per open handle (handles `iodepth=8`+
 /// concurrent 1 MiB reads and 6-stripe lookahead without slot thrashing).

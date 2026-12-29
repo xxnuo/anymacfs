@@ -72,7 +72,8 @@ use crate::winfsp::ffi::{
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
     FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
     FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
-    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK,
+    FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
@@ -95,17 +96,18 @@ const MAX_IO_CHUNK: usize = 4 * 1024 * 1024;
 /// Maximum byte budget per `OP_READDIRPLUS` pagination RPC (1 MiB, aligned with Linux FUSE).
 const READDIRPLUS_MAX_BYTES: u32 = 1024 * 1024;
 
-/// Coalesced sequential write chunk threshold per handle (1 MiB).
-const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+/// Coalesced sequential write chunk threshold per handle (2 MiB, recycled seamlessly through
+/// `PrefetchBufPool` which retains buffers up to 2 MiB).
+const WRITE_COALESCE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum concurrent in-flight async `OP_WRITE` RPCs per open handle.
-const MAX_INFLIGHT_WRITES: usize = 6;
+const MAX_INFLIGHT_WRITES: usize = 8;
 /// Maximum buffered payload size eligible for deferred `OP_BATCH_CREATE_WRITE_CLOSE` (64 KiB).
 const PENDING_CREATE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum total payload bytes per `OP_BATCH_CREATE_WRITE_CLOSE` batch (2 MiB).
 const CREATE_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-const MAX_SMALL_DATA_CACHE_ENTRIES: usize = 512;
-const SMALL_DATA_CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_SMALL_DATA_CACHE_ENTRIES: usize = 2048;
+const SMALL_DATA_CACHE_TTL: Duration = Duration::from_secs(15);
 
 thread_local! {
     /// Reusable per-dispatcher-thread scratch buffer for non-prefetch reads and small RPC replies.
@@ -1110,33 +1112,39 @@ impl WinFspRwFs {
             }
         }
         let pool = Arc::clone(&self.pool);
+        let buf_pool = Arc::clone(&self.prefetch_pool);
         let jh = self.rt.spawn(async move {
             let mut off = 0usize;
             let mut cur_offset = offset;
             let mut resp_buf = Vec::with_capacity(8);
-            while off < data.len() {
-                let end = (off + MAX_IO_CHUNK).min(data.len());
-                let chunk = &data[off..end];
-                let hdr = WriteHeader {
-                    vol_id: handle.vol_id,
-                    fh: handle.fh,
-                    offset: cur_offset,
-                    write_flags: 0,
+            let res = (async {
+                while off < data.len() {
+                    let end = (off + MAX_IO_CHUNK).min(data.len());
+                    let chunk = &data[off..end];
+                    let hdr = WriteHeader {
+                        vol_id: handle.vol_id,
+                        fh: handle.fh,
+                        offset: cur_offset,
+                        write_flags: 0,
+                    }
+                    .encode();
+                    let conn = pool.write_conn_for_size(chunk.len());
+                    conn.call_vectored_into(Opcode::Write, 0, &[&hdr, chunk], &mut resp_buf)
+                        .await
+                        .map_err(|e| rpc_error_to_ntstatus(&e))?;
+                    let resp = WriteResp::decode(&resp_buf).map_err(|_| STATUS_IO_DEVICE_ERROR)?;
+                    let written = resp.written as usize;
+                    if written == 0 {
+                        return Err(STATUS_IO_DEVICE_ERROR);
+                    }
+                    off += written;
+                    cur_offset = cur_offset.saturating_add(written as u64);
                 }
-                .encode();
-                let conn = pool.write_conn_for_size(chunk.len());
-                conn.call_vectored_into(Opcode::Write, 0, &[&hdr, chunk], &mut resp_buf)
-                    .await
-                    .map_err(|e| rpc_error_to_ntstatus(&e))?;
-                let resp = WriteResp::decode(&resp_buf).map_err(|_| STATUS_IO_DEVICE_ERROR)?;
-                let written = resp.written as usize;
-                if written == 0 {
-                    return Err(STATUS_IO_DEVICE_ERROR);
-                }
-                off += written;
-                cur_offset = cur_offset.saturating_add(written as u64);
-            }
-            Ok(())
+                Ok(())
+            })
+            .await;
+            buf_pool.put(data);
+            res
         });
         pipe.inflight.push_back(jh);
         Ok(())
@@ -1311,10 +1319,21 @@ impl WinFspRwFs {
             DirChildLookup::Miss => {}
         }
 
-        // Always load the parent directory snapshot on cache miss so `GetDirInfoByName` returns
-        // the true on-disk filename casing on both case-insensitive APFS (where a direct
-        // `rpc_lookup` would succeed with the caller's mismatched casing, e.g. after a case-only
-        // rename) and case-sensitive APFS volumes.
+        // On cold cache miss: try O(1) `lookup_cached` first unless this directory experienced a
+        // case-only rename while uncached; fall back to `load_dir_snapshot` when case-insensitive
+        // resolution or exact post-rename disk casing is required.
+        let posix_child = unsanitize_windows_name(child_name);
+        let direct_rel = join_rel_path(dir_rel, &posix_child).map_err(posix_errno_to_ntstatus)?;
+        if !self.meta_cache.needs_dir_casing_refresh(vol_id, dir_rel) {
+            match self.lookup_cached(vol_id, &direct_rel) {
+                Ok(attr) => {
+                    return Ok((sanitize_windows_name(&posix_child), direct_rel, attr));
+                }
+                Err(STATUS_OBJECT_NAME_NOT_FOUND) => {}
+                Err(st) => return Err(st),
+            }
+        }
+
         let dir_target = ResolvedTarget::VolumePath {
             vol_id,
             rel_path: dir_rel.to_string(),
@@ -1330,10 +1349,8 @@ impl WinFspRwFs {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
 
-        let posix_child = unsanitize_windows_name(child_name);
-        let child_rel = join_rel_path(dir_rel, &posix_child).map_err(posix_errno_to_ntstatus)?;
-        self.lookup_cached(vol_id, &child_rel)
-            .map(|attr| (sanitize_windows_name(&posix_child), child_rel, attr))
+        self.lookup_cached(vol_id, &direct_rel)
+            .map(|attr| (sanitize_windows_name(&posix_child), direct_rel, attr))
     }
 
     fn rpc_write_close(
@@ -2350,6 +2367,7 @@ fn mount_and_serve_blocking(
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
+        | FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK
         | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY;
     if global_read_only {
         flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME;
@@ -2361,17 +2379,17 @@ fn mount_and_serve_blocking(
     params.MaxComponentLength = MAX_WIN_COMPONENT_WCHARS as u16;
     params.VolumeCreationTime = session.mount_filetime;
     params.VolumeSerialNumber = serial;
-    // In R/W mode, keep kernel DirInfo/Security caches disabled (timeout = 0) so rename/unlink
-    // visibility is strictly immediate (our userspace `RwMetaCache` already provides 0-RTT cached
-    // lookups with exact invalidation on create/mkdir/unlink/rename).
-    params.FileInfoTimeout = if global_read_only { u32::MAX } else { 1_000 };
+    // Keep kernel DirInfo cache disabled in R/W so rename/unlink visibility is strictly immediate,
+    // while enabling SecurityTimeout = INFINITE (our self-relative SD is an immutable constant)
+    // and a 5s FileInfoTimeout (WinFsp invalidates per-FCB FileInfo on mutating IRPs).
+    params.FileInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
     params.Flags = flags;
     params.AdditionalFlags = FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID
         | FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID
         | FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID;
     params.VolumeInfoTimeout = if global_read_only { u32::MAX } else { 5_000 };
     params.DirInfoTimeout = if global_read_only { u32::MAX } else { 0 };
-    params.SecurityTimeout = if global_read_only { u32::MAX } else { 0 };
+    params.SecurityTimeout = u32::MAX;
     params.set_filesystem_name("AnyMacFS");
 
     let mut fs_ptr: *mut FSP_FILE_SYSTEM = std::ptr::null_mut();
@@ -3497,6 +3515,7 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                             close_mtime_sec,
                             close_mtime_nsec,
                         );
+                        session.prefetch_pool.put(data);
                         true
                     } else {
                         false
@@ -3656,10 +3675,15 @@ unsafe extern "C" fn cb_read(
         while remaining > 0 {
             let chunk_len = remaining.min(MAX_IO_CHUNK);
 
-            // Sequential prefetch fast-path for >= 64 KiB reads (256 KiB buffered / 1 MiB direct).
+            // Sequential prefetch fast-path for >= 32 KiB reads (60 KiB direct / 256 KiB buffered / 1 MiB).
+            // Split at the 1 MiB stripe boundary so non-power-of-two WinFsp chunks (e.g. 60 KiB)
+            // never miss due to straddling a stripe boundary.
             if chunk_len >= READ_PREFETCH_MIN_CHUNK {
                 if let Some(ref pf) = ctx.prefetch {
-                    let stripe_chunk = chunk_len.min(READ_PREFETCH_WINDOW);
+                    let stripe_rem =
+                        (READ_PREFETCH_WINDOW as u64 - (cur_offset % READ_PREFETCH_WINDOW as u64))
+                            as usize;
+                    let stripe_chunk = chunk_len.min(stripe_rem);
                     let mut served_from_pf = false;
                     let mut hit_eof = false;
 
@@ -3799,7 +3823,7 @@ unsafe extern "C" fn cb_read(
             }
 
             // Direct pass-through read using thread-local reusable scratch buffer (zero alloc).
-            let rpc_len = chunk_len.min(READ_PREFETCH_WINDOW) as u32;
+            let rpc_len = chunk_len.min(MAX_IO_CHUNK) as u32;
             let got_res = THREAD_IO_SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 match session.rpc_read(handle.vol_id, handle.fh, cur_offset, rpc_len, &mut scratch)
@@ -4058,7 +4082,7 @@ unsafe extern "C" fn cb_write(
         ctx.invalidate_read_prefetch();
         let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, effective_len) };
 
-        // Coalesced + bounded async pipelined write path (up to 6 x 1 MiB in-flight writes).
+        // Coalesced + bounded async pipelined write path (up to 8 x 1 MiB pooled in-flight writes).
         {
             let mut pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(err) = pipe.first_err.take() {
@@ -4079,7 +4103,8 @@ unsafe extern "C" fn cb_write(
             while src_off < src.len() {
                 if pipe.buf.is_empty() && src.len() - src_off >= WRITE_COALESCE_BYTES {
                     let take = (src.len() - src_off).min(WRITE_COALESCE_BYTES);
-                    let chunk = src[src_off..src_off + take].to_vec();
+                    let mut chunk = session.prefetch_pool.take();
+                    chunk.extend_from_slice(&src[src_off..src_off + take]);
                     if let Err(st) = session.submit_async_write(&mut pipe, handle, cur_off, chunk) {
                         return st;
                     }
@@ -4087,6 +4112,7 @@ unsafe extern "C" fn cb_write(
                     cur_off = cur_off.saturating_add(take as u64);
                 } else {
                     if pipe.buf.is_empty() {
+                        pipe.buf = session.prefetch_pool.take();
                         pipe.buf_offset = cur_off;
                     }
                     let room = WRITE_COALESCE_BYTES.saturating_sub(pipe.buf.len());

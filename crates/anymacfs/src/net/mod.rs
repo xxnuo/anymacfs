@@ -47,6 +47,18 @@ mod non_linux {
     pub const DEFAULT_VSOCK_CID: u32 = 3;
 
     pub async fn connect_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+        #[cfg(windows)]
+        {
+            if addr.is_ipv4() && addr.ip().is_loopback() {
+                use std::os::windows::io::AsRawSocket;
+                if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
+                    crate::net::usernet::enable_loopback_fast_path(sock.as_raw_socket() as usize);
+                    if let Ok(stream) = sock.connect(addr).await {
+                        return Ok(stream);
+                    }
+                }
+            }
+        }
         tokio::net::TcpStream::connect(addr).await
     }
 

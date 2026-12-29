@@ -764,6 +764,9 @@ struct RwMetaCacheInner {
     attrs: HashMap<(u32, String), (StatAttr, Instant)>,
     negatives: HashMap<(u32, String), Instant>,
     dirs: HashMap<(u32, String), (Arc<CachedDirSnapshot>, Instant)>,
+    /// Directories that experienced a case-only rename while uncached, so the next
+    /// `GetDirInfoByName` refreshes the directory snapshot to return true on-disk casing.
+    case_renamed_dirs: HashSet<(u32, String)>,
     statfs: HashMap<u32, (StatFsInfo, Instant)>,
 }
 
@@ -1011,6 +1014,14 @@ impl RwMetaCache {
         g.negatives.insert(key, now + NEGATIVE_CACHE_TTL);
     }
 
+    /// Returns `true` if `(vol_id, dir_rel)` had a case-only rename while uncached and
+    /// therefore needs a directory snapshot refresh to report exact on-disk casing.
+    pub(crate) fn needs_dir_casing_refresh(&self, vol_id: u32, dir_rel: &str) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.case_renamed_dirs
+            .contains(&(vol_id, cache_path_key(dir_rel)))
+    }
+
     pub(crate) fn insert_dir_snapshot(
         &self,
         vol_id: u32,
@@ -1027,6 +1038,7 @@ impl RwMetaCache {
             }
         }
         let norm_dir = cache_path_key(dir_rel);
+        g.case_renamed_dirs.remove(&(vol_id, norm_dir.clone()));
         let attr_exp = now + ATTR_CACHE_TTL;
         if g.attrs.len() + raw_children.len() < MAX_ATTR_CACHE_ENTRIES {
             for (child_name, attr) in raw_children {
@@ -1133,34 +1145,88 @@ impl RwMetaCache {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let old_norm = cache_path_key(old_rel);
         let new_norm = cache_path_key(new_rel);
-        let (old_parent, _) = split_parent_child(&old_norm);
-        let (new_parent, _) = split_parent_child(&new_norm);
-        g.dirs.remove(&(vol_id, old_parent.to_string()));
-        g.dirs.remove(&(vol_id, new_parent.to_string()));
+        let (old_parent_raw, old_child_raw) = split_parent_child(old_rel);
+        let (new_parent_raw, new_child_raw) = split_parent_child(new_rel);
+        let old_parent_norm = cache_path_key(old_parent_raw);
+        let new_parent_norm = cache_path_key(new_parent_raw);
+
         if is_dir {
             g.dirs.retain(|(v, _), _| *v != vol_id);
             g.attrs.retain(|(v, _), _| *v != vol_id);
             g.negatives.retain(|(v, _), _| *v != vol_id);
+            g.case_renamed_dirs.retain(|(v, _)| *v != vol_id);
+            if old_norm == new_norm {
+                g.case_renamed_dirs.insert((vol_id, new_parent_norm));
+            }
+            return;
+        }
+
+        let old_key = (vol_id, old_norm);
+        let new_key = (vol_id, new_norm);
+        let moved_attr = if old_key == new_key {
+            g.negatives.remove(&new_key);
+            g.attrs.get(&new_key).map(|(a, _)| *a)
         } else {
-            let old_key = (vol_id, old_norm);
-            let new_key = (vol_id, new_norm);
-            if old_key == new_key {
-                // Case-only rename on case-insensitive volume: keep attr and clear any negative entry.
-                g.negatives.remove(&new_key);
+            let moved = g.attrs.remove(&old_key);
+            if old_rel.is_ascii() {
+                g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
             } else {
-                let moved = g.attrs.remove(&old_key);
-                if old_rel.is_ascii() {
-                    g.negatives.insert(old_key, now + NEGATIVE_CACHE_TTL);
+                g.negatives.remove(&old_key);
+            }
+            g.negatives.remove(&new_key);
+            if let Some((attr, _)) = moved {
+                g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
+                Some(attr)
+            } else {
+                g.attrs.remove(&new_key);
+                None
+            }
+        };
+
+        // Update cached parent directory snapshot(s) in-place so exact on-disk casing and
+        // `known_complete` membership are preserved without forcing an O(N) re-scan on lookup.
+        let mut updated_new_parent_cache = false;
+        let old_child_lower = cache_path_key(old_child_raw);
+        let old_disp_lower = cache_path_key(&sanitize_windows_name(old_child_raw));
+        let new_disp = sanitize_windows_name(new_child_raw);
+        let new_child_lower = cache_path_key(new_child_raw);
+        let new_disp_lower = cache_path_key(&new_disp);
+
+        if old_parent_norm == new_parent_norm {
+            if let Some((snap_arc, exp)) = g.dirs.get_mut(&(vol_id, old_parent_norm.clone())) {
+                if now < *exp {
+                    let snap = Arc::make_mut(snap_arc);
+                    snap.entries_valid = false;
+                    let removed = snap
+                        .children_by_lower
+                        .remove(&old_child_lower)
+                        .or_else(|| snap.children_by_lower.remove(&old_disp_lower));
+                    if old_disp_lower != old_child_lower {
+                        snap.children_by_lower.remove(&old_disp_lower);
+                    }
+                    if let Some(attr) = moved_attr.or_else(|| removed.map(|(_, a)| a)) {
+                        snap.children_by_lower
+                            .insert(new_child_lower.clone(), (new_disp.clone(), attr));
+                        if new_disp_lower != new_child_lower {
+                            snap.children_by_lower
+                                .insert(new_disp_lower.clone(), (new_disp.clone(), attr));
+                        }
+                        *exp = now + DIR_CACHE_TTL;
+                        updated_new_parent_cache = true;
+                    } else {
+                        g.dirs.remove(&(vol_id, old_parent_norm.clone()));
+                    }
                 } else {
-                    g.negatives.remove(&old_key);
-                }
-                g.negatives.remove(&new_key);
-                if let Some((attr, _)) = moved {
-                    g.attrs.insert(new_key, (attr, now + ATTR_CACHE_TTL));
-                } else {
-                    g.attrs.remove(&new_key);
+                    g.dirs.remove(&(vol_id, old_parent_norm.clone()));
                 }
             }
+        } else {
+            g.dirs.remove(&(vol_id, old_parent_norm));
+            g.dirs.remove(&(vol_id, new_parent_norm.clone()));
+        }
+
+        if old_rel.eq_ignore_ascii_case(new_rel) && !updated_new_parent_cache {
+            g.case_renamed_dirs.insert((vol_id, new_parent_norm));
         }
     }
 

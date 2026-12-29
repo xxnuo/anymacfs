@@ -29,19 +29,19 @@ pub const ETHERNET_HEADER_LEN: usize = 14;
 /// Minimum valid Ethernet frame length on the QEMU stream wire (header only).
 pub const MIN_FRAME_LEN: usize = ETHERNET_HEADER_LEN;
 /// Maximum valid Ethernet frame length accepted on the QEMU stream wire.
-pub const MAX_FRAME_LEN: usize = 16_384;
+pub const MAX_FRAME_LEN: usize = 65_550;
 /// Default Jumbo MTU matching QEMU `-device virtio-net-pci,...,host_mtu=9000`.
 pub const DEFAULT_MTU: u16 = 9000;
 
 /// Host-side virtual NIC MAC address (`52:54:00:12:34:01`).
 const HOST_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x01]);
 
-/// Socket kernel buffer target (4 MiB, best-effort).
-const SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
-/// Per-connection smoltcp TCP receive buffer (1 MiB -> window scaling enabled, L3-cache friendly).
-const TCP_RX_BUF_SIZE: usize = 1024 * 1024;
-/// Per-connection smoltcp TCP send buffer (1 MiB).
-const TCP_TX_BUF_SIZE: usize = 1024 * 1024;
+/// Socket kernel buffer target (8 MiB, best-effort).
+const SOCKET_BUF_BYTES: i32 = 8 * 1024 * 1024;
+/// Per-connection smoltcp TCP receive buffer (2 MiB -> window scale shift 6, full BDP).
+const TCP_RX_BUF_SIZE: usize = 2 * 1024 * 1024;
+/// Per-connection smoltcp TCP send buffer (2 MiB).
+const TCP_TX_BUF_SIZE: usize = 2 * 1024 * 1024;
 /// TCP retransmission/liveness timeout for smoltcp sockets (paired with 10s keep-alive
 /// so long-running macOS Recovery control RPCs like mounting large physical exFAT/APFS
 /// volumes or waiting for interactive FileVault unlock are never killed with early EOF).
@@ -55,20 +55,20 @@ const MAX_PROXY_CONNS: usize = 64;
 const EPHEMERAL_PORT_MIN: u16 = 40_000;
 const EPHEMERAL_PORT_MAX: u16 = 60_000;
 
-/// Batch read chunk size from the QEMU stream socket.
-const STREAM_READ_CHUNK: usize = 256 * 1024;
+/// Batch read chunk size from the QEMU stream socket (1 MiB).
+const STREAM_READ_CHUNK: usize = 1024 * 1024;
 /// Soft cap on queued RX frames waiting for `iface.poll()`.
-const MAX_RX_QUEUE_FRAMES: usize = 512;
+const MAX_RX_QUEUE_FRAMES: usize = 1024;
 /// Soft cap on queued TX frames before applying backpressure to `smoltcp`.
-const MAX_TX_QUEUE_FRAMES: usize = 512;
-/// High-water mark for buffered wire bytes waiting to flush to the QEMU stream.
-const MAX_TX_WIRE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TX_QUEUE_FRAMES: usize = 1024;
+/// High-water mark for buffered wire bytes waiting to flush to the QEMU stream (8 MiB).
+const MAX_TX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum cached frame buffers kept in the single-threaded pool.
-const MAX_POOLED_FRAMES: usize = 1024;
+const MAX_POOLED_FRAMES: usize = 2048;
 /// Maximum iterations per connection per event loop tick to ensure fairness.
-const MAX_CHUNKS_PER_CONN_TICK: usize = 32;
+const MAX_CHUNKS_PER_CONN_TICK: usize = 128;
 /// Upper bound on `poll` / `WSAPoll` sleep duration in milliseconds.
-const MAX_POLL_WAIT_MS: u32 = 2;
+const MAX_POLL_WAIT_MS: u32 = 10;
 
 /// Pure-Rust userspace Ethernet/TCP bridge for QEMU `-netdev stream`.
 pub struct UserNetBridge {
@@ -113,11 +113,11 @@ impl UserNetBridge {
             ));
         }
 
-        let stream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let stream_listener = bind_loopback_listener()?;
         let stream_port = stream_listener.local_addr()?.port();
         stream_listener.set_nonblocking(true)?;
 
-        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let proxy_listener = bind_loopback_listener()?;
         let proxy_port = proxy_listener.local_addr()?.port();
         proxy_listener.set_nonblocking(true)?;
 
@@ -219,63 +219,82 @@ impl fmt::Display for FrameDecodeError {
 
 impl std::error::Error for FrameDecodeError {}
 
-/// Single-threaded reusable buffer pool for Ethernet frames to avoid hot-path allocations.
-#[derive(Debug, Default)]
+/// Fixed-backing reusable Ethernet frame buffer that avoids per-frame `memset(0)` / `resize`
+/// on the hot RX and TX paths while remaining 100% safe Rust.
+#[derive(Debug)]
+struct PooledFrame {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl PooledFrame {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Single-threaded reusable buffer pool for Ethernet frames to avoid hot-path allocations
+/// and repeated zero-initialization.
+#[derive(Debug)]
 struct FramePool {
     free: Vec<Vec<u8>>,
+    default_cap: usize,
 }
 
 impl FramePool {
-    fn new() -> Self {
+    fn new(default_cap: usize) -> Self {
         Self {
-            free: Vec::with_capacity(128),
+            free: Vec::with_capacity(256),
+            default_cap: default_cap.clamp(MIN_FRAME_LEN, MAX_FRAME_LEN),
         }
     }
 
     #[inline]
-    fn take(&mut self, len: usize) -> Vec<u8> {
-        let mut buf = self
-            .free
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(len.max(2048)));
-        buf.clear();
-        if buf.capacity() < len {
-            buf.reserve(len - buf.capacity());
+    fn take(&mut self, len: usize) -> PooledFrame {
+        let alloc_len = len.max(self.default_cap);
+        let mut buf = self.free.pop().unwrap_or_else(|| vec![0u8; alloc_len]);
+        if buf.len() < len {
+            buf.resize(alloc_len, 0);
         }
-        buf
+        PooledFrame { buf, len }
     }
 
     #[inline]
-    fn recycle(&mut self, mut buf: Vec<u8>) {
-        if self.free.len() < MAX_POOLED_FRAMES && buf.capacity() <= MAX_FRAME_LEN * 2 {
-            buf.clear();
-            self.free.push(buf);
+    fn recycle(&mut self, frame: PooledFrame) {
+        if self.free.len() < MAX_POOLED_FRAMES && frame.buf.capacity() <= MAX_FRAME_LEN * 2 {
+            self.free.push(frame.buf);
         }
     }
 }
 
 /// Incremental decoder for QEMU `-netdev stream` frames (`[u32 BE len][frame]`).
+///
+/// Uses a pre-initialized linear buffer with `(head, tail)` cursors so `read_from` never
+/// zero-fills `STREAM_READ_CHUNK` bytes on every socket read syscall.
 pub(crate) struct FrameDecoder {
     buf: Vec<u8>,
     head: usize,
+    tail: usize,
 }
 
 impl FrameDecoder {
     pub(crate) fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(STREAM_READ_CHUNK * 2),
+            buf: vec![0u8; STREAM_READ_CHUNK * 2],
             head: 0,
+            tail: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.buf.clear();
         self.head = 0;
+        self.tail = 0;
     }
 
     #[inline]
     pub(crate) fn buffered_len(&self) -> usize {
-        self.buf.len() - self.head
+        self.tail - self.head
     }
 
     /// Appends raw wire bytes into the decoder buffer.
@@ -283,33 +302,27 @@ impl FrameDecoder {
         if data.is_empty() {
             return;
         }
-        self.maybe_compact(data.len());
-        self.buf.extend_from_slice(data);
+        self.ensure_writable(data.len());
+        self.buf[self.tail..self.tail + data.len()].copy_from_slice(data);
+        self.tail += data.len();
     }
 
-    /// Reads available bytes from a non-blocking stream directly into the decoder buffer.
+    /// Reads available bytes from a non-blocking stream directly into the decoder buffer
+    /// without zero-initializing unused tail capacity.
     pub(crate) fn read_from(&mut self, stream: &mut impl Read) -> io::Result<usize> {
-        self.maybe_compact(STREAM_READ_CHUNK);
-        let old_len = self.buf.len();
-        self.buf.resize(old_len + STREAM_READ_CHUNK, 0);
-        match stream.read(&mut self.buf[old_len..]) {
-            Ok(n) => {
-                self.buf.truncate(old_len + n);
-                Ok(n)
-            }
-            Err(e) => {
-                self.buf.truncate(old_len);
-                Err(e)
-            }
-        }
+        self.ensure_writable(STREAM_READ_CHUNK);
+        let max_end = (self.tail + STREAM_READ_CHUNK).min(self.buf.len());
+        let n = stream.read(&mut self.buf[self.tail..max_end])?;
+        self.tail += n;
+        Ok(n)
     }
 
-    /// Pops the next complete Ethernet frame, recycling a buffer from `pool` if provided.
-    fn next_frame_with_pool(
+    /// Pops the next complete Ethernet frame into a pooled zero-memset [`PooledFrame`].
+    fn next_pooled_frame(
         &mut self,
-        pool: Option<&mut FramePool>,
-    ) -> Result<Option<Vec<u8>>, FrameDecodeError> {
-        let avail = self.buf.len() - self.head;
+        pool: &mut FramePool,
+    ) -> Result<Option<PooledFrame>, FrameDecodeError> {
+        let avail = self.tail - self.head;
         if avail < 4 {
             return Ok(None);
         }
@@ -330,15 +343,12 @@ impl FrameDecoder {
 
         let start = self.head + 4;
         let end = start + frame_len_usize;
-        let mut frame = match pool {
-            Some(p) => p.take(frame_len_usize),
-            None => Vec::with_capacity(frame_len_usize),
-        };
-        frame.extend_from_slice(&self.buf[start..end]);
+        let mut frame = pool.take(frame_len_usize);
+        frame.buf[..frame_len_usize].copy_from_slice(&self.buf[start..end]);
         self.head = end;
-        if self.head == self.buf.len() {
-            self.buf.clear();
+        if self.head == self.tail {
             self.head = 0;
+            self.tail = 0;
         }
         Ok(Some(frame))
     }
@@ -346,23 +356,28 @@ impl FrameDecoder {
     /// Pops the next complete Ethernet frame without an external buffer pool.
     #[cfg(test)]
     pub(crate) fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameDecodeError> {
-        self.next_frame_with_pool(None)
+        let mut pool = FramePool::new(DEFAULT_MTU as usize + ETHERNET_HEADER_LEN);
+        Ok(self
+            .next_pooled_frame(&mut pool)?
+            .map(|f| f.as_slice().to_vec()))
     }
 
     #[inline]
-    fn maybe_compact(&mut self, needed: usize) {
-        if self.head == self.buf.len() {
-            self.buf.clear();
+    fn ensure_writable(&mut self, needed: usize) {
+        if self.head == self.tail {
             self.head = 0;
-            return;
-        }
-        if self.head > 0
-            && (self.head >= 64 * 1024 || self.buf.capacity() - self.buf.len() < needed)
+            self.tail = 0;
+        } else if self.head > 0
+            && (self.head >= 64 * 1024 || self.buf.len() - self.tail < needed)
         {
-            let remaining = self.buf.len() - self.head;
-            self.buf.copy_within(self.head.., 0);
-            self.buf.truncate(remaining);
+            let remaining = self.tail - self.head;
+            self.buf.copy_within(self.head..self.tail, 0);
             self.head = 0;
+            self.tail = remaining;
+        }
+        if self.buf.len() - self.tail < needed {
+            let target = (self.tail + needed).next_power_of_two();
+            self.buf.resize(target, 0);
         }
     }
 }
@@ -384,8 +399,8 @@ pub(crate) fn encode_frame_into(frame: &[u8], out: &mut Vec<u8>) {
 // ============================================================================
 
 struct VirtualEthernetDevice {
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
+    rx_queue: VecDeque<PooledFrame>,
+    tx_queue: VecDeque<PooledFrame>,
     pool: Rc<RefCell<FramePool>>,
     max_eth_frame_size: usize,
     tx_backpressure: bool,
@@ -395,8 +410,8 @@ struct VirtualEthernetDevice {
 impl VirtualEthernetDevice {
     fn new(mtu: u16, pool: Rc<RefCell<FramePool>>) -> Self {
         Self {
-            rx_queue: VecDeque::with_capacity(256),
-            tx_queue: VecDeque::with_capacity(256),
+            rx_queue: VecDeque::with_capacity(512),
+            tx_queue: VecDeque::with_capacity(512),
             pool,
             max_eth_frame_size: mtu as usize + ETHERNET_HEADER_LEN,
             tx_backpressure: false,
@@ -406,11 +421,11 @@ impl VirtualEthernetDevice {
 
     fn clear_queues(&mut self) {
         let mut pool = self.pool.borrow_mut();
-        while let Some(buf) = self.rx_queue.pop_front() {
-            pool.recycle(buf);
+        while let Some(frame) = self.rx_queue.pop_front() {
+            pool.recycle(frame);
         }
-        while let Some(buf) = self.tx_queue.pop_front() {
-            pool.recycle(buf);
+        while let Some(frame) = self.tx_queue.pop_front() {
+            pool.recycle(frame);
         }
         self.tx_backpressure = false;
         self.tx_throttled = false;
@@ -418,24 +433,23 @@ impl VirtualEthernetDevice {
 }
 
 struct VirtualRxToken {
-    buf: Vec<u8>,
+    frame: PooledFrame,
     pool: Rc<RefCell<FramePool>>,
 }
 
 impl RxToken for VirtualRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let res = f(&self.buf);
-        let buf = std::mem::take(&mut self.buf);
-        self.pool.borrow_mut().recycle(buf);
+        let res = f(self.frame.as_slice());
+        self.pool.borrow_mut().recycle(self.frame);
         res
     }
 }
 
 struct VirtualTxToken<'a> {
-    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    tx_queue: &'a mut VecDeque<PooledFrame>,
     pool: Rc<RefCell<FramePool>>,
 }
 
@@ -444,10 +458,9 @@ impl<'a> TxToken for VirtualTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = self.pool.borrow_mut().take(len);
-        buf.resize(len, 0);
-        let res = f(&mut buf);
-        self.tx_queue.push_back(buf);
+        let mut frame = self.pool.borrow_mut().take(len);
+        let res = f(&mut frame.buf[..len]);
+        self.tx_queue.push_back(frame);
         res
     }
 }
@@ -463,9 +476,9 @@ impl Device for VirtualEthernetDevice {
             self.tx_throttled = true;
             return None;
         }
-        let buf = self.rx_queue.pop_front()?;
+        let frame = self.rx_queue.pop_front()?;
         let rx = VirtualRxToken {
-            buf,
+            frame,
             pool: Rc::clone(&self.pool),
         };
         let tx = VirtualTxToken {
@@ -506,13 +519,22 @@ impl Device for VirtualEthernetDevice {
 // Bridge Event Loop Engine
 // ============================================================================
 
+#[derive(Debug, Clone, Copy)]
+enum PollTarget {
+    StreamListener,
+    ProxyListener,
+    QemuStream,
+    ProxyConn(usize),
+}
+
 struct ProxyConn {
     stream: TcpStream,
     handle: SocketHandle,
     local_port: u16,
     local_read_eof: bool,
     local_write_shutdown: bool,
-    want_local_write: bool,
+    local_readable: bool,
+    local_writable: bool,
     aborting: bool,
 }
 
@@ -520,6 +542,10 @@ struct BridgeEngine {
     stream_listener: TcpListener,
     proxy_listener: TcpListener,
     qemu_stream: Option<TcpStream>,
+    stream_accept_ready: bool,
+    proxy_accept_ready: bool,
+    qemu_readable: bool,
+    qemu_writable: bool,
     guest_ip: Ipv4Address,
     guest_port: u16,
     shutdown: Arc<AtomicBool>,
@@ -537,6 +563,7 @@ struct BridgeEngine {
     conns: Vec<ProxyConn>,
     next_ephemeral_port: u16,
     poll_fds: Vec<RawPollEntry>,
+    poll_targets: Vec<PollTarget>,
 }
 
 impl BridgeEngine {
@@ -550,7 +577,9 @@ impl BridgeEngine {
     ) -> Self {
         let start_time = Instant::now();
         let now = SmolInstant::from_micros(0);
-        let pool = Rc::new(RefCell::new(FramePool::new()));
+        let pool = Rc::new(RefCell::new(FramePool::new(
+            mtu as usize + ETHERNET_HEADER_LEN,
+        )));
         let mut device = VirtualEthernetDevice::new(mtu, Rc::clone(&pool));
 
         let g = guest_ip.octets();
@@ -573,6 +602,10 @@ impl BridgeEngine {
             stream_listener,
             proxy_listener,
             qemu_stream: None,
+            stream_accept_ready: true,
+            proxy_accept_ready: true,
+            qemu_readable: false,
+            qemu_writable: false,
             guest_ip: guest_ip_smol,
             guest_port,
             shutdown,
@@ -587,6 +620,7 @@ impl BridgeEngine {
             conns: Vec::with_capacity(MAX_PROXY_CONNS),
             next_ephemeral_port: EPHEMERAL_PORT_MIN,
             poll_fds: Vec::with_capacity(MAX_PROXY_CONNS + 2),
+            poll_targets: Vec::with_capacity(MAX_PROXY_CONNS + 2),
         }
     }
 
@@ -596,27 +630,33 @@ impl BridgeEngine {
     }
 
     fn run(&mut self) {
-        let mut idle_yields: u32 = 0;
+        let _timer_guard = WinTimerPeriodGuard::enter();
 
         while !self.shutdown.load(Ordering::Acquire) {
             let mut progress = false;
 
-            // 1. Accept QEMU stream connection if not currently connected.
-            if self.qemu_stream.is_none() {
+            // 1. Accept QEMU stream connection if not currently connected and listener is ready.
+            if self.qemu_stream.is_none() && self.stream_accept_ready {
                 if self.accept_qemu_stream() {
                     progress = true;
                 }
             }
 
-            // 2. Accept incoming local proxy connections.
-            if self.accept_proxy_conns() {
-                progress = true;
+            // 2. Accept incoming local proxy connections only when listener is ready.
+            if self.proxy_accept_ready
+                && (self.qemu_stream.is_none() || self.conns.len() < MAX_PROXY_CONNS)
+            {
+                if self.accept_proxy_conns() {
+                    progress = true;
+                }
             }
 
-            // 3. If QEMU stream is active, run the full RX -> smoltcp -> proxy -> smoltcp -> TX pass.
+            // 3. If QEMU stream is active, run the event-driven RX -> smoltcp -> proxy -> smoltcp -> TX pass.
             if self.qemu_stream.is_some() {
-                if self.read_qemu_stream() {
-                    progress = true;
+                if self.qemu_readable || self.decoder.buffered_len() >= 4 {
+                    if self.read_qemu_stream() {
+                        progress = true;
+                    }
                 }
 
                 // Update TX backpressure status before polling smoltcp.
@@ -624,8 +664,24 @@ impl BridgeEngine {
                 self.device.tx_backpressure = pending_wire >= MAX_TX_WIRE_BYTES;
                 self.device.tx_throttled = false;
 
-                let now = self.now();
+                let mut rx_polled = false;
                 if !self.device.rx_queue.is_empty() {
+                    let now = self.now();
+                    if self.iface.poll(now, &mut self.device, &mut self.sockets)
+                        == PollResult::SocketStateChanged
+                    {
+                        progress = true;
+                    }
+                    rx_polled = true;
+                }
+
+                let proxy_prog = self.pump_proxy_conns();
+                if proxy_prog {
+                    progress = true;
+                }
+
+                if proxy_prog || !rx_polled || !self.device.rx_queue.is_empty() {
+                    let now = self.now();
                     if self.iface.poll(now, &mut self.device, &mut self.sockets)
                         == PollResult::SocketStateChanged
                     {
@@ -633,22 +689,11 @@ impl BridgeEngine {
                     }
                 }
 
-                if self.pump_proxy_conns() {
-                    progress = true;
-                }
-
-                let now = self.now();
-                if self.iface.poll(now, &mut self.device, &mut self.sockets)
-                    == PollResult::SocketStateChanged
-                {
-                    progress = true;
-                }
-
                 if self.flush_qemu_stream() {
                     progress = true;
                 }
 
-                // If smoltcp wanted to emit more frames and we freed wire space, keep spinning.
+                // If smoltcp wanted to emit more frames and we freed wire space, keep draining.
                 let pending_wire_after = self.tx_wire_buf.len() - self.tx_wire_head;
                 if self.device.tx_throttled
                     && pending_wire_after < MAX_TX_WIRE_BYTES
@@ -659,7 +704,6 @@ impl BridgeEngine {
             }
 
             if progress {
-                idle_yields = 0;
                 continue;
             }
 
@@ -674,13 +718,6 @@ impl BridgeEngine {
                 continue;
             }
 
-            // Brief cooperative yield before sleeping in OS poll to absorb micro-bursts.
-            if idle_yields < 2 {
-                idle_yields += 1;
-                thread::yield_now();
-                continue;
-            }
-
             let wait_ms = match smol_delay {
                 Some(d) => {
                     let ms = (d.total_micros().saturating_add(999) / 1000) as u32;
@@ -690,7 +727,6 @@ impl BridgeEngine {
             };
 
             self.wait_for_events(wait_ms);
-            idle_yields = 0;
         }
 
         self.cleanup_all_conns();
@@ -710,12 +746,19 @@ impl BridgeEngine {
                 self.tx_wire_head = 0;
                 self.device.clear_queues();
                 self.qemu_stream = Some(stream);
+                self.stream_accept_ready = false;
+                self.qemu_readable = true;
+                self.qemu_writable = true;
                 debug!(%peer, "QEMU -netdev stream connected to UserNetBridge");
                 true
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                self.stream_accept_ready = false;
+                false
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => true,
             Err(e) => {
+                self.stream_accept_ready = false;
                 warn!(error = %e, "error accepting QEMU stream connection");
                 false
             }
@@ -752,7 +795,10 @@ impl BridgeEngine {
                     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                     sock.set_nagle_enabled(false);
                     sock.set_ack_delay(None);
-                    sock.set_congestion_control(tcp::CongestionControl::Cubic);
+                    // Lossless loopback `-netdev stream`: disable smoltcp's Cubic congestion
+                    // controller (which in smoltcp 0.12 resets cwnd down to ~1 MSS every 100ms
+                    // when `w_max` starts at 2 KiB) and let TCP's peer rwnd govern flow control.
+                    sock.set_congestion_control(tcp::CongestionControl::None);
                     sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
                     sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
 
@@ -774,13 +820,18 @@ impl BridgeEngine {
                         local_port,
                         local_read_eof: false,
                         local_write_shutdown: false,
-                        want_local_write: false,
+                        local_readable: true,
+                        local_writable: true,
                         aborting: false,
                     });
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.proxy_accept_ready = false;
+                    break;
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
+                    self.proxy_accept_ready = false;
                     warn!(error = %e, "error accepting proxy connection");
                     break;
                 }
@@ -809,42 +860,47 @@ impl BridgeEngine {
         let mut progress = false;
         let mut disconnect = false;
 
-        // Read batches from QEMU stream while RX queue has room.
-        if let Some(stream) = self.qemu_stream.as_mut() {
-            while self.device.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
-                match self.decoder.read_from(stream) {
-                    Ok(0) => {
-                        debug!("QEMU -netdev stream closed (EOF)");
-                        disconnect = true;
-                        break;
-                    }
-                    Ok(_) => {
-                        progress = true;
-                        // Drain decoded frames immediately so decoder stays compact.
-                        let mut pool = self.pool.borrow_mut();
-                        while self.device.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
-                            match self.decoder.next_frame_with_pool(Some(&mut pool)) {
-                                Ok(Some(frame)) => {
-                                    self.device.rx_queue.push_back(frame);
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    warn!(error = %e, "QEMU stream frame decode error; dropping stream");
-                                    disconnect = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if disconnect {
+        // Read batches from QEMU stream while RX queue has room and socket is readable.
+        if self.qemu_readable {
+            if let Some(stream) = self.qemu_stream.as_mut() {
+                while self.device.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
+                    match self.decoder.read_from(stream) {
+                        Ok(0) => {
+                            debug!("QEMU -netdev stream closed (EOF)");
+                            disconnect = true;
                             break;
                         }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        debug!(error = %e, "QEMU stream read error; dropping stream");
-                        disconnect = true;
-                        break;
+                        Ok(_) => {
+                            progress = true;
+                            // Drain decoded frames immediately so decoder stays compact.
+                            let mut pool = self.pool.borrow_mut();
+                            while self.device.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
+                                match self.decoder.next_pooled_frame(&mut pool) {
+                                    Ok(Some(frame)) => {
+                                        self.device.rx_queue.push_back(frame);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        warn!(error = %e, "QEMU stream frame decode error; dropping stream");
+                                        disconnect = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if disconnect {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            self.qemu_readable = false;
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            debug!(error = %e, "QEMU stream read error; dropping stream");
+                            disconnect = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -854,7 +910,7 @@ impl BridgeEngine {
         if !disconnect && self.decoder.buffered_len() >= 4 {
             let mut pool = self.pool.borrow_mut();
             while self.device.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
-                match self.decoder.next_frame_with_pool(Some(&mut pool)) {
+                match self.decoder.next_pooled_frame(&mut pool) {
                     Ok(Some(frame)) => {
                         self.device.rx_queue.push_back(frame);
                         progress = true;
@@ -884,13 +940,13 @@ impl BridgeEngine {
         if !self.device.tx_queue.is_empty() {
             let mut pool = self.pool.borrow_mut();
             while let Some(frame) = self.device.tx_queue.pop_front() {
-                encode_frame_into(&frame, &mut self.tx_wire_buf);
+                encode_frame_into(frame.as_slice(), &mut self.tx_wire_buf);
                 pool.recycle(frame);
                 progress = true;
             }
         }
 
-        if self.tx_wire_head >= self.tx_wire_buf.len() {
+        if !self.qemu_writable || self.tx_wire_head >= self.tx_wire_buf.len() {
             return progress;
         }
 
@@ -906,7 +962,10 @@ impl BridgeEngine {
                         self.tx_wire_head += n;
                         progress = true;
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        self.qemu_writable = false;
+                        break;
+                    }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
                         debug!(error = %e, "QEMU stream write error; dropping stream");
@@ -939,6 +998,10 @@ impl BridgeEngine {
 
     fn drop_qemu_stream(&mut self) {
         self.qemu_stream = None;
+        self.stream_accept_ready = true;
+        self.proxy_accept_ready = true;
+        self.qemu_readable = false;
+        self.qemu_writable = false;
         self.decoder.clear();
         self.tx_wire_buf.clear();
         self.tx_wire_head = 0;
@@ -964,8 +1027,7 @@ impl BridgeEngine {
                 let sock = self.sockets.get_mut::<tcp::Socket>(conn.handle);
 
                 // Direction 1: Guest (smoltcp RX ring) -> Local proxy TcpStream (zero-copy).
-                conn.want_local_write = false;
-                if !conn.aborting {
+                if !conn.aborting && conn.local_writable && sock.can_recv() {
                     for _ in 0..MAX_CHUNKS_PER_CONN_TICK {
                         if !sock.can_recv() {
                             break;
@@ -991,7 +1053,7 @@ impl BridgeEngine {
                                 progress = true;
                             }
                             Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => {
-                                conn.want_local_write = true;
+                                conn.local_writable = false;
                                 break;
                             }
                             Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1023,7 +1085,8 @@ impl BridgeEngine {
                 }
 
                 // Direction 2: Local proxy TcpStream -> Guest (smoltcp TX ring, zero-copy).
-                if !conn.local_read_eof && !conn.aborting {
+                if !conn.local_read_eof && !conn.aborting && conn.local_readable && sock.can_send()
+                {
                     for _ in 0..MAX_CHUNKS_PER_CONN_TICK {
                         if !sock.can_send() {
                             break;
@@ -1048,7 +1111,10 @@ impl BridgeEngine {
                             Ok(Ok(_n)) => {
                                 progress = true;
                             }
-                            Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => break,
+                            Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => {
+                                conn.local_readable = false;
+                                break;
+                            }
                             Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
                             Ok(Err(_e)) => {
                                 conn.local_read_eof = true;
@@ -1090,15 +1156,18 @@ impl BridgeEngine {
 
     fn wait_for_events(&mut self, timeout_ms: u32) {
         self.poll_fds.clear();
+        self.poll_targets.clear();
 
         if self.qemu_stream.is_none() {
             self.poll_fds
                 .push(RawPollEntry::listener(&self.stream_listener));
+            self.poll_targets.push(PollTarget::StreamListener);
         }
 
         if self.qemu_stream.is_none() || self.conns.len() < MAX_PROXY_CONNS {
             self.poll_fds
                 .push(RawPollEntry::listener(&self.proxy_listener));
+            self.poll_targets.push(PollTarget::ProxyListener);
         }
 
         if let Some(ref stream) = self.qemu_stream {
@@ -1108,20 +1177,60 @@ impl BridgeEngine {
             if want_read || want_write {
                 self.poll_fds
                     .push(RawPollEntry::stream(stream, want_read, want_write));
+                self.poll_targets.push(PollTarget::QemuStream);
             }
         }
 
-        for conn in &self.conns {
+        for (idx, conn) in self.conns.iter().enumerate() {
             let sock = self.sockets.get::<tcp::Socket>(conn.handle);
             let want_read = !conn.local_read_eof && !conn.aborting && sock.can_send();
-            let want_write = !conn.aborting && (conn.want_local_write || sock.can_recv());
+            let want_write = !conn.aborting && (!conn.local_writable || sock.can_recv());
             if want_read || want_write {
                 self.poll_fds
                     .push(RawPollEntry::stream(&conn.stream, want_read, want_write));
+                self.poll_targets.push(PollTarget::ProxyConn(idx));
             }
         }
 
         poll_wait(&mut self.poll_fds, timeout_ms);
+
+        for (entry, target) in self.poll_fds.iter().zip(self.poll_targets.iter()) {
+            let readable = entry.is_readable();
+            let writable = entry.is_writable();
+            if !readable && !writable {
+                continue;
+            }
+            match *target {
+                PollTarget::StreamListener => {
+                    if readable {
+                        self.stream_accept_ready = true;
+                    }
+                }
+                PollTarget::ProxyListener => {
+                    if readable {
+                        self.proxy_accept_ready = true;
+                    }
+                }
+                PollTarget::QemuStream => {
+                    if readable {
+                        self.qemu_readable = true;
+                    }
+                    if writable {
+                        self.qemu_writable = true;
+                    }
+                }
+                PollTarget::ProxyConn(idx) => {
+                    if let Some(conn) = self.conns.get_mut(idx) {
+                        if readable {
+                            conn.local_readable = true;
+                        }
+                        if writable {
+                            conn.local_writable = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1148,8 +1257,22 @@ fn configure_fast_tcp(stream: &TcpStream) -> io::Result<()> {
 
 #[cfg(unix)]
 mod sys_poll {
-    use std::net::{TcpListener, TcpStream};
+    use std::io;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
+
+    pub(super) struct WinTimerPeriodGuard;
+
+    impl WinTimerPeriodGuard {
+        #[inline]
+        pub(super) fn enter() -> Self {
+            Self
+        }
+    }
+
+    pub(super) fn bind_loopback_listener() -> io::Result<TcpListener> {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    }
 
     #[repr(transparent)]
     pub(super) struct RawPollEntry(libc::pollfd);
@@ -1178,6 +1301,16 @@ mod sys_poll {
                 events,
                 revents: 0,
             })
+        }
+
+        #[inline]
+        pub(super) fn is_readable(&self) -> bool {
+            (self.0.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+        }
+
+        #[inline]
+        pub(super) fn is_writable(&self) -> bool {
+            (self.0.revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
         }
     }
 
@@ -1222,15 +1355,35 @@ mod sys_poll {
 
 #[cfg(windows)]
 mod sys_poll {
-    use std::net::{TcpListener, TcpStream};
-    use std::os::windows::io::AsRawSocket;
+    use std::ffi::c_void;
+    use std::io;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const INVALID_SOCKET: usize = !0usize;
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
+    /// `SIO_LOOPBACK_FAST_PATH` (`IOC_IN | IOC_VENDOR | 16`): bypasses Windows WFP/TCPIP
+    /// loopback filter overhead on `127.0.0.1` TCP sockets when enabled before `listen`/`connect`.
+    const SIO_LOOPBACK_FAST_PATH: u32 = 0x9800_0010;
 
     const POLLRDNORM: i16 = 0x0100;
     const POLLWRNORM: i16 = 0x0010;
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
 
     #[repr(C)]
     struct WsaPollFd {
@@ -1241,8 +1394,111 @@ mod sys_poll {
 
     #[link(name = "ws2_32")]
     extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn listen(s: usize, backlog: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAIoctl(
+            s: usize,
+            dwIoControlCode: u32,
+            lpvInBuffer: *const c_void,
+            cbInBuffer: u32,
+            lpvOutBuffer: *mut c_void,
+            cbOutBuffer: u32,
+            lpcbBytesReturned: *mut u32,
+            lpOverlapped: *mut c_void,
+            lpCompletionRoutine: *mut c_void,
+        ) -> i32;
         fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
         fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
+
+    /// RAII guard raising Windows system timer resolution to 1 ms for the bridge lifetime so
+    /// `WSAPoll` / thread wakes do not quantize to the default 15.625 ms tick.
+    pub(super) struct WinTimerPeriodGuard {
+        active: bool,
+    }
+
+    impl WinTimerPeriodGuard {
+        pub(super) fn enter() -> Self {
+            let active = unsafe { timeBeginPeriod(1) == 0 };
+            Self { active }
+        }
+    }
+
+    impl Drop for WinTimerPeriodGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+
+    /// Best-effort enables `SIO_LOOPBACK_FAST_PATH` on a raw Windows socket prior to `listen` or
+    /// `connect`. Non-fatal if unsupported by the host Windows build or NIC filter driver.
+    pub(crate) fn enable_loopback_fast_path(raw_socket: usize) {
+        let mut opt: i32 = 1;
+        let mut bytes_returned: u32 = 0;
+        unsafe {
+            let _ = WSAIoctl(
+                raw_socket,
+                SIO_LOOPBACK_FAST_PATH,
+                (&mut opt as *mut i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Binds a `127.0.0.1:0` `TcpListener` with `SIO_LOOPBACK_FAST_PATH` enabled before `listen()`,
+    /// falling back cleanly to `TcpListener::bind` if Winsock has not been initialized yet or
+    /// raw creation fails.
+    pub(super) fn bind_loopback_listener() -> io::Result<TcpListener> {
+        // Ensure Winsock is initialized via std on the first call in a process.
+        static WSA_INIT: std::sync::Once = std::sync::Once::new();
+        WSA_INIT.call_once(|| {
+            let _ = TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        });
+
+        let raw = unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) };
+        if raw == INVALID_SOCKET {
+            return TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        }
+        enable_loopback_fast_path(raw);
+        let addr = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: 0,
+            sin_addr: [127, 0, 0, 1],
+            sin_zero: [0; 8],
+        };
+        let bound = unsafe {
+            bind(
+                raw,
+                &addr as *const SockAddrIn,
+                std::mem::size_of::<SockAddrIn>() as i32,
+            ) == 0
+                && listen(raw, 128) == 0
+        };
+        if !bound {
+            unsafe {
+                let _ = closesocket(raw);
+            }
+            return TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        }
+        // SAFETY: `raw` is a valid bound and listening Winsock TCP socket exclusively owned here.
+        Ok(unsafe { TcpListener::from_raw_socket(raw as RawSocket) })
     }
 
     #[repr(transparent)]
@@ -1272,6 +1528,16 @@ mod sys_poll {
                 events,
                 revents: 0,
             })
+        }
+
+        #[inline]
+        pub(super) fn is_readable(&self) -> bool {
+            (self.0.revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)) != 0
+        }
+
+        #[inline]
+        pub(super) fn is_writable(&self) -> bool {
+            (self.0.revents & (POLLWRNORM | POLLHUP | POLLERR | POLLNVAL)) != 0
         }
     }
 
@@ -1314,7 +1580,11 @@ mod sys_poll {
     }
 }
 
-use sys_poll::{poll_wait, tune_socket_buffers, RawPollEntry};
+#[cfg(windows)]
+pub(crate) use sys_poll::enable_loopback_fast_path;
+use sys_poll::{
+    bind_loopback_listener, poll_wait, tune_socket_buffers, RawPollEntry, WinTimerPeriodGuard,
+};
 
 // ============================================================================
 // Unit & End-to-End Loopback Tests
@@ -1445,7 +1715,9 @@ mod tests {
                 stream.set_nonblocking(true).unwrap();
 
                 let start = Instant::now();
-                let pool = Rc::new(RefCell::new(FramePool::new()));
+                let pool = Rc::new(RefCell::new(FramePool::new(
+                    TEST_MTU as usize + ETHERNET_HEADER_LEN,
+                )));
                 let mut dev = VirtualEthernetDevice::new(TEST_MTU, Rc::clone(&pool));
                 let mut cfg = Config::new(EthernetAddress([0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]).into());
                 cfg.random_seed = 0x1234_5678_9ABC_DEF0;
@@ -1485,8 +1757,8 @@ mod tests {
                         Ok(_) => {
                             active = true;
                             let mut p = pool.borrow_mut();
-                            while let Ok(Some(frame)) = decoder.next_frame_with_pool(Some(&mut p)) {
-                                max_seen_clone.fetch_max(frame.len(), Ordering::Relaxed);
+                            while let Ok(Some(frame)) = decoder.next_pooled_frame(&mut p) {
+                                max_seen_clone.fetch_max(frame.len, Ordering::Relaxed);
                                 dev.rx_queue.push_back(frame);
                             }
                         }
@@ -1538,8 +1810,8 @@ mod tests {
                     {
                         let mut p = pool.borrow_mut();
                         while let Some(frame) = dev.tx_queue.pop_front() {
-                            max_seen_clone.fetch_max(frame.len(), Ordering::Relaxed);
-                            encode_frame_into(&frame, &mut tx_wire);
+                            max_seen_clone.fetch_max(frame.len, Ordering::Relaxed);
+                            encode_frame_into(frame.as_slice(), &mut tx_wire);
                             p.recycle(frame);
                             active = true;
                         }
