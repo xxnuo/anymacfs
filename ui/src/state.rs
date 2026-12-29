@@ -226,6 +226,7 @@ pub struct AppStore {
     pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
     pub engine_mode_override: Signal<Option<EngineMode>>,
+    pub default_mount_ro_override: Signal<Option<bool>>,
     pub poll_seq: Signal<u64>,
     pub last_applied_poll_seq: Signal<u64>,
 }
@@ -271,7 +272,7 @@ impl AppStore {
             action_busy: signal(false),
             elevating: signal(false),
             image_path_input: signal(SharedString::default()),
-            image_ro: signal(false),
+            image_ro: signal(true),
             images_expanded: signal(false),
             system_disks_expanded: signal(false),
             system_disks_unlocked: signal(false),
@@ -279,8 +280,36 @@ impl AppStore {
             quitting: signal(false),
             idle_timeout_override: signal(None),
             engine_mode_override: signal(None),
+            default_mount_ro_override: signal(None),
             poll_seq: signal(0),
             last_applied_poll_seq: signal(0),
+        }
+    }
+
+    pub fn default_mount_read_only(self) -> bool {
+        if let Some(ro) = self.default_mount_ro_override.get() {
+            return ro;
+        }
+        if let Some(mode) = self.engine_mode_override.get() {
+            return mode != EngineMode::Vm;
+        }
+        self.status.with(|s| {
+            !matches!(
+                s.default_engine
+                    .as_deref()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("vm")
+            )
+        })
+    }
+
+    pub fn set_default_mount_read_only(self, ro: bool) {
+        self.default_mount_ro_override.set(Some(ro));
+        self.engine_mode_override
+            .set(Some(if ro { EngineMode::Auto } else { EngineMode::Vm }));
+        if !is_readonly_image_extension(self.image_path_input.get_untracked().as_ref()) {
+            self.image_ro.set(ro);
         }
     }
 
@@ -294,6 +323,8 @@ impl AppStore {
 
     pub fn set_engine_mode(self, mode: EngineMode) {
         self.engine_mode_override.set(Some(mode));
+        self.default_mount_ro_override
+            .set(Some(mode != EngineMode::Vm));
     }
 
     pub fn is_web(self) -> bool {
@@ -599,7 +630,8 @@ impl AppStore {
             return true;
         }
         self.sticky_ro_map
-            .with(|map| map.get(target).copied().unwrap_or(false))
+            .with(|map| map.get(target).copied())
+            .unwrap_or_else(|| self.default_mount_read_only())
     }
 
     pub fn set_ro_preferred(self, target: String, ro: bool) {
@@ -1166,9 +1198,13 @@ impl AppStore {
             ));
             return;
         }
-        self.set_ro_preferred(trimmed.clone(), read_only);
-        let engine_mode = self.effective_engine_mode();
-        let effective_ro = read_only || engine_mode == EngineMode::Native;
+        let effective_ro = read_only || is_readonly_image_extension(&trimmed);
+        self.set_ro_preferred(trimmed.clone(), effective_ro);
+        let engine = if effective_ro {
+            "auto".to_owned()
+        } else {
+            "vm".to_owned()
+        };
         let store = self;
         store.action_busy.set(true);
         store.spawn_root(async move {
@@ -1176,7 +1212,7 @@ impl AppStore {
             let req = MountRequest {
                 target: trimmed.clone(),
                 read_only: Some(effective_ro),
-                engine: Some(engine_mode.as_api_str().to_owned()),
+                engine: Some(engine),
                 auto_unmount_host_conflicts,
                 ..MountRequest::default()
             };
@@ -1210,7 +1246,7 @@ impl AppStore {
                     store.show_image_modal.set(false);
                     store.host_conflict_modal.set(Some(HostConflictModalState {
                         target: trimmed,
-                        read_only,
+                        read_only: effective_ro,
                         message: i18n::localize_backend_text(lang, &message),
                         can_auto_unmount,
                         blocked_reason: blocked_reason
@@ -1227,7 +1263,7 @@ impl AppStore {
                     store.busy_modal.set(Some(BusyModalState {
                         action: BusyAction::MountAutoUnmount {
                             target: trimmed.clone(),
-                            read_only,
+                            read_only: effective_ro,
                         },
                         mount_id: None,
                         target: Some(trimmed),
@@ -1755,6 +1791,8 @@ impl AppStore {
                             let path_str = first.display().to_string();
                             if is_readonly_image_extension(&path_str) {
                                 store.image_ro.set(true);
+                            } else {
+                                store.image_ro.set(store.default_mount_read_only());
                             }
                             store.image_path_input.set(SharedString::from(path_str));
                             store.show_image_modal.set(true);
@@ -1869,16 +1907,36 @@ mod tests {
         fn StateTestHarness() -> impl IntoElement {
             let store = AppStore::create();
 
-            // 1. Engine selection defaults to snapshot.default_engine, then honors explicit override.
+            // 1. Default mount mode starts as Read-Only, reflects backend default_engine,
+            //    and honors explicit user selection while syncing non-RO image_ro.
+            assert!(store.default_mount_read_only());
+            assert!(store.image_ro.get());
             assert_eq!(store.effective_engine_mode(), EngineMode::Auto);
             store.status.update(|s| {
                 s.default_engine = Some("vm".into());
             });
+            assert!(!store.default_mount_read_only());
             assert_eq!(store.effective_engine_mode(), EngineMode::Vm);
+
+            store.image_path_input.set(SharedString::from("/data/rw.img"));
+            store.set_default_mount_read_only(false);
+            assert!(!store.default_mount_read_only());
+            assert!(!store.image_ro.get());
+
+            store.image_path_input.set(SharedString::from("/data/app.dmg"));
+            store.image_ro.set(true);
+            store.set_default_mount_read_only(false);
+            assert!(store.image_ro.get());
+
+            store.set_default_mount_read_only(true);
+            assert!(store.default_mount_read_only());
             store.set_engine_mode(EngineMode::Native);
             assert_eq!(store.effective_engine_mode(), EngineMode::Native);
+            assert!(store.default_mount_read_only());
 
-            // 2. Sticky RO preference and hardware RO override.
+            // 2. Sticky RO preference falls back to default_mount_read_only and honors hardware RO.
+            assert!(store.is_ro_preferred("/dev/sdb", false));
+            store.set_default_mount_read_only(false);
             assert!(!store.is_ro_preferred("/dev/sdb", false));
             assert!(store.is_ro_preferred("/dev/sdb", true));
             store.set_ro_preferred("/dev/sdb".into(), true);

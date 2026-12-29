@@ -159,7 +159,7 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
         let lang = store.lang.get();
         let vm_running = store.status.with(|s| s.resources.vm_running);
         if has_native_only.get() {
-            lang.pick("未启动（仅原生只读挂载）", "Not running (Native RO only)")
+            lang.pick("未启动（开源 Rust 只读驱动）", "Not running (Rust RO Driver)")
         } else if vm_running || store.mounted_count() > 0 {
             lang.pick("运行中（有活动挂载）", "Running (active mounts)")
         } else if store.status.with(|s| s.auto_slept) {
@@ -204,8 +204,8 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
         },
         move || {
             store.lang.get().pick(
-                "无活动挂载超过设定时间后自动停止虚拟机并释放内存，随时可一键唤醒。",
-                "Automatically stops the VM and frees memory after being idle with no active mounts.",
+                "无活动挂载超过设定时间后自动停止原版 macOS 驱动并释放内存，随时可一键唤醒。",
+                "Automatically stops the native macOS driver and frees memory after being idle with no active mounts.",
             )
         },
         view()
@@ -226,7 +226,10 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                             .items_center()
                             .gap(px(tokens::SPACE_2))
                             .child(wp::caption(move || {
-                                store.lang.get().pick("当前虚拟机状态", "VM Status")
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("原版 macOS 驱动状态", "macOS Driver Status")
                             }))
                             .child(
                                 wp::badge(move || vm_state.get())
@@ -282,35 +285,47 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
 }
 
 fn engine_section(store: AppStore) -> AnyElement {
-    let active_mode = computed(move || store.effective_engine_mode());
+    let default_ro = computed(move || store.default_mount_read_only());
 
     section_card(
-        move || store.lang.get().pick("挂载引擎", "Mount Engine"),
+        move || store.lang.get().pick("默认挂载模式", "Default Mount Mode"),
         move || {
             store.lang.get().pick(
-                "选择新建挂载默认使用的引擎模式；原生只读模式免启动虚拟机且仅支持只读。",
-                "Choose the default engine mode for new mounts. Native RO skips the VM and is read-only.",
+                "选择新接入硬盘和镜像时的默认挂载模式。",
+                "Choose the default mount mode for newly connected drives and disk images.",
             )
         },
         view()
             .w_full()
             .flex_col()
             .gap(px(tokens::SPACE_3))
-            .child(crate::views::engine_mode_selector(store, false))
-            .child(wp::caption(move || {
-                active_mode.get().description(store.lang.get())
-            }))
-            .child(when(
-                move || active_mode.get() == crate::types::EngineMode::Native,
-                move || {
-                    wp::alert().info().child(wp::alert_description(move || {
-                        store.lang.get().pick(
-                            "已选原生只读：免启动虚拟机，所有新挂载将强制为只读模式。",
-                            "Native RO selected: no VM startup; all new mounts are forced read-only.",
-                        )
+            .child(
+                wp::radio_group()
+                    .vertical()
+                    .accessibility_label(move || {
+                        Some(SharedString::from(
+                            store.lang.get().pick("默认挂载模式", "Default mount mode"),
+                        ))
+                    })
+                    .value(move || {
+                        Some(SharedString::from(if default_ro.get() { "ro" } else { "rw" }))
+                    })
+                    .on_change(move |raw: &SharedString| {
+                        let next_ro = raw.as_ref() != "rw";
+                        if next_ro != default_ro.get_untracked() {
+                            store.set_default_mount_read_only(next_ro);
+                        }
+                    })
+                    .child(wp::radio().value("ro").label(move || {
+                        crate::types::mount_mode_option_label(true, store.lang.get())
                     }))
-                },
-            )),
+                    .child(wp::radio().value("rw").label(move || {
+                        crate::types::mount_mode_option_label(false, store.lang.get())
+                    })),
+            )
+            .child(wp::alert().info().child(wp::alert_description(move || {
+                crate::types::mount_mode_description(default_ro.get(), store.lang.get())
+            }))),
     )
 }
 

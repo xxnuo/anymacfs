@@ -986,7 +986,7 @@ fn tray_host_disk_row(store: AppStore, disk_sig: ReadSignal<HostDiskInfo>) -> An
                         .disabled(move || store.action_busy.get())
                         .on_press(move || {
                             let d = disk_sig.get_untracked();
-                            let ro = store.is_ro_preferred(&d.path, d.read_only);
+                            let ro = store.is_ro_preferred(&d.path, d.read_only || d.format_read_only);
                             store.mount_target(d.path, ro);
                         }),
                 ),

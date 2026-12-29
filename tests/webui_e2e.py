@@ -504,8 +504,10 @@ def main() -> int:
             click_dom_text("Theme: System")
             wait_dom_text("Theme: Light")
 
-        # 4. Navigate to Settings & Logs -> click 15 min idle preset -> verify live backend updated!
+        # 4. Navigate to Settings & Logs -> verify Default Mount Mode & click 15 min idle preset -> verify live backend updated!
         click_dom_text("Settings & Logs")
+        wait_dom_text("Default Mount Mode")
+        wait_dom_text("Open-source Rust read-only driver")
         wait_dom_text("15 min")
         click_dom_text("15 min")
         cdp.pump_events(0.4)
@@ -514,11 +516,14 @@ def main() -> int:
             isinstance(st_after, dict) and st_after.get("idle_timeout_secs") == 900
         ), f"clicking 15 min in browser did not persist to backend: {st_after}"
 
-        # 5. Expand Disk Images in sidebar -> click + Mount Image -> verify modal opens!
+        # 5. Expand Disk Images in sidebar -> click + Mount Image -> verify modal opens with Mount Mode selector!
         click_dom_text("Disk Images")
         wait_dom_text("+ Mount Image")
         click_dom_text("+ Mount Image")
         wait_dom_text("Mount Disk Image")
+        wait_dom_text("Mount Mode")
+        wait_dom_text("Read-Only")
+        wait_dom_text("Read-Write")
         click_dom_text("Cancel")
 
         # 6. Resize viewport and capture screenshot.

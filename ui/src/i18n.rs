@@ -279,14 +279,14 @@ pub fn access_denied_desc(lang: Lang, path: &str) -> String {
 pub fn format_readonly_desc(lang: Lang, detail: Option<&str>) -> String {
     match (lang, detail) {
         (Lang::Zh, Some(d)) => {
-            format!("该格式仅支持只读挂载（{d}），已锁定为只读保护模式。")
+            format!("该格式仅支持只读挂载（{d}），已锁定为只读模式。")
         }
-        (Lang::Zh, None) => "该格式仅支持只读挂载，已锁定为只读保护模式。".to_owned(),
+        (Lang::Zh, None) => "该格式仅支持只读挂载，已锁定为只读模式。".to_owned(),
         (Lang::En, Some(d)) => {
-            format!("This format supports read-only access only ({d}). Read-only protection is locked on.")
+            format!("This format supports read-only access only ({d}). Read-Only mode is locked on.")
         }
         (Lang::En, None) => {
-            "This format supports read-only access only. Read-only protection is locked on.".to_owned()
+            "This format supports read-only access only. Read-Only mode is locked on.".to_owned()
         }
     }
 }
@@ -322,11 +322,11 @@ pub fn force_unmount_confirm_message(lang: Lang, name: &str) -> String {
 pub fn mount_system_disk_confirm_message(lang: Lang, name: &str) -> String {
     if lang.is_zh() {
         format!(
-            "“{name}”是电脑的系统内置硬盘，直接挂载存在极高风险。如果只是查看文件，强烈建议保持“只读保护”。确定继续吗？"
+            "“{name}”是电脑的系统内置硬盘，直接挂载存在极高风险。如果只是查看文件，强烈建议保持“只读模式”。确定继续吗？"
         )
     } else {
         format!(
-            "\"{name}\" is an internal system disk. Mounting it carries high risk. Keep Read-Only enabled if you only need to view files. Continue?"
+            "\"{name}\" is an internal system disk. Mounting it carries high risk. Keep Read-Only mode enabled if you only need to view files. Continue?"
         )
     }
 }
@@ -334,11 +334,11 @@ pub fn mount_system_disk_confirm_message(lang: Lang, name: &str) -> String {
 pub fn mount_other_disk_confirm_message(lang: Lang, name: &str) -> String {
     if lang.is_zh() {
         format!(
-            "“{name}”不是常规 Mac 外置硬盘，可能正由系统使用。强行接管可能影响系统或数据，建议保持“只读保护”。确定继续吗？"
+            "“{name}”不是常规 Mac 外置硬盘，可能正由系统使用。强行接管可能影响系统或数据，建议保持“只读模式”。确定继续吗？"
         )
     } else {
         format!(
-            "\"{name}\" is not a standard external Mac drive and may be in use by the host. Keep Read-Only enabled to reduce risk. Continue?"
+            "\"{name}\" is not a standard external Mac drive and may be in use by the host. Keep Read-Only mode enabled to reduce risk. Continue?"
         )
     }
 }

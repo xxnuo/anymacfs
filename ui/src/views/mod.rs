@@ -30,34 +30,48 @@ pub(crate) fn compact_toggle(
         .into_element()
 }
 
-pub(crate) fn engine_mode_selector(store: crate::state::AppStore, compact: bool) -> AnyElement {
-    let active = computed(move || store.effective_engine_mode());
-    let mut group = wp::radio_group()
+pub(crate) fn mount_mode_selector(
+    store: crate::state::AppStore,
+    read_only: impl Fn() -> bool + 'static,
+    locked_ro: impl Fn() -> bool + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> AnyElement {
+    let ro = computed(read_only);
+    let locked = computed(locked_ro);
+    let effective_ro = computed(move || locked.get() || ro.get());
+    wp::radio_group()
         .horizontal()
         .accessibility_label(move || {
             Some(SharedString::from(
-                store
-                    .lang
-                    .get()
-                    .pick("挂载引擎模式", "Mount engine mode"),
+                store.lang.get().pick("挂载模式", "Mount mode"),
             ))
         })
-        .value(move || Some(SharedString::from(active.get().as_api_str())))
-        .on_change(move |raw: &SharedString| {
-            let next = crate::types::EngineMode::from_api_str(Some(raw.as_ref()));
-            if next != active.get_untracked() {
-                store.set_engine_mode(next);
-            }
-        });
-    for mode in crate::types::EngineMode::ALL {
-        group = group.child(wp::radio().value(mode.as_api_str()).label(move || {
-            let lang = store.lang.get();
-            if compact {
-                mode.short_label(lang)
+        .value(move || {
+            Some(SharedString::from(if effective_ro.get() {
+                "ro"
             } else {
-                mode.label(lang)
+                "rw"
+            }))
+        })
+        .on_change(move |raw: &SharedString| {
+            let next_ro = raw.as_ref() != "rw";
+            if locked.get_untracked() && !next_ro {
+                return;
             }
-        }));
-    }
-    group.into_element()
+            if next_ro != effective_ro.get_untracked() {
+                on_change(next_ro);
+            }
+        })
+        .child(
+            wp::radio()
+                .value("ro")
+                .label(move || crate::types::mount_mode_label(true, store.lang.get())),
+        )
+        .child(
+            wp::radio()
+                .value("rw")
+                .disabled(move || locked.get())
+                .label(move || crate::types::mount_mode_label(false, store.lang.get())),
+        )
+        .into_element()
 }

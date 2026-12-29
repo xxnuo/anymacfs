@@ -3,11 +3,11 @@ use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, IconName, tokens};
 
 use crate::{
     i18n,
-    state::{AppStore, SelectedItem, is_image_target, volume_key},
+    state::{AppStore, SelectedItem, is_image_target, is_readonly_image_extension, volume_key},
     types::{
-        ApfsSnapshotInfo, EngineMode, HostDiskInfo, HostPartitionInfo, MountedDiskEntry,
-        MountedVolumeStatus, SessionPhase, engine_badge_label, format_bytes,
-        format_disk_size_decimal, is_native_engine,
+        ApfsSnapshotInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry, MountedVolumeStatus,
+        SessionPhase, engine_badge_label, format_bytes, format_disk_size_decimal, is_native_engine,
+        mount_mode_description,
     },
 };
 
@@ -816,37 +816,27 @@ fn host_disk_hero_header(
                             .on_press(move || store.wake_from_sleep())
                     },
                 ))
-                .child(crate::views::engine_mode_selector(store, true))
-                .child(dynamic(move || {
-                    let native_ro = store.effective_engine_mode() == EngineMode::Native;
-                    let toggle_disabled =
-                        effective_ro_memo.get() || has_unsupported_memo.get() || native_ro;
-                    crate::views::compact_toggle(
-                        move || store.lang.get().pick("只读保护", "Read-Only"),
-                        move || {
-                            let Some(d) = disk_memo.get() else {
-                                return false;
-                            };
-                            store.effective_engine_mode() == EngineMode::Native
-                                || store.is_ro_preferred(&d.path, d.read_only || d.format_read_only)
-                        },
-                        toggle_disabled,
-                        "RO",
-                        "RW",
-                        move |v| {
-                            if let Some(d) = disk_memo.get_untracked()
-                                && store.effective_engine_mode() != EngineMode::Native
-                                && !d.read_only
-                                && !d.format_read_only
-                                && d.unsupported_reason
-                                    .as_deref()
-                                    .is_none_or(|s| s.trim().is_empty())
-                            {
-                                store.set_ro_preferred(d.path, v);
-                            }
-                        },
-                    )
-                }))
+                .child(crate::views::mount_mode_selector(
+                    store,
+                    move || {
+                        let Some(d) = disk_memo.get() else {
+                            return store.default_mount_read_only();
+                        };
+                        store.is_ro_preferred(&d.path, d.read_only || d.format_read_only)
+                    },
+                    move || effective_ro_memo.get() || has_unsupported_memo.get(),
+                    move |ro| {
+                        if let Some(d) = disk_memo.get_untracked()
+                            && !d.read_only
+                            && !d.format_read_only
+                            && d.unsupported_reason
+                                .as_deref()
+                                .is_none_or(|s| s.trim().is_empty())
+                        {
+                            store.set_ro_preferred(d.path, ro);
+                        }
+                    },
+                ))
                 .child(
                     wp::button(move || store.lang.get().pick("挂载硬盘", "Mount Drive"))
                         .primary()
@@ -1734,7 +1724,7 @@ fn disk_info_grid_card(
                     },
                     move || {
                         info_grid_cell(
-                            move || store.lang.get().pick("挂载引擎", "Engine"),
+                            move || store.lang.get().pick("驱动方式", "Driver"),
                             move || {
                                 let lang = store.lang.get();
                                 entry_memo
@@ -2507,14 +2497,20 @@ fn host_disk_overview_tab(
             } else if x.read_only {
                 Some(
                     lang.pick(
-                        "该设备为硬件只读，仅支持只读挂载，已锁定为只读保护模式。",
-                        "This device is hardware read-only. Read-only protection is locked on.",
+                        "该设备为硬件只读，仅支持只读挂载，已锁定为只读模式。",
+                        "This device is hardware read-only. Read-Only mode is locked on.",
                     )
                     .to_owned(),
                 )
             } else {
                 None
             }
+        })
+    });
+    let selected_ro_memo = computed(move || {
+        disk_memo.with(|d| match d.as_ref() {
+            Some(x) => store.is_ro_preferred(&x.path, x.read_only || x.format_read_only),
+            None => store.default_mount_read_only(),
         })
     });
 
@@ -2529,13 +2525,10 @@ fn host_disk_overview_tab(
                 .p(px(tokens::SPACE_6))
                 .gap(px(tokens::SPACE_4))
                 .child(when(
-                    move || store.effective_engine_mode() == EngineMode::Native,
+                    move || unsupported_reason_memo.with(Option::is_none),
                     move || {
                         wp::alert().info().child(wp::alert_description(move || {
-                            store.lang.get().pick(
-                                "已选择原生只读引擎：免启动虚拟机，仅支持只读挂载。",
-                                "Native RO engine selected: no VM startup, read-only mount only.",
-                            )
+                            mount_mode_description(selected_ro_memo.get(), store.lang.get())
                         }))
                     },
                 ))
@@ -2893,6 +2886,10 @@ fn host_disk_overview_tab(
 
 pub fn image_mount_modal(store: AppStore) -> AnyElement {
     let show_picker = store.is_desktop_native();
+    let path_locked_ro = computed(move || {
+        is_readonly_image_extension(store.image_path_input.get().as_ref())
+    });
+    let effective_image_ro = computed(move || path_locked_ro.get() || store.image_ro.get());
     wp::dialog()
         .open(move || Some(store.show_image_modal.get()))
         .on_open_change(move |open: &bool| {
@@ -2944,7 +2941,10 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                                 })
                                                 .value(move || Some(store.image_path_input.get()))
                                                 .on_change(move |v: &SharedString| {
-                                                    store.image_path_input.set(v.clone())
+                                                    if is_readonly_image_extension(v.as_ref()) {
+                                                        store.image_ro.set(true);
+                                                    }
+                                                    store.image_path_input.set(v.clone());
                                                 })
                                                 .on_submit(move |_: &SharedString| {
                                                     let p = store
@@ -2954,7 +2954,8 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                                     if !store.action_busy.get_untracked()
                                                         && !p.trim().is_empty()
                                                     {
-                                                        let ro = store.image_ro.get_untracked();
+                                                        let ro =
+                                                            effective_image_ro.get_untracked();
                                                         store.mount_target(p, ro);
                                                     }
                                                 }),
@@ -2977,36 +2978,30 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                             wp::field()
                                 .label(move || {
                                     Some(SharedString::from(
-                                        store.lang.get().pick("挂载引擎", "Mount Engine"),
+                                        store.lang.get().pick("挂载模式", "Mount Mode"),
                                     ))
                                 })
-                                .child(crate::views::engine_mode_selector(store, false)),
+                                .child(crate::views::mount_mode_selector(
+                                    store,
+                                    move || store.image_ro.get(),
+                                    move || path_locked_ro.get(),
+                                    move |ro| {
+                                        if !path_locked_ro.get_untracked() {
+                                            store.image_ro.set(ro);
+                                        }
+                                    },
+                                )),
                         )
-                        .child(dynamic(move || {
-                            let native_ro = store.effective_engine_mode() == EngineMode::Native;
-                            crate::views::compact_toggle(
-                                move || store.lang.get().pick("只读保护", "Read-Only"),
-                                move || {
-                                    store.effective_engine_mode() == EngineMode::Native
-                                        || store.image_ro.get()
-                                },
-                                native_ro,
-                                move || store.lang.get().pick("RO 只读", "RO Read-Only"),
-                                move || store.lang.get().pick("RW 可读写", "RW Read-Write"),
-                                move |v| {
-                                    if store.effective_engine_mode() != EngineMode::Native {
-                                        store.image_ro.set(v);
-                                    }
-                                },
-                            )
-                        }))
+                        .child(wp::alert().info().child(wp::alert_description(move || {
+                            mount_mode_description(effective_image_ro.get(), store.lang.get())
+                        })))
                         .child(when(
-                            move || store.effective_engine_mode() == EngineMode::Native,
+                            move || path_locked_ro.get(),
                             move || {
-                                wp::alert().info().child(wp::alert_description(move || {
+                                wp::alert().warning().child(wp::alert_description(move || {
                                     store.lang.get().pick(
-                                        "原生只读引擎：免启动虚拟机、仅只读挂载。",
-                                        "Native RO engine: no VM startup, read-only mount only.",
+                                        "当前镜像格式（.dmg / .iso / .cdr）仅支持只读挂载，已自动锁定为只读模式。",
+                                        "This image format (.dmg / .iso / .cdr) is read-only and locked to Read-Only mode.",
                                     )
                                 }))
                             },
@@ -3025,7 +3020,7 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                                 })
                                 .on_press(move || {
                                     let p = store.image_path_input.get_untracked().to_string();
-                                    let ro = store.image_ro.get_untracked();
+                                    let ro = effective_image_ro.get_untracked();
                                     store.mount_target(p, ro);
                                 }),
                         )

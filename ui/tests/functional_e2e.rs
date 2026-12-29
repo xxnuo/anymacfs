@@ -481,12 +481,15 @@ fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
     app.press("text:选择镜像文件").unwrap();
     app.wait_for("text:挂载磁盘镜像").unwrap();
 
-    // Type custom path, select "原生只读" (forces RO), then submit.
+    // Type .dmg path -> automatically locked to Read-Only mode -> submits read_only=true, engine=auto.
     app.type_text("text:/macos-disk\\.dmg/", "/data/backup.dmg")
         .unwrap();
-    app.press("role:radio[原生只读] >> nth=0").unwrap();
-    app.wait_for("text:原生只读引擎：免启动虚拟机、仅只读挂载。")
+    app.wait_for("text:只读模式（开源 Rust 只读驱动：内存占用低，打开迅速，仅查看和拷贝文件）。")
         .unwrap();
+    app.wait_for("text:当前镜像格式（.dmg / .iso / .cdr）仅支持只读挂载，已自动锁定为只读模式。")
+        .unwrap();
+    // Clicking disabled 读写模式 must keep Read-Only locked.
+    let _ = app.press("role:radio[读写模式] >> nth=0");
     app.press("text:挂载镜像").unwrap();
 
     // Verify mounted disk view & mount request payload.
@@ -495,7 +498,7 @@ fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
         let st = state.lock().unwrap();
         assert_eq!(st.mount_requests.len(), 1);
         assert_eq!(st.mount_requests[0].target, "/data/backup.dmg");
-        assert_eq!(st.mount_requests[0].engine.as_deref(), Some("native"));
+        assert_eq!(st.mount_requests[0].engine.as_deref(), Some("auto"));
         assert_eq!(st.mount_requests[0].read_only, Some(true));
     }
 
@@ -520,6 +523,99 @@ fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
     app.press("text:确认弹出").unwrap();
     app.wait_for("text:选择镜像文件").unwrap();
     assert_eq!(state.lock().unwrap().unmount_requests.len(), 1);
+}
+
+#[test]
+fn e2e_mount_mode_ro_rw_and_readonly_image_lock() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Web, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:选择镜像文件").unwrap();
+    app.press("text:选择镜像文件").unwrap();
+    app.wait_for("text:挂载磁盘镜像").unwrap();
+
+    // 1. Writable image path defaults to Read-Only mode (read_only=true, engine=auto).
+    app.type_text("text:/macos-disk\\.dmg/", "/data/work.img")
+        .unwrap();
+    app.wait_for("text:只读模式（开源 Rust 只读驱动：内存占用低，打开迅速，仅查看和拷贝文件）。")
+        .unwrap();
+    app.press("text:挂载镜像").unwrap();
+    app.wait_for("text:MacData").unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.mount_requests.len(), 1);
+        assert_eq!(st.mount_requests[0].target, "/data/work.img");
+        assert_eq!(st.mount_requests[0].read_only, Some(true));
+        assert_eq!(st.mount_requests[0].engine.as_deref(), Some("auto"));
+    }
+
+    // Dismiss floating toast, open modal again, switch to Read-Write (read_only=false, engine=vm).
+    app.wait_for("text:已挂载").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("text:已挂载", Duration::from_millis(500))
+        .unwrap();
+
+    app.wait_for("text:+ 挂载镜像文件").unwrap();
+    app.press("text:+ 挂载镜像文件").unwrap();
+    app.wait_for("text:挂载磁盘镜像").unwrap();
+    app.clear("text:/work\\.img/").unwrap();
+    app.type_text("text:/macos-disk\\.dmg/", "/data/rw-disk.img")
+        .unwrap();
+    app.press("role:radio[读写模式] >> nth=0").unwrap();
+    app.wait_for("text:读写模式（原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写）。")
+        .unwrap();
+    app.press("text:挂载镜像").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().mount_requests.len() < 2 && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.mount_requests.len(), 2);
+        assert_eq!(st.mount_requests[1].target, "/data/rw-disk.img");
+        assert_eq!(st.mount_requests[1].read_only, Some(false));
+        assert_eq!(st.mount_requests[1].engine.as_deref(), Some("vm"));
+    }
+
+    // 3. Entering a .dmg path while RW was previously chosen automatically locks back to Read-Only.
+    app.wait_for("text:已挂载").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("text:已挂载", Duration::from_millis(500))
+        .unwrap();
+
+    app.press("text:+ 挂载镜像文件").unwrap();
+    app.wait_for("text:挂载磁盘镜像").unwrap();
+    app.clear("text:/rw-disk\\.img/").unwrap();
+    app.type_text("text:/macos-disk\\.dmg/", "/data/readonly.dmg")
+        .unwrap();
+    app.wait_for("text:当前镜像格式（.dmg / .iso / .cdr）仅支持只读挂载，已自动锁定为只读模式。")
+        .unwrap();
+    let _ = app.press("role:radio[读写模式] >> nth=0");
+    app.press("text:挂载镜像").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().mount_requests.len() < 3 && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.mount_requests.len(), 3);
+        assert_eq!(st.mount_requests[2].target, "/data/readonly.dmg");
+        assert_eq!(st.mount_requests[2].read_only, Some(true));
+        assert_eq!(st.mount_requests[2].engine.as_deref(), Some("auto"));
+    }
 }
 
 #[test]
@@ -883,11 +979,12 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
         .join(format!("ui-real-engine-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&tmp_dir).unwrap();
 
-    // Prepare a synthetic QCOW2 image that the real native RO engine must reject cleanly.
+    // Prepare a synthetic AES-encrypted QCOW2 image that the real backend rejects cleanly.
     let fake_qcow2 = tmp_dir.join("unsupported.qcow2");
     let mut qcow2_bytes = vec![0u8; 4096];
     qcow2_bytes[0..4].copy_from_slice(b"QFI\xfb");
     qcow2_bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+    qcow2_bytes[32..36].copy_from_slice(&1u32.to_be_bytes());
     fs::write(&fake_qcow2, &qcow2_bytes).unwrap();
 
     let engine = NativeEngineHandle::start_with_options(NativeEngineOptions {
@@ -938,23 +1035,21 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
     )
     .unwrap();
 
-    // 2. Pick synthetic QCOW2 via native file picker -> select Native RO -> submit ->
-    //    real engine transitions mount asynchronously to Error -> UI displays real backend error!
+    // 2. Pick synthetic encrypted QCOW2 via native file picker -> defaults to Read-Only mode ->
+    //    submit -> real engine rejects unsupported format cleanly -> UI displays real backend error!
     app.on_pick_paths(vec![fake_qcow2.clone()]);
     app.press("text:磁盘镜像").unwrap();
     app.wait_for("text:+ 挂载镜像文件").unwrap();
     app.press("text:+ 挂载镜像文件").unwrap();
     app.wait_for("text:挂载磁盘镜像").unwrap();
-    app.press("role:radio[原生只读] >> nth=0").unwrap();
+    app.wait_for("role:radio[只读模式] >> nth=0").unwrap();
     app.press("text:挂载镜像").unwrap();
 
-    // Poll manual clock so UI fetches real async error state from NativeEngineHandle.
-    wait_for_any(&mut app, &["text:挂载失败"]);
-    app.wait_for("text:/QCOW2/").unwrap();
+    wait_for_any(&mut app, &["text:/QCOW2/"]);
 
-    // 3. Dismiss failed mount entry cleanly.
-    app.press("text:移除").unwrap();
-    app.wait_for_gone("text:挂载失败", Duration::from_secs(2))
+    // 3. Close modal cleanly.
+    app.press("text:取消").unwrap();
+    app.wait_for_gone("text:挂载磁盘镜像", Duration::from_secs(2))
         .unwrap();
 
     adapter.shutdown();

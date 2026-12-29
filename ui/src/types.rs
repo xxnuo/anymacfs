@@ -74,44 +74,44 @@ impl EngineMode {
     pub const fn label(self, lang: crate::i18n::Lang) -> &'static str {
         match (lang, self) {
             (crate::i18n::Lang::Zh, Self::Auto) => "自动",
-            (crate::i18n::Lang::Zh, Self::Native) => "原生只读",
-            (crate::i18n::Lang::Zh, Self::Vm) => "macOS 虚拟机",
+            (crate::i18n::Lang::Zh, Self::Native) => "开源 Rust 只读驱动",
+            (crate::i18n::Lang::Zh, Self::Vm) => "原版 macOS 驱动",
             (crate::i18n::Lang::En, Self::Auto) => "Auto",
-            (crate::i18n::Lang::En, Self::Native) => "Native RO",
-            (crate::i18n::Lang::En, Self::Vm) => "macOS VM",
+            (crate::i18n::Lang::En, Self::Native) => "Rust RO Driver",
+            (crate::i18n::Lang::En, Self::Vm) => "macOS Driver",
         }
     }
 
     pub const fn short_label(self, lang: crate::i18n::Lang) -> &'static str {
         match (lang, self) {
             (crate::i18n::Lang::Zh, Self::Auto) => "自动",
-            (crate::i18n::Lang::Zh, Self::Native) => "原生只读",
-            (crate::i18n::Lang::Zh, Self::Vm) => "虚拟机",
+            (crate::i18n::Lang::Zh, Self::Native) => "开源 Rust 只读驱动",
+            (crate::i18n::Lang::Zh, Self::Vm) => "原版 macOS 驱动",
             (crate::i18n::Lang::En, Self::Auto) => "Auto",
-            (crate::i18n::Lang::En, Self::Native) => "Native RO",
-            (crate::i18n::Lang::En, Self::Vm) => "VM",
+            (crate::i18n::Lang::En, Self::Native) => "Rust RO Driver",
+            (crate::i18n::Lang::En, Self::Vm) => "macOS Driver",
         }
     }
 
     pub const fn description(self, lang: crate::i18n::Lang) -> &'static str {
         match (lang, self) {
             (crate::i18n::Lang::Zh, Self::Auto) => {
-                "只读挂载时优先尝试免虚拟机原生引擎，不支持时自动回退到 macOS 虚拟机。"
+                "只读模式优先使用开源 Rust 只读驱动，遇到特殊格式时自动兼容回退。"
             }
             (crate::i18n::Lang::Zh, Self::Native) => {
-                "免启动虚拟机、仅只读挂载（内存占用极低，不支持的格式直接报错）。"
+                "仅使用开源 Rust 只读驱动：内存占用低，仅支持只读挂载。"
             }
             (crate::i18n::Lang::Zh, Self::Vm) => {
-                "始终使用 macOS 虚拟机挂载（支持读写与全部兼容格式）。"
+                "使用原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写。"
             }
             (crate::i18n::Lang::En, Self::Auto) => {
-                "Tries the VM-less native engine for read-only mounts and falls back to the macOS VM if unsupported."
+                "Prefers the open-source Rust read-only driver for read-only mounts and falls back automatically when needed."
             }
             (crate::i18n::Lang::En, Self::Native) => {
-                "No VM startup, read-only only (minimal memory; unsupported formats return an error)."
+                "Open-source Rust read-only driver only: low memory, read-only mounts."
             }
             (crate::i18n::Lang::En, Self::Vm) => {
-                "Always use the macOS VM (supports read-write and full format compatibility)."
+                "Native macOS driver: safe full read/write with slightly higher memory usage."
             }
         }
     }
@@ -122,10 +122,60 @@ pub fn engine_badge_label(
     lang: crate::i18n::Lang,
 ) -> Option<&'static str> {
     match engine.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("native") => Some(lang.pick("原生只读", "Native RO")),
-        Some("vm") => Some("macOS VM"),
-        Some("mixed") => Some(lang.pick("混合引擎", "Mixed")),
+        Some("native") => Some(lang.pick("开源 Rust 只读驱动", "Rust RO Driver")),
+        Some("vm") => Some(lang.pick("原版 macOS 驱动", "macOS Driver")),
+        Some("mixed") => Some(lang.pick("混合驱动", "Mixed Drivers")),
         _ => None,
+    }
+}
+
+pub const fn mount_mode_label(read_only: bool, lang: crate::i18n::Lang) -> &'static str {
+    if read_only {
+        lang.pick("只读模式", "Read-Only")
+    } else {
+        lang.pick("读写模式", "Read-Write")
+    }
+}
+
+pub const fn mount_mode_summary(read_only: bool, lang: crate::i18n::Lang) -> &'static str {
+    if read_only {
+        lang.pick(
+            "开源 Rust 只读驱动：内存占用低",
+            "Open-source Rust read-only driver: low memory",
+        )
+    } else {
+        lang.pick(
+            "原版 macOS 完整驱动：安全但内存占用稍高",
+            "Native macOS driver: safe, slightly higher memory",
+        )
+    }
+}
+
+pub const fn mount_mode_option_label(read_only: bool, lang: crate::i18n::Lang) -> &'static str {
+    if read_only {
+        lang.pick(
+            "只读模式（开源 Rust 只读驱动：内存占用低）",
+            "Read-Only (Open-source Rust read-only driver: low memory)",
+        )
+    } else {
+        lang.pick(
+            "读写模式（原版 macOS 完整驱动：安全但内存占用稍高）",
+            "Read-Write (Native macOS driver: safe, slightly higher memory)",
+        )
+    }
+}
+
+pub const fn mount_mode_description(read_only: bool, lang: crate::i18n::Lang) -> &'static str {
+    if read_only {
+        lang.pick(
+            "只读模式（开源 Rust 只读驱动：内存占用低，打开迅速，仅查看和拷贝文件）。",
+            "Read-Only (Open-source Rust read-only driver: low memory, instant mount for browsing and copying).",
+        )
+    } else {
+        lang.pick(
+            "读写模式（原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写）。",
+            "Read-Write (Native macOS driver: safe full read/write with slightly higher memory usage).",
+        )
     }
 }
 
@@ -695,12 +745,56 @@ mod tests {
         assert_eq!(EngineMode::from_api_str(Some("unknown")), EngineMode::Auto);
         assert_eq!(EngineMode::from_api_str(None), EngineMode::Auto);
 
-        assert_eq!(engine_badge_label(Some("native"), Lang::Zh), Some("原生只读"));
-        assert_eq!(engine_badge_label(Some("native"), Lang::En), Some("Native RO"));
-        assert_eq!(engine_badge_label(Some("vm"), Lang::En), Some("macOS VM"));
-        assert_eq!(engine_badge_label(Some("mixed"), Lang::Zh), Some("混合引擎"));
-        assert_eq!(engine_badge_label(Some("mixed"), Lang::En), Some("Mixed"));
+        assert_eq!(
+            engine_badge_label(Some("native"), Lang::Zh),
+            Some("开源 Rust 只读驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("native"), Lang::En),
+            Some("Rust RO Driver")
+        );
+        assert_eq!(
+            engine_badge_label(Some("vm"), Lang::Zh),
+            Some("原版 macOS 驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("vm"), Lang::En),
+            Some("macOS Driver")
+        );
+        assert_eq!(
+            engine_badge_label(Some("mixed"), Lang::Zh),
+            Some("混合驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("mixed"), Lang::En),
+            Some("Mixed Drivers")
+        );
         assert_eq!(engine_badge_label(Some("other"), Lang::En), None);
+
+        assert_eq!(mount_mode_label(true, Lang::Zh), "只读模式");
+        assert_eq!(mount_mode_label(false, Lang::Zh), "读写模式");
+        assert_eq!(mount_mode_label(true, Lang::En), "Read-Only");
+        assert_eq!(mount_mode_label(false, Lang::En), "Read-Write");
+        assert_eq!(
+            mount_mode_summary(true, Lang::Zh),
+            "开源 Rust 只读驱动：内存占用低"
+        );
+        assert_eq!(
+            mount_mode_summary(false, Lang::Zh),
+            "原版 macOS 完整驱动：安全但内存占用稍高"
+        );
+        assert_eq!(
+            mount_mode_description(true, Lang::Zh),
+            "只读模式（开源 Rust 只读驱动：内存占用低，打开迅速，仅查看和拷贝文件）。"
+        );
+        assert_eq!(
+            mount_mode_description(false, Lang::Zh),
+            "读写模式（原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写）。"
+        );
+        assert!(!mount_mode_option_label(true, Lang::En).is_empty());
+        assert!(!mount_mode_option_label(false, Lang::En).is_empty());
+        assert!(!mount_mode_description(true, Lang::En).is_empty());
+        assert!(!mount_mode_description(false, Lang::En).is_empty());
         assert!(is_native_engine(Some(" Native ")));
         assert!(!is_native_engine(Some("vm")));
         assert!(!is_native_engine(None));

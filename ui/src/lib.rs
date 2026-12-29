@@ -738,7 +738,7 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
                         if !connected.get() {
                             lang.pick("离线", "Offline")
                         } else if res.get().vm_running {
-                            lang.pick("VM 运行中", "VM Active")
+                            lang.pick("macOS 驱动运行中", "macOS Driver Active")
                         } else {
                             let has_native = store.status.with(|s| {
                                 types::is_native_engine(s.engine.as_deref())
@@ -748,7 +748,7 @@ fn sidebar_resource_panel(store: AppStore) -> AnyElement {
                                     })
                             });
                             if has_native {
-                                lang.pick("原生只读", "Native RO")
+                                lang.pick("开源 Rust 只读驱动", "Rust RO Driver")
                             } else {
                                 lang.pick("待机", "Standby")
                             }
@@ -2136,7 +2136,7 @@ mod tests {
         app.press("text:Stream VMDK").unwrap();
         app.wait_for("text:VMDK").unwrap();
         app.wait_for("text:格式只读").unwrap();
-        app.wait_for("text:该格式仅支持只读挂载（streamOptimized），已锁定为只读保护模式。")
+        app.wait_for("text:该格式仅支持只读挂载（streamOptimized），已锁定为只读模式。")
             .unwrap();
 
         // VHDX: format badge, no readonly lock notice.
@@ -2815,7 +2815,7 @@ mod tests {
 
         let mut app = start_headless::<ResourceHarness>(Viewport::new(px(1060.0), px(680.0)));
         app.wait_for("text:资源占用").unwrap();
-        app.wait_for("text:VM 运行中").unwrap();
+        app.wait_for("text:macOS 驱动运行中").unwrap();
         app.wait_for("text:12.5%").unwrap();
         app.wait_for("text:1.12 GiB").unwrap();
         app.wait_for("text:R 294 MiB/s · W 0 B/s").unwrap();
@@ -3690,12 +3690,30 @@ mod tests {
         assert_eq!(EngineMode::from_api_str(Some("vm")), EngineMode::Vm);
         assert_eq!(EngineMode::from_api_str(Some("unknown")), EngineMode::Auto);
 
-        assert_eq!(engine_badge_label(Some("native"), Lang::Zh), Some("原生只读"));
-        assert_eq!(engine_badge_label(Some("native"), Lang::En), Some("Native RO"));
-        assert_eq!(engine_badge_label(Some("vm"), Lang::Zh), Some("macOS VM"));
-        assert_eq!(engine_badge_label(Some("vm"), Lang::En), Some("macOS VM"));
-        assert_eq!(engine_badge_label(Some("mixed"), Lang::Zh), Some("混合引擎"));
-        assert_eq!(engine_badge_label(Some("mixed"), Lang::En), Some("Mixed"));
+        assert_eq!(
+            engine_badge_label(Some("native"), Lang::Zh),
+            Some("开源 Rust 只读驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("native"), Lang::En),
+            Some("Rust RO Driver")
+        );
+        assert_eq!(
+            engine_badge_label(Some("vm"), Lang::Zh),
+            Some("原版 macOS 驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("vm"), Lang::En),
+            Some("macOS Driver")
+        );
+        assert_eq!(
+            engine_badge_label(Some("mixed"), Lang::Zh),
+            Some("混合驱动")
+        );
+        assert_eq!(
+            engine_badge_label(Some("mixed"), Lang::En),
+            Some("Mixed Drivers")
+        );
 
         // MountRequest omits engine when None, serializes string when Some.
         let req_none = MountRequest {
@@ -3750,7 +3768,7 @@ mod tests {
                 Ok(BackendReply {
                     status: 200,
                     content_type: "application/json".to_owned(),
-                    body: br#"{"phase":"idle","default_engine":"auto","mounts":[],"disks":[]}"#
+                    body: br#"{"phase":"idle","default_engine":"auto","mounts":[],"disks":[{"path":"/dev/sdc","model":"MacBackup","size_bytes":500000000000,"usb_external":true,"has_apple_fs":true}]}"#
                         .to_vec(),
                 })
             }
@@ -3787,10 +3805,10 @@ mod tests {
 
         let mut app = start_headless::<EngineSelectHarness>(Viewport::new(px(1060.0), px(680.0)));
         app.wait_for("text:MacBackup").unwrap();
-        // Switch engine to 原生只读 from host disk header.
-        app.wait_for("text:原生只读").unwrap();
-        app.press("text:原生只读").unwrap();
-        app.wait_for("text:已选择原生只读引擎：免启动虚拟机，仅支持只读挂载。")
+        // Default mode is Read-Only -> mounts with read_only=true, engine="auto".
+        app.wait_for("role:radio[只读模式]").unwrap();
+        app.wait_for("role:radio[读写模式]").unwrap();
+        app.wait_for("text:只读模式（开源 Rust 只读驱动：内存占用低，打开迅速，仅查看和拷贝文件）。")
             .unwrap();
         app.press("text:挂载硬盘").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3798,30 +3816,52 @@ mod tests {
             let _ = app.settle();
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].get("engine").and_then(|v| v.as_str()), Some("native"));
-        assert_eq!(reqs[0].get("read_only").and_then(|v| v.as_bool()), Some(true));
-        drop(reqs);
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].get("engine").and_then(|v| v.as_str()), Some("auto"));
+            assert_eq!(reqs[0].get("read_only").and_then(|v| v.as_bool()), Some(true));
+        }
 
-        // Dismiss the mount-started toast overlaid on the header before opening settings.
+        // Dismiss the mount-started toast overlaid on the header.
         app.wait_for("text:mounted").unwrap();
         app.press("role:button[Dismiss notification]").unwrap();
         app.wait_for_gone("text:mounted", std::time::Duration::from_millis(500))
             .unwrap();
 
-        // Settings view also reflects 原生只读 selection and hint.
-        app.press("text:设置与日志").unwrap();
-        app.wait_for("text:挂载引擎").unwrap();
-        app.wait_for("text:已选原生只读：免启动虚拟机，所有新挂载将强制为只读模式。")
+        // Switch to Read-Write mode -> mounts with read_only=false, engine="vm".
+        app.press("role:radio[读写模式]").unwrap();
+        app.wait_for("text:读写模式（原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写）。")
             .unwrap();
-        // Switch to macOS 虚拟机.
-        app.press("text:macOS 虚拟机").unwrap();
-        app.wait_for_gone(
-            "text:已选原生只读：免启动虚拟机，所有新挂载将强制为只读模式。",
-            std::time::Duration::from_millis(80),
-        )
-        .unwrap();
+        app.press("text:挂载硬盘").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while captured.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[1].get("engine").and_then(|v| v.as_str()), Some("vm"));
+            assert_eq!(reqs[1].get("read_only").and_then(|v| v.as_bool()), Some(false));
+        }
+
+        app.wait_for("text:mounted").unwrap();
+        app.press("role:button[Dismiss notification]").unwrap();
+        app.wait_for_gone("text:mounted", std::time::Duration::from_millis(500))
+            .unwrap();
+
+        // Settings view shows Default Mount Mode card with the two clear modes.
+        app.press("text:设置与日志").unwrap();
+        app.wait_for("text:默认挂载模式").unwrap();
+        app.wait_for("text:只读模式（开源 Rust 只读驱动：内存占用低）")
+            .unwrap();
+        app.wait_for("text:读写模式（原版 macOS 完整驱动：安全但内存占用稍高）")
+            .unwrap();
+        app.press("role:radio[读写模式（原版 macOS 完整驱动：安全但内存占用稍高）]")
+            .unwrap();
+        app.wait_for("text:读写模式（原版 macOS 完整驱动：安全但内存占用稍高，支持完整文件读写）。")
+            .unwrap();
     }
 
     #[test]
@@ -3885,21 +3925,21 @@ mod tests {
 
         let mut app = start_headless::<EngineBadgeHarness>(Viewport::new(px(1060.0), px(680.0)));
         app.wait_for("text:NativeDisk").unwrap();
-        app.wait_for("text:原生只读 >> nth=0").unwrap();
+        app.wait_for("text:开源 Rust 只读驱动 >> nth=0").unwrap();
         app.wait_for("text:切回实时只读卷").unwrap();
         app.wait_for("text:安全弹出").unwrap();
-        app.wait_for("text:挂载引擎").unwrap();
+        app.wait_for("text:驱动方式").unwrap();
 
         // Volume detail exposes engine badge and APFS snapshots panel.
         app.press("text:TestPlain >> nth=0").unwrap();
         app.wait_for("text:APFS 快照").unwrap();
-        app.wait_for("text:原生只读 >> nth=0").unwrap();
+        app.wait_for("text:开源 Rust 只读驱动 >> nth=0").unwrap();
 
-        // VM mount shows macOS VM badge.
+        // VM mount shows 原版 macOS 驱动 badge.
         app.press("text:VmDisk").unwrap();
-        app.wait_for("text:macOS VM >> nth=0").unwrap();
+        app.wait_for("text:原版 macOS 驱动 >> nth=0").unwrap();
 
-        // Legacy mount with engine=None omits 挂载引擎 cell in info grid.
+        // Legacy mount with engine=None omits 驱动方式 cell in info grid.
         app.press("text:LegacyDisk").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !app.screen().texts().iter().any(|t| *t == "/mnt/legacy")
@@ -3913,13 +3953,13 @@ mod tests {
             "expected /mnt/legacy on screen, got {:?}",
             app.screen().texts()
         );
-        app.wait_for_gone("text:挂载引擎", std::time::Duration::from_millis(80))
+        app.wait_for_gone("text:驱动方式", std::time::Duration::from_millis(80))
             .unwrap();
 
-        // Switching to English renders Native RO badge.
+        // Switching to English renders Rust RO Driver badge.
         app.press("text:NativeDisk").unwrap();
         app.press("text:语言: 中文").unwrap();
-        app.wait_for("text:Native RO >> nth=0").unwrap();
+        app.wait_for("text:Rust RO Driver >> nth=0").unwrap();
         app.wait_for("text:Return to live volume (RO)").unwrap();
 
         // Tray popup shows engine badges when present.
@@ -3952,7 +3992,7 @@ mod tests {
             "en-US",
         );
         tray_app.wait_for("text:NativeDisk").unwrap();
-        tray_app.wait_for("text:Native RO").unwrap();
+        tray_app.wait_for("text:Rust RO Driver").unwrap();
     }
 
     #[test]
