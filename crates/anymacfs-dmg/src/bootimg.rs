@@ -139,8 +139,15 @@ fn find_macserial_bin(opencore_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn try_macserial(bin: &Path, model: &str) -> Result<(String, String)> {
-    let out = Command::new(bin)
-        .args(["--num", "1", "--model", model])
+    let mut cmd = Command::new(bin);
+    cmd.args(["--num", "1", "--model", model]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
         .output()
         .map_err(|e| DmgError::BootImg(format!("failed running {}: {e}", bin.display())))?;
 

@@ -1621,23 +1621,33 @@ impl LiveWebController {
         })
         .map_err(|e| WebControllerError::Internal(format!("准备启动引导镜像失败: {e}")))?;
 
-        let has_snapshot = cfg!(target_os = "linux")
+        let effective_fast_boot = mount_cfg.fast_boot
+            && (!cfg!(target_os = "windows") || qemu::windows_fast_boot_enabled());
+        let has_snapshot = effective_fast_boot
             && qemu::snapshot::list_snapshots(&mount_cfg.cache_dir)
                 .ok()
                 .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
-        if cfg!(target_os = "linux") && mount_cfg.fast_boot && has_snapshot {
+        if effective_fast_boot && has_snapshot {
             self.set_session_stage(
                 session,
                 "restoring_snapshot",
-                "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
+                if cfg!(target_os = "windows") {
+                    "正在从极速快照热恢复存储引擎（约 2~5 秒）..."
+                } else {
+                    "正在从极速快照热恢复存储引擎（约 1~2 秒）..."
+                },
                 45,
             )
             .await;
-        } else if cfg!(target_os = "linux") && mount_cfg.fast_boot {
+        } else if effective_fast_boot {
             self.set_session_stage(
                 session,
                 "building_snapshot",
-                "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
+                if cfg!(target_os = "windows") {
+                    "正在首次初始化极速启动快照（仅首次约 1~2 分钟，后续秒开）..."
+                } else {
+                    "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）..."
+                },
                 42,
             )
             .await;

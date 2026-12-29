@@ -1854,6 +1854,14 @@ pub fn build_qemu_args(
     spec: &QemuLaunchSpec,
     probes: &HostProbes,
 ) -> Result<Vec<String>, QemuArgsError> {
+    build_qemu_args_with_whpx_migration(spec, probes, false)
+}
+
+pub fn build_qemu_args_with_whpx_migration(
+    spec: &QemuLaunchSpec,
+    probes: &HostProbes,
+    whpx_migration: bool,
+) -> Result<Vec<String>, QemuArgsError> {
     for (label, p) in [
         ("OVMF_CODE", &spec.ovmf_code),
         ("OVMF_VARS", &spec.ovmf_vars),
@@ -1899,23 +1907,29 @@ pub fn build_qemu_args(
     }
 
     // Base machine & headless settings
-    let mut machine_arg = {
+    let (mut machine_arg, use_separate_whpx_accel) = {
         #[cfg(target_os = "windows")]
         {
             if probes.kvm_available {
-                "q35,accel=whpx,kernel-irqchip=on".to_string()
+                if whpx_migration {
+                    ("q35".to_string(), true)
+                } else {
+                    ("q35,accel=whpx,kernel-irqchip=on".to_string(), false)
+                }
             } else {
-                "q35,accel=tcg".to_string()
+                ("q35,accel=tcg".to_string(), false)
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = whpx_migration;
             let accel = if probes.kvm_available { "kvm" } else { "tcg" };
-            if probes.kvm_available {
+            let m = if probes.kvm_available {
                 "q35,accel=kvm,kernel-irqchip=on".to_string()
             } else {
                 format!("q35,accel={accel}")
-            }
+            };
+            (m, false)
         }
     };
     if spec.ram_file.is_some() {
@@ -1923,6 +1937,10 @@ pub fn build_qemu_args(
     }
     args.push("-machine".into());
     args.push(machine_arg);
+    if use_separate_whpx_accel {
+        args.push("-accel".into());
+        args.push("whpx,kernel-irqchip=on,migration=on".into());
+    }
 
     args.extend([
         "-global".into(),

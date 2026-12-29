@@ -35,16 +35,23 @@ pub enum SnapshotMode {
     /// (`share=off,readonly=on,rom=off`) + QMP `x-ignore-shared` (`vmstate.bin`, ~2.5 MiB).
     /// Restores in ~60-90 ms with zero streaming decompression.
     SharedRam,
+    /// Uncompressed QEMU `file:vmstate.bin` paused-snapshot migration stream (used on Windows
+    /// WHPX with patched QEMU 11.2+ `-accel whpx,kernel-irqchip=on,migration=on`).
+    File,
     /// Legacy streaming zstd (`vmstate.zst`) fallback (`ANYMACFS_SNAPSHOT_MODE=zstd`).
     Zstd,
 }
 
 impl SnapshotMode {
+    #[cfg(target_os = "windows")]
+    pub const DEFAULT: Self = Self::File;
+    #[cfg(not(target_os = "windows"))]
     pub const DEFAULT: Self = Self::SharedRam;
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SharedRam => "shared-ram",
+            Self::File => "file",
             Self::Zstd => "zstd",
         }
     }
@@ -52,6 +59,7 @@ impl SnapshotMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "shared-ram" | "shared" | "cow" | "ram" | "mmap" => Some(Self::SharedRam),
+            "file" | "vmstate" => Some(Self::File),
             "zstd" | "stream" | "legacy" => Some(Self::Zstd),
             _ => None,
         }
@@ -238,7 +246,7 @@ impl SnapshotExpectation {
     pub fn to_meta(&self) -> SnapshotMeta {
         let ram_bytes = match self.snapshot_mode {
             SnapshotMode::SharedRam => Some(self.expected_ram_bytes()),
-            SnapshotMode::Zstd => None,
+            SnapshotMode::File | SnapshotMode::Zstd => None,
         };
         let target_sector_size = if is_unified_virtio_blk_swap_layout(self.device_layout.as_deref()) {
             None
@@ -541,6 +549,13 @@ pub fn validate_snapshot(dir: &Path, expected: &SnapshotExpectation) -> Result<S
                 }
             }
         }
+        SnapshotMode::File => {
+            let vmstate_meta = fs::metadata(&paths.vmstate_bin)
+                .map_err(|e| format!("missing {VMSTATE_BIN_FILENAME}: {e}"))?;
+            if !vmstate_meta.is_file() || vmstate_meta.len() == 0 {
+                return Err(format!("{VMSTATE_BIN_FILENAME} is missing or empty"));
+            }
+        }
         SnapshotMode::Zstd => {
             let vmstate_meta = fs::metadata(&paths.vmstate_zst)
                 .map_err(|e| format!("missing {VMSTATE_FILENAME}: {e}"))?;
@@ -688,16 +703,23 @@ pub fn list_snapshots(cache_dir: &Path) -> Result<Vec<SnapshotInfo>, SnapshotErr
             .map(|m| m.len())
             .unwrap_or(0);
 
-        let is_shared_ram = meta
-            .as_ref()
-            .and_then(|m| m.snapshot_mode)
-            .map(|mode| mode == SnapshotMode::SharedRam)
-            .unwrap_or(bin_bytes > 0 && ram_bytes > 0);
-
-        let (state_present, vmstate_bytes) = if is_shared_ram {
-            (bin_bytes > 0 && ram_bytes > 0, bin_bytes.saturating_add(ram_bytes))
-        } else {
-            (zst_bytes > 0, zst_bytes)
+        let snap_mode = meta.as_ref().and_then(|m| m.snapshot_mode);
+        let (state_present, vmstate_bytes) = match snap_mode {
+            Some(SnapshotMode::SharedRam) => (
+                bin_bytes > 0 && ram_bytes > 0,
+                bin_bytes.saturating_add(ram_bytes),
+            ),
+            Some(SnapshotMode::File) => (bin_bytes > 0, bin_bytes),
+            Some(SnapshotMode::Zstd) => (zst_bytes > 0, zst_bytes),
+            None => {
+                if bin_bytes > 0 && ram_bytes > 0 {
+                    (true, bin_bytes.saturating_add(ram_bytes))
+                } else if bin_bytes > 0 {
+                    (true, bin_bytes)
+                } else {
+                    (zst_bytes > 0, zst_bytes)
+                }
+            }
         };
 
         let complete_files = state_present
@@ -984,9 +1006,17 @@ pub fn build_restore_incoming_uri(vmstate_path: &Path) -> String {
     build_restore_incoming_uri_with_exe(&exe, vmstate_path)
 }
 
-/// Builds a QEMU `file:` migration URI for `x-ignore-shared` (`vmstate.bin`) save/restore.
+/// Builds a QEMU `file:` migration URI for `vmstate.bin` save/restore (normalizing Windows
+/// backslashes to forward slashes so QEMU's QAPI URI parser accepts the path cleanly).
 pub fn build_file_migrate_uri(vmstate_bin_path: &Path) -> String {
-    format!("file:{}", vmstate_bin_path.display())
+    #[cfg(target_os = "windows")]
+    {
+        format!("file:{}", vmstate_bin_path.to_string_lossy().replace('\\', "/"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("file:{}", vmstate_bin_path.display())
+    }
 }
 
 /// Best-effort sets `FS_NOCOW_FL` (`chattr +C`) on `dir` so newly created `ram.bin` avoids
@@ -1203,10 +1233,15 @@ pub fn check_zstd_available() -> Result<(), SnapshotError> {
 }
 
 pub fn probe_qemu_version(qemu_bin: &Path) -> Option<String> {
-    let out = Command::new(qemu_bin)
-        .arg("--version")
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(qemu_bin);
+    cmd.arg("--version");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1603,7 +1638,11 @@ mod tests {
         let err_sz = validate_snapshot(&snap_dir, &exp).unwrap_err();
         assert!(err_sz.contains("size mismatch"), "unexpected: {err_sz}");
 
+        #[cfg(target_os = "windows")]
+        assert_eq!(SnapshotMode::DEFAULT, SnapshotMode::File);
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(SnapshotMode::DEFAULT, SnapshotMode::SharedRam);
+        assert_eq!(SnapshotMode::parse("file"), Some(SnapshotMode::File));
         assert_eq!(SnapshotMode::parse("zstd"), Some(SnapshotMode::Zstd));
         assert_eq!(
             SnapshotMode::parse("shared-ram"),

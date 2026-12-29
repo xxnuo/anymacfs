@@ -34,9 +34,11 @@ use crate::config::is_container_env;
 use crate::config::{DiskBus, RuntimeConfig};
 use crate::disk::try_set_nocow;
 use crate::net::{AgentEndpoint, AgentPool, NetMode, RpcError, TapHandle};
+#[cfg(test)]
+use args::build_qemu_args;
 use args::{
     build_blockdev_add_for_node, build_hotplug_blockdev_add, build_hotplug_device_adds,
-    build_qemu_args, build_ro_overlay_blockdev_add, build_slot_reopen_option,
+    build_qemu_args_with_whpx_migration, build_ro_overlay_blockdev_add, build_slot_reopen_option,
     create_ephemeral_ro_qcow2_overlay, fast_slot_null_node, fast_slot_raw_node,
     fast_slot_serial, is_block_device, normalize_cpu_cores, probe_block_sector_sizes,
     probe_host, resolve_recovery_raw_path, select_target_aio_and_cache_with_probes, HostProbes,
@@ -47,14 +49,14 @@ use args::{
 use qmp::{QmpClient, QmpError};
 #[cfg(target_os = "linux")]
 use snapshot::{
-    check_zstd_available, normalize_snapshot_sector_size, peek_snapshot_vsock_cid,
-    probe_dir_avail_bytes, probe_qemu_version, snapshot_dir_for_hotplug_bus, snapshots_root,
-    validate_snapshot,
+    copy_staged_ram_to_readonly, finalize_ram_file_readonly, probe_dir_avail_bytes,
+    validate_x_ignore_shared_vmstate_size,
 };
 use snapshot::{
-    build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri, copy_file_atomic,
-    copy_staged_ram_to_readonly, finalize_ram_file_readonly, net_vsock_cid, read_snapshot_token,
-    set_dir_nocow, validate_x_ignore_shared_vmstate_size, write_snapshot_meta_atomic,
+    build_file_migrate_uri, build_restore_incoming_uri, build_save_migrate_uri,
+    check_zstd_available, copy_file_atomic, net_vsock_cid, normalize_snapshot_sector_size,
+    peek_snapshot_vsock_cid, probe_qemu_version, read_snapshot_token, set_dir_nocow,
+    snapshot_dir_for_hotplug_bus, snapshots_root, validate_snapshot, write_snapshot_meta_atomic,
     write_snapshot_token_atomic, SnapshotError, SnapshotExpectation, SnapshotMode, SnapshotPaths,
     RAM_FILENAME, VMSTATE_BIN_FILENAME, VMSTATE_FILENAME,
 };
@@ -522,10 +524,22 @@ impl QemuVm {
             .map(|t| target_logical_block_size_for_sector_sizes(probe_block_sector_sizes(Path::new(t))))
             .unwrap_or(512);
 
-        // Windows M1/M2 disables FAST_BOOT snapshots by default until WHPX snapshots are validated.
+        let qemu_bin = cfg.resolve_qemu_bin();
+        #[cfg(target_os = "windows")]
+        let qemu_datadir = cfg.resolve_qemu_datadir();
+
+        // On Windows, WHPX paused-snapshot migration (`-accel whpx,kernel-irqchip=on,migration=on`)
+        // is opt-in via `ANYMACFS_WIN_FAST_BOOT=1` while guest post-restore stability is finalized;
+        // default to reliable cold boot + hotplug-ready shared VM on Windows.
+        #[cfg(target_os = "windows")]
+        let whpx_fast_boot_ready = cfg.fast_boot
+            && windows_fast_boot_enabled()
+            && probe_whpx_migration_supported(&qemu_bin, qemu_datadir.as_deref());
+        #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+        let whpx_fast_boot_ready = false;
+
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = cfg!(target_os = "linux") && cfg.fast_boot;
+        if !whpx_fast_boot_ready {
             let attach_hotplug_bus =
                 should_attach_hotplug_bus(attach_initial_target, cfg.target.is_some());
             let vm = Self::launch_internal(
@@ -540,15 +554,27 @@ impl QemuVm {
                 None,
             )
             .await?;
-            Ok((vm, false))
+            return Ok((vm, false));
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            let snap_sector_size =
-                normalize_snapshot_sector_size(hotplug_bus.tag(), raw_target_sector_size);
+        let snap_sector_size =
+            normalize_snapshot_sector_size(hotplug_bus.tag(), raw_target_sector_size);
 
-        let snap_mode = SnapshotMode::selected();
+        let snap_mode = {
+            let selected = SnapshotMode::selected();
+            #[cfg(target_os = "windows")]
+            {
+                if selected == SnapshotMode::SharedRam {
+                    SnapshotMode::File
+                } else {
+                    selected
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                selected
+            }
+        };
         if snap_mode == SnapshotMode::Zstd {
             check_zstd_available()?;
         }
@@ -566,7 +592,6 @@ impl QemuVm {
             hotplug_bus.tag(),
             raw_target_sector_size,
         );
-        let qemu_bin = cfg.resolve_qemu_bin();
         let qemu_ver = probe_qemu_version(&qemu_bin);
 
         let preferred_cid = peek_snapshot_vsock_cid(&snap_dir);
@@ -647,14 +672,18 @@ impl QemuVm {
         // For `SharedRam`, stage `memory-backend-file,share=on` on in-RAM `tmpfs` (`/dev/shm`
         // or a private root-mounted `tmpfs`) so QEMU sets `RAM_NAMED_FILE` (required for
         // `x-ignore-shared` ~2.4 MiB `vmstate.bin`) with ZERO btrfs mmap writeback during boot.
+        #[cfg(target_os = "linux")]
         let mut ram_stage = if snap_mode == SnapshotMode::SharedRam {
             Some(RamStageGuard::prepare(&cfg.run_dir, &snap_dir, cfg.ram_mib)?)
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
         let save_ram_backend = ram_stage
             .as_ref()
             .map(|s| RamBackendSpec::FileShare(s.ram_path().to_path_buf()));
+        #[cfg(not(target_os = "linux"))]
+        let save_ram_backend: Option<RamBackendSpec> = None;
 
         let mut vm = Self::launch_internal(
             cfg,
@@ -678,9 +707,10 @@ impl QemuVm {
             Err(QemuError::AgentRpc(RpcError::Timeout(reason))) => {
                 warn!(
                     reason = %reason,
-                    "FAST_BOOT cold-boot agent wait timed out (110s); retrying once"
+                    "FAST_BOOT cold-boot agent wait timed out; retrying once"
                 );
                 vm.shutdown(None).await;
+                #[cfg(target_os = "linux")]
                 if let Some(ref stage) = ram_stage {
                     stage.reset_file()?;
                 }
@@ -696,7 +726,7 @@ impl QemuVm {
                     None,
                 )
                 .await?;
-                vm.wait_for_agent(Duration::from_secs(150)).await
+                vm.wait_for_agent(first_wait_timeout).await
             }
             Err(e) => Err(e),
         };
@@ -716,7 +746,7 @@ impl QemuVm {
         warm_diskarbitrationd(&pool).await;
 
         // Best-effort guest cache purge (`sync()` + `/usr/sbin/purge`) right before QMP `stop`
-        // so `ram.bin` sparse dump excludes clean UBC cache pages.
+        // so `ram.bin` / `vmstate.bin` excludes clean UBC cache pages.
         prepare_guest_snapshot_best_effort(&pool).await;
 
         // Close probe connections before freezing VM RAM so the snapshot contains zero stale client sockets.
@@ -733,51 +763,104 @@ impl QemuVm {
 
         match snap_mode {
             SnapshotMode::SharedRam => {
-                let stage = ram_stage
-                    .take()
-                    .expect("ram_stage must be prepared for SharedRam");
-                let saved_cid = match save_vm_snapshot_shared_ram(
+                #[cfg(target_os = "linux")]
+                {
+                    let stage = ram_stage
+                        .take()
+                        .expect("ram_stage must be prepared for SharedRam");
+                    let saved_cid = match save_vm_snapshot_shared_ram(
+                        &mut vm,
+                        qmp,
+                        cfg,
+                        boot_img,
+                        &snap_dir,
+                        stage,
+                        qemu_ver,
+                        hotplug_bus,
+                        snap_sector_size,
+                    )
+                    .await
+                    {
+                        Ok(cid) => cid,
+                        Err(e) => {
+                            vm.shutdown(None).await;
+                            return Err(e);
+                        }
+                    };
+
+                    // Immediately restore from the read-only (`0444`) `ram.bin` via `MAP_PRIVATE` CoW
+                    // (~60-90 ms) so cached `ram.bin` is NEVER mutated.
+                    let restore_tap = setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, saved_cid)?;
+                    let mut restored = Self::try_restore_snapshot(
+                        cfg,
+                        recovery,
+                        boot_img,
+                        restore_tap,
+                        &snap_dir,
+                        snap_mode,
+                        hotplug_bus,
+                        snap_sector_size,
+                        attach_initial_target,
+                    )
+                    .await?;
+                    if attach_initial_target && hotplug_bus.is_preattached_swap() {
+                        if let Err(e) = restored.attach_initial_target_if_configured(cfg).await {
+                            restored.shutdown(None).await;
+                            return Err(e);
+                        }
+                    }
+                    Ok((restored, false))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = qmp.cont().await;
+                    Ok((vm, false))
+                }
+            }
+            SnapshotMode::File => {
+                if let Err(e) = save_vm_snapshot_file(
                     &mut vm,
-                    qmp,
+                    &mut qmp,
                     cfg,
                     boot_img,
                     &snap_dir,
-                    stage,
                     qemu_ver,
                     hotplug_bus,
                     snap_sector_size,
                 )
                 .await
                 {
-                    Ok(cid) => cid,
-                    Err(e) => {
+                    warn!(
+                        error = %e,
+                        dir = %snap_dir.display(),
+                        "FAST_BOOT file snapshot save failed; continuing with live cold-booted VM"
+                    );
+                }
+
+                if attach_initial_target && !hotplug_bus.is_preattached_swap() && cfg.target.is_some()
+                {
+                    if let Err(e) =
+                        hotplug_target_on_qmp(&mut qmp, cfg, &vm.probes, hotplug_bus).await
+                    {
                         vm.shutdown(None).await;
                         return Err(e);
                     }
-                };
+                    *vm.target_hotplugged.lock().await = true;
+                }
 
-                // Immediately restore from the read-only (`0444`) `ram.bin` via `MAP_PRIVATE` CoW
-                // (~60-90 ms) so cached `ram.bin` is NEVER mutated.
-                let restore_tap = setup_tap_for_env(cfg.agent_mtu, cfg.agent_port, saved_cid)?;
-                let mut restored = Self::try_restore_snapshot(
-                    cfg,
-                    recovery,
-                    boot_img,
-                    restore_tap,
-                    &snap_dir,
-                    snap_mode,
-                    hotplug_bus,
-                    snap_sector_size,
-                    attach_initial_target,
-                )
-                .await?;
+                if let Err(e) = qmp.cont().await {
+                    vm.shutdown(None).await;
+                    return Err(QemuError::Qmp(e));
+                }
+                drop(qmp);
+
                 if attach_initial_target && hotplug_bus.is_preattached_swap() {
-                    if let Err(e) = restored.attach_initial_target_if_configured(cfg).await {
-                        restored.shutdown(None).await;
+                    if let Err(e) = vm.attach_initial_target_if_configured(cfg).await {
+                        vm.shutdown(None).await;
                         return Err(e);
                     }
                 }
-                Ok((restored, false))
+                Ok((vm, false))
             }
             SnapshotMode::Zstd => {
                 if let Err(e) = save_vm_snapshot_zstd(
@@ -842,7 +925,6 @@ impl QemuVm {
 
                 Ok((vm, false))
             }
-        }
         }
     }
 
@@ -937,6 +1019,7 @@ impl QemuVm {
                 "defer".to_string(),
                 Some(RamBackendSpec::FileCow(paths.ram_bin.clone())),
             ),
+            SnapshotMode::File => ("defer".to_string(), None),
             SnapshotMode::Zstd => (build_restore_incoming_uri(&paths.vmstate_zst), None),
         };
         let omit_target = true;
@@ -963,6 +1046,12 @@ impl QemuVm {
                     let uri = build_file_migrate_uri(&paths.vmstate_bin);
                     qmp.migrate_incoming(&uri).await?;
                     wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(30), false)
+                        .await?;
+                }
+                SnapshotMode::File => {
+                    let uri = build_file_migrate_uri(&paths.vmstate_bin);
+                    qmp.migrate_incoming(&uri).await?;
+                    wait_for_migrate_done(&mut vm, &mut qmp, Duration::from_secs(60), false)
                         .await?;
                 }
                 SnapshotMode::Zstd => {
@@ -1029,6 +1118,15 @@ impl QemuVm {
                 guard.set_tap(tap);
                 // Copy snapshot OVMF_VARS.fd into ephemeral run_dir so original snapshot stays untouched.
                 fs::copy(snap_ovmf_vars, &run_ovmf_vars)?;
+                #[cfg(target_os = "windows")]
+                {
+                    // On Windows, `agent.img` (`virtio-blk-pci,drive=agentimg`) is part of the
+                    // migrated device tree even though `anymacfs-agent` already runs from `/tmp`
+                    // in guest RAM; create a sparse 4 MiB placeholder matching its saved geometry.
+                    let placeholder = share_9p_dir.join("agent.img");
+                    let f = File::create(&placeholder)?;
+                    f.set_len(AGENT_TAR_MIN_BYTES)?;
+                }
                 (Zeroizing::new(snap_token), Some(incoming_uri))
             }
             None => {
@@ -1149,7 +1247,14 @@ impl QemuVm {
             debug: cfg.debug,
         };
 
-        let qemu_args = build_qemu_args(&launch_spec, &probes)?;
+        #[cfg(target_os = "windows")]
+        let whpx_migration = windows_fast_boot_enabled()
+            && (fast_boot || incoming_exec.is_some())
+            && probe_whpx_migration_supported(&qemu_bin, launch_spec.qemu_datadir.as_deref());
+        #[cfg(not(target_os = "windows"))]
+        let whpx_migration = false;
+
+        let qemu_args = build_qemu_args_with_whpx_migration(&launch_spec, &probes, whpx_migration)?;
         debug!(
             bin = %qemu_bin.display(),
             args = %qemu_args.join(" "),
@@ -1169,6 +1274,13 @@ impl QemuVm {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            // Suppress Windows console window popup (`CREATE_NO_WINDOW`) when the GUI
+            // (windows_subsystem = "windows") spawns headless `qemu-system-x86_64.exe`.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            qemu_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         #[cfg(target_os = "linux")]
         {
             if let Some(enter) = guard.tap_netns_enter() {
@@ -1360,7 +1472,15 @@ impl QemuVm {
         .await;
 
         match res {
-            Ok(ok) => Ok(ok),
+            Ok(ok) => {
+                info!(
+                    net = self.net_mode().label(),
+                    configured_mtu = self.net_mode().mtu(),
+                    negotiated_mtu = ok.1.mtu,
+                    "anymacfs-agent connected and ready"
+                );
+                Ok(ok)
+            }
             Err(e) => {
                 let serial_tail = read_log_tail(&self.serial_log, 2048);
                 let stderr_tail = read_log_tail(&self.stderr_log, 2048);
@@ -1484,6 +1604,7 @@ impl Drop for QemuVm {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn save_vm_snapshot_shared_ram(
     vm: &mut QemuVm,
@@ -1629,6 +1750,187 @@ async fn save_vm_snapshot_shared_ram(
         "saved FAST_BOOT x-ignore-shared snapshot (ram.bin locked 0444)"
     );
     Ok(saved_vsock_cid)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_vm_snapshot_file(
+    vm: &mut QemuVm,
+    qmp: &mut QmpClient,
+    cfg: &RuntimeConfig,
+    boot_img: &BootImgArtifacts,
+    snap_dir: &Path,
+    qemu_version: Option<String>,
+    hotplug_bus: HotplugBus,
+    target_logical_block_size: u32,
+) -> Result<(), QemuError> {
+    fs::create_dir_all(snap_dir)?;
+    set_dir_nocow(snap_dir);
+    let paths = SnapshotPaths::from_dir(snap_dir);
+
+    let _ = fs::remove_file(&paths.vmstate_bin);
+    let _ = fs::remove_file(&paths.meta);
+
+    let tmp_vmstate = snap_dir.join(format!("{VMSTATE_BIN_FILENAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_vmstate);
+
+    info!(
+        dir = %snap_dir.display(),
+        "pausing VM and saving FAST_BOOT snapshot via QEMU file: migration"
+    );
+    qmp.stop().await?;
+
+    let migrate_uri = build_file_migrate_uri(&tmp_vmstate);
+    if let Err(e) = qmp.migrate(&migrate_uri).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Qmp(e));
+    }
+
+    if let Err(e) = wait_for_migrate_done(vm, qmp, Duration::from_secs(120), false).await {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(e);
+    }
+
+    let tmp_len = fs::metadata(&tmp_vmstate).map(|m| m.len()).unwrap_or(0);
+    if tmp_len == 0 {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(SnapshotError::MigrationFailed(
+            "file snapshot stream produced an empty vmstate.bin".into(),
+        )));
+    }
+
+    let run_ovmf_vars = vm.run_dir.join("OVMF_VARS.fd");
+    if let Err(e) = copy_file_atomic(&run_ovmf_vars, &paths.ovmf_vars) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    if let Err(e) = write_snapshot_token_atomic(snap_dir, &vm.token) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Snapshot(e));
+    }
+
+    let norm_cores = normalize_cpu_cores(cfg.cpu_cores);
+    let meta = SnapshotExpectation::new(
+        cfg.macos_version,
+        norm_cores,
+        cfg.ram_mib,
+        boot_img.identity.mac.clone(),
+        boot_img.signature.clone(),
+        tap_mode_ref(&vm.tap),
+        cfg.agent_port,
+        cfg.recovery_bus,
+        qemu_version,
+        hotplug_bus.tag(),
+    )
+    .with_snapshot_mode(SnapshotMode::File)
+    .with_target_logical_block_size(target_logical_block_size)
+    .to_meta();
+
+    if let Err(e) = fs::rename(&tmp_vmstate, &paths.vmstate_bin) {
+        let _ = fs::remove_file(&tmp_vmstate);
+        return Err(QemuError::Io(e));
+    }
+    let _ = fs::remove_file(&paths.vmstate_zst);
+    let _ = fs::remove_file(&paths.ram_bin);
+
+    write_snapshot_meta_atomic(snap_dir, &meta)?;
+
+    info!(
+        dir = %snap_dir.display(),
+        vmstate_mib = tmp_len / (1024 * 1024),
+        "saved FAST_BOOT file snapshot successfully"
+    );
+    Ok(())
+}
+
+/// Whether experimental Windows WHPX paused-snapshot fast boot is explicitly enabled.
+///
+/// Disabled by default on Windows because `migrate-incoming` currently triggers a macOS
+/// Recovery guest reset shortly after `cont`; opt in via `ANYMACFS_WIN_FAST_BOOT=1`.
+pub fn windows_fast_boot_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("ANYMACFS_WIN_FAST_BOOT")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Probes whether a Windows QEMU binary supports patched WHPX paused-snapshot migration
+/// (`-accel whpx,kernel-irqchip=on,migration=on`). Cached per binary path (~120 ms once).
+#[cfg(target_os = "windows")]
+fn probe_whpx_migration_supported(qemu_bin: &Path, qemu_datadir: Option<&Path>) -> bool {
+    use std::collections::HashMap;
+    use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(qemu_bin)
+    {
+        return cached;
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROBE_BIOS: &str = "__anymacfs_probe_nonexistent__.bin";
+    let mut cmd = std::process::Command::new(qemu_bin);
+    if let Some(dir) = qemu_datadir.filter(|d| d.is_dir()) {
+        cmd.arg("-L").arg(dir);
+    }
+    // Instantiates `whpx-accel` with `migration=on` and exits deterministically (~110 ms) at
+    // BIOS load without ever waiting on stdin/QMP.
+    cmd.args([
+        "-machine",
+        "q35",
+        "-accel",
+        "whpx,kernel-irqchip=on,migration=on",
+        "-bios",
+        PROBE_BIOS,
+        "-display",
+        "none",
+        "-vga",
+        "none",
+        "-nic",
+        "none",
+        "-S",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let supported = match cmd.output() {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let rejected = stderr.contains("Property 'whpx-accel.migration' not found")
+                || stderr.contains("Invalid accelerator")
+                || stderr.contains("Unknown accelerator");
+            !rejected && stderr.contains(PROBE_BIOS)
+        }
+        Err(_) => false,
+    };
+    debug!(
+        bin = %qemu_bin.display(),
+        supported,
+        "probed Windows QEMU WHPX paused-snapshot migration support"
+    );
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(qemu_bin.to_path_buf(), supported);
+    supported
 }
 
 #[allow(clippy::too_many_arguments)]

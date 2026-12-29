@@ -3453,7 +3453,8 @@ where
         debug: cfg.debug,
     })?;
 
-    let effective_fast_boot = cfg!(target_os = "linux") && cfg.fast_boot;
+    let effective_fast_boot = cfg.fast_boot
+        && (!cfg!(target_os = "windows") || crate::qemu::windows_fast_boot_enabled());
     let has_snapshot = if effective_fast_boot {
         crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
             .ok()
@@ -3461,16 +3462,24 @@ where
     } else {
         false
     };
-    if cfg!(target_os = "linux") && effective_fast_boot && has_snapshot {
+    if effective_fast_boot && has_snapshot {
         coordinator.set_stage(
             "restoring_snapshot",
-            "正在从极速快照热恢复存储引擎（约 1~2 秒）...",
+            if cfg!(target_os = "windows") {
+                "正在从极速快照热恢复存储引擎（约 2~5 秒）..."
+            } else {
+                "正在从极速快照热恢复存储引擎（约 1~2 秒）..."
+            },
             52,
         );
-    } else if cfg!(target_os = "linux") && effective_fast_boot {
+    } else if effective_fast_boot {
         coordinator.set_stage(
             "building_snapshot",
-            "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）...",
+            if cfg!(target_os = "windows") {
+                "正在首次初始化极速启动快照（仅首次约 1~2 分钟，后续秒开）..."
+            } else {
+                "正在首次初始化 1 秒极速启动引擎（仅首次约 45 秒，后续插盘秒开）..."
+            },
             48,
         );
     } else {
