@@ -144,9 +144,13 @@ pub fn is_apple_candidate_disk(disk: &HostDiskInfo) -> bool {
     if disk.has_apple_fs {
         return true;
     }
+    // Under non-elevated Windows/Linux permissions, raw sector access fails (`access_denied = true`)
+    // so APFS/HFS+ partitions cannot yet be inspected. Keep external/removable drives >= 64 MiB
+    // visible in the primary disk list EVEN when a co-resident exFAT/NTFS partition is mounted on
+    // the host (`mounted_on_host = true`), so users can immediately see their hybrid external SSD
+    // and click "Restart as Admin".
     disk.access_denied
         && (disk.usb_external || disk.removable)
-        && !disk.mounted_on_host
         && disk.partitions.is_empty()
         && disk.size_bytes >= 64 * 1024 * 1024
 }
@@ -1822,7 +1826,8 @@ mod tests {
         disk.is_system_disk = true;
         assert!(!is_apple_candidate_disk(&disk));
 
-        // Unreadable external unmounted disk >= 64 MiB is an Apple candidate (prompt to elevate).
+        // Unreadable external disk >= 64 MiB is an Apple candidate even when a co-resident
+        // exFAT/NTFS partition is mounted on the host (prompt to elevate).
         let locked_ext = HostDiskInfo {
             path: r"\\.\PhysicalDrive2".into(),
             size_bytes: 128 * 1024 * 1024,
@@ -1831,6 +1836,12 @@ mod tests {
             ..Default::default()
         };
         assert!(is_apple_candidate_disk(&locked_ext));
+
+        let locked_hybrid_ext = HostDiskInfo {
+            mounted_on_host: true,
+            ..locked_ext.clone()
+        };
+        assert!(is_apple_candidate_disk(&locked_hybrid_ext));
 
         let tiny_locked = HostDiskInfo {
             size_bytes: 16 * 1024 * 1024,

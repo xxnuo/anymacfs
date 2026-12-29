@@ -1487,10 +1487,13 @@ fn main() -> std::process::ExitCode {
         } else {
             // Confirm primary desktop instance ownership via a lightweight named Win32 mutex
             // before spinning up NativeEngineHandle so secondary launches do not start duplicate engines.
-            let should_start_engine = true;
+            // If this process is elevated (Administrator) and the running primary instance is
+            // non-elevated, gracefully ask the old unprivileged instance to quit and take over.
             if single_instance {
-                let retry_deadline = if args.elevate_wait_pid.is_some() {
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500))
+                let is_elevated = anymacfs::desktop::is_privileged_user();
+                let mut takeover_sent = false;
+                let mut retry_deadline = if args.elevate_wait_pid.is_some() {
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3))
                 } else {
                     None
                 };
@@ -1503,14 +1506,36 @@ fn main() -> std::process::ExitCode {
                             break;
                         }
                         Ok(None) => {
+                            if is_elevated && !takeover_sent {
+                                if let Some(prev) = anymacfs::desktop::read_running_instance_info()
+                                    && !prev.elevated
+                                    && prev.pid != std::process::id()
+                                {
+                                    takeover_sent = true;
+                                    eprintln!(
+                                        "Info: 检测到非管理员旧实例 (PID {})，正在请求其退出并由管理员实例接管",
+                                        prev.pid
+                                    );
+                                    let _ = anymacfs::desktop::signal_existing_instance_takeover_quit();
+                                    let _ = anymacfs::desktop::wait_for_elevate_parent_exit(
+                                        prev.pid,
+                                        std::time::Duration::from_secs(10),
+                                    );
+                                    retry_deadline = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(2),
+                                    );
+                                    continue;
+                                }
+                            }
                             if let Some(deadline) = retry_deadline
                                 && std::time::Instant::now() < deadline
                             {
                                 std::thread::sleep(std::time::Duration::from_millis(40));
                                 continue;
                             }
-                            eprintln!("Info: AnyMacFS 已在运行，正在唤醒现有窗口");
-                            let _ = anymacfs::desktop::focus_existing_window("AnyMacFS");
+                            eprintln!("Info: AnyMacFS 已在运行，正在唤醒现有主窗口");
+                            let _ = anymacfs::desktop::signal_existing_instance_activate();
                             return std::process::ExitCode::SUCCESS;
                         }
                         Err(code) => {
@@ -1522,22 +1547,38 @@ fn main() -> std::process::ExitCode {
                     }
                 }
             }
-            if should_start_engine {
-                let handle = match anymacfs::NativeEngineHandle::start() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let msg = format!("启动内置引擎失败: {e:#}");
-                        eprintln!("Error: {msg}");
-                        platform::fatal_error(&msg);
-                        return std::process::ExitCode::FAILURE;
-                    }
-                };
-                let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
-                let hook_backend = std::sync::Arc::clone(&backend);
-                anymacfs_ui::backend::register_native_backend(backend);
-                anymacfs_ui::backend::set_quit_hook(move || {
-                    hook_backend.shutdown();
-                });
+            let handle = match anymacfs::NativeEngineHandle::start() {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = format!("启动内置引擎失败: {e:#}");
+                    eprintln!("Error: {msg}");
+                    platform::fatal_error(&msg);
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
+            let hook_backend = std::sync::Arc::clone(&backend);
+            anymacfs_ui::backend::register_native_backend(backend);
+            anymacfs_ui::backend::set_quit_hook(move || {
+                hook_backend.shutdown();
+            });
+            if single_instance {
+                anymacfs::desktop::spawn_instance_event_listener(
+                    || {
+                        anymacfs_ui::backend::request_window_activate(false);
+                        let _ = anymacfs::desktop::focus_own_visible_main_window("AnyMacFS");
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            let _ = anymacfs::desktop::focus_own_visible_main_window("AnyMacFS");
+                        });
+                    },
+                    || {
+                        eprintln!("Info: 收到管理员实例接管信号，正在安全退出当前非管理员实例");
+                        anymacfs_ui::backend::run_quit_hook();
+                        anymacfs::desktop::clear_running_instance_info_if_self();
+                        std::process::exit(0);
+                    },
+                );
             }
         }
     }
@@ -1555,6 +1596,9 @@ fn main() -> std::process::ExitCode {
         });
     }
 
+    // Single-instance arbitration, cross-integrity window activation, and Admin takeover are
+    // managed explicitly above so secondary launches never conflict with nsh's internal mutex
+    // or forcibly unhide nsh's hidden host window.
     let exit = platform::run_app(
         platform::AppSource::Rust(nsh_wpui::with_fonts(
             platform::Root::of::<anymacfs_ui::AnymacfsApp>(),
@@ -1563,7 +1607,7 @@ fn main() -> std::process::ExitCode {
             app_id: "io.anymacfs.desktop".to_owned(),
             title: "AnyMacFS".to_owned(),
             size: (1060, 720),
-            single_instance,
+            single_instance: false,
             appearance: nsh_core::platform::Appearance::System,
             ..Default::default()
         },

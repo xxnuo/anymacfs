@@ -2307,8 +2307,245 @@ def run_module_gui_smoke(cfg: E2EConfig, runner: TestRunner) -> None:
                 if p is not None and p.poll() is None:
                     terminate_process_tree(p, timeout=5.0)
 
+    def case_session1_admin_takeover_and_no_white_screen() -> str:
+        """
+        Verifies real interactive Windows desktop (Session 1) behavior:
+        1. Non-elevated launch renders real UI (never solid white).
+        2. Launching elevated Admin instance while non-elevated instance is running
+           triggers graceful takeover (old non-elevated exits, Admin renders real UI,
+           no hidden WS_EX_NOREDIRECTIONBITMAP white host window is ever shown).
+        3. After closing Admin window to tray, a non-elevated relaunch wakes the
+           Admin instance's real UI window (never white-screens) and exits cleanly.
+        """
+        if not is_windows():
+            raise SkipTest("Session 1 GUI test requires Windows")
+        if not cfg.gui_path.is_file():
+            raise SkipTest(f"GUI binary not found: {cfg.gui_path}")
+
+        # Check if an interactive explorer.exe exists (skip on headless CI without desktop)
+        exp_check = run_cmd(
+            ["powershell", "-NoProfile", "-Command", "(Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -First 1).Id"],
+            timeout=10.0,
+        )
+        if not exp_check.stdout.strip().isdigit():
+            raise SkipTest("No interactive desktop explorer.exe session available")
+
+        helper_py = cfg.work_dir / "session1_gui_verify.py"
+        result_json = cfg.work_dir / "session1_gui_result.json"
+        if result_json.exists():
+            result_json.unlink()
+
+        helper_code = rf'''
+import ctypes, json, os, subprocess, sys, time
+from ctypes import wintypes
+
+GUI = {str(cfg.gui_path)!r}
+OUT = {str(result_json)!r}
+WS_EX_NOREDIRECTIONBITMAP = 0x00200000
+GWL_EXSTYLE = -20
+WM_CLOSE = 0x0010
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+def pid_alive(pid):
+    h = kernel32.OpenProcess(0x1000, False, pid)
+    if not h:
+        return False
+    code = wintypes.DWORD()
+    ok = kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+    kernel32.CloseHandle(h)
+    return bool(ok and code.value == 259)
+
+def get_visible_windows(target_pid):
+    wins = []
+    def cb(hwnd, lp):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == target_pid and user32.IsWindowVisible(hwnd):
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w > 100 and h > 100:
+                exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xffffffff
+                title = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, title, 256)
+                wins.append((hwnd, title.value, w, h, exstyle))
+        return True
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    return wins
+
+def sample_colors(hwnd, w, h):
+    hdc_win = user32.GetWindowDC(hwnd)
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+    hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+    old = gdi32.SelectObject(hdc_mem, hbmp)
+    user32.PrintWindow(hwnd, hdc_mem, 2)
+    colors = {{}}
+    for yy in range(40, max(41, h - 10), max(1, h // 10)):
+        for xx in range(20, max(21, w - 20), max(1, w // 10)):
+            c = gdi32.GetPixel(hdc_mem, xx, yy) & 0xffffff
+            colors[hex(c)] = colors.get(hex(c), 0) + 1
+    gdi32.SelectObject(hdc_mem, old)
+    gdi32.DeleteObject(hbmp)
+    gdi32.DeleteDC(hdc_mem)
+    user32.ReleaseDC(hwnd, hdc_win)
+    return colors
+
+def assert_real_ui_window(target_pid, stage):
+    deadline = time.monotonic() + 8.0
+    last_wins = []
+    last_colors = {{}}
+    while time.monotonic() < deadline:
+        wins = get_visible_windows(target_pid)
+        last_wins = wins
+        for hwnd, title, w, h, exstyle in wins:
+            if (exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0:
+                raise AssertionError(f"[{{stage}}] Hidden white host window became visible: hwnd={{hwnd}} exstyle={{hex(exstyle)}}")
+            colors = sample_colors(hwnd, w, h)
+            last_colors = colors
+            if len(colors) >= 3 and not (len(colors) == 1 and "0xffffff" in colors):
+                return hwnd, len(colors)
+        time.sleep(0.3)
+    raise AssertionError(f"[{{stage}}] No valid non-white UI window for pid={{target_pid}}: wins={{last_wins}} colors={{last_colors}}")
+
+class STARTUPINFO(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+    ]
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE), ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+def spawn_as_explorer(exe_path):
+    ps = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "(Get-Process explorer | Select-Object -First 1).Id"],
+        capture_output=True, text=True, check=True,
+    )
+    exp_pid = int(ps.stdout.strip())
+    hp = kernel32.OpenProcess(0x0400, False, exp_pid)
+    tok = wintypes.HANDLE()
+    assert advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(tok))
+    dup = wintypes.HANDLE()
+    assert advapi32.DuplicateTokenEx(tok, 0x02000000, None, 2, 1, ctypes.byref(dup))
+    si = STARTUPINFO()
+    si.cb = ctypes.sizeof(STARTUPINFO)
+    pi = PROCESS_INFORMATION()
+    cmd = ctypes.create_unicode_buffer(f'"{{exe_path}}"')
+    ok = advapi32.CreateProcessWithTokenW(dup, 0, None, cmd, 0, None, None, ctypes.byref(si), ctypes.byref(pi))
+    err = ctypes.get_last_error()
+    kernel32.CloseHandle(dup)
+    kernel32.CloseHandle(tok)
+    kernel32.CloseHandle(hp)
+    assert ok, f"CreateProcessWithTokenW failed: err={{err}}"
+    kernel32.CloseHandle(pi.hThread)
+    return pi.dwProcessId, pi.hProcess
+
+report = {{"ok": False}}
+low_pid = None
+low_h = None
+admin_proc = None
+relaunch_h = None
+try:
+    # 1. Start non-elevated instance
+    low_pid, low_h = spawn_as_explorer(GUI)
+    low_hwnd, low_colors = assert_real_ui_window(low_pid, "non_elevated_initial")
+    # Close its main window to tray (simulating user clicking X)
+    user32.PostMessageW(low_hwnd, WM_CLOSE, 0, 0)
+    time.sleep(0.8)
+
+    # 2. Launch elevated Admin instance (simulating right-click -> Run as administrator)
+    admin_proc = subprocess.Popen([GUI])
+    # Wait for old non-elevated instance to quit cleanly via TakeoverQuitEvent
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and pid_alive(low_pid):
+        time.sleep(0.2)
+    assert not pid_alive(low_pid), f"Old non-elevated PID {{low_pid}} did not exit after Admin takeover"
+    admin_hwnd, admin_colors = assert_real_ui_window(admin_proc.pid, "admin_after_takeover")
+
+    # 3. Close Admin window to tray, then double-click again as non-elevated user
+    user32.PostMessageW(admin_hwnd, WM_CLOSE, 0, 0)
+    time.sleep(0.8)
+    relaunch_pid, relaunch_h = spawn_as_explorer(GUI)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and pid_alive(relaunch_pid):
+        time.sleep(0.2)
+    assert not pid_alive(relaunch_pid), f"Non-elevated relaunch PID {{relaunch_pid}} did not exit"
+    woke_hwnd, woke_colors = assert_real_ui_window(admin_proc.pid, "admin_woken_by_non_elevated")
+
+    report = {{
+        "ok": True,
+        "low_colors": low_colors,
+        "admin_colors": admin_colors,
+        "woke_colors": woke_colors,
+    }}
+except Exception as e:
+    report = {{"ok": False, "error": f"{{type(e).__name__}}: {{e}}"}}
+finally:
+    if admin_proc is not None and admin_proc.poll() is None:
+        admin_proc.terminate()
+        try:
+            admin_proc.wait(timeout=4)
+        except Exception:
+            admin_proc.kill()
+    for pid, h in ((low_pid, low_h), (None, relaunch_h)):
+        if pid and pid_alive(pid):
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        if h:
+            kernel32.CloseHandle(h)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False)
+'''
+        helper_py.write_text(helper_code, encoding="utf-8")
+        task_name = "AnyMacFS_E2E_Session1GUI"
+        subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
+        try:
+            cr = run_cmd(
+                [
+                    "schtasks", "/Create", "/TN", task_name,
+                    "/TR", f'"{sys.executable}" "{helper_py}"',
+                    "/SC", "ONCE", "/ST", "00:00",
+                    "/RL", "HIGHEST", "/IT", "/F",
+                ],
+                timeout=15.0,
+            )
+            if cr.returncode != 0:
+                raise SkipTest(f"Cannot register interactive scheduled task: {cr.stderr.strip()}")
+            rr = run_cmd(["schtasks", "/Run", "/TN", task_name], timeout=15.0)
+            if rr.returncode != 0:
+                raise AssertionError(f"schtasks /Run failed: {rr.stderr.strip()}")
+
+            deadline = time.monotonic() + 35.0
+            while time.monotonic() < deadline and not result_json.is_file():
+                time.sleep(0.5)
+            if not result_json.is_file():
+                raise AssertionError("Timed out waiting for Session 1 GUI verification report")
+            data = json.loads(result_json.read_text(encoding="utf-8"))
+            if not data.get("ok"):
+                raise AssertionError(data.get("error") or f"Session 1 GUI verify failed: {data}")
+            return (
+                f"non_elev(colors={data['low_colors']}) -> admin_takeover(colors={data['admin_colors']}) "
+                f"-> cross_integrity_wake(colors={data['woke_colors']}), 0 white-screen"
+            )
+        finally:
+            subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
+
     runner.run_case(
         "gui_smoke", "single_instance_and_clean_exit", case_gui_single_instance_and_clean_exit
+    )
+    runner.run_case(
+        "gui_smoke",
+        "session1_admin_takeover_and_no_white_screen",
+        case_session1_admin_takeover_and_no_white_screen,
     )
 
 
