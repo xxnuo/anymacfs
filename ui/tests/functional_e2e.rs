@@ -499,15 +499,19 @@ fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
         assert_eq!(st.mount_requests[0].read_only, Some(true));
     }
 
-    // Click "打开" on volume row -> verify open-folder request recorded.
+    // Click "打开" on volume row -> verify open-folder request recorded (async backend call).
     app.press("text:打开").unwrap();
-    app.settle();
-    {
-        let st = state.lock().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        app.settle();
+        if !state.lock().unwrap().opened_paths.is_empty() {
+            break;
+        }
         assert!(
-            !st.opened_paths.is_empty(),
+            std::time::Instant::now() < deadline,
             "expected open-folder path to be triggered"
         );
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
     // Safe eject -> confirm modal -> returns to idle empty state.

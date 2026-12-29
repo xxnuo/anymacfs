@@ -2788,7 +2788,7 @@ pub async fn run_native_ro_mount_flow(
     // Acquire read-only flock before probing so we never race a live RW mount.
     // Dropped immediately if `RoDiskSession::open` returns `RoError::Unsupported`
     // so `MountEngine::Auto` can seamlessly fall back to the VM flow.
-    let lock_guard = crate::disk::acquire_target_lock(
+    let mut lock_guard = crate::disk::acquire_target_lock(
         &cfg.cache_dir,
         target_str,
         true,
@@ -2837,11 +2837,21 @@ pub async fn run_native_ro_mount_flow(
         };
 
         if should_unmount {
-            let _ = crate::disk::resolve_host_mount_conflicts(
+            let unmounted_conflicts = crate::disk::resolve_host_mount_conflicts(
                 target_str,
                 true,
                 cfg.allow_shared_ro,
             )?;
+            for entry in &unmounted_conflicts {
+                info!(
+                    target = %target_str,
+                    source = %entry.source,
+                    mount_point = %entry.mount_point,
+                    fstype = %entry.fstype,
+                    "已按确认安全卸载宿主机冲突分区"
+                );
+            }
+            lock_guard.attach_host_volume_locks(unmounted_conflicts);
         } else {
             crate::disk::check_host_mount_conflicts(target_str, true, cfg.allow_shared_ro)
                 .map_err(|err| {

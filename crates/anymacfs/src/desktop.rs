@@ -137,6 +137,65 @@ pub fn should_split_sudo_desktop_session() -> Option<SudoDesktopSession> {
     detect_sudo_desktop_session_with(euid, |k| env::var(k).ok(), resolve_user_by_uid)
 }
 
+fn lchown_if_root_owned(path: &Path, uid: u32, gid: u32) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.uid() != 0 {
+        return;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    unsafe {
+        let _ = libc::lchown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
+    }
+}
+
+/// Ensures cache/runtime directories created under a user's home by an elevated (`sudo`/`pkexec`)
+/// root engine remain owned by the desktop user (`session.uid:session.gid`) instead of root.
+/// Uses `symlink_metadata` + `lchown` and restricts mutations strictly to paths under `session.home`.
+pub fn ensure_elevated_user_cache_ownership(session: &SudoDesktopSession) {
+    if unsafe { libc::geteuid() } != 0 || session.uid == 0 || session.home.trim().is_empty() {
+        return;
+    }
+    let home = PathBuf::from(session.home.trim());
+    if !home.is_dir() {
+        return;
+    }
+    let dot_cache = home.join(".cache");
+    let mut dirs = vec![dot_cache.join("anymacfs")];
+    for key in ["CACHE_DIR", "RUN_DIR"] {
+        if let Ok(raw) = env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.starts_with(&home) && !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+
+    if !dot_cache.exists() && std::fs::create_dir_all(&dot_cache).is_ok() {
+        lchown_if_root_owned(&dot_cache, session.uid, session.gid);
+    }
+    for dir in dirs {
+        if !dir.starts_with(&home) {
+            continue;
+        }
+        if !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        lchown_if_root_owned(&dir, session.uid, session.gid);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                lchown_if_root_owned(&entry.path(), session.uid, session.gid);
+            }
+        }
+    }
+}
+
 fn find_pkexec_bin() -> Option<PathBuf> {
     let usr_bin = Path::new("/usr/bin/pkexec");
     if is_executable_file(usr_bin) {
@@ -212,25 +271,43 @@ impl Drop for ElevateSockGuard {
     }
 }
 
-fn resolve_elevate_sock_dir() -> Result<PathBuf, String> {
-    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_dir() && p.to_string_lossy().len() <= 72 {
-                return Ok(p);
-            }
+fn resolve_elevate_sock_dir_with(
+    xdg_runtime_dir: Option<&str>,
+    temp_dir: PathBuf,
+) -> Result<PathBuf, String> {
+    if let Some(trimmed) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() && p.to_string_lossy().len() <= 72 {
+            return Ok(p);
         }
     }
-    let tmp = PathBuf::from(".tmp");
-    std::fs::create_dir_all(&tmp)
-        .map_err(|e| format!("创建提权通信目录失败 ({}): {e}", tmp.display()))?;
-    let canon = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
-    if canon.to_string_lossy().len() <= 72 {
-        Ok(canon)
-    } else {
-        Ok(tmp)
+    let candidate = temp_dir.join("anymacfs-elevate");
+    if candidate.to_string_lossy().len() <= 72 && std::fs::create_dir_all(&candidate).is_ok() {
+        let euid = unsafe { libc::geteuid() };
+        let owned_or_usable = std::fs::metadata(&candidate)
+            .map(|m| m.uid() == euid || euid == 0)
+            .unwrap_or(false);
+        if owned_or_usable {
+            let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if canon.to_string_lossy().len() <= 72 {
+                return Ok(canon);
+            }
+            return Ok(candidate);
+        }
     }
+    let fallback = PathBuf::from("/tmp");
+    if fallback.is_dir() {
+        return Ok(fallback);
+    }
+    Err(format!(
+        "创建提权通信目录失败 ({}) 且 /tmp 不可用",
+        candidate.display()
+    ))
+}
+
+fn resolve_elevate_sock_dir() -> Result<PathBuf, String> {
+    let xdg = env::var("XDG_RUNTIME_DIR").ok();
+    resolve_elevate_sock_dir_with(xdg.as_deref(), env::temp_dir())
 }
 
 fn spawn_elevated_with_program_and_wait_ready(
@@ -874,6 +951,24 @@ mod tests {
         assert!(!redirect_pipe_fd_to_devnull(file.as_raw_fd()));
         drop(file);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn resolve_elevate_sock_dir_never_falls_back_to_relative_dot_tmp() {
+        let short_tmp = env::temp_dir();
+        let dir = resolve_elevate_sock_dir_with(None, short_tmp.clone()).unwrap();
+        assert!(dir.is_absolute(), "expected absolute dir, got {}", dir.display());
+        assert_ne!(dir, PathBuf::from(".tmp"));
+        assert!(dir.to_string_lossy().len() <= 72);
+
+        // Overlong XDG_RUNTIME_DIR + overlong temp_dir falls back to /tmp.
+        let overlong = "/".to_string() + &"a".repeat(80);
+        let fallback = resolve_elevate_sock_dir_with(
+            Some(&overlong),
+            PathBuf::from(&overlong),
+        )
+        .unwrap();
+        assert_eq!(fallback, PathBuf::from("/tmp"));
     }
 }
 }

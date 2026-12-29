@@ -10,7 +10,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -888,6 +888,7 @@ pub struct WebAppState {
     pub idle_setting_epoch: Arc<AtomicU64>,
     pub idle_reset_at: Arc<RwLock<Instant>>,
     pub next_mount_seq: Arc<AtomicU64>,
+    pub wake_in_progress: Arc<AtomicBool>,
     pub resource_sampler: Arc<std::sync::Mutex<ResourceSampler>>,
 }
 
@@ -1029,6 +1030,7 @@ impl WebAppState {
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
             next_mount_seq: Arc::new(AtomicU64::new(1)),
+            wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
         }
     }
@@ -1733,6 +1735,24 @@ fn format_hotplug_dev_path(name: &str) -> String {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_retry_hotplug_disk_scan(
+    disks: &[HostDiskInfo],
+    added_paths: &BTreeSet<String>,
+) -> bool {
+    if added_paths.is_empty() {
+        return false;
+    }
+    let mut found_any = false;
+    for d in disks.iter().filter(|d| added_paths.contains(&d.path)) {
+        found_any = true;
+        if d.partitions.is_empty() || d.access_denied {
+            return true;
+        }
+    }
+    !found_any
+}
+
 /// Parses a `/proc/self/mountinfo`-like file into a set of `(mount_source, mount_point)` pairs
 /// for `/dev/*` sources. Pure procfs/RAM read (zero block-device I/O).
 pub(crate) fn read_dev_mountinfo_signature(mountinfo_path: &Path) -> BTreeSet<(String, String)> {
@@ -1977,7 +1997,30 @@ pub(crate) fn spawn_web_background_monitors(
             if let Some(new_dev_name) = added.first() {
                 let dev_path = format_hotplug_dev_path(new_dev_name);
                 info!(device = %dev_path, "热插拔监控检测到新接入块设备，刷新磁盘列表");
-                let disks_res = hotplug_state.controller.list_disks().await;
+                let added_paths: BTreeSet<String> =
+                    added.iter().map(|n| format_hotplug_dev_path(n)).collect();
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut disks_res = hotplug_state.controller.list_disks().await;
+                #[cfg(target_os = "linux")]
+                if disks_res
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|res| should_retry_hotplug_disk_scan(&res.disks, &added_paths))
+                {
+                    debug!(
+                        device = %dev_path,
+                        "新接入块设备首次扫描未识别到分区或权限受限，300ms 后重扫一次"
+                    );
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if let Ok(retried) = hotplug_state.controller.list_disks().await {
+                        disks_res = Ok(retried);
+                        let topo_seq = hotplug_state
+                            .disk_topology_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            + 1;
+                        hotplug_state.snapshot.write().await.disk_topology_seq = topo_seq;
+                    }
+                }
 
                 let mounted_targets: BTreeSet<String> = {
                     let snap = hotplug_state.snapshot.read().await;
@@ -2001,8 +2044,6 @@ pub(crate) fn spawn_web_background_monitors(
                 let mut prompt_event = None;
                 let mut has_new_apple_disk = false;
                 if let Ok(ref res) = disks_res {
-                    let added_paths: BTreeSet<String> =
-                        added.iter().map(|n| format_hotplug_dev_path(n)).collect();
                     let matching: Vec<&HostDiskInfo> = res
                         .disks
                         .iter()
@@ -2342,6 +2383,7 @@ mod tests {
             idle_setting_epoch: Arc::new(AtomicU64::new(0)),
             idle_reset_at: Arc::new(RwLock::new(Instant::now())),
             next_mount_seq: Arc::new(AtomicU64::new(1)),
+            wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
         };
 
@@ -2839,9 +2881,27 @@ mod tests {
             .iter()
             .map(|c| c["command"].as_str().unwrap().to_string())
             .collect();
-        assert!(native_cmds.iter().any(|c| c.starts_with("ls -la ")));
-        assert!(native_cmds.iter().any(|c| c.starts_with("rsync ")));
-        assert!(native_cmds.iter().any(|c| c.starts_with("anymacfs unmount ")));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                native_cmds.iter().any(|c| c.starts_with("dir ")),
+                "expected Windows dir command, got: {native_cmds:?}"
+            );
+            assert!(
+                native_cmds.iter().any(|c| c.starts_with("robocopy ")),
+                "expected Windows robocopy command, got: {native_cmds:?}"
+            );
+            assert!(
+                native_cmds.iter().any(|c| c.starts_with("anymacfs-cli unmount ")),
+                "expected Windows anymacfs-cli unmount command, got: {native_cmds:?}"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(native_cmds.iter().any(|c| c.starts_with("ls -la ")));
+            assert!(native_cmds.iter().any(|c| c.starts_with("rsync ")));
+            assert!(native_cmds.iter().any(|c| c.starts_with("anymacfs unmount ")));
+        }
         assert!(
             native_cmds
                 .iter()
@@ -3646,5 +3706,171 @@ mod tests {
         let snap = state.snapshot.read().await;
         assert_eq!(snap.active_snapshot.as_deref(), Some("warm_vm_snap"));
         assert!(snap.read_only);
+    }
+
+    #[test]
+    fn should_retry_hotplug_disk_scan_detects_missing_partitions_or_access_denied() {
+        let added: BTreeSet<String> = ["/dev/sdb".to_string()].into_iter().collect();
+        assert!(!should_retry_hotplug_disk_scan(&[], &BTreeSet::new()));
+        assert!(should_retry_hotplug_disk_scan(&[], &added));
+
+        let mut disk = HostDiskInfo {
+            path: "/dev/sdb".into(),
+            kind: "block".into(),
+            size_bytes: 1_000_000_000,
+            model: "USB SSD".into(),
+            removable: true,
+            read_only: false,
+            mounted_on_host: false,
+            is_system_disk: false,
+            has_apple_fs: false,
+            is_4kn: false,
+            usb_external: true,
+            access_denied: false,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            partitions: Vec::new(),
+            recommended_mount_cmd: String::new(),
+            format_label: None,
+            format_detail: None,
+            format_read_only: false,
+            unsupported_reason: None,
+        };
+        // Empty partitions -> retry
+        assert!(should_retry_hotplug_disk_scan(&[disk.clone()], &added));
+
+        // Has partition but access_denied -> retry
+        disk.partitions.push(HostPartitionInfo {
+            index: 1,
+            name: "Data".into(),
+            type_guid: "7C3457EF-0000-11AA-AA11-00306543ECAC".into(),
+            fs_type: "apfs".into(),
+            start_lba: 2048,
+            size_bytes: 500_000_000,
+            encrypted: false,
+        });
+        disk.access_denied = true;
+        assert!(should_retry_hotplug_disk_scan(&[disk.clone()], &added));
+
+        // Partition discovered and accessible -> no retry
+        disk.access_denied = false;
+        assert!(!should_retry_hotplug_disk_scan(&[disk], &added));
+    }
+
+    #[tokio::test]
+    async fn snapshot_return_to_live_preserves_original_read_only_setting() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, false);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Mount disk explicitly as read-only
+        let mount_resp = client
+            .post(format!("{base}/api/v1/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "/dev/sdb",
+                    "read_only": true
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mount_resp.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(state.snapshot.read().await.read_only);
+
+        // Switch to snapshot
+        let snap_resp = client
+            .post(format!("{base}/api/v1/snapshots/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": "snap-ro-test"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Return to live volume -> must preserve read_only = true!
+        let live_resp = client
+            .post(format!("{base}/api/v1/snapshots/mount"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "device": "disk2s1",
+                    "snapshot_name": null
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let snap = state.snapshot.read().await;
+        assert!(snap.active_snapshot.is_none());
+        assert!(
+            snap.read_only,
+            "returning to live volume must keep original read_only=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_wake_requests_only_trigger_single_mount() {
+        let cfg = test_cfg(IpAddr::from([127, 0, 0, 1]), None, false);
+        let (addr, state, _ctrl) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Put state into auto_slept with one saved mount
+        state
+            .save_sleep_mounts(vec![MountParams {
+                target: "/dev/sdb".into(),
+                mount_point: Some(PathBuf::from("/mnt/apfs")),
+                read_only: Some(false),
+                ignore_permissions: Some(true),
+                puid: Some(1000),
+                pgid: Some(1000),
+                volume: None,
+                snapshot: None,
+                passphrase: None,
+                key_file: None,
+                fast_boot: Some(true),
+                macos_version: None,
+                engine: Some("vm".into()),
+                disk_bus: None,
+                auto_unmount_host_conflicts: false,
+            }])
+            .await;
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.phase = SessionPhase::Idle;
+            snap.state = SessionPhase::Idle;
+            snap.auto_slept = true;
+        }
+
+        let r1 = client.post(format!("{base}/api/v1/wake")).send();
+        let r2 = client.post(format!("{base}/api/v1/wake")).send();
+        let (res1, res2) = tokio::join!(r1, r2);
+        let s1 = res1.unwrap().status();
+        let s2 = res2.unwrap().status();
+        let accepted = [s1, s2].iter().filter(|&&s| s == StatusCode::ACCEPTED).count();
+        let conflicts = [s1, s2].iter().filter(|&&s| s == StatusCode::CONFLICT).count();
+        assert_eq!(accepted, 1, "expected exactly 1 accepted wake, got {s1:?}, {s2:?}");
+        assert_eq!(conflicts, 1, "expected exactly 1 conflict wake, got {s1:?}, {s2:?}");
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let snap = state.snapshot.read().await;
+        assert_eq!(snap.mounts.len(), 1, "concurrent wake must not duplicate mounts");
+        assert!(!state.wake_in_progress.load(Ordering::SeqCst));
     }
 }

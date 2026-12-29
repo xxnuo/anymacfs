@@ -905,16 +905,36 @@ pub async fn mount_and_serve(
         match thread_spawn {
             Ok(uring_thread) => match ready_rx.await {
                 Ok(Ok((queue_count, queue_depth, active_bufpool))) => {
-                    set_nonblocking(fuse_fd.as_raw_fd())?;
-                    let master_async = Arc::new(
-                        unsafe {
-                            AsyncFd::register_with_interest(
-                                FuseDevFd { fd: fuse_fd },
-                                Interest::READABLE,
-                            )
+                    if let Err(err) = set_nonblocking(fuse_fd.as_raw_fd()) {
+                        let _ = stop_tx.send(true);
+                        drop(fuse_fd);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = uring_thread.join();
+                        })
+                        .await;
+                        let mp_cleanup = cfg.mount_point.clone();
+                        let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup)).await;
+                        return Err(FuseError::Io(err));
+                    }
+                    let master_async = match unsafe {
+                        AsyncFd::register_with_interest(
+                            FuseDevFd { fd: fuse_fd },
+                            Interest::READABLE,
+                        )
+                    } {
+                        Ok(fd) => Arc::new(fd),
+                        Err(err) => {
+                            let _ = stop_tx.send(true);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = uring_thread.join();
+                            })
+                            .await;
+                            let mp_cleanup = cfg.mount_point.clone();
+                            let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup))
+                                .await;
+                            return Err(FuseError::Io(err.into()));
                         }
-                        .map_err(|e| FuseError::Io(e.into()))?,
-                    );
+                    };
 
                     // Keep one /dev/fuse reader task for FUSE_FORGET / FUSE_BATCH_FORGET /
                     // FUSE_INTERRUPT, which Linux FUSE over io_uring still routes via /dev/fuse.
@@ -1010,12 +1030,23 @@ pub async fn mount_and_serve(
     }
 
     // Set O_NONBLOCK for async Tokio epoll workers.
-    set_nonblocking(fuse_fd.as_raw_fd())?;
+    if let Err(err) = set_nonblocking(fuse_fd.as_raw_fd()) {
+        drop(fuse_fd);
+        let mp_cleanup = cfg.mount_point.clone();
+        let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup)).await;
+        return Err(FuseError::Io(err));
+    }
     let master_raw = fuse_fd.as_raw_fd();
-    let master_async = Arc::new(
-        unsafe { AsyncFd::register_with_interest(FuseDevFd { fd: fuse_fd }, Interest::READABLE) }
-            .map_err(|e| FuseError::Io(e.into()))?,
-    );
+    let master_async = match unsafe {
+        AsyncFd::register_with_interest(FuseDevFd { fd: fuse_fd }, Interest::READABLE)
+    } {
+        Ok(fd) => Arc::new(fd),
+        Err(err) => {
+            let mp_cleanup = cfg.mount_point.clone();
+            let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup)).await;
+            return Err(FuseError::Io(err.into()));
+        }
+    };
 
     let worker_count = cfg.effective_workers();
     let mut workers = Vec::with_capacity(worker_count);
@@ -1026,24 +1057,50 @@ pub async fn mount_and_serve(
         } else {
             match try_clone_fuse_dev(master_raw) {
                 Ok(cloned_fd) => {
-                    set_nonblocking(cloned_fd.as_raw_fd())?;
-                    Arc::new(
-                        unsafe {
-                            AsyncFd::register_with_interest(
-                                FuseDevFd { fd: cloned_fd },
-                                Interest::READABLE,
+                    let reg_res: Result<Arc<AsyncFd<FuseDevFd>>, FuseError> =
+                        set_nonblocking(cloned_fd.as_raw_fd())
+                            .map_err(FuseError::Io)
+                            .and_then(|()| {
+                                unsafe {
+                                    AsyncFd::register_with_interest(
+                                        FuseDevFd { fd: cloned_fd },
+                                        Interest::READABLE,
+                                    )
+                                }
+                                .map(Arc::new)
+                                .map_err(|e| FuseError::Io(e.into()))
+                            });
+                    match reg_res {
+                        Ok(fd) => fd,
+                        Err(err) => {
+                            cleanup_failed_mount_workers(
+                                &stop_tx,
+                                workers,
+                                master_async,
+                                &cfg.mount_point,
                             )
+                            .await;
+                            return Err(err);
                         }
-                        .map_err(|e| FuseError::Io(e.into()))?,
-                    )
+                    }
                 }
-                Err(e) => {
+                Err(e) if is_clone_unsupported_err(&e) => {
                     trace!(
                         worker_id,
                         error = %e,
                         "FUSE_DEV_IOC_CLONE unavailable; sharing /dev/fuse AsyncFd"
                     );
                     Arc::clone(&master_async)
+                }
+                Err(e) => {
+                    cleanup_failed_mount_workers(
+                        &stop_tx,
+                        workers,
+                        master_async,
+                        &cfg.mount_point,
+                    )
+                    .await;
+                    return Err(FuseError::Io(e));
                 }
             }
         };
@@ -1549,27 +1606,40 @@ impl BdiReadAheadTuner {
         self.enabled.store(true, Ordering::Release);
 
         let tuner = Arc::clone(self);
-        rt.spawn(async move {
-            let mut last_written = BDI_RA_LOW_KB;
-            loop {
-                let notified = tuner.notify.notified();
-                let target = tuner.current_kb.load(Ordering::Acquire);
-                if target != last_written {
-                    if pwrite_bdi_kb(fd.as_raw_fd(), target) {
-                        last_written = target;
-                    }
-                    if shutting_down.load(Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
-                }
+        rt.spawn(Self::run_tuner_loop(tuner, shutting_down, move |target| {
+            pwrite_bdi_kb(fd.as_raw_fd(), target)
+        }));
+        true
+    }
+
+    async fn run_tuner_loop<F>(
+        tuner: Arc<Self>,
+        shutting_down: Arc<AtomicBool>,
+        mut write_kb: F,
+    ) where
+        F: FnMut(u32) -> bool + Send + 'static,
+    {
+        let mut last_written = BDI_RA_LOW_KB;
+        loop {
+            let notified = tuner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let target = tuner.current_kb.load(Ordering::Acquire);
+            if target != last_written {
+                let ok = write_kb(target);
+                last_written = target;
                 if shutting_down.load(Ordering::Acquire) {
                     break;
                 }
-                notified.await;
+                if ok {
+                    continue;
+                }
             }
-        });
-        true
+            if shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
     }
 
     #[inline]
@@ -1824,6 +1894,31 @@ pub(crate) fn try_clone_fuse_dev(master_raw: RawFd) -> Result<OwnedFd, std::io::
     Ok(new_fd)
 }
 
+pub(crate) fn is_clone_unsupported_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EACCES | libc::EPERM)
+    )
+}
+
+pub(crate) async fn cleanup_failed_mount_workers(
+    stop_tx: &watch::Sender<bool>,
+    workers: Vec<JoinHandle<()>>,
+    master_async: Arc<AsyncFd<FuseDevFd>>,
+    mount_point: &Path,
+) {
+    let _ = stop_tx.send(true);
+    for w in &workers {
+        w.abort();
+    }
+    for w in workers {
+        let _ = w.await;
+    }
+    drop(master_async);
+    let mp_cleanup = mount_point.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || unmount_path(&mp_cleanup)).await;
+}
+
 pub(crate) fn set_nonblocking(fd: RawFd) -> Result<(), std::io::Error> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -1857,7 +1952,12 @@ async fn fuse_worker_loop(
                 Ok(p) => p,
                 Err(_) => return,
             },
-            _ = stop_rx.changed() => continue,
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
         };
         let mut ctx = ctxs.take();
 
@@ -1870,8 +1970,8 @@ async fn fuse_worker_loop(
                         return;
                     }
                 },
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
                         return;
                     }
                     continue;
@@ -3276,8 +3376,8 @@ async fn fuse_uring_queue_loop(
 
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     drain_uring_inflight(&mut q, &mut in_flight, ring_raw, true).await;
                     return;
                 }
@@ -3816,5 +3916,62 @@ mod tests {
 
         shutting_down.store(true, Ordering::Release);
         tuner.notify_shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bdi_tuner_write_failure_does_not_spin_and_exits_on_shutdown() {
+        let tuner = BdiReadAheadTuner::new_inactive();
+        tuner.current_kb.store(BDI_RA_LOW_KB, Ordering::Release);
+        tuner.enabled.store(true, Ordering::Release);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls_c = Arc::clone(&write_calls);
+
+        let handle = tokio::spawn(BdiReadAheadTuner::run_tuner_loop(
+            Arc::clone(&tuner),
+            Arc::clone(&shutting_down),
+            move |_kb| {
+                write_calls_c.fetch_add(1, Ordering::AcqRel);
+                false
+            },
+        ));
+
+        // Promote 128 -> 2048 KiB; write_kb returns false.
+        for _ in 0..32 {
+            tuner.record_read(128 * 1024, true);
+        }
+        assert_eq!(tuner.current_kb(), BDI_RA_HIGH_KB);
+
+        // Give the background task time; if it spun on failure, write_calls would explode.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            write_calls.load(Ordering::Acquire),
+            1,
+            "failed BDI write must update last_written and park instead of spinning"
+        );
+
+        shutting_down.store(true, Ordering::Release);
+        tuner.notify_shutdown();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("tuner loop must exit cleanly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_rx_dropped_sender_exits_select_without_spinning() {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        drop(stop_tx);
+
+        let mut iters = 0usize;
+        loop {
+            iters += 1;
+            let res = stop_rx.changed().await;
+            if res.is_err() || *stop_rx.borrow() {
+                break;
+            }
+            assert!(iters < 4, "must not spin after stop_tx drop");
+        }
+        assert_eq!(iters, 1);
     }
 }

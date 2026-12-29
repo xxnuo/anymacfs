@@ -211,10 +211,91 @@ fn format_busy_procs_label(procs: &[BusyProcessInfo]) -> String {
         .join(", ")
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_windows_physical_drive_number(path: &str) -> Option<u32> {
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(tail) = lower
+        .strip_prefix(r"\\.\physicaldrive")
+        .or_else(|| lower.strip_prefix(r"\\?\physicaldrive"))
+    {
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return tail.parse::<u32>().ok();
+    }
+
+    let tail = lower
+        .strip_prefix(r"\\.\harddisk")
+        .or_else(|| lower.strip_prefix(r"\\?\harddisk"))
+        .or_else(|| lower.strip_prefix(r"\\.\globalroot\device\harddisk"))
+        .or_else(|| lower.strip_prefix(r"\\?\globalroot\device\harddisk"))
+        .or_else(|| lower.strip_prefix(r"\device\harddisk"))?;
+
+    let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let disk_num = tail[..digits_len].parse::<u32>().ok()?;
+    let rest = &tail[digits_len..];
+    let rest = rest.strip_prefix('\\').unwrap_or(rest);
+    if rest.is_empty() {
+        return Some(disk_num);
+    }
+    if let Some(part_tail) = rest.strip_prefix("partition") {
+        if !part_tail.is_empty() && part_tail.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(disk_num);
+        }
+        return None;
+    }
+    if let Some(dr_tail) = rest.strip_prefix("dr") {
+        if !dr_tail.is_empty() && dr_tail.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(disk_num);
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_busy_scan_paths(root: &Path, max_entries: usize) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if max_entries == 0 {
+        return paths;
+    }
+    paths.push(root.to_path_buf());
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        if paths.len() >= max_entries {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if paths.len() >= max_entries {
+                break;
+            }
+            let path = entry.path();
+            let is_dir = entry
+                .file_type()
+                .map(|ft| ft.is_dir() && !ft.is_symlink())
+                .unwrap_or(false);
+            paths.push(path.clone());
+            if is_dir {
+                queue.push_back(path);
+            }
+        }
+    }
+    paths
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::ffi::CString;
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -246,8 +327,83 @@ impl Drop for TargetLockGuard {
     }
 }
 
+    pub(super) fn resolve_block_lock_id_with_sysfs(
+        major: u32,
+        minor: u32,
+        dev_name_hint: Option<&str>,
+        sys_dev_block_root: &Path,
+        sys_block_root: &Path,
+    ) -> String {
+        let mut whole_maj = major;
+        let mut whole_min = minor;
+        let mut whole_name: Option<String> = None;
+
+        let dev_entry = sys_dev_block_root.join(format!("{major}:{minor}"));
+        let resolved_sys_dir = fs::canonicalize(&dev_entry).unwrap_or(dev_entry);
+
+        let whole_sys_dir = if resolved_sys_dir.join("partition").is_file() {
+            if let Some(parent) = resolved_sys_dir.parent() {
+                if let Some((pmaj, pmin)) = read_sysfs_maj_min(&parent.join("dev")) {
+                    whole_maj = pmaj;
+                    whole_min = pmin;
+                }
+                whole_name = parent
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                parent.to_path_buf()
+            } else {
+                resolved_sys_dir.clone()
+            }
+        } else {
+            if resolved_sys_dir.exists() {
+                whole_name = resolved_sys_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+            }
+            resolved_sys_dir.clone()
+        };
+
+        // For loop devices (whole `/dev/loopN` or partition `/dev/loopNpM`), align to the
+        // backing image file's `file_{dev}_{ino}` lock so image & loop device cannot race.
+        let mut backing_candidates = Vec::with_capacity(3);
+        backing_candidates.push(whole_sys_dir.join("loop/backing_file"));
+        if let Some(ref name) = whole_name {
+            backing_candidates.push(sys_block_root.join(name).join("loop/backing_file"));
+        }
+        if let Some(hint) = dev_name_hint {
+            if whole_name.as_deref() != Some(hint) {
+                backing_candidates.push(sys_block_root.join(hint).join("loop/backing_file"));
+            }
+        }
+
+        for bf_path in backing_candidates {
+            let Ok(raw_bf) = fs::read_to_string(&bf_path) else {
+                continue;
+            };
+            let bf_trimmed = raw_bf
+                .trim_end_matches(['\n', '\r'])
+                .trim_end_matches(" (deleted)")
+                .trim();
+            if bf_trimmed.is_empty() {
+                continue;
+            }
+            let bf_resolved =
+                fs::canonicalize(bf_trimmed).unwrap_or_else(|_| PathBuf::from(bf_trimmed));
+            if let Ok(bf_meta) = fs::metadata(&bf_resolved) {
+                if !bf_meta.file_type().is_block_device() {
+                    return format!("file_{}_{}", bf_meta.dev(), bf_meta.ino());
+                }
+            }
+        }
+
+        format!("blk_{whole_maj}_{whole_min}")
+    }
+
 /// Acquires an advisory `flock(2)` on `$CACHE_DIR/.locks/<id>.lock` derived from
-/// `st_rdev` (for block devices) or `(st_dev, st_ino)` (for disk images).
+/// `st_rdev` (for block devices, merged to parent whole disk or loop backing file)
+/// or `(st_dev, st_ino)` (for disk images).
 ///
 /// Uses `LOCK_EX | LOCK_NB` by default; downgrades to `LOCK_SH | LOCK_NB` only
 /// when `read_only && allow_shared_ro`.
@@ -265,9 +421,16 @@ pub fn acquire_target_lock(
 
     let lock_id = if meta.file_type().is_block_device() {
         let rdev = meta.rdev();
-        let major = libc::major(rdev);
-        let minor = libc::minor(rdev);
-        format!("blk_{major}_{minor}")
+        let major = libc::major(rdev) as u32;
+        let minor = libc::minor(rdev) as u32;
+        let dev_name_hint = resolved.file_name().and_then(|s| s.to_str());
+        resolve_block_lock_id_with_sysfs(
+            major,
+            minor,
+            dev_name_hint,
+            Path::new("/sys/dev/block"),
+            Path::new("/sys/block"),
+        )
     } else {
         format!("file_{}_{}", meta.dev(), meta.ino())
     };
@@ -489,7 +652,57 @@ fn try_clean_unmount_host_mount(source: &str, mount_point: &str) -> UnmountAttem
     }
 }
 
+fn try_remount_host_partition(source: &str) -> Result<(), String> {
+    if !source.starts_with("/dev/") {
+        return Err("非块设备路径，跳过 udisksctl mount 回滚".to_string());
+    }
+    match Command::new("udisksctl")
+        .args(["mount", "--no-user-interaction", "-b", source])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let combined = format!("{stderr} {stdout}").trim().to_string();
+            Err(if combined.is_empty() {
+                format!("udisksctl mount 退出码: {:?}", out.status.code())
+            } else {
+                combined
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(super) fn resolve_host_mount_conflicts_with<B, U>(
+    raw_target: &str,
+    conflicts: Vec<MountEntry>,
+    is_system_disk: bool,
+    euid: u32,
+    read_only: bool,
+    allow_shared_ro: bool,
+    detect_busy: B,
+    unmount_entry: U,
+) -> Result<Vec<AutoUnmountedHostMount>, DiskSafetyError>
+where
+    B: FnMut(&Path) -> Vec<BusyProcessInfo>,
+    U: FnMut(&str, &str) -> UnmountAttempt,
+{
+    resolve_host_mount_conflicts_with_rollback(
+        raw_target,
+        conflicts,
+        is_system_disk,
+        euid,
+        read_only,
+        allow_shared_ro,
+        detect_busy,
+        unmount_entry,
+        try_remount_host_partition,
+    )
+}
+
+pub(super) fn resolve_host_mount_conflicts_with_rollback<B, U, R>(
     raw_target: &str,
     conflicts: Vec<MountEntry>,
     is_system_disk: bool,
@@ -498,10 +711,12 @@ pub(super) fn resolve_host_mount_conflicts_with<B, U>(
     allow_shared_ro: bool,
     mut detect_busy: B,
     mut unmount_entry: U,
+    mut rollback_entry: R,
 ) -> Result<Vec<AutoUnmountedHostMount>, DiskSafetyError>
 where
     B: FnMut(&Path) -> Vec<BusyProcessInfo>,
     U: FnMut(&str, &str) -> UnmountAttempt,
+    R: FnMut(&str) -> Result<(), String>,
 {
     if conflicts.is_empty() {
         return Ok(Vec::new());
@@ -542,11 +757,44 @@ where
         ));
     }
 
+    let mut rollback_unmounted = |already_unmounted: &[AutoUnmountedHostMount]| {
+        if already_unmounted.is_empty() {
+            return;
+        }
+        warn!(
+            target = %raw_target,
+            count = already_unmounted.len(),
+            "后续冲突分区卸载失败，尝试通过 udisksctl mount 回滚恢复先前已卸载的分区"
+        );
+        for prev in already_unmounted.iter().rev() {
+            match rollback_entry(&prev.source) {
+                Ok(()) => {
+                    info!(
+                        target = %raw_target,
+                        source = %prev.source,
+                        mount_point = %prev.mount_point,
+                        "已尽力回滚重新挂载先前卸载的宿主机分区"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        target = %raw_target,
+                        source = %prev.source,
+                        mount_point = %prev.mount_point,
+                        error = %err,
+                        "回滚重新挂载先前卸载的宿主机分区失败，宿主机可能存在部分已卸载状态"
+                    );
+                }
+            }
+        }
+    };
+
     let mut unmounted = Vec::with_capacity(conflicts.len());
     for entry in conflicts {
         let mp_path = Path::new(&entry.mount_point);
         let busy_procs = detect_busy(mp_path);
         if !busy_procs.is_empty() {
+            rollback_unmounted(&unmounted);
             let detail = format!(
                 "目标 {} 的关联设备 ({}) 挂载在 {}，正被以下程序占用，已暂停自动卸载: {}",
                 raw_target,
@@ -579,6 +827,7 @@ where
                 });
             }
             UnmountAttempt::Busy => {
+                rollback_unmounted(&unmounted);
                 let busy_after = detect_busy(mp_path);
                 let detail = if busy_after.is_empty() {
                     format!(
@@ -603,6 +852,7 @@ where
                 });
             }
             UnmountAttempt::Failed(reason) => {
+                rollback_unmounted(&unmounted);
                 return Err(DiskSafetyError::HostMountConflict {
                     target: raw_target.to_string(),
                     mount_point: entry.mount_point.clone(),
@@ -960,6 +1210,33 @@ fn parse_maj_min(raw: &str) -> Option<(u32, u32)> {
 }
 
 fn source_matches_watch(source: &str, watch: &TargetWatchSet) -> bool {
+    source_matches_watch_with(
+        source,
+        watch,
+        |s| fs::canonicalize(s).ok(),
+        |p| {
+            fs::metadata(p).ok().and_then(|meta| {
+                if meta.file_type().is_block_device() {
+                    let rdev = meta.rdev();
+                    Some((libc::major(rdev) as u32, libc::minor(rdev) as u32))
+                } else {
+                    None
+                }
+            })
+        },
+    )
+}
+
+pub(super) fn source_matches_watch_with<C, R>(
+    source: &str,
+    watch: &TargetWatchSet,
+    canonicalize_dev: C,
+    probe_block_rdev: R,
+) -> bool
+where
+    C: FnOnce(&str) -> Option<PathBuf>,
+    R: FnOnce(&Path) -> Option<(u32, u32)>,
+{
     if watch.dev_paths.contains(source) {
         return true;
     }
@@ -973,6 +1250,33 @@ fn source_matches_watch(source: &str, watch: &TargetWatchSet) -> bool {
     if let Some(src_dev_name) = source.strip_prefix("/dev/") {
         for base in &watch.dev_names {
             if is_child_partition_name(src_dev_name, base) {
+                return true;
+            }
+        }
+
+        // Resolve `/dev/...` symlinks (e.g. `/dev/disk/by-uuid/...`, `/dev/disk/by-label/...`)
+        // and inspect block `st_rdev` so btrfs/fuseblk mounts with anonymous `0:XX` maj:min
+        // cannot bypass host mount conflict detection.
+        let resolved_path = canonicalize_dev(source);
+        if let Some(ref canon) = resolved_path {
+            let canon_str = canon.to_string_lossy();
+            if watch.dev_paths.contains(canon_str.as_ref()) {
+                return true;
+            }
+            if let Some(canon_dev_name) = canon_str.strip_prefix("/dev/") {
+                if watch.dev_names.contains(canon_dev_name) {
+                    return true;
+                }
+                for base in &watch.dev_names {
+                    if is_child_partition_name(canon_dev_name, base) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let rdev_target = resolved_path.as_deref().unwrap_or_else(|| Path::new(source));
+        if let Some(mm) = probe_block_rdev(rdev_target) {
+            if watch.dev_maj_min.contains(&mm) {
                 return true;
             }
         }
@@ -1508,10 +1812,23 @@ fn unescape_proc_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_system_mountpoint(mp: &str) -> bool {
+pub(super) fn is_system_mountpoint(mp: &str) -> bool {
+    let norm = normalize_str_path(mp);
     matches!(
-        mp,
-        "/" | "/boot" | "/boot/efi" | "/efi" | "/home" | "/usr" | "/var" | "/nix" | "/opt"
+        norm.as_str(),
+        "/" | "/boot"
+            | "/boot/efi"
+            | "/efi"
+            | "/home"
+            | "/usr"
+            | "/var"
+            | "/nix"
+            | "/opt"
+            | "/etc"
+            | "/srv"
+            | "/root"
+            | "/swap"
+            | "/tmp"
     )
 }
 
@@ -1537,32 +1854,129 @@ pub(super) fn source_belongs_to_disk(source: &str, disk_path: &str) -> bool {
     false
 }
 
-/// Checks whether a block device (e.g. `/dev/nvme0n1` or `/dev/sda`) backs the Linux host OS
-/// root/boot/home/var/swap partitions so the consumer UI can protect it by default.
-pub fn is_host_system_disk(disk_path: &str) -> bool {
-    if !disk_path.starts_with("/dev/") {
-        return false;
-    }
-    let canon_disk = fs::canonicalize(disk_path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| disk_path.to_string());
-
-    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
-        for entry in parse_mountinfo_entries(&mountinfo) {
-            if !is_system_mountpoint(&entry.mount_point) {
-                continue;
+fn enqueue_holders_dir(
+    holders_dir: &Path,
+    visited: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    let Ok(entries) = fs::read_dir(holders_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(holder) = entry.file_name().into_string() {
+            if !holder.is_empty() && visited.insert(holder.clone()) {
+                queue.push_back(holder);
             }
-            if source_belongs_to_disk(&entry.source, disk_path)
-                || source_belongs_to_disk(&entry.source, &canon_disk)
-            {
+        }
+    }
+}
+
+/// Recursively collects `/dev/<dev>`, child partitions, and upper-layer holders
+/// (`dm-*`, `/dev/mapper/<name>`, `md*`) under `sys_block_root` so LVM/LUKS/dm-crypt/mdadm
+/// system disks are accurately detected.
+pub(super) fn collect_disk_and_holder_paths(
+    base_dev_name: &str,
+    sys_block_root: &Path,
+) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    if visited.insert(base_dev_name.to_string()) {
+        queue.push_back(base_dev_name.to_string());
+    }
+
+    while let Some(dev) = queue.pop_front() {
+        paths.insert(format!("/dev/{dev}"));
+
+        let mut dev_sys = sys_block_root.join(&dev);
+        if !dev_sys.exists() && dev == base_dev_name {
+            if let Ok(entries) = fs::read_dir(sys_block_root) {
+                for entry in entries.flatten() {
+                    let cand = entry.path().join(&dev);
+                    if cand.exists() {
+                        dev_sys = cand;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Ok(dm_name_raw) = fs::read_to_string(dev_sys.join("dm/name")) {
+            let dm_name = dm_name_raw.trim();
+            if !dm_name.is_empty() {
+                paths.insert(format!("/dev/mapper/{dm_name}"));
+            }
+        }
+
+        enqueue_holders_dir(&dev_sys.join("holders"), &mut visited, &mut queue);
+
+        if let Ok(entries) = fs::read_dir(&dev_sys) {
+            for entry in entries.flatten() {
+                let Ok(part_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if part_name == dev || !part_name.starts_with(&dev) {
+                    continue;
+                }
+                let part_dir = entry.path();
+                if part_dir.join("partition").is_file() {
+                    paths.insert(format!("/dev/{part_name}"));
+                    enqueue_holders_dir(&part_dir.join("holders"), &mut visited, &mut queue);
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+pub(super) fn is_host_system_disk_with_inputs(
+    disk_path: &str,
+    canon_disk: &str,
+    mountinfo: &str,
+    swaps: &str,
+    sys_block_root: &Path,
+) -> bool {
+    let mut disk_candidates = HashSet::new();
+    disk_candidates.insert(disk_path.to_string());
+    disk_candidates.insert(canon_disk.to_string());
+    if let Some(base_name) = Path::new(canon_disk).file_name().and_then(|s| s.to_str()) {
+        disk_candidates.extend(collect_disk_and_holder_paths(base_name, sys_block_root));
+    }
+
+    let matches_any = |src: &str| {
+        disk_candidates
+            .iter()
+            .any(|cand| source_belongs_to_disk(src, cand))
+    };
+
+    for entry in parse_mountinfo_entries(mountinfo) {
+        if !is_system_mountpoint(&entry.mount_point) {
+            continue;
+        }
+        if matches_any(&entry.source) {
+            return true;
+        }
+        if entry.source.starts_with("/dev/") {
+            if let Ok(canon_src) = fs::canonicalize(&entry.source) {
+                let s = canon_src.to_string_lossy();
+                if matches_any(&s) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for line in swaps.lines().skip(1) {
+        if let Some(src) = line.split_whitespace().next() {
+            if matches_any(src) {
                 return true;
             }
-            if entry.source.starts_with("/dev/") {
-                if let Ok(canon_src) = fs::canonicalize(&entry.source) {
+            if src.starts_with("/dev/") {
+                if let Ok(canon_src) = fs::canonicalize(src) {
                     let s = canon_src.to_string_lossy();
-                    if source_belongs_to_disk(&s, disk_path)
-                        || source_belongs_to_disk(&s, &canon_disk)
-                    {
+                    if matches_any(&s) {
                         return true;
                     }
                 }
@@ -1570,18 +1984,29 @@ pub fn is_host_system_disk(disk_path: &str) -> bool {
         }
     }
 
-    if let Ok(swaps) = fs::read_to_string("/proc/swaps") {
-        for line in swaps.lines().skip(1) {
-            if let Some(src) = line.split_whitespace().next() {
-                if source_belongs_to_disk(src, disk_path) || source_belongs_to_disk(src, &canon_disk)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
     false
+}
+
+/// Checks whether a block device (e.g. `/dev/nvme0n1` or `/dev/sda`) backs the Linux host OS
+/// root/boot/home/var/swap partitions (including LVM/LUKS/dm-crypt/mdadm holders) so the
+/// consumer UI can protect it by default.
+pub fn is_host_system_disk(disk_path: &str) -> bool {
+    if !disk_path.starts_with("/dev/") {
+        return false;
+    }
+    let canon_disk = fs::canonicalize(disk_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| disk_path.to_string());
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+
+    is_host_system_disk_with_inputs(
+        disk_path,
+        &canon_disk,
+        &mountinfo,
+        &swaps,
+        Path::new("/sys/block"),
+    )
 }
 
 /// Scans `/proc/<pid>/cwd` and `/proc/<pid>/fd/*` in pure Rust (zero external `lsof`/`fuser`
@@ -1750,18 +2175,6 @@ mod windows_impl {
             return Err(std::io::Error::last_os_error());
         }
         Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
-    }
-
-    pub(super) fn parse_windows_physical_drive_number(path: &str) -> Option<u32> {
-        let trimmed = path.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let tail = lower
-            .strip_prefix(r"\\.\physicaldrive")
-            .or_else(|| lower.strip_prefix(r"\\?\physicaldrive"))?;
-        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        tail.parse::<u32>().ok()
     }
 
     pub(super) fn parse_windows_drive_letter(path: &str) -> Option<char> {
@@ -2501,24 +2914,88 @@ mod windows_impl {
         }
     }
 
-    /// Queries Windows Restart Manager for processes holding files under `mount_point`.
-    /// Degrades gracefully to an empty list on any Restart Manager error.
+    /// Queries process executable basename via Win32 `QueryFullProcessImageNameW`.
+    fn query_windows_process_name(pid: u32) -> Option<String> {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> HANDLE;
+            fn QueryFullProcessImageNameW(
+                hProcess: HANDLE,
+                dwFlags: u32,
+                lpExeName: *mut u16,
+                lpdwSize: *mut u32,
+            ) -> i32;
+        }
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
+    /// Queries active WinFsp handles and Windows Restart Manager for processes holding files or
+    /// directories under `mount_point`. Degrades gracefully to an empty list on any error.
     pub fn detect_mount_busy_processes(mount_point: &Path) -> Vec<BusyProcessInfo> {
+        let self_pid = std::process::id();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        // 1. Primary source for WinFsp virtual mounts: active external PIDs tracked directly in
+        //    our WinFsp dispatcher (`FspFileSystemOperationProcessIdF`). Restart Manager often
+        //    does not track handles on user-mode WinFsp volumes or directory cwd locks.
+        for pid in crate::winfsp::core::list_active_mount_pids(mount_point) {
+            if pid == 0 || pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            let comm = query_windows_process_name(pid).unwrap_or_else(|| format!("pid-{pid}"));
+            out.push(BusyProcessInfo {
+                pid,
+                comm,
+                kind: "handle".to_string(),
+            });
+            if out.len() >= 16 {
+                out.sort_by_key(|p| p.pid);
+                return out;
+            }
+        }
+
+        // 2. Supplement with Windows Restart Manager (covers standard NTFS/exFAT mounts).
         let mut session: u32 = 0;
         let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
         let rc = unsafe { RmStartSession(&mut session, 0, session_key.as_mut_ptr()) };
         if rc != ERROR_SUCCESS {
-            return Vec::new();
+            out.sort_by_key(|p| p.pid);
+            return out;
         }
         let _guard = RmSessionGuard(session);
 
-        let mut wide_paths: Vec<Vec<u16>> = Vec::new();
-        wide_paths.push(path_to_wide_null(mount_point));
-        if let Ok(entries) = fs::read_dir(mount_point) {
-            for entry in entries.flatten().take(32) {
-                wide_paths.push(path_to_wide_null(&entry.path()));
-            }
-        }
+        const WIN_RM_MAX_SCAN_ENTRIES: usize = 256;
+        let wide_paths: Vec<Vec<u16>> =
+            collect_busy_scan_paths(mount_point, WIN_RM_MAX_SCAN_ENTRIES)
+                .into_iter()
+                .map(|p| path_to_wide_null(&p))
+                .collect();
         let ptrs: Vec<*const u16> = wide_paths.iter().map(|w| w.as_ptr()).collect();
         let reg_rc = unsafe {
             RmRegisterResources(
@@ -2532,7 +3009,8 @@ mod windows_impl {
             )
         };
         if reg_rc != ERROR_SUCCESS {
-            return Vec::new();
+            out.sort_by_key(|p| p.pid);
+            return out;
         }
 
         let mut needed: u32 = 0;
@@ -2548,7 +3026,8 @@ mod windows_impl {
             )
         };
         if list_rc != ERROR_MORE_DATA || needed == 0 {
-            return Vec::new();
+            out.sort_by_key(|p| p.pid);
+            return out;
         }
 
         let mut procs: Vec<RM_PROCESS_INFO> =
@@ -2564,12 +3043,10 @@ mod windows_impl {
             )
         };
         if list_rc2 != ERROR_SUCCESS {
-            return Vec::new();
+            out.sort_by_key(|p| p.pid);
+            return out;
         }
 
-        let self_pid = std::process::id();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
         for info in procs.iter().take(count as usize) {
             let pid = info.Process.dwProcessId;
             if pid == 0 || pid == self_pid || !seen.insert(pid) {

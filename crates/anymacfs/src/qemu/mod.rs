@@ -2065,11 +2065,19 @@ async fn detach_target_disk_on_qmp(
             }
         }
     }
+    if let Some(err) = blockdev_err {
+        warn!(
+            serial = %slot.serial_tag,
+            usb_dev_id = ?slot.usb_dev_id,
+            usb_port = ?slot.usb_port,
+            node = %slot.fmt_node,
+            error = %err,
+            "blockdev-del timed out for USB overflow disk; keeping USB port reserved to prevent QEMU port collision"
+        );
+        return Err(QemuError::Qmp(err));
+    }
     if let Some(usb_port) = slot.usb_port {
         slots.usb_tree.release_port(usb_port, false);
-    }
-    if let Some(err) = blockdev_err {
-        return Err(QemuError::Qmp(err));
     }
     info!(
         serial = %slot.serial_tag,
@@ -3441,7 +3449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detach_target_disk_on_qmp_releases_usb_port_even_when_blockdev_del_fails() {
+    async fn detach_target_disk_on_qmp_keeps_usb_port_reserved_when_blockdev_del_times_out() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -3508,7 +3516,7 @@ mod tests {
         assert_eq!(allocated_port.bus, "xhci.0");
         assert_eq!(allocated_port.port, "1");
 
-        // Drain the remaining 13 direct ports (2..=14) so port 1 is only available again if released.
+        // Drain the remaining 13 direct ports (2..=14) so port 1 would only be returned if wrongly released.
         for expected in 2..=14 {
             match slots.usb_tree.plan_allocate().unwrap() {
                 UsbAllocPlan::Existing(p) => assert_eq!(p.port, expected.to_string()),
@@ -3530,13 +3538,109 @@ mod tests {
 
         let err = detach_target_disk_on_qmp(&mut qmp, &mut slots, slot)
             .await
-            .expect_err("blockdev-del failure must still propagate");
+            .expect_err("blockdev-del failure must propagate");
         assert!(
             matches!(err, QemuError::Qmp(QmpError::Command { .. })),
             "expected QMP command error, got {err:?}"
         );
 
-        // Critical invariant: USB port 1 must be recycled into direct_free instead of leaking!
+        // Critical invariant: USB port 1 must NOT be recycled while QEMU still holds the device/node.
+        match slots.usb_tree.plan_allocate().unwrap() {
+            UsbAllocPlan::CreateHub(plan) => {
+                assert_eq!(plan.root_port, 15);
+            }
+            other => panic!(
+                "expected USB port 1 to stay reserved and allocate hub on port 15, got {other:?}"
+            ),
+        }
+
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn detach_target_disk_on_qmp_recycles_usb_port_when_blockdev_del_succeeds() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2,\"micro\":4}},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            let mut blockdev_del_attempts = 0usize;
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match v["execute"].as_str() {
+                    Some("qmp_capabilities") => {
+                        wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    Some("device_del") => {
+                        wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    Some("blockdev-del") => {
+                        blockdev_del_attempts += 1;
+                        if blockdev_del_attempts == 1 {
+                            wr.write_all(
+                                b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Node 'd_fmt_1' is in use\"}}\n",
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            wr.write_all(b"{\"return\":{}}\n").await.unwrap();
+                        }
+                    }
+                    other => panic!("unexpected QMP command: {other:?}"),
+                }
+            }
+            assert_eq!(blockdev_del_attempts, 2);
+        });
+
+        let mut qmp = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut slots = SlotTable::new(HotplugBus::VirtioBlkSwap);
+        let allocated_port = match slots.usb_tree.plan_allocate().unwrap() {
+            UsbAllocPlan::Existing(p) => p,
+            other => panic!("expected direct USB port 1, got {other:?}"),
+        };
+        for expected in 2..=14 {
+            match slots.usb_tree.plan_allocate().unwrap() {
+                UsbAllocPlan::Existing(p) => assert_eq!(p.port, expected.to_string()),
+                other => panic!("expected direct port {expected}, got {other:?}"),
+            }
+        }
+
+        let slot = AttachedDiskSlot {
+            slot_index: None,
+            serial_tag: "ANYMACFS-U01".into(),
+            bus: DiskBus::Usb,
+            fast_disk_bus: false,
+            fmt_node: "d_fmt_1".into(),
+            overlay_node: None,
+            ro_overlay_path: None,
+            usb_dev_id: Some("usb_d_1".into()),
+            usb_port: Some(allocated_port.clone()),
+        };
+
+        detach_target_disk_on_qmp(&mut qmp, &mut slots, slot)
+            .await
+            .expect("second blockdev-del attempt should succeed");
         assert_eq!(
             slots.usb_tree.plan_allocate().unwrap(),
             UsbAllocPlan::Existing(allocated_port)

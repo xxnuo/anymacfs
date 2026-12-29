@@ -739,8 +739,62 @@ pub struct UsageGuideResponse {
     pub commands: Vec<UsageCommandItem>,
 }
 
-pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
-    let snap = state.snapshot.read().await.clone();
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_usage_guide(snap: &crate::web::WebSessionSnapshot) -> UsageGuideResponse {
+    let mp = snap.mount_point.display().to_string();
+    let mode_zh = if snap.read_only { "只读 (RO)" } else { "读写 (RW)" };
+    let mode_en = if snap.read_only { "Read-Only (RO)" } else { "Read-Write (RW)" };
+    let dir_target = normalize_mount_root_path(&snap.mount_point, true)
+        .to_string_lossy()
+        .into_owned();
+
+    UsageGuideResponse {
+        mount_point: mp.clone(),
+        read_only: snap.read_only,
+        ignore_permissions: snap.ignore_permissions,
+        puid: snap.puid,
+        pgid: snap.pgid,
+        host_propagation: "direct",
+        title_zh: "宿主机目录读写使用指南",
+        title_en: "Host Directory Read/Write Usage Guide",
+        summary_zh: format!(
+            "当前挂载路径为 {mp}（模式：{mode_zh}）。当前运行于本地原生 Windows 模式，通过 WinFsp 直接挂载到宿主机盘符或目录，可在文件资源管理器与命令行中直接访问。"
+        ),
+        summary_en: format!(
+            "Current mount point is {mp} (mode: {mode_en}). Running in native Windows mode: files are mounted directly via WinFsp on the host and accessible from File Explorer or the command line."
+        ),
+        notes_zh: vec![
+            format!("当前访问模式：{mode_zh}。若开启 READ_ONLY=true，任何写操作在 QEMU、macOS Guest 和 Windows WinFsp 三层均会被拒绝。"),
+            "通过 WinFsp 直接挂载到 Windows 宿主机，无需 Linux FUSE3 或 Docker 挂载传播即可直接访问。".to_string(),
+            "拔出物理硬盘或退出程序前，务必先点击“安全弹出”或调用 POST /api/v1/eject（或 `anymacfs-cli unmount`），等待提示“安全弹出完成，可安全拔出硬盘”。".to_string(),
+        ],
+        notes_en: vec![
+            format!("Active access mode: {mode_en}. With READ_ONLY=true, writes are blocked across QEMU, macOS guest, and Windows WinFsp."),
+            "Mounted directly on Windows via WinFsp without Linux FUSE3 or Docker mount propagation.".to_string(),
+            "Always run safe eject (`POST /api/v1/eject` or `anymacfs-cli unmount`) before unplugging physical drives or stopping anymacfs.".to_string(),
+        ],
+        commands: vec![
+            UsageCommandItem {
+                label_zh: "查看挂载目录内容",
+                label_en: "List mounted files",
+                command: format!("dir \"{dir_target}\""),
+            },
+            UsageCommandItem {
+                label_zh: "使用 robocopy 拷贝数据",
+                label_en: "Copy files with robocopy",
+                command: format!("robocopy \"{dir_target}\" .\\apfs-backup /E"),
+            },
+            UsageCommandItem {
+                label_zh: "安全卸载并弹出磁盘",
+                label_en: "Safe unmount and eject",
+                command: format!("anymacfs-cli unmount {mp}"),
+            },
+        ],
+    }
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn build_unix_usage_guide(snap: &crate::web::WebSessionSnapshot) -> UsageGuideResponse {
     let mp = snap.mount_point.display().to_string();
     let mode_zh = if snap.read_only { "只读 (RO)" } else { "读写 (RW)" };
     let mode_en = if snap.read_only { "Read-Only (RO)" } else { "Read-Write (RW)" };
@@ -819,7 +873,7 @@ pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
             )
         };
 
-    let resp = UsageGuideResponse {
+    UsageGuideResponse {
         mount_point: mp,
         read_only: snap.read_only,
         ignore_permissions: snap.ignore_permissions,
@@ -849,7 +903,19 @@ pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
             eject_note_en,
         ],
         commands,
+    }
+}
+
+pub async fn get_usage(State(state): State<WebAppState>) -> impl IntoResponse {
+    let snap = state.snapshot.read().await.clone();
+    #[cfg(target_os = "windows")]
+    let resp = if snap.runtime_mode == "native" {
+        build_windows_usage_guide(&snap)
+    } else {
+        build_unix_usage_guide(&snap)
     };
+    #[cfg(not(target_os = "windows"))]
+    let resp = build_unix_usage_guide(&snap);
 
     Json(resp)
 }
@@ -1002,15 +1068,14 @@ pub async fn post_snapshots_mount(
         }
     }
 
-    let Some(mut remount_params) = state.get_or_synthesize_last_mount_params().await else {
-        return err_response(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "当前无已挂载或历史目标磁盘，请先挂载磁盘",
-        );
-    };
-
-    let (target_mount_id, target_override, has_other_active, matched_vol_filter) = {
+    let (
+        target_mount_id,
+        target_override,
+        has_other_active,
+        matched_vol_filter,
+        orig_entry_read_only,
+        orig_entry_active_snapshot,
+    ) = {
         let snap = state.snapshot.read().await;
         let matched_entry = params
             .device
@@ -1064,6 +1129,8 @@ pub async fn post_snapshots_mount(
                 Some(entry.target.clone()),
                 other_active,
                 if active { vol_filter } else { None },
+                entry.read_only,
+                entry.active_snapshot.clone(),
             )
         } else {
             let active = matches!(
@@ -1087,8 +1154,48 @@ pub async fn post_snapshots_mount(
             } else {
                 None
             };
-            (None, None, false, if active { vol_filter } else { None })
+            (
+                None,
+                None,
+                false,
+                if active { vol_filter } else { None },
+                snap.read_only,
+                snap.active_snapshot.clone(),
+            )
         }
+    };
+
+    let saved_for_mount = if let Some(ref mid) = target_mount_id {
+        state.mount_params_by_id.read().await.get(mid).cloned()
+    } else {
+        None
+    };
+    let mut remount_params = if let Some(saved) = saved_for_mount.clone() {
+        saved
+    } else if let Some(last) = state.get_or_synthesize_last_mount_params().await {
+        last
+    } else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "当前无已挂载或历史目标磁盘，请先挂载磁盘",
+        );
+    };
+
+    // Preserve the pre-snapshot session's read-only preference so switching back to live volume
+    // never silently upgrades an originally read-only disk into read-write.
+    let orig_read_only = if let Some(ref saved) = saved_for_mount {
+        saved.read_only.unwrap_or_else(|| {
+            if orig_entry_active_snapshot.is_none() {
+                orig_entry_read_only
+            } else {
+                state.config.read_only
+            }
+        })
+    } else if orig_entry_active_snapshot.is_none() {
+        orig_entry_read_only
+    } else {
+        remount_params.read_only.unwrap_or(state.config.read_only)
     };
 
     if let Some(t) = target_override {
@@ -1118,8 +1225,8 @@ pub async fn post_snapshots_mount(
         .unwrap_or(state.config.engine);
     let remount_force_ro = force_ro || remount_engine == crate::config::MountEngine::Native;
     if snap_opt.is_none() {
-        // Returning to live mount; keep inherent read-only formats or native engine locked to RO.
-        remount_params.read_only = Some(remount_force_ro);
+        // Returning to live mount; preserve original read-only preference and inherent RO locks.
+        remount_params.read_only = Some(orig_read_only || remount_force_ro);
     } else if remount_force_ro {
         remount_params.read_only = Some(true);
     }
@@ -1215,7 +1322,7 @@ pub async fn post_snapshots_mount(
         let hint = format_host_usage_hint_for_mode(
             &snap.runtime_mode,
             &entry_mp,
-            remount_params.read_only.unwrap_or(false),
+            entry_ro,
         );
         snap.mounts.push(MountedDiskEntry {
             mount_id: new_mount_id.clone(),
@@ -1252,6 +1359,7 @@ pub async fn post_snapshots_mount(
 
     let msg = match &snap_opt {
         Some(s) => format!("正在以只读方式重新挂载 APFS 快照 '{s}'"),
+        None if orig_read_only || remount_force_ro => "正在切回实时只读 APFS 卷".to_string(),
         None => "正在切回实时可读写 APFS 卷".to_string(),
     };
     state.push_log(msg.clone()).await;
@@ -1440,7 +1548,37 @@ pub async fn post_idle_sleep(State(state): State<WebAppState>) -> Response {
     }
 }
 
+struct WakeInProgressGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WakeInProgressGuard {
+    fn try_acquire(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: std::sync::Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for WakeInProgressGuard {
+    fn drop(&mut self) {
+        self.flag
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub async fn post_wake(State(state): State<WebAppState>) -> Response {
+    let Some(_wake_guard) = WakeInProgressGuard::try_acquire(&state.wake_in_progress) else {
+        return err_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            "正在唤醒并重新连接硬盘，请勿重复请求",
+        );
+    };
+
     let (phase, auto_slept) = {
         let snap = state.snapshot.read().await;
         (snap.phase, snap.auto_slept)
@@ -1641,7 +1779,40 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
         .into_response()
 }
 
+fn elevate_unavailable_message(is_windows: bool) -> &'static str {
+    if is_windows {
+        "当前环境不支持 UAC 自动提权，请右键选择“以管理员身份运行”"
+    } else {
+        "当前环境不支持图形化提权 (pkexec)，请在终端使用 sudo anymacfs 运行"
+    }
+}
+
+fn elevate_launched_log(is_windows: bool) -> &'static str {
+    if is_windows {
+        "已通过 UAC 管理员提权启动新实例，正在切换窗口"
+    } else {
+        "已通过 pkexec 启动管理员权限实例，正在切换窗口"
+    }
+}
+
+fn elevate_cancelled_texts(is_windows: bool) -> (&'static str, &'static str) {
+    if is_windows {
+        ("用户已取消 UAC 管理员授权", "已取消 UAC 管理员授权")
+    } else {
+        ("用户已取消管理员授权", "已取消管理员授权")
+    }
+}
+
+fn elevate_failed_log(is_windows: bool, err: &str) -> String {
+    if is_windows {
+        format!("UAC 管理员提权重启失败: {err}")
+    } else {
+        format!("图形化提权重启失败: {err}")
+    }
+}
+
 pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
+    let is_windows = cfg!(target_os = "windows");
     if crate::desktop::is_privileged_user() {
         return (
             StatusCode::OK,
@@ -1659,7 +1830,7 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
         return err_response(
             StatusCode::BAD_REQUEST,
             "elevate_unavailable",
-            "当前环境不支持图形化提权 (pkexec)，请在终端使用 sudo anymacfs 运行",
+            elevate_unavailable_message(is_windows),
         );
     }
     let outcome = tokio::task::spawn_blocking(|| {
@@ -1675,7 +1846,7 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
     match outcome {
         crate::desktop::ElevateOutcome::Launched => {
             state
-                .push_log("已通过 pkexec 启动管理员权限实例，正在切换窗口".to_string())
+                .push_log(elevate_launched_log(is_windows).to_string())
                 .await;
             (
                 StatusCode::OK,
@@ -1690,7 +1861,8 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
                 .into_response()
         }
         crate::desktop::ElevateOutcome::Cancelled => {
-            state.push_log("用户已取消管理员授权".to_string()).await;
+            let (log_msg, resp_msg) = elevate_cancelled_texts(is_windows);
+            state.push_log(log_msg.to_string()).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1698,15 +1870,165 @@ pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
                     "launched": false,
                     "already_root": false,
                     "cancelled": true,
-                    "message": "已取消管理员授权",
+                    "message": resp_msg,
                 })),
             )
                 .into_response()
         }
         crate::desktop::ElevateOutcome::Failed(e) => {
-            state.push_log(format!("图形化提权重启失败: {e}")).await;
+            state.push_log(elevate_failed_log(is_windows, &e)).await;
             err_response(StatusCode::INTERNAL_SERVER_ERROR, "elevate_failed", e)
         }
+    }
+}
+
+fn normalize_mount_root_path(mount_root: &Path, is_windows: bool) -> PathBuf {
+    if is_windows {
+        let s = mount_root.to_string_lossy();
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(format!("{trimmed}\\"));
+        }
+    }
+    mount_root.to_path_buf()
+}
+
+fn is_winfsp_canonicalize_fallback_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(1) | Some(50) | Some(87) | Some(1005))
+}
+
+/// Canonicalize `path` for `/api/v1/system/open-folder`.
+/// On Windows, `std::fs::canonicalize` invokes `GetFinalPathNameByHandleW`, which can
+/// return `ERROR_UNRECOGNIZED_VOLUME` (1005) or `ERROR_INVALID_FUNCTION` (1) on WinFsp
+/// virtual drive letters (`W:\`) even when the mounted volume is healthy. In that case,
+/// fall back to `path` itself when `std::fs::metadata(path)` succeeds.
+fn resolve_accessible_open_path(path: &Path, is_windows: bool) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(p) => Ok(p),
+        Err(e) if is_windows && is_winfsp_canonicalize_fallback_error(&e) => {
+            std::fs::metadata(path)?;
+            Ok(path.to_path_buf())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn resolve_relative_open_subpath(
+    raw_path: &str,
+    finder_root: &str,
+    is_windows: bool,
+) -> Result<Vec<String>, (&'static str, &'static str)> {
+    if raw_path.contains('\0') {
+        return Err(("invalid_path", "路径包含非法空字符"));
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|c| c == '/' || (is_windows && c == '\\'))
+    {
+        return Ok(Vec::new());
+    }
+    if is_windows {
+        let b = trimmed.as_bytes();
+        if trimmed.starts_with(r"\\")
+            || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        {
+            return Err(("invalid_path", "不允许越界路径"));
+        }
+    }
+
+    let normalized = if is_windows {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = normalized.trim_start_matches('/');
+    let root_key_owned = finder_root.trim().replace('\\', "/");
+    let root_key = root_key_owned.trim_matches('/');
+
+    let rel = if !root_key.is_empty() {
+        let matches_root = if is_windows {
+            normalized.eq_ignore_ascii_case(root_key)
+        } else {
+            normalized == root_key
+        };
+        if matches_root {
+            ""
+        } else if normalized.len() > root_key.len()
+            && normalized.as_bytes()[root_key.len()] == b'/'
+            && ((is_windows && normalized[..root_key.len()].eq_ignore_ascii_case(root_key))
+                || (!is_windows && &normalized[..root_key.len()] == root_key))
+        {
+            &normalized[root_key.len() + 1..]
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
+
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || (is_windows && seg.contains(':')) {
+            return Err(("invalid_path", "不允许越界路径"));
+        }
+        parts.push(seg.to_string());
+    }
+    Ok(parts)
+}
+
+fn normalize_for_prefix_match(raw: &str, is_windows: bool) -> String {
+    let mut s = raw.trim().to_string();
+    if is_windows {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        s = s.replace('\\', "/");
+        let bytes = s.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            s.push('/');
+        }
+        s = s.to_ascii_lowercase();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        if is_windows && s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
+fn is_path_within_mount_root(target: &str, root: &str, is_windows: bool) -> bool {
+    let norm_root = normalize_for_prefix_match(root, is_windows);
+    let norm_target = normalize_for_prefix_match(target, is_windows);
+    if norm_root.is_empty() || norm_target.is_empty() {
+        return false;
+    }
+    if norm_target == norm_root {
+        return true;
+    }
+    if norm_root.ends_with('/') {
+        norm_target.starts_with(&norm_root)
+    } else {
+        norm_target
+            .strip_prefix(&norm_root)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
     }
 }
 
@@ -1786,65 +2108,42 @@ pub async fn post_system_open_folder(
 
     let raw_path = req.path.unwrap_or_default();
     let resolved = tokio::task::spawn_blocking(move || -> Result<String, Response> {
-        if raw_path.contains('\0') {
-            return Err(err_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "路径包含非法空字符",
-            ));
-        }
-        let canon_root = std::fs::canonicalize(&mount_root).map_err(|e| {
+        let is_windows = cfg!(target_os = "windows");
+        let rel_parts =
+            resolve_relative_open_subpath(&raw_path, &finder_root, is_windows).map_err(
+                |(code, msg)| err_response(StatusCode::BAD_REQUEST, code, msg),
+            )?;
+        let root_for_canon = normalize_mount_root_path(&mount_root, is_windows);
+        // On Windows, `std::fs::canonicalize("W:\\")` calls `GetFinalPathNameByHandleW`
+        // which can fail with `ERROR_UNRECOGNIZED_VOLUME` (os error 1005) or
+        // `ERROR_INVALID_FUNCTION` (os error 1) on WinFsp virtual drive letters even
+        // when the volume is healthy and readable. Fall back to the normalized root path
+        // if `std::fs::metadata` confirms it is accessible.
+        let canon_root = resolve_accessible_open_path(&root_for_canon, is_windows).map_err(|e| {
             err_response(
                 StatusCode::NOT_FOUND,
                 "mount_missing",
                 format!("挂载目录不存在或不可访问: {e}"),
             )
         })?;
-        let trimmed = raw_path.trim();
-        let rel = if trimmed.is_empty() || trimmed == "/" {
-            ""
-        } else {
-            let normalized = trimmed.trim_start_matches('/');
-            let root_key = finder_root.trim().trim_matches('/');
-            if !root_key.is_empty() {
-                if normalized == root_key {
-                    ""
-                } else if let Some(rest) = normalized.strip_prefix(&format!("{root_key}/")) {
-                    rest
-                } else {
-                    normalized
-                }
-            } else {
-                normalized
-            }
-        };
 
-        let candidate = if rel.is_empty() {
-            canon_root.clone()
-        } else {
-            let rel_path = Path::new(rel);
-            if rel_path.is_absolute()
-                || rel_path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(err_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    "不允许越界路径",
-                ));
-            }
-            canon_root.join(rel_path)
-        };
+        let mut candidate = canon_root.clone();
+        for seg in rel_parts {
+            candidate.push(seg);
+        }
 
-        let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
+        let canon_target = resolve_accessible_open_path(&candidate, is_windows).map_err(|e| {
             err_response(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 format!("目标路径不存在: {e}"),
             )
         })?;
-        if !canon_target.starts_with(&canon_root) {
+        if !is_path_within_mount_root(
+            &canon_target.to_string_lossy(),
+            &canon_root.to_string_lossy(),
+            is_windows,
+        ) {
             return Err(err_response(
                 StatusCode::FORBIDDEN,
                 "path_escape",
@@ -1859,7 +2158,12 @@ pub async fn post_system_open_folder(
                 .map(Path::to_path_buf)
                 .unwrap_or(canon_root)
         };
-        Ok(open_dir.to_string_lossy().into_owned())
+        let display_str = open_dir.to_string_lossy();
+        if is_windows {
+            Ok(strip_windows_verbatim_prefix(&display_str))
+        } else {
+            Ok(display_str.into_owned())
+        }
     })
     .await;
 
@@ -1899,5 +2203,178 @@ pub async fn post_system_open_folder(
             "open_failed",
             format!("打开系统文件管理器任务异常: {e}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_mount_root_path_expands_bare_windows_drive_letter() {
+        assert_eq!(
+            normalize_mount_root_path(Path::new("M:"), true),
+            PathBuf::from(r"M:\")
+        );
+        assert_eq!(
+            normalize_mount_root_path(Path::new(r"M:\"), true),
+            PathBuf::from(r"M:\")
+        );
+        assert_eq!(
+            normalize_mount_root_path(Path::new(r"C:\Users\alice\Disk"), true),
+            PathBuf::from(r"C:\Users\alice\Disk")
+        );
+        assert_eq!(
+            normalize_mount_root_path(Path::new("M:"), false),
+            PathBuf::from("M:")
+        );
+        assert_eq!(
+            normalize_mount_root_path(Path::new("/mnt/apfs"), false),
+            PathBuf::from("/mnt/apfs")
+        );
+    }
+
+    #[test]
+    fn resolve_relative_open_subpath_handles_slashes_and_rejects_escape() {
+        assert_eq!(
+            resolve_relative_open_subpath("", "/MyDisk", true).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            resolve_relative_open_subpath(r"\MyDisk\Photos\2025", "/MyDisk", true).unwrap(),
+            vec!["Photos", "2025"]
+        );
+        assert_eq!(
+            resolve_relative_open_subpath("/mydisk/Docs/Report.pdf", r"\MyDisk", true).unwrap(),
+            vec!["Docs", "Report.pdf"]
+        );
+        assert_eq!(
+            resolve_relative_open_subpath("/MyDisk/Sub", "/MyDisk", false).unwrap(),
+            vec!["Sub"]
+        );
+        assert!(resolve_relative_open_subpath(r"..\secret", "/MyDisk", true).is_err());
+        assert!(resolve_relative_open_subpath("../secret", "/MyDisk", false).is_err());
+        assert!(resolve_relative_open_subpath(r"C:\Windows", "/MyDisk", true).is_err());
+        assert!(resolve_relative_open_subpath(r"\\server\share", "/MyDisk", true).is_err());
+        assert!(resolve_relative_open_subpath("a\0b", "/MyDisk", true).is_err());
+    }
+
+    #[test]
+    fn is_path_within_mount_root_checks_windows_and_unix_boundaries() {
+        // Bare drive letter and verbatim drive root boundaries
+        assert!(is_path_within_mount_root(r"M:\", "M:", true));
+        assert!(is_path_within_mount_root(r"M:\Vol\Photos", "M:", true));
+        assert!(is_path_within_mount_root(r"\\?\M:\Vol\Photos", r"\\?\M:\", true));
+        assert!(is_path_within_mount_root("m:/Vol/Photos", r"M:\", true));
+        assert!(!is_path_within_mount_root(r"N:\Vol", "M:", true));
+
+        // Directory mount root boundary: C:\Users\alice\Disk vs C:\Users\alice\Disk2
+        assert!(is_path_within_mount_root(
+            r"C:\Users\alice\Disk",
+            r"C:\Users\alice\Disk",
+            true
+        ));
+        assert!(is_path_within_mount_root(
+            r"C:\Users\alice\Disk\Sub\File.txt",
+            r"C:\Users\alice\Disk",
+            true
+        ));
+        assert!(is_path_within_mount_root(
+            "C:/Users/alice/Disk/Sub",
+            r"\\?\C:\Users\alice\Disk\",
+            true
+        ));
+        assert!(!is_path_within_mount_root(
+            r"C:\Users\alice\Disk2\Sub",
+            r"C:\Users\alice\Disk",
+            true
+        ));
+        assert!(!is_path_within_mount_root(
+            r"C:\Users\alice\Other",
+            r"C:\Users\alice\Disk",
+            true
+        ));
+
+        // Unix boundaries
+        assert!(is_path_within_mount_root("/mnt/apfs/Vol", "/mnt/apfs", false));
+        assert!(!is_path_within_mount_root("/mnt/apfs2/Vol", "/mnt/apfs", false));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\M:\"), r"M:\");
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\Disk"),
+            r"C:\Users\alice\Disk"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(strip_windows_verbatim_prefix("/mnt/apfs"), "/mnt/apfs");
+    }
+
+    #[test]
+    fn windows_usage_guide_and_elevate_messages_avoid_linux_hardcoding() {
+        let snap = crate::web::WebSessionSnapshot {
+            state: SessionPhase::Mounted,
+            phase: SessionPhase::Mounted,
+            pid: 1,
+            target: Some(r"\\.\PhysicalDrive1".into()),
+            mount_point: PathBuf::from("M:"),
+            host_usage_hint: String::new(),
+            read_only: false,
+            ignore_permissions: true,
+            puid: 1000,
+            pgid: 1000,
+            macos_version: "sequoia".into(),
+            default_engine: Some("auto".into()),
+            engine: Some("vm".into()),
+            disk_bus: "virtio-blk".into(),
+            network_mode: "nat".into(),
+            mtu: 1500,
+            fast_boot: true,
+            active_snapshot: None,
+            idle_timeout_secs: 300,
+            auto_slept: false,
+            last_target: None,
+            recent_hotplug: None,
+            hotplug_seq: 0,
+            recent_hotplug_event: None,
+            disk_topology_seq: 0,
+            stage: None,
+            stage_detail: None,
+            stage_pct: None,
+            desktop_gui: true,
+            snapshot_cached: false,
+            volumes: Vec::new(),
+            mounts: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            resources: crate::web::ResourceUsageSnapshot::default(),
+            error: None,
+            auth_required: false,
+            web_mode: true,
+            runtime_mode: "native".into(),
+            kvm_available: false,
+            effective_uid: 0,
+            can_elevate: false,
+        };
+
+        let win = build_windows_usage_guide(&snap);
+        assert!(win.summary_zh.contains("WinFsp"));
+        assert!(!win.summary_zh.contains("FUSE3"));
+        assert!(win.commands.iter().any(|c| c.command.starts_with("dir ")));
+        assert!(win
+            .commands
+            .iter()
+            .any(|c| c.command.contains("anymacfs-cli unmount M:")));
+        assert!(win.commands.iter().all(|c| !c.command.contains("ls -la")));
+
+        let win_unavail = elevate_unavailable_message(true);
+        assert!(win_unavail.contains("UAC"));
+        assert!(!win_unavail.contains("pkexec"));
+        assert!(!win_unavail.contains("sudo"));
+        assert!(elevate_launched_log(true).contains("UAC"));
+        assert!(!elevate_launched_log(true).contains("pkexec"));
     }
 }

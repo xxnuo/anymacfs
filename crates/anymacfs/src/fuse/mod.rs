@@ -140,12 +140,27 @@ mod win_bridge {
     }
 
     pub fn is_mountpoint_in_mountinfo(mount_point: &Path, _fuse_only: bool) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        };
+
         let s = mount_point.to_string_lossy();
         let trimmed = s.trim_end_matches(&['\\', '/'][..]);
         if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
             Path::new(&format!("{trimmed}\\")).exists()
         } else {
-            mount_point.exists()
+            let mut wide: Vec<u16> = mount_point.as_os_str().encode_wide().collect();
+            while matches!(wide.last().copied(), Some(c) if c == b'\\' as u16 || c == b'/' as u16)
+            {
+                wide.pop();
+            }
+            if wide.is_empty() {
+                return false;
+            }
+            wide.push(0);
+            let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         }
     }
 
@@ -372,4 +387,28 @@ pub enum FuseError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn plain_empty_directory_is_not_treated_as_mounted() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anymacfs_win_mp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert!(
+            !is_mountpoint_in_mountinfo(&tmp, false),
+            "plain empty directory without FILE_ATTRIBUTE_REPARSE_POINT must not be reported as mounted"
+        );
+        let nonexistent = tmp.join("does_not_exist");
+        assert!(!is_mountpoint_in_mountinfo(&nonexistent, false));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

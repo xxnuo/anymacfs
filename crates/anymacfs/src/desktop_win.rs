@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use crate::desktop::{ElevateOutcome, SudoDesktopSession};
 
+pub const ELEVATE_WAIT_PID_ARG: &str = "--elevate-wait-pid";
+pub const ELEVATE_WAIT_PID_ENV: &str = "ANYMACFS_ELEVATE_WAIT_PID";
+pub const ENGINE_INSTANCE_MUTEX_NAME: &str = "Local\\io.anymacfs.desktop.engine.lock";
+
 fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -50,6 +54,81 @@ pub fn can_elevate_via_pkexec() -> bool {
 }
 
 pub fn notify_elevate_ready_from_env() {}
+
+/// RAII guard for a Windows named mutex used to confirm primary desktop instance ownership
+/// before starting `NativeEngineHandle`.
+pub struct WindowsInstanceMutexGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// Win32 kernel mutex HANDLEs can be closed from any thread once ownership is not held.
+unsafe impl Send for WindowsInstanceMutexGuard {}
+
+impl Drop for WindowsInstanceMutexGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Attempts to acquire a named Windows mutex without taking ownership (`bInitialOwner = FALSE`).
+/// Returns `Ok(Some(guard))` when this process created the mutex (primary instance),
+/// `Ok(None)` when another process already holds it (`ERROR_ALREADY_EXISTS`),
+/// or `Err(win32_error)` on unexpected failure.
+pub fn try_acquire_engine_mutex(name: &str) -> Result<Option<WindowsInstanceMutexGuard>, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name_w = to_wide_nul(name);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_w.as_ptr()) };
+    if handle.is_null() {
+        return Err(unsafe { GetLastError() });
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        return Ok(None);
+    }
+    Ok(Some(WindowsInstanceMutexGuard { handle }))
+}
+
+/// Waits up to `timeout` for the previous unprivileged Windows process (`pid`) to exit
+/// during UAC elevation handover so the new elevated instance does not collide with
+/// the outgoing process's single-instance lock.
+pub fn wait_for_elevate_parent_exit(pid: u32, timeout: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return true;
+    }
+    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let rc = unsafe { WaitForSingleObject(handle, ms) };
+    unsafe { CloseHandle(handle) };
+    rc == WAIT_OBJECT_0
+}
+
+pub fn build_elevated_runas_args(extra_args: &[String], parent_pid: u32) -> Vec<String> {
+    let has_wait_pid = extra_args.iter().any(|a| {
+        a == ELEVATE_WAIT_PID_ARG || a.starts_with(&format!("{ELEVATE_WAIT_PID_ARG}="))
+    });
+    let mut out = Vec::with_capacity(extra_args.len() + 1);
+    if !has_wait_pid && parent_pid != 0 {
+        out.push(format!("{ELEVATE_WAIT_PID_ARG}={parent_pid}"));
+    }
+    out.extend(extra_args.iter().cloned());
+    out
+}
 
 fn quote_win_arg(arg: &str) -> String {
     if arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
@@ -102,7 +181,8 @@ pub fn spawn_pkexec_elevated_self_and_wait_ready(
         Ok(p) => p,
         Err(e) => return ElevateOutcome::Failed(format!("failed to resolve current exe: {e}")),
     };
-    let joined_args = extra_args
+    let effective_args = build_elevated_runas_args(extra_args, std::process::id());
+    let joined_args = effective_args
         .iter()
         .map(|a| quote_win_arg(a))
         .collect::<Vec<_>>()
@@ -143,6 +223,29 @@ pub fn open_in_desktop_session(target: &str) -> Result<(), String> {
         .map_err(|code| format!("ShellExecuteExW(open, {target}) failed with error {code}"))
 }
 
+/// Best-effort focus/restore an existing AnyMacFS desktop window when a secondary instance
+/// detects the single-instance mutex is already held.
+pub fn focus_existing_window(title: &str) -> bool {
+    const SW_RESTORE: i32 = 9;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut std::ffi::c_void;
+        fn ShowWindow(hWnd: *mut std::ffi::c_void, nCmdShow: i32) -> i32;
+        fn SetForegroundWindow(hWnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 pub fn collect_desktop_env_pairs() -> Vec<String> {
     let mut out = Vec::new();
     for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "CACHE_DIR", "RUN_DIR"] {
@@ -154,4 +257,28 @@ pub fn collect_desktop_env_pairs() -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_elevated_runas_args_prepends_parent_pid_once() {
+        let args = build_elevated_runas_args(&["--tray".to_string()], 4321);
+        assert_eq!(args, vec!["--elevate-wait-pid=4321", "--tray"]);
+
+        let existing = build_elevated_runas_args(
+            &["--elevate-wait-pid=999".to_string(), "--tray".to_string()],
+            4321,
+        );
+        assert_eq!(existing, vec!["--elevate-wait-pid=999", "--tray"]);
+    }
+
+    #[test]
+    fn quote_win_arg_escapes_spaces_and_quotes() {
+        assert_eq!(quote_win_arg("--elevate-wait-pid=123"), "--elevate-wait-pid=123");
+        assert_eq!(quote_win_arg("C:\\My Dir"), "\"C:\\My Dir\"");
+        assert_eq!(quote_win_arg("a\"b"), "\"a\\\"b\"");
+    }
 }

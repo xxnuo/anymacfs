@@ -17,6 +17,8 @@ struct DesktopArgs {
     no_spawn_backend: bool,
     tray_minimized: bool,
     exit_after_ms: Option<u64>,
+    #[cfg_attr(not(all(target_os = "windows", feature = "native-engine")), allow(dead_code))]
+    elevate_wait_pid: Option<u32>,
     #[cfg(target_os = "linux")]
     #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
     no_elevate: bool,
@@ -65,6 +67,10 @@ fn parse_args() -> DesktopArgs {
     let mut exit_after_ms = std::env::var("ANYMACFS_DESKTOP_EXIT_AFTER_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let mut elevate_wait_pid = std::env::var("ANYMACFS_ELEVATE_WAIT_PID")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0);
     #[cfg(target_os = "linux")]
     let mut no_elevate = std::env::var("ANYMACFS_NO_ELEVATE")
@@ -120,6 +126,12 @@ fn parse_args() -> DesktopArgs {
             if let Some(val) = args.next() {
                 exit_after_ms = val.trim().parse::<u64>().ok().filter(|&v| v > 0);
             }
+        } else if let Some(val) = arg.strip_prefix("--elevate-wait-pid=") {
+            elevate_wait_pid = val.trim().parse::<u32>().ok().filter(|&v| v > 0);
+        } else if arg == "--elevate-wait-pid" {
+            if let Some(val) = args.next() {
+                elevate_wait_pid = val.trim().parse::<u32>().ok().filter(|&v| v > 0);
+            }
         }
     }
 
@@ -131,6 +143,7 @@ fn parse_args() -> DesktopArgs {
         no_spawn_backend,
         tray_minimized,
         exit_after_ms,
+        elevate_wait_pid,
         #[cfg(target_os = "linux")]
         no_elevate,
     }
@@ -156,6 +169,17 @@ fn should_auto_elevate_on_startup(
         && !is_container
         && can_pkexec
         && has_gui
+}
+
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+fn is_elevate_takeover_value(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-engine"))]
+fn is_elevate_takeover_process() -> bool {
+    let raw = std::env::var_os(anymacfs::desktop::ELEVATE_READY_SOCK_ENV);
+    is_elevate_takeover_value(raw.as_deref())
 }
 
 #[cfg(all(target_os = "linux", feature = "native-engine"))]
@@ -199,7 +223,12 @@ mod native_glue {
         "--no-spawn-backend",
     ];
 
-    const DESKTOP_VALUE_FLAGS: &[&str] = &["--api-url", "--token", "--exit-after-ms"];
+    const DESKTOP_VALUE_FLAGS: &[&str] = &[
+        "--api-url",
+        "--token",
+        "--exit-after-ms",
+        "--elevate-wait-pid",
+    ];
 
     #[cfg(target_os = "linux")]
     pub const IPC_FD_ENV: &str = "ANYMACFS_IPC_FD";
@@ -441,6 +470,19 @@ mod native_glue {
             );
             assert_eq!(
                 build_cli_delegation_args(&to_os(&["anymacfs", "--no-elevate"])),
+                None
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&["anymacfs", "--elevate-wait-pid=4321"])),
+                None
+            );
+            assert_eq!(
+                build_cli_delegation_args(&to_os(&[
+                    "anymacfs",
+                    "--elevate-wait-pid",
+                    "4321",
+                    "--tray"
+                ])),
                 None
             );
             assert_eq!(
@@ -830,6 +872,33 @@ mod single_instance {
         ActivateProbe::Starting
     }
 
+    /// Waits up to `timeout` for the outgoing instance to release `desktop.lock`
+    /// during an elevation handover so the new elevated instance does not collide
+    /// with the exiting unprivileged process.
+    #[cfg_attr(not(feature = "native-engine"), allow(dead_code))]
+    pub fn wait_for_single_instance_release(dir: &Path, timeout: Duration) -> bool {
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        drop(file);
+                        return true;
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(_)) => return true,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => return true,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     pub fn try_activate_existing(
         dir: &Path,
         show_tray: bool,
@@ -1001,6 +1070,45 @@ mod single_instance {
             drop(_guard2);
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        #[test]
+        fn wait_for_single_instance_release_waits_for_outgoing_guard() {
+            let dir = std::env::current_dir()
+                .unwrap()
+                .join(".tmp")
+                .join(format!("single-instance-handover-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let guard = acquire_single_instance_with(&dir, false, |_| {})
+                .expect("outgoing instance acquires lock");
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                drop(guard);
+            });
+
+            assert!(wait_for_single_instance_release(
+                &dir,
+                Duration::from_secs(2)
+            ));
+            releaser.join().unwrap();
+
+            let guard2 = acquire_single_instance_with(&dir, false, |_| {})
+                .expect("elevated instance acquires lock after handover");
+            drop(guard2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(feature = "native-engine")]
+        #[test]
+        fn elevate_takeover_env_value_detection() {
+            assert!(!super::super::is_elevate_takeover_value(None));
+            assert!(!super::super::is_elevate_takeover_value(Some(
+                std::ffi::OsStr::new("   ")
+            )));
+            assert!(super::super::is_elevate_takeover_value(Some(
+                std::ffi::OsStr::new("/run/user/1000/amfs-123.sock")
+            )));
+        }
     }
 }
 
@@ -1074,11 +1182,16 @@ fn main() -> std::process::ExitCode {
                 hook_backend.shutdown();
             });
         } else if let Some(session) = anymacfs::desktop::should_split_sudo_desktop_session() {
-            if enforce_single_instance
-                && let Some(dir) =
-                    single_instance::resolve_single_instance_dir(Some(&session.runtime_dir))
+            let is_elevate_takeover = is_elevate_takeover_process();
+            let single_instance_dir = if enforce_single_instance {
+                single_instance::resolve_single_instance_dir(Some(&session.runtime_dir))
+            } else {
+                None
+            };
+            if !is_elevate_takeover
+                && let Some(ref dir) = single_instance_dir
             {
-                match single_instance::try_activate_existing(&dir, args.tray_minimized, false) {
+                match single_instance::try_activate_existing(dir, args.tray_minimized, false) {
                     single_instance::ActivateProbe::Activated => {
                         eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
                         return std::process::ExitCode::SUCCESS;
@@ -1090,6 +1203,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::ActivateProbe::NotRunning => {}
                 }
             }
+            anymacfs::desktop::ensure_elevated_user_cache_ownership(&session);
             let handle = match anymacfs::NativeEngineHandle::start() {
                 Ok(h) => h,
                 Err(e) => {
@@ -1097,6 +1211,7 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            anymacfs::desktop::ensure_elevated_user_cache_ownership(&session);
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -1105,6 +1220,17 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            if is_elevate_takeover {
+                // Signal the outgoing unprivileged process to exit and release desktop.lock
+                // before spawning the split UI child, avoiding single-instance lock collision.
+                anymacfs::desktop::notify_elevate_ready_from_env();
+                if let Some(ref dir) = single_instance_dir {
+                    let _ = single_instance::wait_for_single_instance_release(
+                        dir,
+                        std::time::Duration::from_secs(10),
+                    );
+                }
+            }
             let ui_args: Vec<String> = std::env::args().skip(1).collect();
             let (mut child, parent_stream) = match anymacfs::spawn_sudo_ui_child(
                 &session,
@@ -1119,7 +1245,9 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             };
-            anymacfs::desktop::notify_elevate_ready_from_env();
+            if !is_elevate_takeover {
+                anymacfs::desktop::notify_elevate_ready_from_env();
+            }
             if let Err(e) = anymacfs::serve_ipc_stream(handle, parent_stream) {
                 eprintln!("Warning: IPC 引擎通道异常结束: {e:#}");
             }
@@ -1134,17 +1262,20 @@ fn main() -> std::process::ExitCode {
                 }
             };
         } else {
-            let will_elevate = should_auto_elevate_on_startup(
-                effective_uid_from_proc(),
-                args.has_explicit_api_url,
-                false,
-                args.no_elevate,
-                args.exit_after_ms.is_some(),
-                anymacfs::is_container_env(),
-                anymacfs::desktop::can_elevate_via_pkexec(),
-                anymacfs::has_desktop_gui_session(),
-            );
-            if enforce_single_instance
+            let is_elevate_takeover = is_elevate_takeover_process();
+            let will_elevate = !is_elevate_takeover
+                && should_auto_elevate_on_startup(
+                    effective_uid_from_proc(),
+                    args.has_explicit_api_url,
+                    false,
+                    args.no_elevate,
+                    args.exit_after_ms.is_some(),
+                    anymacfs::is_container_env(),
+                    anymacfs::desktop::can_elevate_via_pkexec(),
+                    anymacfs::has_desktop_gui_session(),
+                );
+            if !is_elevate_takeover
+                && enforce_single_instance
                 && let Some(dir) = single_instance::resolve_single_instance_dir(None)
             {
                 if will_elevate {
@@ -1218,6 +1349,26 @@ fn main() -> std::process::ExitCode {
                 }
             };
             anymacfs::desktop::notify_elevate_ready_from_env();
+            if is_elevate_takeover
+                && enforce_single_instance
+                && let Some(dir) = single_instance::resolve_single_instance_dir(None)
+            {
+                let _ = single_instance::wait_for_single_instance_release(
+                    &dir,
+                    std::time::Duration::from_secs(10),
+                );
+                match single_instance::acquire_single_instance(&dir, args.tray_minimized) {
+                    Ok(guard) => _single_instance_guard = Some(guard),
+                    Err(single_instance::AcquireError::AlreadyRunning(_)) => {
+                        handle.shutdown();
+                        eprintln!("Info: AnyMacFS 已在运行，已唤醒现有窗口");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    Err(single_instance::AcquireError::Io(e)) => {
+                        eprintln!("Warning: 初始化单实例锁失败，继续启动: {e}");
+                    }
+                }
+            }
             let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
             let hook_backend = std::sync::Arc::clone(&backend);
             anymacfs_ui::backend::register_native_backend(backend);
@@ -1306,27 +1457,88 @@ fn main() -> std::process::ExitCode {
         anymacfs_ui::backend::set_startup_minimized(true);
     }
 
+    let allow_multi = std::env::var("ANYMACFS_ALLOW_MULTI_INSTANCE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
+    let single_instance =
+        !allow_multi && !args.has_explicit_api_url && args.exit_after_ms.is_none();
+
+    #[cfg(feature = "native-engine")]
+    let mut _engine_mutex_guard: Option<anymacfs::desktop::WindowsInstanceMutexGuard> = None;
+
     #[cfg(feature = "native-engine")]
     {
+        if let Some(wait_pid) = args.elevate_wait_pid {
+            let exited = anymacfs::desktop::wait_for_elevate_parent_exit(
+                wait_pid,
+                std::time::Duration::from_secs(15),
+            );
+            if !exited {
+                eprintln!(
+                    "Warning: 等待旧进程 (PID {wait_pid}) 退出超时，继续尝试启动提权实例"
+                );
+            }
+        }
+
         use anymacfs_ui::backend::NativeBackend as _;
         if args.has_explicit_api_url {
             anymacfs_ui::api::configure_desktop_endpoint(args.api_url.clone(), args.token.clone());
         } else {
-            let handle = match anymacfs::NativeEngineHandle::start() {
-                Ok(h) => h,
-                Err(e) => {
-                    let msg = format!("启动内置引擎失败: {e:#}");
-                    eprintln!("Error: {msg}");
-                    platform::fatal_error(&msg);
-                    return std::process::ExitCode::FAILURE;
+            // Confirm primary desktop instance ownership via a lightweight named Win32 mutex
+            // before spinning up NativeEngineHandle so secondary launches do not start duplicate engines.
+            let should_start_engine = true;
+            if single_instance {
+                let retry_deadline = if args.elevate_wait_pid.is_some() {
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500))
+                } else {
+                    None
+                };
+                loop {
+                    match anymacfs::desktop::try_acquire_engine_mutex(
+                        anymacfs::desktop::ENGINE_INSTANCE_MUTEX_NAME,
+                    ) {
+                        Ok(Some(guard)) => {
+                            _engine_mutex_guard = Some(guard);
+                            break;
+                        }
+                        Ok(None) => {
+                            if let Some(deadline) = retry_deadline
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                                continue;
+                            }
+                            eprintln!("Info: AnyMacFS 已在运行，正在唤醒现有窗口");
+                            let _ = anymacfs::desktop::focus_existing_window("AnyMacFS");
+                            return std::process::ExitCode::SUCCESS;
+                        }
+                        Err(code) => {
+                            eprintln!(
+                                "Warning: 创建 Windows 单实例互斥锁失败 (code={code})，继续启动"
+                            );
+                            break;
+                        }
+                    }
                 }
-            };
-            let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
-            let hook_backend = std::sync::Arc::clone(&backend);
-            anymacfs_ui::backend::register_native_backend(backend);
-            anymacfs_ui::backend::set_quit_hook(move || {
-                hook_backend.shutdown();
-            });
+            }
+            if should_start_engine {
+                let handle = match anymacfs::NativeEngineHandle::start() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let msg = format!("启动内置引擎失败: {e:#}");
+                        eprintln!("Error: {msg}");
+                        platform::fatal_error(&msg);
+                        return std::process::ExitCode::FAILURE;
+                    }
+                };
+                let backend = std::sync::Arc::new(native_glue::InProcessBackend::new(handle));
+                let hook_backend = std::sync::Arc::clone(&backend);
+                anymacfs_ui::backend::register_native_backend(backend);
+                anymacfs_ui::backend::set_quit_hook(move || {
+                    hook_backend.shutdown();
+                });
+            }
         }
     }
 
@@ -1342,13 +1554,6 @@ fn main() -> std::process::ExitCode {
             std::process::exit(0);
         });
     }
-
-    let allow_multi = std::env::var("ANYMACFS_ALLOW_MULTI_INSTANCE")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"));
-    let single_instance =
-        !allow_multi && !args.has_explicit_api_url && args.exit_after_ms.is_none();
 
     let exit = platform::run_app(
         platform::AppSource::Rust(nsh_wpui::with_fonts(

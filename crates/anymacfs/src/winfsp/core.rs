@@ -9,8 +9,10 @@
 
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anymacfs_proto::fs::{FileKind, StatAttr, StatFsInfo};
@@ -19,16 +21,126 @@ use anymacfs_ro::{RoAttr, RoFileKind};
 use crate::net::pool::RpcError;
 use crate::winfsp::ffi::FSP_FSCTL_FILE_INFO;
 use crate::winfsp::util::{
-    posix_errno_to_ntstatus, sanitize_windows_name, unix_to_filetime, NTSTATUS,
-    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL,
+    posix_errno_to_ntstatus, sanitize_windows_name, unix_to_filetime, unsanitize_windows_name,
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_PARAMETER,
+    STATUS_IO_DEVICE_ERROR, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 
 /// Allocation unit size advertised to Windows (4 KiB).
 pub(crate) const ALLOCATION_UNIT: u64 = 4096;
+
+static NEXT_ACTIVE_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_MOUNT_HANDLES: OnceLock<Mutex<HashMap<String, HashMap<u64, u32>>>> = OnceLock::new();
+
+fn active_mount_handles() -> &'static Mutex<HashMap<String, HashMap<u64, u32>>> {
+    ACTIVE_MOUNT_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Normalizes a Windows mount point (drive letter or directory path) into a canonical
+/// case-insensitive registry key so `M:`, `M:\`, `\\?\M:\`, and `C:\Users\...\Disk\`
+/// all resolve to the same entry.
+pub(crate) fn normalize_mount_registry_key(mount_point: &Path) -> String {
+    let raw = mount_point.to_string_lossy();
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(trimmed)
+        .replace('/', "\\");
+    let mut s = stripped.to_ascii_lowercase();
+    while s.len() > 2 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        s.push('\\');
+    }
+    s
+}
+
+/// RAII handle guard tracking an open external-process file/directory handle on a mounted
+/// WinFsp filesystem. Dropping the guard automatically unregisters the handle.
+#[derive(Debug)]
+pub(crate) struct ActiveMountHandleGuard {
+    mount_key: String,
+    handle_id: u64,
+}
+
+impl Drop for ActiveMountHandleGuard {
+    fn drop(&mut self) {
+        let mut map = active_mount_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let remove_mount = if let Some(entries) = map.get_mut(&self.mount_key) {
+            entries.remove(&self.handle_id);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if remove_mount {
+            map.remove(&self.mount_key);
+        }
+    }
+}
+
+/// Registers an active open handle for `pid` on `mount_key`. Ignores PID 0 and the current
+/// process's own PID so internal health/stat probes never trigger false busy reports.
+pub(crate) fn register_active_mount_handle(
+    mount_key: &str,
+    pid: u32,
+) -> Option<ActiveMountHandleGuard> {
+    if mount_key.is_empty() || pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let handle_id = NEXT_ACTIVE_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut map = active_mount_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(mount_key.to_string())
+        .or_default()
+        .insert(handle_id, pid);
+    Some(ActiveMountHandleGuard {
+        mount_key: mount_key.to_string(),
+        handle_id,
+    })
+}
+
+/// Returns sorted unique external PIDs currently holding open WinFsp handles under `mount_point`.
+pub(crate) fn list_active_mount_pids(mount_point: &Path) -> Vec<u32> {
+    let key = normalize_mount_registry_key(mount_point);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let map = active_mount_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(entries) = map.get(&key) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .values()
+        .copied()
+        .filter(|&pid| pid != 0 && pid != self_pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// Clears any remaining handle tracking entries for `mount_point` after unmount teardown.
+pub(crate) fn clear_active_mount_handles(mount_point: &Path) {
+    let key = normalize_mount_registry_key(mount_point);
+    if !key.is_empty() {
+        active_mount_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+}
 /// Max UTF-16 code units copied into `FSP_FSCTL_DIR_INFO::FileNameBuf`.
 pub(crate) const MAX_WIN_COMPONENT_WCHARS: usize = 255;
+/// Maximum symlink traversal depth before falling back to read-only link target text.
+pub(crate) const MAX_SYMLINK_DEPTH: usize = 8;
 
 /// Windows `FILE_ATTRIBUTE_READONLY` (`0x0000_0001`).
 pub(crate) const WIN_FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -340,6 +452,270 @@ pub(crate) fn is_valid_set_filetime(ft: u64) -> bool {
     ft != 0 && (ft as i64) > 0
 }
 
+// ============================================================================
+// Cross-platform deferred-create ownership, explicit mtime, and symlink helpers
+// ============================================================================
+
+/// Open guest file handle tracked inside an open WinFsp R/W handle context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenGuestHandle {
+    pub vol_id: u32,
+    pub fh: u64,
+    pub writable: bool,
+}
+
+/// State of a deferred small-file create (`cb_create` -> `cb_write(<=64KiB)` -> `cb_cleanup`/`cb_close`).
+pub(crate) enum PendingCreateState {
+    Pending {
+        vol_id: u32,
+        rel_path: String,
+        mode: u32,
+        buf: Vec<u8>,
+        mtime_sec: i64,
+    },
+    /// Materialized into a real open guest handle. `Option` guarantees single ownership transfer
+    /// into the owning `RwFileContext::open_handle` (no guest FD leak on external materialization
+    /// and no double-release).
+    Materialized(Option<OpenGuestHandle>),
+    Submitted,
+    Discarded,
+}
+
+pub(crate) struct PendingCreateSlot {
+    pub state: Mutex<PendingCreateState>,
+}
+
+impl PendingCreateSlot {
+    pub(crate) fn new_pending(
+        vol_id: u32,
+        rel_path: String,
+        mode: u32,
+        mtime_sec: i64,
+    ) -> Self {
+        Self {
+            state: Mutex::new(PendingCreateState::Pending {
+                vol_id,
+                rel_path,
+                mode,
+                buf: Vec::new(),
+                mtime_sec,
+            }),
+        }
+    }
+
+    /// Takes ownership of a materialized guest handle out of this slot at most once.
+    ///
+    /// Returns `Some(handle)` on the first claim after external or internal materialization,
+    /// and `None` if already claimed or not in `Materialized` state.
+    pub(crate) fn take_materialized_handle(&self) -> Option<OpenGuestHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let PendingCreateState::Materialized(ref mut opt) = *st {
+            opt.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Tracks an explicit `SetBasicInfo(LastWriteTime)` timestamp on an open handle so fused
+/// `OP_WRITE_CLOSE` / `OP_BATCH_CREATE_WRITE_CLOSE` and Windows paging I/O (`ConstrainedIo`)
+/// never clobber the caller-requested `mtime` with `now()`.
+#[derive(Debug, Default)]
+pub(crate) struct ExplicitMtimeTracker {
+    explicit: Mutex<Option<(i64, u32)>>,
+    dirty_since_set: AtomicBool,
+}
+
+impl ExplicitMtimeTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records an explicit `LastWriteTime` requested by `SetBasicInfo`.
+    pub(crate) fn set(&self, sec: i64, nsec: u32) {
+        *self.explicit.lock().unwrap_or_else(|e| e.into_inner()) = Some((sec, nsec));
+        self.dirty_since_set.store(false, Ordering::Release);
+    }
+
+    /// Returns the currently active explicit `(mtime_sec, mtime_nsec)`, if any.
+    pub(crate) fn get(&self) -> Option<(i64, u32)> {
+        *self.explicit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clears any explicit mtime (e.g. on `Overwrite` or normal non-paging writes).
+    pub(crate) fn clear(&self) {
+        *self.explicit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.dirty_since_set.store(false, Ordering::Release);
+    }
+
+    /// Updates state when a `Write` callback runs on this handle:
+    /// - Normal writes (`constrained_io == false`) supersede any earlier `SetBasicInfo(mtime)`.
+    /// - Windows Cache Manager paging writes (`constrained_io == true`) preserve the explicit
+    ///   `mtime` and flag that the guest FD's `mtime` must be re-applied on close.
+    pub(crate) fn on_write(&self, constrained_io: bool) {
+        if !constrained_io {
+            self.clear();
+        } else if self.get().is_some() {
+            self.dirty_since_set.store(true, Ordering::Release);
+        }
+    }
+
+    /// Resolves `(mtime_sec, mtime_nsec)` for fused `OP_WRITE_CLOSE` / `OP_BATCH_CREATE_WRITE_CLOSE`.
+    pub(crate) fn resolve_close_mtime(&self, fallback_secs: i64) -> (i64, u32) {
+        self.get().unwrap_or((fallback_secs, 0))
+    }
+
+    /// If a paging write dirtied the guest FD after `SetBasicInfo`, returns the explicit
+    /// `(mtime_sec, mtime_nsec)` to re-apply at close time and clears the dirty flag.
+    pub(crate) fn take_reapply_mtime(&self) -> Option<(i64, u32)> {
+        if self.dirty_since_set.swap(false, Ordering::AcqRel) {
+            self.get()
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves a POSIX symlink target `raw_target` relative to `link_rel_path` inside a volume.
+///
+/// Returns `Some(normalized_rel_path)` (`""` for the volume root) when the target stays inside
+/// the volume, or `None` if `raw_target` is empty, escapes the volume root via `..`, or is an
+/// absolute path when `allow_abs_from_vol_root` is `false`.
+pub(crate) fn resolve_posix_symlink_target(
+    link_rel_path: &str,
+    raw_target: &str,
+    allow_abs_from_vol_root: bool,
+) -> Option<String> {
+    if raw_target.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if raw_target.starts_with('/') {
+        if !allow_abs_from_vol_root {
+            return None;
+        }
+    } else {
+        let (parent, _) = split_parent_child(link_rel_path);
+        if !parent.is_empty() {
+            parts.extend(parent.split('/').filter(|s| !s.is_empty()));
+        }
+    }
+
+    for seg in raw_target.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+            continue;
+        }
+        parts.push(seg);
+    }
+    Some(parts.join("/"))
+}
+
+/// Outcome of bounded-depth symlink chain resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedSymlink<T> {
+    /// Resolved cleanly to a non-symlink target `(target_rel, target)`.
+    Target { target_rel: String, target: T },
+    /// Dangling, cyclic, escaping, or deeper than `MAX_SYMLINK_DEPTH`.
+    /// Callers expose raw `link_text` as a read-only file with `FileSize == link_text.len()`.
+    Dangling { link_text: String },
+}
+
+/// Follows up to `MAX_SYMLINK_DEPTH` symlink hops inside a volume, breaking cycles and
+/// returning `ResolvedSymlink::Dangling` if any hop fails, loops, escapes, or exceeds depth.
+pub(crate) fn resolve_symlink_chain<T, ReadLink, Lookup, IsSymlink>(
+    link_rel_path: &str,
+    allow_abs_from_vol_root: bool,
+    mut readlink: ReadLink,
+    mut lookup: Lookup,
+    is_symlink: IsSymlink,
+) -> ResolvedSymlink<T>
+where
+    ReadLink: FnMut(&str) -> Option<String>,
+    Lookup: FnMut(&str) -> Option<T>,
+    IsSymlink: Fn(&T) -> bool,
+{
+    let Some(first_target_text) = readlink(link_rel_path) else {
+        return ResolvedSymlink::Dangling {
+            link_text: String::new(),
+        };
+    };
+
+    let mut visited = HashSet::with_capacity(MAX_SYMLINK_DEPTH + 1);
+    visited.insert(cache_path_key(link_rel_path));
+
+    let mut cur_link = link_rel_path.to_string();
+    let mut cur_raw_target = first_target_text.clone();
+
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        let Some(next_rel) =
+            resolve_posix_symlink_target(&cur_link, &cur_raw_target, allow_abs_from_vol_root)
+        else {
+            return ResolvedSymlink::Dangling {
+                link_text: first_target_text,
+            };
+        };
+        if !visited.insert(cache_path_key(&next_rel)) {
+            return ResolvedSymlink::Dangling {
+                link_text: first_target_text,
+            };
+        }
+        let Some(meta) = lookup(&next_rel) else {
+            return ResolvedSymlink::Dangling {
+                link_text: first_target_text,
+            };
+        };
+        if !is_symlink(&meta) {
+            return ResolvedSymlink::Target {
+                target_rel: next_rel,
+                target: meta,
+            };
+        }
+        let Some(next_target_text) = readlink(&next_rel) else {
+            return ResolvedSymlink::Dangling {
+                link_text: first_target_text,
+            };
+        };
+        cur_link = next_rel;
+        cur_raw_target = next_target_text;
+    }
+
+    ResolvedSymlink::Dangling {
+        link_text: first_target_text,
+    }
+}
+
+/// Builds a safe read-only fallback [`StatAttr`] for a dangling/cyclic symlink whose exposed
+/// `FileSize` exactly matches `link_text_len`.
+pub(crate) fn dangling_symlink_stat_attr(orig: &StatAttr, link_text_len: u64) -> StatAttr {
+    let mut out = *orig;
+    out.size = link_text_len;
+    out.blocks = link_text_len.div_ceil(512);
+    out.mode = 0o100_000 | (orig.mode & 0o0555);
+    out
+}
+
+/// Builds a safe read-only fallback [`RoAttr`] for a dangling/cyclic symlink whose exposed
+/// `FileSize` exactly matches `link_text_len`.
+pub(crate) fn dangling_symlink_ro_attr(orig: &RoAttr, link_text_len: u64) -> RoAttr {
+    let mut out = *orig;
+    out.size = link_text_len;
+    out.blocks = link_text_len.div_ceil(512);
+    out.kind = RoFileKind::Symlink;
+    out
+}
+
+/// Result of looking up a single child name inside a cached directory snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DirChildLookup {
+    Hit(String, StatAttr),
+    NotFound,
+    Miss,
+}
+
 /// Cached complete directory snapshot shared across handles and used for O(1) lookups & negative hits.
 #[derive(Clone)]
 pub(crate) struct CachedDirSnapshot {
@@ -352,6 +728,28 @@ pub(crate) struct CachedDirSnapshot {
     /// Lowercase name (both raw POSIX and Windows-sanitized) -> (display_name, StatAttr).
     pub children_by_lower: HashMap<String, (String, StatAttr)>,
     pub known_complete: bool,
+}
+
+impl CachedDirSnapshot {
+    /// Looks up `child_name` case-insensitively in this directory snapshot, returning the
+    /// canonical Windows-sanitized on-disk display name and cached [`StatAttr`].
+    pub(crate) fn lookup_child_case_insensitive(
+        &self,
+        child_name: &str,
+    ) -> Option<(String, StatAttr)> {
+        let unsanitized = unsanitize_windows_name(child_name);
+        let unsan_lower = cache_path_key(&unsanitized);
+        if let Some(hit) = self.children_by_lower.get(&unsan_lower) {
+            return Some(hit.clone());
+        }
+        let comp_lower = cache_path_key(child_name);
+        if comp_lower != unsan_lower {
+            if let Some(hit) = self.children_by_lower.get(&comp_lower) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +838,43 @@ impl RwMetaCache {
         } else {
             None
         }
+    }
+
+    /// Looks up `child_name` inside a cached parent directory snapshot, preserving the real
+    /// on-disk casing stored in `children_by_lower` while preferring fresher `attrs` entries.
+    pub(crate) fn lookup_child_in_cached_dir(
+        &self,
+        vol_id: u32,
+        dir_rel: &str,
+        child_name: &str,
+        now: Instant,
+    ) -> DirChildLookup {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let norm_dir = cache_path_key(dir_rel);
+        let Some((snap, exp)) = g.dirs.get(&(vol_id, norm_dir.clone())) else {
+            return DirChildLookup::Miss;
+        };
+        if now >= *exp {
+            return DirChildLookup::Miss;
+        }
+        if let Some((display_name, mut attr)) = snap.lookup_child_case_insensitive(child_name) {
+            let child_norm = cache_path_key(&unsanitize_windows_name(&display_name));
+            let full_norm = if norm_dir.is_empty() {
+                child_norm
+            } else {
+                format!("{norm_dir}/{child_norm}")
+            };
+            if let Some((fresh_attr, attr_exp)) = g.attrs.get(&(vol_id, full_norm)) {
+                if now < *attr_exp {
+                    attr = *fresh_attr;
+                }
+            }
+            return DirChildLookup::Hit(display_name, attr);
+        }
+        if snap.known_complete && child_name.is_ascii() {
+            return DirChildLookup::NotFound;
+        }
+        DirChildLookup::Miss
     }
 
     pub(crate) fn get_statfs(&self, vol_id: u32, now: Instant) -> Option<StatFsInfo> {
@@ -1238,5 +1673,316 @@ mod tests {
         );
         assert_eq!(out_sz, 80);
         assert_eq!(&buf[..], &FALLBACK_SELF_RELATIVE_SD[..]);
+    }
+
+    #[test]
+    fn pending_create_slot_external_materialization_reclaimed_once_without_leak_or_double_release()
+    {
+        let slot = PendingCreateSlot::new_pending(1, "deferred.txt".into(), 0o644, 1_700_000_000);
+        // Before materialization, nothing to reclaim.
+        assert_eq!(slot.take_materialized_handle(), None);
+
+        // Simulate external materialization (`sync_pending_path` / `sync_pending_dir` / `materialize_all_pending`).
+        let handle = OpenGuestHandle {
+            vol_id: 1,
+            fh: 42,
+            writable: true,
+        };
+        {
+            let mut st = slot.state.lock().unwrap();
+            *st = PendingCreateState::Materialized(Some(handle));
+        }
+
+        // First claim (e.g. from `cb_close` or `adopt_materialized_handle`) retrieves `handle`.
+        assert_eq!(slot.take_materialized_handle(), Some(handle));
+        // Second claim returns `None` so the guest FD is never double-released.
+        assert_eq!(slot.take_materialized_handle(), None);
+
+        // Submitted and Discarded slots never yield a handle.
+        {
+            let mut st = slot.state.lock().unwrap();
+            *st = PendingCreateState::Submitted;
+        }
+        assert_eq!(slot.take_materialized_handle(), None);
+        {
+            let mut st = slot.state.lock().unwrap();
+            *st = PendingCreateState::Discarded;
+        }
+        assert_eq!(slot.take_materialized_handle(), None);
+    }
+
+    #[test]
+    fn explicit_mtime_tracker_preserves_set_basic_info_across_close_and_paging_io() {
+        let tracker = ExplicitMtimeTracker::new();
+        assert_eq!(tracker.resolve_close_mtime(1_700_000_100), (1_700_000_100, 0));
+        assert_eq!(tracker.take_reapply_mtime(), None);
+
+        // `SetBasicInfo` sets an explicit historical mtime.
+        tracker.set(1_600_000_000, 123_456_700);
+        assert_eq!(
+            tracker.resolve_close_mtime(1_700_000_200),
+            (1_600_000_000, 123_456_700)
+        );
+        assert_eq!(tracker.take_reapply_mtime(), None);
+
+        // Windows Cache Manager paging write (`constrained_io == true`) keeps explicit mtime
+        // and marks it for re-application on close.
+        tracker.on_write(true);
+        assert_eq!(
+            tracker.resolve_close_mtime(1_700_000_300),
+            (1_600_000_000, 123_456_700)
+        );
+        assert_eq!(
+            tracker.take_reapply_mtime(),
+            Some((1_600_000_000, 123_456_700))
+        );
+        assert_eq!(tracker.take_reapply_mtime(), None);
+
+        // Subsequent normal user write (`constrained_io == false`) supersedes explicit mtime.
+        tracker.on_write(false);
+        assert_eq!(tracker.get(), None);
+        assert_eq!(tracker.resolve_close_mtime(1_700_000_400), (1_700_000_400, 0));
+    }
+
+    #[test]
+    fn cached_dir_snapshot_and_meta_cache_preserve_disk_case_on_lookup() {
+        let cache = RwMetaCache::new();
+        let now = Instant::now();
+        let a_readme = sample_stat_attr(101, 0o100_644, 512);
+        let a_colon = sample_stat_attr(102, 0o100_644, 64);
+        let a_con = sample_stat_attr(103, 0o100_644, 32);
+        let snap = make_dir_snapshot(
+            &["ReadMe.MD", "a:B.txt", "CON.txt"],
+            &[a_readme, a_colon, a_con],
+        );
+        cache.insert_dir_snapshot(
+            1,
+            "docs",
+            snap,
+            &[
+                ("ReadMe.MD".into(), a_readme),
+                ("a:B.txt".into(), a_colon),
+                ("CON.txt".into(), a_con),
+            ],
+            now,
+        );
+
+        // Case-insensitive query returns the exact on-disk casing.
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "DOCS", "readme.md", now),
+            DirChildLookup::Hit("ReadMe.MD".to_string(), a_readme)
+        );
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", "README.MD", now),
+            DirChildLookup::Hit("ReadMe.MD".to_string(), a_readme)
+        );
+
+        // Sanitized PUA names (forbidden chars and reserved DOS device names) also resolve
+        // case-insensitively and preserve canonical on-disk sanitized display names.
+        let expected_colon_disp = sanitize_windows_name("a:B.txt");
+        let query_colon = sanitize_windows_name("A:b.TXT");
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", &query_colon, now),
+            DirChildLookup::Hit(expected_colon_disp, a_colon)
+        );
+        let expected_con_disp = sanitize_windows_name("CON.txt");
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", &expected_con_disp, now),
+            DirChildLookup::Hit(expected_con_disp, a_con)
+        );
+
+        // Updated attr in `meta_cache.attrs` is reflected while preserving on-disk casing.
+        cache.on_write_update(1, "docs/readme.md", 4096, 1_700_005_555, now);
+        match cache.lookup_child_in_cached_dir(1, "docs", "README.md", now) {
+            DirChildLookup::Hit(name, attr) => {
+                assert_eq!(name, "ReadMe.MD");
+                assert_eq!(attr.size, 4096);
+                assert_eq!(attr.mtime_sec, 1_700_005_555);
+            }
+            other => panic!("expected Hit with updated attr, got {other:?}"),
+        }
+
+        // Absent ASCII entry returns NotFound; absent non-ASCII returns Miss.
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", "missing.txt", now),
+            DirChildLookup::NotFound
+        );
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", "café.txt", now),
+            DirChildLookup::Miss
+        );
+    }
+
+    #[test]
+    fn resolve_posix_symlink_target_handles_relative_absolute_and_escape() {
+        assert_eq!(
+            resolve_posix_symlink_target("a/b/link", "file.txt", false),
+            Some("a/b/file.txt".to_string())
+        );
+        assert_eq!(
+            resolve_posix_symlink_target("a/b/link", "../c/./d.bin", false),
+            Some("a/c/d.bin".to_string())
+        );
+        assert_eq!(
+            resolve_posix_symlink_target("a/b/link", "../..", false),
+            Some(String::new())
+        );
+        // Escaping above volume root must fail safely.
+        assert_eq!(
+            resolve_posix_symlink_target("a/b/link", "../../../etc/passwd", false),
+            None
+        );
+        assert_eq!(resolve_posix_symlink_target("link", "", false), None);
+        // Absolute targets depend on `allow_abs_from_vol_root`.
+        assert_eq!(
+            resolve_posix_symlink_target("dir/link", "/Users/alice/doc.txt", false),
+            None
+        );
+        assert_eq!(
+            resolve_posix_symlink_target("dir/link", "/Users/alice/doc.txt", true),
+            Some("Users/alice/doc.txt".to_string())
+        );
+        assert_eq!(
+            resolve_posix_symlink_target("dir/link", "/", true),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn resolve_symlink_chain_follows_files_dirs_and_breaks_cycles_and_depth_limit() {
+        let mut links: HashMap<String, String> = HashMap::new();
+        let mut nodes: HashMap<String, StatAttr> = HashMap::new();
+
+        let big_file = sample_stat_attr(200, 0o100_644, 10 * 1024 * 1024);
+        let target_dir = sample_stat_attr(201, 0o040_755, 0);
+        let sym_attr = sample_stat_attr(202, 0o120_777, 12);
+
+        nodes.insert("data/big.bin".into(), big_file);
+        nodes.insert("real_dir".into(), target_dir);
+
+        // Symlink to large file.
+        nodes.insert("links/to_big".into(), sym_attr);
+        links.insert("links/to_big".into(), "../data/big.bin".into());
+
+        // Symlink to directory.
+        nodes.insert("links/to_dir".into(), sym_attr);
+        links.insert("links/to_dir".into(), "../real_dir".into());
+
+        // Dangling symlink.
+        nodes.insert("links/dangling".into(), sym_attr);
+        links.insert("links/dangling".into(), "../does_not_exist.txt".into());
+
+        // Self cycle and mutual cycle.
+        nodes.insert("links/self_loop".into(), sym_attr);
+        links.insert("links/self_loop".into(), "self_loop".into());
+        nodes.insert("links/loop_a".into(), sym_attr);
+        nodes.insert("links/loop_b".into(), sym_attr);
+        links.insert("links/loop_a".into(), "loop_b".into());
+        links.insert("links/loop_b".into(), "loop_a".into());
+
+        // Chain of exactly MAX_SYMLINK_DEPTH (8) hops -> succeeds.
+        for i in 1..=MAX_SYMLINK_DEPTH {
+            let name = format!("chain/h{i}");
+            nodes.insert(name.clone(), sym_attr);
+            let next = if i == MAX_SYMLINK_DEPTH {
+                "../data/big.bin".to_string()
+            } else {
+                format!("h{}", i + 1)
+            };
+            links.insert(name, next);
+        }
+        // Chain of MAX_SYMLINK_DEPTH + 1 (9) hops -> falls back to Dangling.
+        nodes.insert("chain/h0".into(), sym_attr);
+        links.insert("chain/h0".into(), "h1".into());
+
+        let resolve = |path: &str| {
+            resolve_symlink_chain(
+                path,
+                false,
+                |p| links.get(p).cloned(),
+                |p| nodes.get(p).copied(),
+                |a| FileKind::from_mode(a.mode) == Some(FileKind::Symlink),
+            )
+        };
+
+        // File symlink exposes full 10 MiB size rather than lstat link-target length.
+        match resolve("links/to_big") {
+            ResolvedSymlink::Target { target_rel, target } => {
+                assert_eq!(target_rel, "data/big.bin");
+                let fi = stat_attr_to_file_info(&target, false, true);
+                assert_eq!(fi.FileSize, 10 * 1024 * 1024);
+                assert_eq!(fi.FileAttributes & WIN_FILE_ATTRIBUTE_DIRECTORY, 0);
+            }
+            other => panic!("expected Target for file symlink, got {other:?}"),
+        }
+
+        // Directory symlink exposes directory attribute and FileSize == 0.
+        match resolve("links/to_dir") {
+            ResolvedSymlink::Target { target_rel, target } => {
+                assert_eq!(target_rel, "real_dir");
+                let fi = stat_attr_to_file_info(&target, false, true);
+                assert_ne!(fi.FileAttributes & WIN_FILE_ATTRIBUTE_DIRECTORY, 0);
+                assert_eq!(fi.FileSize, 0);
+            }
+            other => panic!("expected Target for dir symlink, got {other:?}"),
+        }
+
+        // Dangling symlink falls back to read-only link text with exact length.
+        match resolve("links/dangling") {
+            ResolvedSymlink::Dangling { link_text } => {
+                assert_eq!(link_text, "../does_not_exist.txt");
+                let attr = dangling_symlink_stat_attr(&sym_attr, link_text.len() as u64);
+                let fi = stat_attr_to_file_info(&attr, true, true);
+                assert_eq!(fi.FileSize, link_text.len() as u64);
+                assert_eq!(fi.FileAttributes, WIN_FILE_ATTRIBUTE_READONLY);
+            }
+            other => panic!("expected Dangling, got {other:?}"),
+        }
+
+        // Cycles break cleanly without infinite recursion.
+        assert!(matches!(
+            resolve("links/self_loop"),
+            ResolvedSymlink::Dangling { ref link_text } if link_text == "self_loop"
+        ));
+        assert!(matches!(
+            resolve("links/loop_a"),
+            ResolvedSymlink::Dangling { ref link_text } if link_text == "loop_b"
+        ));
+
+        // Depth == 8 succeeds; Depth == 9 safely falls back to Dangling.
+        assert!(matches!(
+            resolve("chain/h1"),
+            ResolvedSymlink::Target { ref target_rel, .. } if target_rel == "data/big.bin"
+        ));
+        assert!(matches!(
+            resolve("chain/h0"),
+            ResolvedSymlink::Dangling { ref link_text } if link_text == "h1"
+        ));
+    }
+
+    #[test]
+    fn active_mount_handle_registry_tracks_and_releases_external_pids() {
+        let mp = Path::new(r"C:\Users\Test\MacDrives\UnitBusyVol");
+        let key = normalize_mount_registry_key(mp);
+        assert_eq!(
+            key,
+            normalize_mount_registry_key(Path::new(r"\\?\c:\users\test\macdrives\unitbusyvol\"))
+        );
+        assert_eq!(
+            normalize_mount_registry_key(Path::new("M:")),
+            normalize_mount_registry_key(Path::new(r"m:\"))
+        );
+        assert!(register_active_mount_handle(&key, 0).is_none());
+        assert!(register_active_mount_handle(&key, std::process::id()).is_none());
+
+        let ext_pid = std::process::id().wrapping_add(12345).max(100);
+        let g1 = register_active_mount_handle(&key, ext_pid).expect("register ext pid");
+        let g2 = register_active_mount_handle(&key, ext_pid).expect("register duplicate ext pid");
+        assert_eq!(list_active_mount_pids(mp), vec![ext_pid]);
+
+        drop(g1);
+        assert_eq!(list_active_mount_pids(mp), vec![ext_pid]);
+        drop(g2);
+        assert!(list_active_mount_pids(mp).is_empty());
     }
 }

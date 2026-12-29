@@ -42,8 +42,12 @@ const SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
 const TCP_RX_BUF_SIZE: usize = 1024 * 1024;
 /// Per-connection smoltcp TCP send buffer (1 MiB).
 const TCP_TX_BUF_SIZE: usize = 1024 * 1024;
-/// TCP retransmission timeout for unacknowledged data in flight.
-const TCP_TIMEOUT_SECS: u64 = 30;
+/// TCP retransmission/liveness timeout for smoltcp sockets (paired with 10s keep-alive
+/// so long-running macOS Recovery control RPCs like mounting large physical exFAT/APFS
+/// volumes or waiting for interactive FileVault unlock are never killed with early EOF).
+const TCP_TIMEOUT_SECS: u64 = 120;
+/// Periodic TCP keep-alive probe interval for idle or slow-RPC connections.
+const TCP_KEEPALIVE_SECS: u64 = 10;
 
 /// Maximum concurrent proxied `AgentPool` connections.
 const MAX_PROXY_CONNS: usize = 64;
@@ -749,6 +753,7 @@ impl BridgeEngine {
                     sock.set_nagle_enabled(false);
                     sock.set_ack_delay(None);
                     sock.set_congestion_control(tcp::CongestionControl::Cubic);
+                    sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
                     sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
 
                     if let Err(e) = sock.connect(

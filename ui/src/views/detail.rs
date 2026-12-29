@@ -44,19 +44,67 @@ pub fn detail_workspace(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+fn is_windows_path(path: &str) -> bool {
+    let t = path.trim();
+    let b = t.as_bytes();
+    t.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedHostOs {
+    Windows,
+    Linux,
+    Generic,
+}
+
+fn detect_host_os_for_ui(disk_path: Option<&str>, mount_point: &str) -> DetectedHostOs {
+    let path_is_win = disk_path.is_some_and(|p| {
+        let lower = p.trim().to_ascii_lowercase();
+        lower.starts_with(r"\\.\") || lower.starts_with(r"\\?\") || is_windows_path(p)
+    });
+    if path_is_win || is_windows_path(mount_point) {
+        return DetectedHostOs::Windows;
+    }
+    let path_is_linux = disk_path.is_some_and(|p| p.trim().starts_with("/dev/"));
+    if path_is_linux || mount_point.trim().starts_with('/') {
+        return DetectedHostOs::Linux;
+    }
+    if cfg!(target_os = "windows") {
+        DetectedHostOs::Windows
+    } else if cfg!(target_os = "linux") {
+        DetectedHostOs::Linux
+    } else {
+        DetectedHostOs::Generic
+    }
+}
+
 pub fn resolve_volume_display_path(vol: &MountedVolumeStatus, mount_point: &str) -> String {
     vol.mount_point
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
-            if vol.mount_subpath.trim().is_empty() {
-                mount_point.to_owned()
+            let base = mount_point.trim();
+            let sub = vol.mount_subpath.trim();
+            if is_windows_path(base) {
+                let clean_sub = sub.trim_start_matches(['/', '\\']).replace('/', "\\");
+                let trimmed_base = base.trim_end_matches(['/', '\\']);
+                if clean_sub.is_empty() {
+                    let b = trimmed_base.as_bytes();
+                    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                        format!("{trimmed_base}\\")
+                    } else {
+                        base.to_owned()
+                    }
+                } else {
+                    format!("{trimmed_base}\\{clean_sub}")
+                }
             } else {
-                format!(
-                    "{}/{}",
-                    mount_point.trim_end_matches('/'),
-                    vol.mount_subpath.trim_start_matches('/')
-                )
+                let clean_sub = sub.trim_start_matches('/');
+                if clean_sub.is_empty() {
+                    mount_point.to_owned()
+                } else {
+                    format!("{}/{}", mount_point.trim_end_matches('/'), clean_sub)
+                }
             }
         })
 }
@@ -1082,15 +1130,25 @@ fn mount_overview_tab(
                                                 })
                                                     .small()
                                                     .primary()
+                                                    .disabled(move || store.action_busy.get())
                                                     .on_press(move || {
-                                                        let dev = entry_memo
-                                                            .get_untracked()
-                                                            .and_then(|e| {
-                                                                e.volumes
-                                                                    .first()
-                                                                    .map(|v| v.dev.clone())
+                                                        if store.action_busy.get_untracked() {
+                                                            return;
+                                                        }
+                                                        let (dev, native) = entry_memo
+                                                            .with_untracked(|m| match m.as_ref() {
+                                                                Some(e) => (
+                                                                    e.volumes
+                                                                        .first()
+                                                                        .map(|v| v.dev.clone()),
+                                                                    is_native_engine(
+                                                                        e.engine.as_deref(),
+                                                                    ),
+                                                                ),
+                                                                None => (None, false),
                                                             });
-                                                        spawn(async move {
+                                                        store.action_busy.set(true);
+                                                        store.spawn_root(async move {
                                                             match store
                                                                 .api
                                                                 .post_snapshots_mount(
@@ -1102,17 +1160,6 @@ fn mount_overview_tab(
                                                                 Ok(_) => {
                                                                     let lang =
                                                                         store.lang.get_untracked();
-                                                                    let native = entry_memo
-                                                                        .with_untracked(|m| {
-                                                                            m.as_ref().is_some_and(
-                                                                                |e| {
-                                                                                    is_native_engine(
-                                                                                        e.engine
-                                                                                            .as_deref(),
-                                                                                    )
-                                                                                },
-                                                                            )
-                                                                        });
                                                                     let msg = if native {
                                                                         lang.pick(
                                                                             "正在切回实时只读卷",
@@ -1137,6 +1184,7 @@ fn mount_overview_tab(
                                                                     );
                                                                 }
                                                             }
+                                                            store.action_busy.set(false);
                                                         });
                                                     }),
                                             ),
@@ -2176,17 +2224,25 @@ fn apfs_snapshots_panel(
                         store.lang.get_untracked(),
                         &resp.snapshot_name,
                     ));
-                    new_snap_name.set(SharedString::default());
+                    if new_snap_name.try_get().is_some() {
+                        new_snap_name.set(SharedString::default());
+                    }
                     if let Ok(list) = store.api.get_snapshots(Some(&dev)).await {
-                        snaps.set(list.snapshots);
-                        snaps_loaded.set(true);
+                        if snaps.try_get().is_some() {
+                            snaps.set(list.snapshots);
+                        }
+                        if snaps_loaded.try_get().is_some() {
+                            snaps_loaded.set(true);
+                        }
                     }
                 }
                 Err(err) => {
                     store.show_error(err.display_localized(store.lang.get_untracked()));
                 }
             }
-            snaps_busy.set(false);
+            if snaps_busy.try_get().is_some() {
+                snaps_busy.set(false);
+            }
         });
     };
 
@@ -2337,8 +2393,18 @@ fn apfs_snapshots_panel(
                                                             })
                                                                 .secondary()
                                                                 .small()
-                                                                .disabled(move || snaps_busy.get())
+                                                                .disabled(move || {
+                                                                    snaps_busy.get()
+                                                                        || store.action_busy.get()
+                                                                })
                                                                 .on_press(move || {
+                                                                    if snaps_busy.get_untracked()
+                                                                        || store
+                                                                            .action_busy
+                                                                            .get_untracked()
+                                                                    {
+                                                                        return;
+                                                                    }
                                                                     let dev = vol_sig
                                                                         .get_untracked()
                                                                         .dev;
@@ -2346,7 +2412,8 @@ fn apfs_snapshots_panel(
                                                                         .get_untracked()
                                                                         .name;
                                                                     snaps_busy.set(true);
-                                                                    spawn(async move {
+                                                                    store.action_busy.set(true);
+                                                                    store.spawn_root(async move {
                                                                         match store
                                                                             .api
                                                                             .post_snapshots_mount(
@@ -2372,7 +2439,15 @@ fn apfs_snapshots_panel(
                                                                                 );
                                                                             }
                                                                         }
-                                                                        snaps_busy.set(false);
+                                                                        store
+                                                                            .action_busy
+                                                                            .set(false);
+                                                                        if snaps_busy
+                                                                            .try_get()
+                                                                            .is_some()
+                                                                        {
+                                                                            snaps_busy.set(false);
+                                                                        }
                                                                     });
                                                                 }),
                                                         ),
@@ -2587,10 +2662,24 @@ fn host_disk_overview_tab(
                     },
                     move || {
                         wp::alert().info().child(wp::alert_description(move || {
-                            store.lang.get().pick(
-                                "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
-                                "Other non-Mac partitions on this drive are currently mounted by Linux. You will be asked to safely unmount them before connecting.",
-                            )
+                            let lang = store.lang.get();
+                            let disk_path =
+                                disk_memo.with(|d| d.as_ref().map(|x| x.path.clone()));
+                            let mount_point = store.status.with(|s| s.mount_point.clone());
+                            match detect_host_os_for_ui(disk_path.as_deref(), &mount_point) {
+                                DetectedHostOs::Windows => lang.pick(
+                                    "检测到该硬盘的其他非 Mac 分区当前已由 Windows 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
+                                    "Other non-Mac partitions on this drive are currently mounted by Windows. You will be asked to safely unmount them before connecting.",
+                                ),
+                                DetectedHostOs::Linux => lang.pick(
+                                    "检测到该硬盘的其他非 Mac 分区当前已由 Linux 系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
+                                    "Other non-Mac partitions on this drive are currently mounted by Linux. You will be asked to safely unmount them before connecting.",
+                                ),
+                                DetectedHostOs::Generic => lang.pick(
+                                    "检测到该硬盘的其他非 Mac 分区当前已由宿主机系统挂载；挂载前将提示您确认安全卸载这些冲突分区后再接入。",
+                                    "Other non-Mac partitions on this drive are currently mounted by the host system. You will be asked to safely unmount them before connecting.",
+                                ),
+                            }
                         }))
                     },
                 ))
@@ -2617,12 +2706,30 @@ fn host_disk_overview_tab(
                                             "This is an internal system disk and is locked by default for safety.",
                                         )
                                         .to_owned(),
-                                    Some(x) if x.mounted_on_host => lang
-                                        .pick(
-                                            "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Linux 系统挂载，默认已锁定以防误操作。",
-                                            "This disk has no Apple (APFS/HFS+) partitions and is mounted by Linux. It is locked by default for safety.",
-                                        )
-                                        .to_owned(),
+                                    Some(x) if x.mounted_on_host => {
+                                        let mount_point =
+                                            store.status.with(|s| s.mount_point.clone());
+                                        match detect_host_os_for_ui(Some(&x.path), &mount_point) {
+                                            DetectedHostOs::Windows => lang
+                                                .pick(
+                                                    "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Windows 系统挂载，默认已锁定以防误操作。",
+                                                    "This disk has no Apple (APFS/HFS+) partitions and is mounted by Windows. It is locked by default for safety.",
+                                                )
+                                                .to_owned(),
+                                            DetectedHostOs::Linux => lang
+                                                .pick(
+                                                    "此磁盘不含 Apple (APFS/HFS+) 分区且已由 Linux 系统挂载，默认已锁定以防误操作。",
+                                                    "This disk has no Apple (APFS/HFS+) partitions and is mounted by Linux. It is locked by default for safety.",
+                                                )
+                                                .to_owned(),
+                                            DetectedHostOs::Generic => lang
+                                                .pick(
+                                                    "此磁盘不含 Apple (APFS/HFS+) 分区且已由宿主机系统挂载，默认已锁定以防误操作。",
+                                                    "This disk has no Apple (APFS/HFS+) partitions and is mounted by the host system. It is locked by default for safety.",
+                                                )
+                                                .to_owned(),
+                                        }
+                                    }
                                     _ => lang
                                         .pick(
                                             "此磁盘未检测到 Apple (APFS/HFS+) 分区，默认已锁定以防误操作。",
@@ -3406,4 +3513,76 @@ pub fn host_disk_fs_summary_lang(d: &HostDiskInfo, lang: crate::i18n::Lang) -> S
 
 pub fn host_disk_fs_summary(d: &HostDiskInfo) -> String {
     host_disk_fs_summary_lang(d, crate::i18n::Lang::Zh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_volume_display_path_handles_windows_and_unix_mounts() {
+        let mut vol = MountedVolumeStatus {
+            mount_subpath: "/Vol".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_volume_display_path(&vol, "M:"), r"M:\Vol");
+        assert_eq!(resolve_volume_display_path(&vol, r"M:\"), r"M:\Vol");
+        assert_eq!(
+            resolve_volume_display_path(&vol, r"C:\Users\alice\Disk"),
+            r"C:\Users\alice\Disk\Vol"
+        );
+        assert_eq!(
+            resolve_volume_display_path(&vol, "/mnt/apfs"),
+            "/mnt/apfs/Vol"
+        );
+        assert_eq!(
+            resolve_volume_display_path(&vol, "/mnt/apfs/"),
+            "/mnt/apfs/Vol"
+        );
+
+        vol.mount_subpath = "Data/Photos".into();
+        assert_eq!(
+            resolve_volume_display_path(&vol, "M:"),
+            r"M:\Data\Photos"
+        );
+        assert_eq!(
+            resolve_volume_display_path(&vol, r"C:\Users\alice\Disk\"),
+            r"C:\Users\alice\Disk\Data\Photos"
+        );
+
+        vol.mount_subpath = String::new();
+        assert_eq!(resolve_volume_display_path(&vol, "M:"), r"M:\");
+        assert_eq!(
+            resolve_volume_display_path(&vol, r"C:\Users\alice\Disk"),
+            r"C:\Users\alice\Disk"
+        );
+        assert_eq!(resolve_volume_display_path(&vol, "/mnt/apfs"), "/mnt/apfs");
+
+        vol.mount_point = Some(r"M:\Explicit".into());
+        assert_eq!(resolve_volume_display_path(&vol, "M:"), r"M:\Explicit");
+    }
+
+    #[test]
+    fn detect_host_os_for_ui_distinguishes_windows_and_linux() {
+        assert_eq!(
+            detect_host_os_for_ui(Some(r"\\.\PhysicalDrive1"), ""),
+            DetectedHostOs::Windows
+        );
+        assert_eq!(
+            detect_host_os_for_ui(None, "M:"),
+            DetectedHostOs::Windows
+        );
+        assert_eq!(
+            detect_host_os_for_ui(None, r"C:\Users\alice\Disk"),
+            DetectedHostOs::Windows
+        );
+        assert_eq!(
+            detect_host_os_for_ui(Some("/dev/sdb"), ""),
+            DetectedHostOs::Linux
+        );
+        assert_eq!(
+            detect_host_os_for_ui(None, "/mnt/apfs"),
+            DetectedHostOs::Linux
+        );
+    }
 }

@@ -222,6 +222,8 @@ pub struct AppStore {
     pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
     pub engine_mode_override: Signal<Option<EngineMode>>,
+    pub poll_seq: Signal<u64>,
+    pub last_applied_poll_seq: Signal<u64>,
 }
 
 impl AppStore {
@@ -273,6 +275,8 @@ impl AppStore {
             quitting: signal(false),
             idle_timeout_override: signal(None),
             engine_mode_override: signal(None),
+            poll_seq: signal(0),
+            last_applied_poll_seq: signal(0),
         }
     }
 
@@ -1010,8 +1014,28 @@ impl AppStore {
         }
     }
 
+    fn next_poll_seq(self) -> u64 {
+        let next = self.poll_seq.get_untracked().wrapping_add(1);
+        self.poll_seq.set(next);
+        next
+    }
+
+    fn should_apply_poll_result(self, seq: u64) -> bool {
+        let last = self.last_applied_poll_seq.get_untracked();
+        if seq < last {
+            return false;
+        }
+        self.last_applied_poll_seq.set(seq);
+        true
+    }
+
     async fn poll_once(self, fetch_disks: bool) {
-        match self.api.get_status().await {
+        let my_seq = self.next_poll_seq();
+        let status_res = self.api.get_status().await;
+        if !self.should_apply_poll_result(my_seq) {
+            return;
+        }
+        match status_res {
             Ok(snap) => {
                 let active_ids: HashSet<String> =
                     snap.mounts.iter().map(|m| m.mount_id.clone()).collect();
@@ -1925,6 +1949,18 @@ mod tests {
             assert_eq!(store.lang.get(), Lang::Zh);
             store.toggle_theme();
             assert_eq!(store.theme_pref.get(), ThemePreference::Light);
+
+            // 6. Out-of-order poll_once sequence guard drops stale responses.
+            let seq1 = store.next_poll_seq();
+            let seq2 = store.next_poll_seq();
+            assert!(seq2 > seq1);
+            assert!(store.should_apply_poll_result(seq2));
+            assert_eq!(store.last_applied_poll_seq.get_untracked(), seq2);
+            assert!(!store.should_apply_poll_result(seq1));
+            assert_eq!(store.last_applied_poll_seq.get_untracked(), seq2);
+            let seq3 = store.next_poll_seq();
+            assert!(store.should_apply_poll_result(seq3));
+            assert_eq!(store.last_applied_poll_seq.get_untracked(), seq3);
 
             view().child(text("state-tests-ok"))
         }

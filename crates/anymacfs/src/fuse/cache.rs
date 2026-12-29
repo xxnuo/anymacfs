@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,9 @@ pub struct DirPrefetch {
     pub entries: Vec<DirEntryPlus>,
     pub eof: bool,
     pub fetched_at: Instant,
+    /// `MetadataCache::attr_version()` sampled before fetching this directory batch; used to
+    /// prevent `READDIRPLUS` prefetch commits from overwriting newer inode attributes.
+    pub attr_version: u64,
 }
 
 impl DirPrefetch {
@@ -608,6 +611,15 @@ impl InodeTable {
         if old_norm == new_norm {
             return;
         }
+        // POSIX: if old and new are existing hard links to the same inode, rename() is a no-op.
+        if let (Some(old_ino), Some(new_ino)) = (
+            self.path_to_ino.get(&(vol_id, old_norm.clone())),
+            self.path_to_ino.get(&(vol_id, new_norm.clone())),
+        ) {
+            if old_ino == new_ino {
+                return;
+            }
+        }
 
         // Detach any overwritten target path at new_norm (and its descendants if directory).
         let _ = self.unlink_path(vol_id, &new_norm);
@@ -883,6 +895,10 @@ pub struct MetadataCache {
     dir_snapshots: DirSnapshotCache,
     /// Bumped by every namespace mutation; lets a directory listing detect concurrent changes.
     mutation_seq: u64,
+    /// Bumped by every inode attribute mutation (`WRITE`, `SETATTR`, `FALLOCATE`, `FLUSH`,
+    /// `COPY_FILE_RANGE`, `OPEN(O_TRUNC)`, `SETXATTR`, `REMOVEXATTR`) as well as namespace
+    /// mutations; prevents stale `READDIRPLUS` prefetch snapshots from overwriting fresher attrs.
+    attr_version: AtomicU64,
 }
 
 impl MetadataCache {
@@ -939,6 +955,7 @@ impl MetadataCache {
     /// Marks `ino`'s cached attributes stale and advances the remembered size to at least
     /// `end_offset` so `peek_attr_any` stays coherent for write-behind time updates.
     pub fn record_write_size(&mut self, ino: u64, end_offset: u64) {
+        self.bump_attr_version();
         if let Some(e) = self.attr_cache.get_mut(&ino) {
             e.stale = true;
             if e.attr.size < end_offset {
@@ -1056,6 +1073,27 @@ impl MetadataCache {
         self.mutation_seq
     }
 
+    /// Monotonic attribute version bumped on inode attribute mutations (`WRITE`, `SETATTR`,
+    /// `FALLOCATE`, `FLUSH`, etc.) and namespace mutations.
+    #[inline]
+    pub fn attr_version(&self) -> u64 {
+        self.attr_version.load(Ordering::Acquire)
+    }
+
+    /// Lock-free bump of `attr_version` (usable under a shared read lock on `MetadataCache`).
+    #[inline]
+    pub fn bump_attr_version(&self) {
+        self.attr_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Invalidates all directory listing/completeness caches for `dir_ino` and advances
+    /// `mutation_seq` / `attr_version` so subsequent lookups re-query the guest.
+    pub fn invalidate_dir_listing(&mut self, dir_ino: u64) {
+        self.mutation_seq += 1;
+        self.bump_attr_version();
+        self.drop_dir_state(dir_ino);
+    }
+
     /// Returns a cached complete directory snapshot if fresh and matching `mutation_seq`.
     pub fn get_dir_snapshot(&self, dir_ino: u64, now: Instant) -> Option<(Arc<DirPrefetch>, u64)> {
         let token = self.mutation_seq;
@@ -1171,6 +1209,7 @@ impl MetadataCache {
         now: Instant,
     ) {
         self.mutation_seq += 1;
+        self.bump_attr_version();
         if let Some(e) = self.attr_cache.get_mut(&parent_ino) {
             e.stale = true;
         }
@@ -1189,6 +1228,7 @@ impl MetadataCache {
         was_dir: bool,
     ) {
         self.mutation_seq += 1;
+        self.bump_attr_version();
         self.invalidate_dir_entry(parent_ino, name, removed_ino);
         self.dir_snapshots.invalidate(parent_ino);
         self.complete_remove(parent_ino, name);
@@ -1210,7 +1250,12 @@ impl MetadataCache {
         exchange: bool,
         now: Instant,
     ) {
+        if !exchange && moved_ino.is_some() && moved_ino == replaced_ino {
+            // POSIX: renaming a hardlink onto another hardlink of the same inode is a no-op.
+            return;
+        }
         self.mutation_seq += 1;
+        self.bump_attr_version();
         self.invalidate_rename(
             old_parent,
             old_name,
@@ -1246,6 +1291,7 @@ impl MetadataCache {
     /// `SETXATTR`, `REMOVEXATTR`). Dentries pointing at `ino` need no scan: their attributes are
     /// served from `attr_cache`, so a missing attr already forces a fresh lookup.
     pub fn invalidate_inode(&mut self, ino: u64) {
+        self.bump_attr_version();
         if let Some(e) = self.attr_cache.get_mut(&ino) {
             e.stale = true;
             e.perm_valid = false;
@@ -1290,6 +1336,7 @@ impl MetadataCache {
         self.complete_names_total = 0;
         self.dir_snapshots.clear();
         self.mutation_seq += 1;
+        self.bump_attr_version();
     }
 
     fn maybe_prune(&mut self, now: Instant) {
@@ -2834,6 +2881,7 @@ mod tests {
             entries: vec![],
             eof: false,
             fetched_at: now,
+            attr_version: cache.attr_version(),
         });
         assert!(
             !cache.insert_dir_snapshot(10, partial, token0, now),
@@ -2851,6 +2899,7 @@ mod tests {
             }],
             eof: true,
             fetched_at: now,
+            attr_version: cache.attr_version(),
         });
         assert!(cache.insert_dir_snapshot(10, Arc::clone(&complete), token0, now));
         assert!(cache.get_dir_snapshot(10, now).is_some());
@@ -3145,5 +3194,52 @@ mod tests {
         assert_eq!(active.load(Ordering::Relaxed), 0);
         drop(pf);
         assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn same_inode_hardlink_rename_is_noop_in_inode_table_and_metadata_cache() {
+        let vols = vec![make_vol(1, "Vol", "12345678")];
+        let mut table = InodeTable::new(&vols).unwrap();
+
+        // Create two hardlinks `dir/a` and `dir/b` pointing to the same guest inode (42).
+        let (ino_a, _) = table.lookup_or_insert_with_guest(1, "dir/a", 42, true);
+        let (ino_b, _) = table.lookup_or_insert_with_guest(1, "dir/b", 42, true);
+        assert_eq!(ino_a, ino_b);
+
+        // POSIX: rename(a, b) where a and b refer to the same inode is a no-op.
+        table.rename_path(1, "dir/a", "dir/b");
+        assert_eq!(table.ino_for_path(1, "dir/a"), Some(ino_a));
+        assert_eq!(table.ino_for_path(1, "dir/b"), Some(ino_a));
+        assert!(table.get(ino_a).is_some());
+
+        // Unlinking one hardlink afterwards still leaves the other intact.
+        assert_eq!(table.unlink_path(1, "dir/a"), Some(ino_a));
+        assert_eq!(table.ino_for_path(1, "dir/a"), None);
+        assert_eq!(table.ino_for_path(1, "dir/b"), Some(ino_a));
+
+        // MetadataCache::record_renamed with same moved_ino and replaced_ino (non-exchange) is a no-op.
+        let mut cache = MetadataCache::new();
+        let now = Instant::now();
+        let dir_ino = 500u64;
+        let attr = StatAttr {
+            ino: 42,
+            size: 128,
+            mode: 0o100644,
+            nlink: 2,
+            ..Default::default()
+        };
+        let names: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let tok0 = cache.listing_token();
+        assert!(cache.mark_dir_complete(dir_ino, names, tok0, now));
+        cache.insert_dentry(dir_ino, "a", ino_a, attr, now);
+        cache.insert_dentry(dir_ino, "b", ino_a, attr, now);
+
+        cache.record_renamed(dir_ino, "a", dir_ino, "b", Some(ino_a), Some(ino_a), false, now);
+
+        assert_eq!(cache.listing_token(), tok0);
+        assert!(!cache.dir_lacks(dir_ino, "a", now));
+        assert!(!cache.dir_lacks(dir_ino, "b", now));
+        assert_eq!(cache.get_dentry(dir_ino, "a", now), Some((ino_a, attr)));
+        assert_eq!(cache.get_dentry(dir_ino, "b", now), Some((ino_a, attr)));
     }
 }

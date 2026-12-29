@@ -48,6 +48,9 @@ const MAX_UTF16_SCAN_UNITS: usize = 32_768;
 
 /// Base of the Private Use Area block used for lossless Windows filename escaping.
 const PUA_BASE: u32 = 0xF000;
+/// Disjoint Private Use Area block used to escape the leading ASCII letter of Windows
+/// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+const PUA_RESERVED_BASE: u32 = 0xF100;
 
 /// Returns `true` if an NTSTATUS value indicates success (`>= 0`).
 #[inline]
@@ -201,9 +204,35 @@ fn is_forbidden_windows_char(ch: char) -> bool {
     )
 }
 
+/// Returns `true` if `name` would be treated as a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, case-insensitive),
+/// optionally followed by trailing spaces and/or a `.extension`.
+#[inline]
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let digit = bytes[3];
+            (b'1'..=b'9').contains(&digit)
+                && (bytes[..3].eq_ignore_ascii_case(b"COM")
+                    || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        }
+        _ => false,
+    }
+}
+
 /// Sanitizes a single POSIX/macOS filename component for Windows by mapping characters forbidden
 /// on Windows (`<>:"/\|?*`, ASCII control chars `0x01..=0x1F`) and any trailing spaces or dots
-/// into Private Use Area code points (`U+F000 + ascii_code`).
+/// into Private Use Area code points (`U+F000 + ascii_code`), and escaping the leading ASCII
+/// letter of Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`, with or without extensions) into `U+F100 + ascii_code`.
 ///
 /// The mapping is bijective for standard filenames and reversed by [`unsanitize_windows_name`].
 /// Special entries `"."` and `".."` are returned unchanged.
@@ -219,15 +248,23 @@ pub fn sanitize_windows_name(name: &str) -> String {
         trailing_start -= 1;
     }
 
-    let needs_escape = trailing_start < bytes.len()
+    let is_reserved = is_windows_reserved_device_name(name);
+    let needs_escape = is_reserved
+        || trailing_start < bytes.len()
         || name[..trailing_start].chars().any(is_forbidden_windows_char);
     if !needs_escape {
         return name.to_string();
     }
 
     let mut out = String::with_capacity(name.len() + 8);
-    for ch in name[..trailing_start].chars() {
-        if is_forbidden_windows_char(ch) {
+    for (idx, ch) in name[..trailing_start].chars().enumerate() {
+        if idx == 0 && is_reserved {
+            if let Some(mapped) = char::from_u32(PUA_RESERVED_BASE + (ch as u32)) {
+                out.push(mapped);
+            } else {
+                out.push(ch);
+            }
+        } else if is_forbidden_windows_char(ch) {
             if let Some(mapped) = char::from_u32(PUA_BASE + (ch as u32)) {
                 out.push(mapped);
             } else {
@@ -250,7 +287,9 @@ pub fn sanitize_windows_name(name: &str) -> String {
 /// Reverses [`sanitize_windows_name`], restoring Private Use Area mapped characters back to
 /// their original POSIX/macOS ASCII characters.
 pub fn unsanitize_windows_name(name: &str) -> String {
-    let needs_unescape = name.chars().any(is_mapped_pua_char);
+    let needs_unescape = name
+        .chars()
+        .any(|ch| is_mapped_pua_char(ch) || is_mapped_reserved_pua_char(ch));
     if !needs_unescape {
         return name.to_string();
     }
@@ -259,6 +298,12 @@ pub fn unsanitize_windows_name(name: &str) -> String {
     for ch in name.chars() {
         if is_mapped_pua_char(ch) {
             let orig = (ch as u32) - PUA_BASE;
+            if let Some(c) = char::from_u32(orig) {
+                out.push(c);
+                continue;
+            }
+        } else if is_mapped_reserved_pua_char(ch) {
+            let orig = (ch as u32) - PUA_RESERVED_BASE;
             if let Some(c) = char::from_u32(orig) {
                 out.push(c);
                 continue;
@@ -279,6 +324,19 @@ fn is_mapped_pua_char(ch: char) -> bool {
     matches!(
         ascii,
         0x01..=0x1F | b' ' | b'.' | b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+    )
+}
+
+#[inline]
+fn is_mapped_reserved_pua_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if !(PUA_RESERVED_BASE + u32::from(b'A')..=PUA_RESERVED_BASE + u32::from(b'z')).contains(&cp) {
+        return false;
+    }
+    let ascii = (cp - PUA_RESERVED_BASE) as u8;
+    matches!(
+        ascii,
+        b'C' | b'c' | b'P' | b'p' | b'A' | b'a' | b'N' | b'n' | b'L' | b'l'
     )
 }
 
@@ -445,6 +503,78 @@ mod tests {
             );
             let restored = unsanitize_windows_name(&safe);
             assert_eq!(restored, name, "lossless roundtrip failed for '{name:?}'");
+        }
+    }
+
+    #[test]
+    fn sanitize_and_unsanitize_windows_reserved_device_names() {
+        let reserved = [
+            "CON",
+            "con",
+            "Con",
+            "PRN",
+            "prn",
+            "AUX",
+            "aux",
+            "NUL",
+            "nul",
+            "NUL.txt",
+            "con.log",
+            "Com1.dat",
+            "COM1",
+            "com5",
+            "COM9",
+            "LPT1",
+            "lpt4.bin",
+            "LPT9",
+            "aux.",
+            "CON .txt",
+            "PRN   ",
+            "nul.tar.gz",
+            "con.a:b",
+        ];
+        for name in reserved {
+            let safe = sanitize_windows_name(name);
+            assert_ne!(safe, name, "expected reserved name '{name:?}' to be escaped");
+            assert!(
+                !is_windows_reserved_device_name(&safe),
+                "escaped '{safe:?}' still matches Windows reserved device name"
+            );
+            assert!(
+                !safe.chars().any(is_forbidden_windows_char),
+                "escaped '{safe:?}' still contains forbidden char"
+            );
+            assert!(
+                !safe.ends_with(' ') && !safe.ends_with('.'),
+                "escaped '{safe:?}' still ends with space or dot"
+            );
+            assert_eq!(
+                unsanitize_windows_name(&safe),
+                name,
+                "lossless roundtrip failed for reserved name '{name:?}'"
+            );
+        }
+
+        // Ordinary names sharing prefixes or out-of-range numbers must NOT be modified.
+        let ordinary = [
+            "console.txt",
+            "null.txt",
+            "COM10",
+            "COM0",
+            "LPT0",
+            "LPT10.txt",
+            ".con",
+            "my_aux.txt",
+            "CON_file",
+            "PRN2",
+        ];
+        for name in ordinary {
+            assert_eq!(
+                sanitize_windows_name(name),
+                name,
+                "ordinary name '{name:?}' should pass through unchanged"
+            );
+            assert_eq!(unsanitize_windows_name(name), name);
         }
     }
 }

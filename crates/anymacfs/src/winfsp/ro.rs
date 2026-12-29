@@ -11,7 +11,7 @@
 
 #![cfg(target_os = "windows")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
@@ -25,6 +25,7 @@ use anymacfs_proto::control::MountedVolume;
 use anymacfs_ro::{RoAttr, RoError, RoFileKind, RoStatFs, RoVfs, FUSE_ROOT_ID};
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
+#[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
@@ -33,10 +34,13 @@ use crate::fuse::{
     FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute,
 };
 use crate::winfsp::core::{
-    build_marker_index, compute_volume_serial_from_uuid, copy_sd_bytes, parse_drive_letter_spec,
-    resolve_marker_start_idx, ro_attr_to_file_info as attr_to_file_info,
-    ro_attr_to_win_attributes as attr_to_win_attributes, CachedWinDirEntry, ALLOCATION_UNIT,
-    FALLBACK_SELF_RELATIVE_SD, MAX_WIN_COMPONENT_WCHARS,
+    build_marker_index, clear_active_mount_handles, compute_volume_serial_from_uuid, copy_sd_bytes,
+    dangling_symlink_ro_attr, normalize_mount_registry_key, parse_drive_letter_spec,
+    register_active_mount_handle, resolve_marker_start_idx, resolve_posix_symlink_target,
+    resolve_symlink_chain, ro_attr_to_file_info as attr_to_file_info,
+    ro_attr_to_win_attributes as attr_to_win_attributes, ActiveMountHandleGuard,
+    CachedWinDirEntry, ResolvedSymlink, ALLOCATION_UNIT, FALLBACK_SELF_RELATIVE_SD,
+    MAX_SYMLINK_DEPTH, MAX_WIN_COMPONENT_WCHARS,
 };
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_FILE_SYSTEM, FSP_FILE_SYSTEM_INTERFACE,
@@ -44,7 +48,7 @@ use crate::winfsp::ffi::{
     FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
     FSP_VOL_FLAG_ALLOW_OPEN_IN_KERNEL_MODE, FSP_VOL_FLAG_CASE_PRESERVED_NAMES,
-    FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME, FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY,
+    FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
     FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
     FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
@@ -133,10 +137,37 @@ fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Resolved read-only VFS node (after bounded symlink resolution).
+#[derive(Debug, Clone)]
+struct ResolvedRoNode {
+    /// Target inode to open/enumerate/read (or the symlink's own inode when dangling).
+    ino: u64,
+    /// Exposed attributes (`target_attr` when resolved, or `dangling_symlink_ro_attr` when dangling).
+    attr: RoAttr,
+    /// Root inode of the containing volume (`None` only for the multi-volume virtual root).
+    vol_root_ino: Option<u64>,
+    /// Canonical POSIX relative path inside the containing volume (`""` at volume root).
+    vol_rel_path: String,
+    /// Exact raw target bytes for dangling/cyclic/depth-exceeded symlinks (`FileSize == bytes.len()`).
+    dangling_link_text: Option<Arc<Vec<u8>>>,
+}
+
+/// Reads a slice of inline bytes at `offset` into `dst`, returning `None` at/past EOF.
+#[inline]
+fn read_inline_bytes(bytes: &[u8], offset: u64, dst: &mut [u8]) -> Option<usize> {
+    if offset >= bytes.len() as u64 {
+        return None;
+    }
+    let start = offset as usize;
+    let n = (bytes.len() - start).min(dst.len());
+    dst[..n].copy_from_slice(&bytes[start..start + n]);
+    Some(n)
+}
+
 /// Complete cached directory listing plus `O(1)` case-insensitive lookup and marker resume tables.
 struct RoDirIndex {
     entries: Vec<CachedWinDirEntry>,
-    by_lower: HashMap<String, (u64, RoAttr, String)>,
+    by_lower: HashMap<String, (ResolvedRoNode, String)>,
     marker_index: HashMap<Vec<u16>, usize>,
 }
 
@@ -144,40 +175,34 @@ struct RoDirIndex {
 struct RoFileContext {
     ino: u64,
     is_dir: bool,
-    is_symlink: bool,
+    vol_root_ino: Option<u64>,
+    vol_rel_path: String,
+    /// Non-`None` for dangling/cyclic/depth-exceeded symlinks; `cb_read` serves these exact bytes.
+    dangling_link_text: Option<Arc<Vec<u8>>>,
     /// Lazily opened `RoVfs` file handle (`0` = not yet opened; avoids APFS/HFS+ extent parsing
     /// on metadata-only `os.stat` / `GetFileAttributes` opens).
     fh: AtomicU64,
     open_lock: Mutex<()>,
     file_info: FSP_FSCTL_FILE_INFO,
+    active_handle: Mutex<Option<ActiveMountHandleGuard>>,
 }
 
 impl RoFileContext {
     /// Returns the open `RoVfs` handle, opening lazily on first read if needed.
     #[inline]
-    fn get_or_open_fh(&self, vfs: &RoVfs) -> Result<Option<u64>, RoError> {
+    fn get_or_open_fh(&self, vfs: &RoVfs) -> Result<u64, RoError> {
         let fh = self.fh.load(Ordering::Acquire);
         if fh != 0 {
-            return Ok(Some(fh));
+            return Ok(fh);
         }
         let _guard = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
         let fh2 = self.fh.load(Ordering::Relaxed);
         if fh2 != 0 {
-            return Ok(Some(fh2));
+            return Ok(fh2);
         }
-        if self.is_symlink {
-            match vfs.open(self.ino) {
-                Ok(h) => {
-                    self.fh.store(h, Ordering::Release);
-                    Ok(Some(h))
-                }
-                Err(_) => Ok(None),
-            }
-        } else {
-            let h = vfs.open(self.ino)?;
-            self.fh.store(h, Ordering::Release);
-            Ok(Some(h))
-        }
+        let h = vfs.open(self.ino)?;
+        self.fh.store(h, Ordering::Release);
+        Ok(h)
     }
 }
 
@@ -192,7 +217,8 @@ pub struct WinFspRoSession {
     volume_label_u16: Vec<u16>,
     cached_statfs: OnceLock<RoStatFs>,
     dir_index_cache: RwLock<HashMap<u64, Arc<RoDirIndex>>>,
-    path_cache: RwLock<HashMap<String, Option<(u64, RoAttr)>>>,
+    path_cache: RwLock<HashMap<String, Option<ResolvedRoNode>>>,
+    mount_key: OnceLock<String>,
 }
 
 impl WinFspRoSession {
@@ -225,7 +251,20 @@ impl WinFspRoSession {
             cached_statfs: OnceLock::new(),
             dir_index_cache: RwLock::new(HashMap::new()),
             path_cache: RwLock::new(HashMap::new()),
+            mount_key: OnceLock::new(),
         }
+    }
+
+    fn set_mount_point(&self, mount_point: &Path) {
+        let _ = self
+            .mount_key
+            .set(normalize_mount_registry_key(mount_point));
+    }
+
+    fn track_open_handle(&self) -> Option<ActiveMountHandleGuard> {
+        let key = self.mount_key.get()?;
+        let pid = self.lib.current_operation_pid();
+        register_active_mount_handle(key, pid)
     }
 
     #[inline]
@@ -235,7 +274,219 @@ impl WinFspRoSession {
             .store(now_epoch_ms(), Ordering::Relaxed);
     }
 
-    fn get_or_load_dir_index(&self, dir_ino: u64) -> Result<Arc<RoDirIndex>, RoError> {
+    /// Looks up a volume-relative POSIX path directly via `RoVfs` without triggering
+    /// `load_dir_index`, avoiding re-entrant recursion when loading directories containing symlinks.
+    fn lookup_raw_in_volume(&self, vol_root_ino: u64, rel_path: &str) -> Option<(u64, RoAttr)> {
+        if rel_path.is_empty() {
+            let attr = self.vfs.getattr(vol_root_ino).ok()?;
+            return Some((vol_root_ino, attr));
+        }
+        let mut cur_ino = vol_root_ino;
+        let mut cur_rel = String::new();
+        let mut depth = 0usize;
+        let mut segments: VecDeque<String> = rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+
+        while let Some(seg) = segments.pop_front() {
+            let (child_ino, attr) = self.vfs.lookup(cur_ino, &seg).ok()?;
+            let next_rel = if cur_rel.is_empty() {
+                seg
+            } else {
+                format!("{cur_rel}/{seg}")
+            };
+            if !segments.is_empty() {
+                if attr.kind == RoFileKind::Symlink {
+                    depth += 1;
+                    if depth > MAX_SYMLINK_DEPTH {
+                        return None;
+                    }
+                    let raw_target = self.vfs.readlink(child_ino).ok()?;
+                    let resolved_dir_rel =
+                        resolve_posix_symlink_target(&next_rel, &raw_target, true)?;
+                    cur_ino = vol_root_ino;
+                    cur_rel.clear();
+                    for part in resolved_dir_rel
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .rev()
+                    {
+                        segments.push_front(part.to_string());
+                    }
+                    continue;
+                }
+                if attr.kind != RoFileKind::Directory {
+                    return None;
+                }
+                cur_ino = child_ino;
+                cur_rel = next_rel;
+            } else {
+                return Some((child_ino, attr));
+            }
+        }
+        let attr = self.vfs.getattr(cur_ino).ok()?;
+        Some((cur_ino, attr))
+    }
+
+    /// Resolves a symlink `(link_ino, link_attr)` at `link_vol_rel` inside `vol_root_ino`,
+    /// bounded by `MAX_SYMLINK_DEPTH`, falling back to read-only raw link target bytes if dangling
+    /// or cyclic.
+    fn resolve_ro_symlink(
+        &self,
+        vol_root_ino: u64,
+        link_vol_rel: &str,
+        link_ino: u64,
+        link_attr: &RoAttr,
+    ) -> ResolvedRoNode {
+        match resolve_symlink_chain(
+            link_vol_rel,
+            true,
+            |p| {
+                let ino = if p == link_vol_rel {
+                    link_ino
+                } else {
+                    self.lookup_raw_in_volume(vol_root_ino, p)?.0
+                };
+                self.vfs.readlink(ino).ok()
+            },
+            |p| self.lookup_raw_in_volume(vol_root_ino, p),
+            |(_, a)| a.kind == RoFileKind::Symlink,
+        ) {
+            ResolvedSymlink::Target {
+                target_rel,
+                target: (target_ino, target_attr),
+            } => ResolvedRoNode {
+                ino: target_ino,
+                attr: target_attr,
+                vol_root_ino: Some(vol_root_ino),
+                vol_rel_path: target_rel,
+                dangling_link_text: None,
+            },
+            ResolvedSymlink::Dangling { link_text } => {
+                let fallback_attr = dangling_symlink_ro_attr(link_attr, link_text.len() as u64);
+                ResolvedRoNode {
+                    ino: link_ino,
+                    attr: fallback_attr,
+                    vol_root_ino: Some(vol_root_ino),
+                    vol_rel_path: link_vol_rel.to_string(),
+                    dangling_link_text: Some(Arc::new(link_text.into_bytes())),
+                }
+            }
+        }
+    }
+
+    /// Wraps a raw looked-up child entry into a [`ResolvedRoNode`], following symlinks when inside
+    /// a volume (`vol_ctx.is_some()`).
+    fn finish_child_node(
+        &self,
+        child_ino: u64,
+        attr: RoAttr,
+        posix_name: &str,
+        vol_ctx: Option<(u64, &str)>,
+    ) -> ResolvedRoNode {
+        match vol_ctx {
+            Some((vol_root_ino, parent_rel)) => {
+                let child_rel = if parent_rel.is_empty() {
+                    posix_name.to_string()
+                } else {
+                    format!("{parent_rel}/{posix_name}")
+                };
+                if attr.kind == RoFileKind::Symlink {
+                    self.resolve_ro_symlink(vol_root_ino, &child_rel, child_ino, &attr)
+                } else {
+                    ResolvedRoNode {
+                        ino: child_ino,
+                        attr,
+                        vol_root_ino: Some(vol_root_ino),
+                        vol_rel_path: child_rel,
+                        dangling_link_text: None,
+                    }
+                }
+            }
+            None => ResolvedRoNode {
+                ino: child_ino,
+                attr,
+                vol_root_ino: Some(child_ino),
+                vol_rel_path: String::new(),
+                dangling_link_text: None,
+            },
+        }
+    }
+
+    fn load_dir_index(
+        &self,
+        dir_ino: u64,
+        vol_ctx: Option<(u64, &str)>,
+    ) -> Result<RoDirIndex, RoError> {
+        let raw_entries = self.vfs.read_dir_all(dir_ino, true)?;
+        let extra = if dir_ino != FUSE_ROOT_ID { 2 } else { 0 };
+        let mut entries = Vec::with_capacity(raw_entries.len() + extra);
+        let mut by_lower = HashMap::with_capacity(raw_entries.len());
+
+        // Non-root directories must report "." and ".." on Windows.
+        if dir_ino != FUSE_ROOT_ID {
+            let self_attr = self.vfs.getattr(dir_ino)?;
+            let self_info = attr_to_file_info(&self_attr);
+            entries.push(CachedWinDirEntry {
+                name_u16: vec![b'.' as u16],
+                file_info: self_info,
+            });
+            entries.push(CachedWinDirEntry {
+                name_u16: vec![b'.' as u16, b'.' as u16],
+                file_info: self_info,
+            });
+        }
+
+        for entry in raw_entries {
+            let raw_attr = match entry.attr {
+                Some(a) => a,
+                None => match self.vfs.getattr(entry.ino) {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                },
+            };
+            let display_name = sanitize_windows_name(&entry.name);
+            let name_u16: Vec<u16> = display_name
+                .encode_utf16()
+                .take(MAX_WIN_COMPONENT_WCHARS)
+                .collect();
+            if name_u16.is_empty() {
+                continue;
+            }
+            let node = self.finish_child_node(entry.ino, raw_attr, &entry.name, vol_ctx);
+            let file_info = attr_to_file_info(&node.attr);
+            let raw_lower = entry.name.to_lowercase();
+            let disp_lower = display_name.to_lowercase();
+            by_lower
+                .entry(raw_lower.clone())
+                .or_insert_with(|| (node.clone(), display_name.clone()));
+            if disp_lower != raw_lower {
+                by_lower
+                    .entry(disp_lower)
+                    .or_insert_with(|| (node, display_name));
+            }
+            entries.push(CachedWinDirEntry {
+                name_u16,
+                file_info,
+            });
+        }
+
+        let marker_index = build_marker_index(&entries);
+
+        Ok(RoDirIndex {
+            entries,
+            by_lower,
+            marker_index,
+        })
+    }
+
+    fn get_or_load_dir_index(
+        &self,
+        dir_ino: u64,
+        vol_ctx: Option<(u64, &str)>,
+    ) -> Result<Arc<RoDirIndex>, RoError> {
         {
             let guard = self
                 .dir_index_cache
@@ -247,7 +498,7 @@ impl WinFspRoSession {
             }
         }
 
-        let index = Arc::new(load_dir_index(&self.vfs, dir_ino)?);
+        let index = Arc::new(self.load_dir_index(dir_ino, vol_ctx)?);
         {
             let mut guard = self
                 .dir_index_cache
@@ -263,12 +514,13 @@ impl WinFspRoSession {
 
     /// Looks up `component` inside `parent_ino` with `O(1)` cached directory-index acceleration.
     ///
-    /// Returns `(child_ino, attr, sanitized_display_name)`.
+    /// Returns `(resolved_node, sanitized_display_name)`.
     fn lookup_child_in_dir(
         &self,
         parent_ino: u64,
         component: &str,
-    ) -> Result<(u64, RoAttr, String), RoError> {
+        vol_ctx: Option<(u64, &str)>,
+    ) -> Result<(ResolvedRoNode, String), RoError> {
         let unsanitized = unsanitize_windows_name(component);
 
         // Fast path: if `parent_ino` already has a loaded directory index, probe `by_lower` in O(1).
@@ -294,11 +546,13 @@ impl WinFspRoSession {
             // For non-ASCII names, still allow NFC/NFD fallback via `vfs.lookup`.
             if !component.is_ascii() {
                 if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, component) {
-                    return Ok((ino, attr, sanitize_windows_name(component)));
+                    let node = self.finish_child_node(ino, attr, component, vol_ctx);
+                    return Ok((node, sanitize_windows_name(component)));
                 }
                 if unsanitized != component {
                     if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, &unsanitized) {
-                        return Ok((ino, attr, component.to_string()));
+                        let node = self.finish_child_node(ino, attr, &unsanitized, vol_ctx);
+                        return Ok((node, component.to_string()));
                     }
                 }
             }
@@ -307,16 +561,18 @@ impl WinFspRoSession {
 
         // Exact B-tree lookup first when the directory has not been indexed yet.
         if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, component) {
-            return Ok((ino, attr, sanitize_windows_name(component)));
+            let node = self.finish_child_node(ino, attr, component, vol_ctx);
+            return Ok((node, sanitize_windows_name(component)));
         }
         if unsanitized != component {
             if let Ok((ino, attr)) = self.vfs.lookup(parent_ino, &unsanitized) {
-                return Ok((ino, attr, component.to_string()));
+                let node = self.finish_child_node(ino, attr, &unsanitized, vol_ctx);
+                return Ok((node, component.to_string()));
             }
         }
 
         // Load and cache the directory index once, then resolve case-insensitively in O(1).
-        let dir_index = self.get_or_load_dir_index(parent_ino)?;
+        let dir_index = self.get_or_load_dir_index(parent_ino, vol_ctx)?;
         let unsan_lower = unsanitized.to_lowercase();
         if let Some(hit) = dir_index.by_lower.get(&unsan_lower) {
             return Ok(hit.clone());
@@ -331,13 +587,13 @@ impl WinFspRoSession {
         Err(RoError::NotFound(component.to_string()))
     }
 
-    fn resolve_winfsp_path(&self, raw_path: &str) -> Result<(u64, RoAttr), NTSTATUS> {
+    fn resolve_winfsp_path(&self, raw_path: &str) -> Result<ResolvedRoNode, NTSTATUS> {
         {
             let guard = self.path_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(raw_path) {
                 self.counters.inc_cache_hits();
                 return match entry {
-                    Some(hit) => Ok(*hit),
+                    Some(hit) => Ok(hit.clone()),
                     None => Err(STATUS_OBJECT_NAME_NOT_FOUND),
                 };
             }
@@ -350,7 +606,7 @@ impl WinFspRoSession {
                 if guard.len() >= MAX_PATH_CACHE {
                     guard.clear();
                 }
-                guard.insert(raw_path.to_string(), Some(val));
+                guard.insert(raw_path.to_string(), Some(val.clone()));
                 Ok(val)
             }
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
@@ -365,28 +621,41 @@ impl WinFspRoSession {
         }
     }
 
-    fn resolve_winfsp_path_uncached(&self, raw_path: &str) -> Result<(u64, RoAttr), NTSTATUS> {
+    fn resolve_winfsp_path_uncached(&self, raw_path: &str) -> Result<ResolvedRoNode, NTSTATUS> {
         let components = normalize_winfsp_path(raw_path);
+        let multi = self.vfs.is_multi_volume();
         if components.is_empty() {
             let attr = self
                 .vfs
                 .getattr(FUSE_ROOT_ID)
                 .map_err(|e| ro_error_to_ntstatus(&e))?;
-            return Ok((FUSE_ROOT_ID, attr));
+            return Ok(ResolvedRoNode {
+                ino: FUSE_ROOT_ID,
+                attr,
+                vol_root_ino: if multi { None } else { Some(FUSE_ROOT_ID) },
+                vol_rel_path: String::new(),
+                dangling_link_text: None,
+            });
         }
 
         let mut cur_ino = FUSE_ROOT_ID;
+        let mut vol_root_ino: Option<u64> = if multi { None } else { Some(FUSE_ROOT_ID) };
+        let mut cur_vol_rel = String::new();
         let last_idx = components.len() - 1;
         for (idx, comp) in components.iter().enumerate() {
-            match self.lookup_child_in_dir(cur_ino, comp) {
-                Ok((child_ino, attr, _)) => {
-                    if idx < last_idx && attr.kind != RoFileKind::Directory {
-                        return Err(STATUS_NOT_A_DIRECTORY);
+            let vol_ctx = vol_root_ino.map(|vr| (vr, cur_vol_rel.as_str()));
+            match self.lookup_child_in_dir(cur_ino, comp, vol_ctx) {
+                Ok((child_node, _)) => {
+                    if idx < last_idx {
+                        if child_node.attr.kind != RoFileKind::Directory {
+                            return Err(STATUS_NOT_A_DIRECTORY);
+                        }
+                        cur_ino = child_node.ino;
+                        vol_root_ino = child_node.vol_root_ino;
+                        cur_vol_rel = child_node.vol_rel_path;
+                    } else {
+                        return Ok(child_node);
                     }
-                    if idx == last_idx {
-                        return Ok((child_ino, attr));
-                    }
-                    cur_ino = child_ino;
                 }
                 Err(RoError::NotFound(_)) => {
                     return Err(if idx < last_idx {
@@ -506,6 +775,7 @@ impl WinFspSessionHandle {
             .take();
         if let Some(m) = mounted {
             m.teardown();
+            clear_active_mount_handles(&self.mount_point);
             debug!(
                 mount_point = %self.mount_point.display(),
                 "WinFsp read-only volume unmounted"
@@ -532,6 +802,7 @@ impl WinFspSessionHandle {
                 path: mp.clone(),
                 reason: format!("WinFsp unmount task panicked: {e}"),
             })?;
+            clear_active_mount_handles(&mp);
             debug!(
                 mount_point = %mp.display(),
                 "WinFsp read-only volume unmounted"
@@ -708,7 +979,6 @@ fn mount_and_serve_ro_blocking(
     params.Flags = FSP_VOL_FLAG_CASE_PRESERVED_NAMES
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_READ_ONLY_VOLUME
-        | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
         | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY
@@ -778,6 +1048,9 @@ fn mount_and_serve_ro_blocking(
             PathBuf::from(s)
         }
     };
+    unsafe {
+        (*session_ptr).set_mount_point(&actual_mount_point);
+    }
 
     let thread_count = if cfg.worker_count > 0 {
         cfg.worker_count
@@ -879,71 +1152,6 @@ fn build_routed_volumes(vfs: &RoVfs, volumes: &[MountedVolume]) -> Vec<MountedVo
 }
 
 // ============================================================================
-// Attribute & path resolution helpers
-// ============================================================================
-
-fn load_dir_index(vfs: &RoVfs, dir_ino: u64) -> Result<RoDirIndex, RoError> {
-    let raw_entries = vfs.read_dir_all(dir_ino, true)?;
-    let extra = if dir_ino != FUSE_ROOT_ID { 2 } else { 0 };
-    let mut entries = Vec::with_capacity(raw_entries.len() + extra);
-    let mut by_lower = HashMap::with_capacity(raw_entries.len());
-
-    // Non-root directories must report "." and ".." on Windows.
-    if dir_ino != FUSE_ROOT_ID {
-        let self_attr = vfs.getattr(dir_ino)?;
-        let self_info = attr_to_file_info(&self_attr);
-        entries.push(CachedWinDirEntry {
-            name_u16: vec![b'.' as u16],
-            file_info: self_info,
-        });
-        entries.push(CachedWinDirEntry {
-            name_u16: vec![b'.' as u16, b'.' as u16],
-            file_info: self_info,
-        });
-    }
-
-    for entry in raw_entries {
-        let attr = match entry.attr {
-            Some(a) => a,
-            None => match vfs.getattr(entry.ino) {
-                Ok(a) => a,
-                Err(_) => continue,
-            },
-        };
-        let display_name = sanitize_windows_name(&entry.name);
-        let name_u16: Vec<u16> = display_name
-            .encode_utf16()
-            .take(MAX_WIN_COMPONENT_WCHARS)
-            .collect();
-        if name_u16.is_empty() {
-            continue;
-        }
-        let raw_lower = entry.name.to_lowercase();
-        let disp_lower = display_name.to_lowercase();
-        by_lower
-            .entry(raw_lower.clone())
-            .or_insert_with(|| (entry.ino, attr, display_name.clone()));
-        if disp_lower != raw_lower {
-            by_lower
-                .entry(disp_lower)
-                .or_insert_with(|| (entry.ino, attr, display_name));
-        }
-        entries.push(CachedWinDirEntry {
-            name_u16,
-            file_info: attr_to_file_info(&attr),
-        });
-    }
-
-    let marker_index = build_marker_index(&entries);
-
-    Ok(RoDirIndex {
-        entries,
-        by_lower,
-        marker_index,
-    })
-}
-
-// ============================================================================
 // WinFsp C ABI callbacks
 // ============================================================================
 
@@ -1039,14 +1247,14 @@ unsafe extern "C" fn cb_get_security_by_name(
         session.touch_activity();
 
         let path = unsafe { utf16_to_string(file_name) };
-        let (_ino, attr) = match session.resolve_winfsp_path(&path) {
+        let node = match session.resolve_winfsp_path(&path) {
             Ok(v) => v,
             Err(st) => return st,
         };
 
         if !p_file_attributes.is_null() {
             unsafe {
-                *p_file_attributes = attr_to_win_attributes(&attr);
+                *p_file_attributes = attr_to_win_attributes(&node.attr);
             }
         }
         session.copy_security_descriptor(security_descriptor, p_security_descriptor_size)
@@ -1094,13 +1302,12 @@ unsafe extern "C" fn cb_open(
         }
 
         let path = unsafe { utf16_to_string(file_name) };
-        let (ino, attr) = match session.resolve_winfsp_path(&path) {
+        let node = match session.resolve_winfsp_path(&path) {
             Ok(v) => v,
             Err(st) => return st,
         };
 
-        let is_dir = attr.kind == RoFileKind::Directory;
-        let is_symlink = attr.kind == RoFileKind::Symlink;
+        let is_dir = node.attr.kind == RoFileKind::Directory;
 
         if (create_options & FILE_DIRECTORY_FILE) != 0 && !is_dir {
             return STATUS_NOT_A_DIRECTORY;
@@ -1111,27 +1318,28 @@ unsafe extern "C" fn cb_open(
 
         // Only open the underlying APFS/HFS+ data stream eagerly when the caller actually
         // requested read/execute data access; metadata-only opens (e.g. `os.stat`, Explorer
-        // attribute queries) skip B-tree extent loading and handle table locking completely.
+        // attribute queries) and dangling symlinks skip B-tree extent loading completely.
         let wants_read_data = (granted_access & READ_DATA_ACCESS_MASK) != 0;
-        let fh = if is_dir || !wants_read_data {
+        let fh = if is_dir || !wants_read_data || node.dangling_link_text.is_some() {
             0
-        } else if is_symlink {
-            session.vfs.open(ino).unwrap_or(0)
         } else {
-            match session.vfs.open(ino) {
+            match session.vfs.open(node.ino) {
                 Ok(h) => h,
                 Err(e) => return ro_error_to_ntstatus(&e),
             }
         };
 
-        let cached_file_info = attr_to_file_info(&attr);
+        let cached_file_info = attr_to_file_info(&node.attr);
         let ctx = Box::new(RoFileContext {
-            ino,
+            ino: node.ino,
             is_dir,
-            is_symlink,
+            vol_root_ino: node.vol_root_ino,
+            vol_rel_path: node.vol_rel_path,
+            dangling_link_text: node.dangling_link_text,
             fh: AtomicU64::new(fh),
             open_lock: Mutex::new(()),
             file_info: cached_file_info,
+            active_handle: Mutex::new(session.track_open_handle()),
         });
         unsafe {
             *p_file_context = Box::into_raw(ctx) as *mut c_void;
@@ -1159,13 +1367,21 @@ unsafe extern "C" fn cb_overwrite(
 
 unsafe extern "C" fn cb_cleanup(
     file_system: *mut FSP_FILE_SYSTEM,
-    _file_context: *mut c_void,
+    file_context: *mut c_void,
     _file_name: *mut u16,
     _flags: u32,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(session) = unsafe { session_ref(file_system) } {
             session.touch_activity();
+        }
+        if !file_context.is_null() {
+            let ctx = unsafe { &*(file_context as *const RoFileContext) };
+            let _ = ctx
+                .active_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
         }
     }));
 }
@@ -1218,45 +1434,32 @@ unsafe extern "C" fn cb_read(
             return STATUS_FILE_IS_A_DIRECTORY;
         }
 
-        let fh_opt = match ctx.get_or_open_fh(&session.vfs) {
+        // Dangling/cyclic/depth-exceeded symlink fallback: expose exact link target bytes.
+        if let Some(ref link_bytes) = ctx.dangling_link_text {
+            // SAFETY: WinFsp guarantees `buffer` points to at least `length` writable bytes
+            // for the duration of this `Read` callback.
+            let dst = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
+            let Some(n) = read_inline_bytes(link_bytes, offset, dst) else {
+                return STATUS_END_OF_FILE;
+            };
+            unsafe {
+                *p_bytes_transferred = n as u32;
+            }
+            session.counters.add_read_bytes(n as u64);
+            return STATUS_SUCCESS;
+        }
+
+        let fh = match ctx.get_or_open_fh(&session.vfs) {
             Ok(v) => v,
             Err(e) => return ro_error_to_ntstatus(&e),
         };
 
-        let bytes_read = if let Some(fh) = fh_opt {
-            // SAFETY: WinFsp guarantees `buffer` points to at least `length` writable bytes
-            // for the duration of this `Read` callback.
-            let dst = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
-            match session.vfs.read_into(fh, offset, dst) {
-                Ok(n) => n,
-                Err(e) => return ro_error_to_ntstatus(&e),
-            }
-        } else if ctx.is_symlink {
-            match session.vfs.readlink(ctx.ino) {
-                Ok(target) => {
-                    let bytes = target.as_bytes();
-                    if offset >= bytes.len() as u64 {
-                        0
-                    } else {
-                        let start = offset as usize;
-                        let end = start.saturating_add(length as usize).min(bytes.len());
-                        let n = end - start;
-                        // SAFETY: `start + n <= bytes.len()` and `n <= length`, so both ranges
-                        // are valid and non-overlapping.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                bytes.as_ptr().add(start),
-                                buffer as *mut u8,
-                                n,
-                            );
-                        }
-                        n
-                    }
-                }
-                Err(e) => return ro_error_to_ntstatus(&e),
-            }
-        } else {
-            return STATUS_INVALID_HANDLE;
+        // SAFETY: WinFsp guarantees `buffer` points to at least `length` writable bytes
+        // for the duration of this `Read` callback.
+        let dst = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
+        let bytes_read = match session.vfs.read_into(fh, offset, dst) {
+            Ok(n) => n,
+            Err(e) => return ro_error_to_ntstatus(&e),
         };
 
         if bytes_read == 0 {
@@ -1454,7 +1657,8 @@ unsafe extern "C" fn cb_read_directory(
             return STATUS_NOT_A_DIRECTORY;
         }
 
-        let dir_index = match session.get_or_load_dir_index(ctx.ino) {
+        let vol_ctx = ctx.vol_root_ino.map(|vr| (vr, ctx.vol_rel_path.as_str()));
+        let dir_index = match session.get_or_load_dir_index(ctx.ino, vol_ctx) {
             Ok(idx) => idx,
             Err(err) => return ro_error_to_ntstatus(&err),
         };
@@ -1548,11 +1752,12 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
-        let (_child_ino, attr, display_name) =
-            match session.lookup_child_in_dir(ctx.ino, &child_name) {
-                Ok(v) => v,
-                Err(e) => return ro_error_to_ntstatus(&e),
-            };
+        let vol_ctx = ctx.vol_root_ino.map(|vr| (vr, ctx.vol_rel_path.as_str()));
+        let (node, display_name) = match session.lookup_child_in_dir(ctx.ino, &child_name, vol_ctx)
+        {
+            Ok(v) => v,
+            Err(e) => return ro_error_to_ntstatus(&e),
+        };
 
         let mut name_buf = [0u16; MAX_WIN_COMPONENT_WCHARS];
         let mut name_len = 0usize;
@@ -1564,7 +1769,7 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
 
         unsafe {
             (*dir_info).Size = total_bytes as u16;
-            (*dir_info).FileInfo = attr_to_file_info(&attr);
+            (*dir_info).FileInfo = attr_to_file_info(&node.attr);
             (*dir_info).Padding = Default::default();
             std::ptr::copy_nonoverlapping(
                 name_buf.as_ptr(),
@@ -1632,3 +1837,172 @@ static RO_WINFSP_INTERFACE: FSP_FILE_SYSTEM_INTERFACE = {
     iface.DispatcherStopped = Some(cb_dispatcher_stopped);
     iface
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ro_attr(ino: u64, kind: RoFileKind, size: u64) -> RoAttr {
+        RoAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: 1_700_000_000,
+            atime_nsec: 0,
+            mtime: 1_700_000_000,
+            mtime_nsec: 0,
+            ctime: 1_700_000_000,
+            ctime_nsec: 0,
+            crtime: 1_700_000_000,
+            crtime_nsec: 0,
+            mode: match kind {
+                RoFileKind::Directory => 0o040_755,
+                RoFileKind::Symlink => 0o120_777,
+                _ => 0o100_644,
+            },
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            blksize: 4096,
+            kind,
+        }
+    }
+
+    #[test]
+    fn read_inline_bytes_handles_offsets_partial_reads_and_eof() {
+        let data = b"../target/file.bin";
+        let mut buf = [0u8; 64];
+
+        assert_eq!(read_inline_bytes(data, 0, &mut buf), Some(data.len()));
+        assert_eq!(&buf[..data.len()], data);
+
+        let mut small = [0u8; 5];
+        assert_eq!(read_inline_bytes(data, 3, &mut small), Some(5));
+        assert_eq!(&small, b"targe");
+
+        let mut tail = [0u8; 10];
+        assert_eq!(
+            read_inline_bytes(data, (data.len() - 4) as u64, &mut tail),
+            Some(4)
+        );
+        assert_eq!(&tail[..4], b".bin");
+
+        assert_eq!(read_inline_bytes(data, data.len() as u64, &mut buf), None);
+        assert_eq!(
+            read_inline_bytes(data, (data.len() + 10) as u64, &mut buf),
+            None
+        );
+    }
+
+    #[test]
+    fn ro_symlink_resolution_exposes_target_size_dir_flag_and_dangling_fallback() {
+        let mut links: HashMap<String, String> = HashMap::new();
+        let mut nodes: HashMap<String, (u64, RoAttr)> = HashMap::new();
+
+        let big_file = sample_ro_attr(10, RoFileKind::RegularFile, 8 * 1024 * 1024);
+        let real_dir = sample_ro_attr(11, RoFileKind::Directory, 0);
+        let sym_attr = sample_ro_attr(12, RoFileKind::Symlink, 4);
+
+        nodes.insert("data/big.bin".into(), (10, big_file));
+        nodes.insert("real_dir".into(), (11, real_dir));
+        nodes.insert("links/to_big".into(), (12, sym_attr));
+        links.insert("links/to_big".into(), "/data/big.bin".into());
+
+        nodes.insert("links/to_dir".into(), (13, sym_attr));
+        links.insert("links/to_dir".into(), "../real_dir".into());
+
+        nodes.insert("links/dangling".into(), (14, sym_attr));
+        links.insert("links/dangling".into(), "../missing.txt".into());
+
+        nodes.insert("links/cycle_a".into(), (15, sym_attr));
+        nodes.insert("links/cycle_b".into(), (16, sym_attr));
+        links.insert("links/cycle_a".into(), "cycle_b".into());
+        links.insert("links/cycle_b".into(), "cycle_a".into());
+
+        // Depth > MAX_SYMLINK_DEPTH (9 hops) must fall back to dangling.
+        for i in 0..=MAX_SYMLINK_DEPTH {
+            let p = format!("deep/l{i}");
+            nodes.insert(p.clone(), (100 + i as u64, sym_attr));
+            let next = if i == MAX_SYMLINK_DEPTH {
+                "../data/big.bin".to_string()
+            } else {
+                format!("l{}", i + 1)
+            };
+            links.insert(p, next);
+        }
+
+        let resolve = |path: &str, link_ino: u64, orig: &RoAttr| match resolve_symlink_chain(
+            path,
+            true,
+            |p| links.get(p).cloned(),
+            |p| nodes.get(p).copied(),
+            |(_, a)| a.kind == RoFileKind::Symlink,
+        ) {
+            ResolvedSymlink::Target {
+                target_rel,
+                target: (ino, attr),
+            } => ResolvedRoNode {
+                ino,
+                attr,
+                vol_root_ino: Some(FUSE_ROOT_ID),
+                vol_rel_path: target_rel,
+                dangling_link_text: None,
+            },
+            ResolvedSymlink::Dangling { link_text } => {
+                let fallback_attr = dangling_symlink_ro_attr(orig, link_text.len() as u64);
+                ResolvedRoNode {
+                    ino: link_ino,
+                    attr: fallback_attr,
+                    vol_root_ino: Some(FUSE_ROOT_ID),
+                    vol_rel_path: path.to_string(),
+                    dangling_link_text: Some(Arc::new(link_text.into_bytes())),
+                }
+            }
+        };
+
+        // Regular-file symlink reports target's full 8 MiB size and target inode.
+        let file_node = resolve("links/to_big", 12, &sym_attr);
+        assert_eq!(file_node.ino, 10);
+        assert!(file_node.dangling_link_text.is_none());
+        let file_fi = attr_to_file_info(&file_node.attr);
+        assert_eq!(file_fi.FileSize, 8 * 1024 * 1024);
+        assert_eq!(file_fi.FileAttributes, FILE_ATTRIBUTE_READONLY);
+
+        // Directory symlink exposes FILE_ATTRIBUTE_DIRECTORY and target dir inode.
+        let dir_node = resolve("links/to_dir", 13, &sym_attr);
+        assert_eq!(dir_node.ino, 11);
+        assert_eq!(dir_node.vol_rel_path, "real_dir");
+        let dir_fi = attr_to_file_info(&dir_node.attr);
+        assert_eq!(
+            dir_fi.FileAttributes,
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY
+        );
+        assert_eq!(dir_fi.FileSize, 0);
+
+        // Dangling symlink exposes read-only file whose FileSize equals link text length.
+        let dang = resolve("links/dangling", 14, &sym_attr);
+        assert_eq!(dang.ino, 14);
+        assert_eq!(
+            dang.dangling_link_text.as_deref().map(|v| v.as_slice()),
+            Some(b"../missing.txt".as_slice())
+        );
+        let dang_fi = attr_to_file_info(&dang.attr);
+        assert_eq!(dang_fi.FileAttributes, FILE_ATTRIBUTE_READONLY);
+        assert_eq!(dang_fi.FileSize, "../missing.txt".len() as u64);
+
+        // Cycle and excessive depth safely fall back to dangling link text.
+        let cyc = resolve("links/cycle_a", 15, &sym_attr);
+        assert_eq!(
+            cyc.dangling_link_text.as_deref().map(|v| v.as_slice()),
+            Some(b"cycle_b".as_slice())
+        );
+        assert_eq!(attr_to_file_info(&cyc.attr).FileSize, 7);
+
+        let too_deep = resolve("deep/l0", 100, &sym_attr);
+        assert_eq!(
+            too_deep.dangling_link_text.as_deref().map(|v| v.as_slice()),
+            Some(b"l1".as_slice())
+        );
+        assert_eq!(attr_to_file_info(&too_deep.attr).FileSize, 2);
+    }
+}

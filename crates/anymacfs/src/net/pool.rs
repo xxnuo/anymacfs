@@ -30,7 +30,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 use tracing::{debug, trace, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -787,11 +787,12 @@ struct MuxState {
     pending: PendingTable,
     write_queue: StdMutex<WriteQueue>,
     dead: AtomicBool,
+    /// Level-triggered shutdown channel so `mux_reader_task` never misses a wakeup
+    /// across all await points (including platforms without Unix `shutdown(2)`).
+    kill_tx: watch::Sender<bool>,
     /// Private dup of the socket used only to `shutdown(2)` it from any context.
     #[cfg(unix)]
-    kill_fd: OwnedFd,
-    #[cfg(not(unix))]
-    kill_notify: tokio::sync::Notify,
+    kill_fd: Option<OwnedFd>,
     /// Coalesced-write telemetry (frames written inside multi-frame batches / batch count).
     coalesced_frames: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -800,19 +801,19 @@ struct MuxState {
 impl MuxState {
     fn kill(&self) {
         self.dead.store(true, Ordering::Release);
+        self.kill_tx.send_replace(true);
         #[cfg(unix)]
-        unsafe {
-            libc::shutdown(self.kill_fd.as_raw_fd(), libc::SHUT_RDWR);
-        }
-        #[cfg(not(unix))]
-        {
-            self.kill_notify.notify_waiters();
+        if let Some(ref fd) = self.kill_fd {
+            unsafe {
+                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR);
+            }
         }
     }
 
     /// Marks the generation dead and fails every in-flight request.
     fn fail_all(&self, kind: std::io::ErrorKind, msg: &str) {
         self.dead.store(true, Ordering::Release);
+        self.kill_tx.send_replace(true);
         {
             let mut q = self.write_queue.lock().unwrap();
             q.draining = false;
@@ -988,17 +989,29 @@ impl Drop for CallGuard<'_> {
     }
 }
 
+async fn wait_killed(kill_rx: &mut watch::Receiver<bool>) {
+    let _ = kill_rx.wait_for(|&killed| killed).await;
+}
+
 async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
+    let mut kill_rx = state.kill_tx.subscribe();
     let (kind, msg) = loop {
+        if state.dead.load(Ordering::Acquire) {
+            break (
+                std::io::ErrorKind::ConnectionAborted,
+                "multiplexed channel killed".to_string(),
+            );
+        }
         let mut hb = [0u8; HEADER_LEN];
-        #[cfg(unix)]
-        let read_hdr_res = rd.read_exact(&mut hb).await;
-        #[cfg(not(unix))]
         let read_hdr_res = tokio::select! {
-            res = rd.read_exact(&mut hb) => res,
-            _ = state.kill_notify.notified() => {
-                break (std::io::ErrorKind::ConnectionAborted, "multiplexed channel killed".to_string());
+            biased;
+            _ = wait_killed(&mut kill_rx) => {
+                break (
+                    std::io::ErrorKind::ConnectionAborted,
+                    "multiplexed channel killed".to_string(),
+                );
             }
+            res = rd.read_exact(&mut hb) => res,
         };
         if let Err(e) = read_hdr_res {
             break (e.kind(), format!("agent connection read failed: {e}"));
@@ -1011,7 +1024,21 @@ async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
         let slot = state.pending.remove(hdr.request_id);
         match slot {
             Some(mut slot) => {
-                if let Err(e) = read_payload_into(&mut rd, &mut slot.buf, len).await {
+                let payload_res = tokio::select! {
+                    biased;
+                    _ = wait_killed(&mut kill_rx) => {
+                        let _ = slot.tx.send(Err(RpcError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "multiplexed channel killed",
+                        ))));
+                        break (
+                            std::io::ErrorKind::ConnectionAborted,
+                            "multiplexed channel killed".to_string(),
+                        );
+                    }
+                    res = read_payload_into(&mut rd, &mut slot.buf, len) => res,
+                };
+                if let Err(e) = payload_res {
                     let _ = slot.tx.send(Err(RpcError::Io(std::io::Error::new(
                         e.kind(),
                         format!("agent connection read failed: {e}"),
@@ -1030,7 +1057,17 @@ async fn mux_reader_task(state: Arc<MuxState>, mut rd: AgentReadHalf) {
             }
             None => {
                 // Response for a cancelled/unknown request: framing stays intact, drop payload.
-                if let Err(e) = discard_payload(&mut rd, len).await {
+                let discard_res = tokio::select! {
+                    biased;
+                    _ = wait_killed(&mut kill_rx) => {
+                        break (
+                            std::io::ErrorKind::ConnectionAborted,
+                            "multiplexed channel killed".to_string(),
+                        );
+                    }
+                    res = discard_payload(&mut rd, len) => res,
+                };
+                if let Err(e) = discard_res {
                     break (e.kind(), format!("agent connection read failed: {e}"));
                 }
             }
@@ -1060,7 +1097,7 @@ fn start_mux(rd: AgentReadHalf) -> std::io::Result<Arc<MuxState>> {
                 "cannot start multiplexer on detached read half",
             )
         })?;
-        dup_owned_fd(fd)?
+        Some(dup_owned_fd(fd)?)
     };
     #[cfg(not(unix))]
     if matches!(rd, AgentReadHalf::Detached) {
@@ -1069,14 +1106,14 @@ fn start_mux(rd: AgentReadHalf) -> std::io::Result<Arc<MuxState>> {
             "cannot start multiplexer on detached read half",
         ));
     }
+    let (kill_tx, _kill_rx) = watch::channel(false);
     let state = Arc::new(MuxState {
         pending: PendingTable::new(),
         write_queue: StdMutex::new(WriteQueue::new()),
         dead: AtomicBool::new(false),
+        kill_tx,
         #[cfg(unix)]
         kill_fd,
-        #[cfg(not(unix))]
-        kill_notify: tokio::sync::Notify::new(),
         coalesced_frames: AtomicU64::new(0),
         coalesced_batches: AtomicU64::new(0),
     });
@@ -3353,5 +3390,145 @@ mod tests {
         // Under heavy single-conn concurrency on tokio, micro-batching should coalesce frames
         // cleanly without corrupting framing (exact count depends on scheduling).
         let _ = (coalesced_frames, coalesced_batches);
+    }
+
+    #[tokio::test]
+    async fn mux_reader_kill_wakes_without_unix_shutdown_across_all_await_points() {
+        async fn tcp_pair() -> (AgentReadHalf, OwnedWriteHalf, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connect = TcpStream::connect(addr);
+            let accept = listener.accept();
+            let (cli, srv) = tokio::join!(connect, accept);
+            let (rd, wr) = cli.unwrap().into_split();
+            let (srv_stream, _) = srv.unwrap();
+            (AgentReadHalf::Tcp(rd), wr, srv_stream)
+        }
+
+        let make_state_no_shutdown = || {
+            let (kill_tx, _kill_rx) = watch::channel(false);
+            Arc::new(MuxState {
+                pending: PendingTable::new(),
+                write_queue: StdMutex::new(WriteQueue::new()),
+                dead: AtomicBool::new(false),
+                kill_tx,
+                #[cfg(unix)]
+                kill_fd: None,
+                coalesced_frames: AtomicU64::new(0),
+                coalesced_batches: AtomicU64::new(0),
+            })
+        };
+
+        let register_waiter = |state: &MuxState, id: u64| {
+            let (tx, rx) = oneshot::channel();
+            assert!(
+                state
+                    .register(
+                        id,
+                        Slot {
+                            tx,
+                            opcode: Opcode::Read,
+                            buf: Vec::new(),
+                        },
+                    )
+                    .is_ok(),
+                "register waiter"
+            );
+            rx
+        };
+
+        // 1. kill() invoked BEFORE mux_reader_task enters any await.
+        {
+            let (rd, _wr, _srv) = tcp_pair().await;
+            let state = make_state_no_shutdown();
+            let rx = register_waiter(&state, 1);
+            state.kill();
+            let reader = tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
+            tokio::time::timeout(Duration::from_millis(500), reader)
+                .await
+                .expect("pre-killed reader must exit immediately")
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_millis(500), rx)
+                .await
+                .expect("pre-killed waiter must wake")
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, RpcError::Io(_)), "got {err:?}");
+        }
+
+        // 2. kill() invoked while reader is blocked awaiting frame header.
+        {
+            let (rd, _wr, _srv) = tcp_pair().await;
+            let state = make_state_no_shutdown();
+            let rx1 = register_waiter(&state, 10);
+            let rx2 = register_waiter(&state, 11);
+            let reader = tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state.kill();
+            tokio::time::timeout(Duration::from_millis(500), reader)
+                .await
+                .expect("header-blocked reader must exit on kill")
+                .unwrap();
+            for rx in [rx1, rx2] {
+                let err = tokio::time::timeout(Duration::from_millis(500), rx)
+                    .await
+                    .expect("pending waiter must wake on kill")
+                    .unwrap()
+                    .unwrap_err();
+                assert!(matches!(err, RpcError::Io(_)), "got {err:?}");
+            }
+        }
+
+        // 3. kill() invoked while reader is blocked inside read_payload_into.
+        {
+            let (rd, _wr, mut srv) = tcp_pair().await;
+            let state = make_state_no_shutdown();
+            let rx_inflight = register_waiter(&state, 20);
+            let rx_other = register_waiter(&state, 21);
+            let reader = tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
+            let hdr = FrameHeader::response(Opcode::Read, 20, 4096, 0).to_bytes();
+            srv.write_all(&hdr).await.unwrap();
+            srv.write_all(&[0xABu8; 16]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state.kill();
+            tokio::time::timeout(Duration::from_millis(500), reader)
+                .await
+                .expect("payload-blocked reader must exit on kill")
+                .unwrap();
+            for rx in [rx_inflight, rx_other] {
+                let err = tokio::time::timeout(Duration::from_millis(500), rx)
+                    .await
+                    .expect("waiter must wake when killed mid-payload")
+                    .unwrap()
+                    .unwrap_err();
+                assert!(matches!(err, RpcError::Io(_)), "got {err:?}");
+            }
+            drop(srv);
+        }
+
+        // 4. kill() invoked while reader is blocked inside discard_payload.
+        {
+            let (rd, _wr, mut srv) = tcp_pair().await;
+            let state = make_state_no_shutdown();
+            let rx_other = register_waiter(&state, 31);
+            let reader = tokio::spawn(mux_reader_task(Arc::clone(&state), rd));
+            // Request ID 999 has no registered slot -> enters discard_payload.
+            let hdr = FrameHeader::response(Opcode::Read, 999, 4096, 0).to_bytes();
+            srv.write_all(&hdr).await.unwrap();
+            srv.write_all(&[0xCDu8; 16]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state.kill();
+            tokio::time::timeout(Duration::from_millis(500), reader)
+                .await
+                .expect("discard-blocked reader must exit on kill")
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_millis(500), rx_other)
+                .await
+                .expect("waiter must wake when killed mid-discard")
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, RpcError::Io(_)), "got {err:?}");
+            drop(srv);
+        }
     }
 }

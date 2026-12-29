@@ -39,9 +39,9 @@ use crate::fuse::fs::{
     FUSE_SPLICE_READ, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK, FUSE_WRITE, FUSE_WRITEBACK_CACHE,
 };
 use crate::fuse::session::{
-    heal_stale_mount, open_and_mount_fuse, path_to_cstring, read_fuse_init_request,
-    set_nonblocking, try_clone_fuse_dev, unmount_path, write_fuse_reply_sync, ActiveTasks,
-    FuseDevFd, FuseSessionHandle,
+    cleanup_failed_mount_workers, heal_stale_mount, is_clone_unsupported_err, open_and_mount_fuse,
+    path_to_cstring, read_fuse_init_request, set_nonblocking, try_clone_fuse_dev, unmount_path,
+    write_fuse_reply_sync, ActiveTasks, FuseDevFd, FuseSessionHandle,
 };
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, MountedVolumeRoute,
@@ -208,32 +208,51 @@ pub async fn mount_and_serve_ro(
             Arc::clone(&master_async)
         } else {
             match try_clone_fuse_dev(master_raw) {
-                Ok(cloned_fd) => match set_nonblocking(cloned_fd.as_raw_fd()).and_then(|()| {
-                    unsafe {
-                        AsyncFd::register_with_interest(
-                            FuseDevFd { fd: cloned_fd },
-                            Interest::READABLE,
-                        )
+                Ok(cloned_fd) => {
+                    let reg_res: Result<Arc<AsyncFd<FuseDevFd>>, FuseError> =
+                        set_nonblocking(cloned_fd.as_raw_fd())
+                            .map_err(FuseError::Io)
+                            .and_then(|()| {
+                                unsafe {
+                                    AsyncFd::register_with_interest(
+                                        FuseDevFd { fd: cloned_fd },
+                                        Interest::READABLE,
+                                    )
+                                }
+                                .map(Arc::new)
+                                .map_err(|e| FuseError::Io(e.into()))
+                            });
+                    match reg_res {
+                        Ok(fd) => fd,
+                        Err(err) => {
+                            cleanup_failed_mount_workers(
+                                &stop_tx,
+                                workers,
+                                master_async,
+                                &cfg.mount_point,
+                            )
+                            .await;
+                            return Err(err);
+                        }
                     }
-                    .map_err(Into::into)
-                }) {
-                    Ok(fd) => Arc::new(fd),
-                    Err(e) => {
-                        trace!(
-                            worker_id,
-                            error = %e,
-                            "cloned /dev/fuse AsyncFd registration failed; sharing master fd"
-                        );
-                        Arc::clone(&master_async)
-                    }
-                },
-                Err(e) => {
+                }
+                Err(e) if is_clone_unsupported_err(&e) => {
                     trace!(
                         worker_id,
                         error = %e,
                         "FUSE_DEV_IOC_CLONE unavailable; sharing /dev/fuse AsyncFd"
                     );
                     Arc::clone(&master_async)
+                }
+                Err(e) => {
+                    cleanup_failed_mount_workers(
+                        &stop_tx,
+                        workers,
+                        master_async,
+                        &cfg.mount_point,
+                    )
+                    .await;
+                    return Err(FuseError::Io(e));
                 }
             }
         };
@@ -448,7 +467,12 @@ async fn fuse_ro_worker_loop(
                 Ok(p) => p,
                 Err(_) => return,
             },
-            _ = stop_rx.changed() => continue,
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
         };
         let mut ctx = ctxs.take();
 
@@ -461,8 +485,8 @@ async fn fuse_ro_worker_loop(
                         return;
                     }
                 },
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
                         return;
                     }
                     continue;
@@ -834,7 +858,7 @@ fn op_readdir(
     }
     .map_err(|e| e.to_errno())?;
 
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let fuse_off = entry.off.saturating_add(2);
         let typ = kind_to_dtype(entry.kind);
         let entry_out = if plus {
@@ -852,6 +876,12 @@ fn op_readdir(
             &entry.name,
             entry_out,
         ) {
+            if plus {
+                // Release pre-incremented `readdirplus` lookup refs for entries not sent to kernel.
+                for unsent in &entries[idx..] {
+                    vfs.forget(unsent.ino, 1);
+                }
+            }
             break;
         }
     }
@@ -2394,5 +2424,30 @@ mod tests {
         assert_eq!(pool.free.lock().unwrap().len(), 0);
         let expected: Vec<u8> = (0..24u8).rev().collect();
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn op_readdir_plus_truncation_cleanly_forgets_unsent_entries() {
+        let (vfs, tmp_dir) = build_fixtureless_ro_vfs("readdirplus_trunc");
+        let mut resp = Vec::new();
+        // Provide a buffer too small to fit entries beyond `.` and `..` in READDIRPLUS mode.
+        let tiny_size = (size_of::<FuseDirentplus>() + 8) * 2 + 4;
+        let rd_in = FuseReadIn {
+            fh: 0,
+            offset: 0,
+            size: tiny_size as u32,
+            ..Default::default()
+        };
+        let res = op_readdir(
+            &vfs,
+            FUSE_ROOT_ID,
+            as_bytes(&rd_in),
+            true,
+            64 * 1024,
+            &mut resp,
+        );
+        assert!(res.is_ok());
+        assert!(resp.len() <= tiny_size);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

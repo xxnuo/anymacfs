@@ -859,8 +859,74 @@ pub fn write_snapshot_meta_atomic(dir: &Path, meta: &SnapshotMeta) -> Result<(),
     drop(file);
 
     fs::rename(&tmp_path, dir.join(META_FILENAME))?;
+    restore_snapshot_dir_ownership_if_root(dir);
     Ok(())
 }
+
+/// When running elevated as `root` (via `sudo`/`pkexec`) against a regular user's cache directory,
+/// snapshot artifacts such as `snapshot.token` (`0600`) and `vmstate.bin` (`0600`) would otherwise
+/// remain owned by `root:root`, blocking subsequent non-root runs from reading or refreshing the
+/// user's own FAST_BOOT cache. Restore ownership of the snapshot directory and its files to the
+/// cache owner when an invoking non-root user can be identified.
+#[cfg(target_os = "linux")]
+fn restore_snapshot_dir_ownership_if_root(dir: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+
+    let mut target_owner: Option<(u32, u32)> = None;
+    for ancestor in dir.ancestors().skip(1).take(4) {
+        if let Ok(meta) = fs::metadata(ancestor) {
+            if meta.uid() != 0 {
+                target_owner = Some((meta.uid(), meta.gid()));
+                break;
+            }
+        }
+    }
+    if target_owner.is_none() {
+        let uid_env = std::env::var("SUDO_UID")
+            .ok()
+            .or_else(|| std::env::var("ANYMACFS_ELEVATE_FROM_UID").ok())
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&u| u != 0);
+        let gid_env = std::env::var("SUDO_GID")
+            .ok()
+            .or_else(|| std::env::var("ANYMACFS_ELEVATE_FROM_GID").ok())
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if let Some(uid) = uid_env {
+            target_owner = Some((uid, gid_env.unwrap_or(uid)));
+        }
+    }
+
+    let Some((uid, gid)) = target_owner else {
+        return;
+    };
+
+    let chown_path = |p: &Path| {
+        if let Ok(cstr) = CString::new(p.as_os_str().as_bytes()) {
+            let _ = unsafe { libc::lchown(cstr.as_ptr(), uid, gid) };
+        }
+    };
+
+    if let Some(parent) = dir.parent() {
+        if fs::metadata(parent).map(|m| m.uid() == 0).unwrap_or(false) {
+            chown_path(parent);
+        }
+    }
+    chown_path(dir);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            chown_path(&entry.path());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_snapshot_dir_ownership_if_root(_dir: &Path) {}
 
 pub fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), SnapshotError> {
     if let Some(parent) = dst.parent() {

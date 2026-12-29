@@ -724,6 +724,7 @@ mod imp {
     ) -> u8;
     pub type FnFspFileSystemMountPointF =
         unsafe extern "C" fn(FileSystem: *mut FSP_FILE_SYSTEM) -> *mut u16;
+    pub type FnFspFileSystemOperationProcessIdF = unsafe extern "C" fn() -> u32;
     pub type FnFspFsctlServiceVersion = unsafe extern "C" fn(PVersion: *mut u32) -> NTSTATUS;
     pub type FnFspVersion = unsafe extern "C" fn(PVersion: *mut u32) -> NTSTATUS;
 
@@ -740,6 +741,7 @@ mod imp {
         pub fsp_file_system_stop_dispatcher: FnFspFileSystemStopDispatcher,
         pub fsp_file_system_add_dir_info: FnFspFileSystemAddDirInfo,
         pub fsp_file_system_mount_point_f: FnFspFileSystemMountPointF,
+        pub fsp_file_system_operation_process_id_f: Option<FnFspFileSystemOperationProcessIdF>,
         pub fsp_fsctl_service_version: FnFspFsctlServiceVersion,
         pub fsp_version: Option<FnFspVersion>,
     }
@@ -809,6 +811,8 @@ mod imp {
                     unsafe { resolve_proc(module, c"FspFileSystemAddDirInfo")? };
                 let fsp_file_system_mount_point_f: FnFspFileSystemMountPointF =
                     unsafe { resolve_proc(module, c"FspFileSystemMountPointF")? };
+                let fsp_file_system_operation_process_id_f: Option<FnFspFileSystemOperationProcessIdF> =
+                    unsafe { resolve_proc(module, c"FspFileSystemOperationProcessIdF").ok() };
                 let fsp_fsctl_service_version: FnFspFsctlServiceVersion =
                     unsafe { resolve_proc(module, c"FspFsctlServiceVersion")? };
                 let fsp_version: Option<FnFspVersion> =
@@ -826,6 +830,7 @@ mod imp {
                     fsp_file_system_stop_dispatcher,
                     fsp_file_system_add_dir_info,
                     fsp_file_system_mount_point_f,
+                    fsp_file_system_operation_process_id_f,
                     fsp_fsctl_service_version,
                     fsp_version,
                 })
@@ -841,6 +846,16 @@ mod imp {
 
         pub fn dll_path(&self) -> &Path {
             &self.dll_path
+        }
+
+        /// Returns the originating Windows process ID for the current WinFsp callback thread,
+        /// or `0` if unavailable.
+        #[inline]
+        pub fn current_operation_pid(&self) -> u32 {
+            match self.fsp_file_system_operation_process_id_f {
+                Some(f) => unsafe { f() },
+                None => 0,
+            }
         }
 
         /// Queries the WinFsp service or DLL version string (e.g. `"2.0"`).

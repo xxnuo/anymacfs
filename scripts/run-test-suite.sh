@@ -194,6 +194,7 @@ run_cross_musl() {
 
 run_cross_windows() {
     cargo check -p anymacfs-proto -p anymacfs-dmg -p anymacfs-ro -p anymacfs --target x86_64-pc-windows-gnu --tests
+    cargo check --manifest-path ui/Cargo.toml --target x86_64-pc-windows-gnu --tests
 }
 
 run_cross_wasm() {

@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-#[cfg(target_os = "linux")]
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::time::{Duration, Instant};
@@ -240,9 +238,80 @@ fn collect_live_procs(root_pid: u32, page_size: u64) -> Vec<ProcSample> {
     out
 }
 
+pub(crate) fn is_qemu_exe_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().contains("qemu")
+}
+
+pub(crate) fn is_tracked_win_child_exe(exe: &str, root_exe: &str) -> bool {
+    let e = exe.trim();
+    if e.is_empty() {
+        return false;
+    }
+    if is_qemu_exe_name(e) {
+        return true;
+    }
+    let strip_exe = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    };
+    let norm = strip_exe(e);
+    let root_norm = strip_exe(root_exe);
+    is_tracked_child_comm(&norm, &root_norm)
+}
+
+/// Given a flat snapshot of `(pid, parent_pid, exe_name)` entries, traverses the process tree
+/// rooted at `root_pid` (BFS up to `MAX_TREE_DEPTH`) and returns tracked `(pid, is_qemu)` pairs.
+pub(crate) fn collect_win_process_tree(
+    root_pid: u32,
+    entries: &[(u32, u32, String)],
+) -> Vec<(u32, bool)> {
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    let mut exe_by_pid: HashMap<u32, &str> = HashMap::with_capacity(entries.len());
+
+    for (pid, ppid, exe) in entries {
+        exe_by_pid.insert(*pid, exe.as_str());
+        if *pid != *ppid {
+            children_by_ppid
+                .entry(*ppid)
+                .or_default()
+                .push((*pid, exe.as_str()));
+        }
+    }
+
+    let root_exe = exe_by_pid.get(&root_pid).copied().unwrap_or("");
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    visited.insert(root_pid);
+    queue.push_back((root_pid, root_exe, 0usize));
+
+    while let Some((pid, exe, depth)) = queue.pop_front() {
+        if depth == 0 {
+            out.push((pid, is_qemu_exe_name(exe)));
+        } else if is_tracked_win_child_exe(exe, root_exe) {
+            out.push((pid, is_qemu_exe_name(exe)));
+        }
+
+        if depth < MAX_TREE_DEPTH {
+            if let Some(children) = children_by_ppid.get(&pid) {
+                for &(cpid, cexe) in children {
+                    if visited.insert(cpid) {
+                        queue.push_back((cpid, cexe, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(target_os = "windows")]
 fn collect_live_procs(root_pid: u32, _page_size: u64) -> Vec<ProcSample> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -250,11 +319,36 @@ fn collect_live_procs(root_pid: u32, _page_size: u64) -> Vec<ProcSample> {
         GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct PROCESSENTRY32W {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ProcessID: u32,
+        th32DefaultHeapID: usize,
+        th32ModuleID: u32,
+        cntThreads: u32,
+        th32ParentProcessID: u32,
+        pcPriClassBase: i32,
+        dwFlags: u32,
+        szExeFile: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+        fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
+    }
+
     fn ft_to_u64(ft: FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
     }
 
-    fn sample_handle(pid: u32, handle: windows_sys::Win32::Foundation::HANDLE, is_qemu: bool) -> Option<ProcSample> {
+    fn sample_handle(pid: u32, handle: HANDLE, is_qemu: bool) -> Option<ProcSample> {
         let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         let ok_mem = unsafe { K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) };
@@ -281,19 +375,50 @@ fn collect_live_procs(root_pid: u32, _page_size: u64) -> Vec<ProcSample> {
         })
     }
 
-    let mut out = Vec::new();
-    let self_pid = std::process::id();
-    if root_pid == self_pid {
-        if let Some(s) = sample_handle(self_pid, unsafe { GetCurrentProcess() }, false) {
-            out.push(s);
+    fn snapshot_all_win_processes() -> Vec<(u32, u32, String)> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
         }
-    } else {
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, root_pid) };
-        if !h.is_null() {
-            if let Some(s) = sample_handle(root_pid, h, false) {
+        let mut entries = Vec::new();
+        let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+            loop {
+                let nul_pos = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..nul_pos]);
+                entries.push((pe.th32ProcessID, pe.th32ParentProcessID, exe));
+                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        entries
+    }
+
+    let tree_entries = snapshot_all_win_processes();
+    let targets = collect_win_process_tree(root_pid, &tree_entries);
+
+    let mut out = Vec::with_capacity(targets.len());
+    let self_pid = std::process::id();
+    for (pid, is_qemu) in targets {
+        if pid == self_pid {
+            if let Some(s) = sample_handle(self_pid, unsafe { GetCurrentProcess() }, is_qemu) {
                 out.push(s);
             }
-            unsafe { CloseHandle(h) };
+        } else {
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !h.is_null() {
+                if let Some(s) = sample_handle(pid, h, is_qemu) {
+                    out.push(s);
+                }
+                unsafe { CloseHandle(h) };
+            }
         }
     }
     out
@@ -468,6 +593,34 @@ mod tests {
         assert!(!is_tracked_child_comm("dolphin", "anymacfs"));
         assert!(!is_tracked_child_comm("firefox", "anymacfs"));
         assert!(!is_tracked_child_comm("", "anymacfs"));
+    }
+
+    #[test]
+    fn collect_win_process_tree_includes_qemu_descendants_and_filters_unrelated_apps() {
+        let entries = vec![
+            (100, 4, "anymacfs.exe".to_string()),
+            (200, 100, "qemu-system-x86_64.exe".to_string()),
+            (201, 100, "cmd.exe".to_string()),
+            (202, 201, "qemu-img.exe".to_string()),
+            (203, 100, "explorer.exe".to_string()),
+            (204, 100, "anymacfs-cli.exe".to_string()),
+            // Unrelated process elsewhere in the system
+            (999, 1, "qemu-system-aarch64.exe".to_string()),
+        ];
+
+        let tracked = collect_win_process_tree(100, &entries);
+        assert_eq!(
+            tracked,
+            vec![
+                (100, false),
+                (200, true),
+                (204, false),
+                (202, true),
+            ]
+        );
+
+        // Even if snapshot is empty (e.g. CreateToolhelp32Snapshot failed), root is still included.
+        assert_eq!(collect_win_process_tree(42, &[]), vec![(42, false)]);
     }
 
     #[test]

@@ -1571,41 +1571,74 @@ impl Lanes {
         t.lane.notify.notify_waiters();
     }
 
+    fn enter_many(&self, keys: Vec<(u32, u64)>, barrier: bool) -> LaneTickets {
+        match keys.len() {
+            0 => LaneTickets::None,
+            1 => LaneTickets::One(self.enter(keys[0], barrier)),
+            _ => {
+                let mut map = self.map.lock().unwrap();
+                let mut tickets = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let lane = map
+                        .entry(key)
+                        .or_insert_with(|| {
+                            Arc::new(Lane {
+                                state: StdMutex::new(LaneState::default()),
+                                notify: Notify::new(),
+                            })
+                        })
+                        .clone();
+                    let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+                    let ready = {
+                        let mut st = lane.state.lock().unwrap();
+                        let ready = if barrier {
+                            st.inflight.is_empty()
+                        } else {
+                            st.barriers.is_empty()
+                        };
+                        st.inflight.insert(ticket);
+                        if barrier {
+                            st.barriers.insert(ticket);
+                        }
+                        ready
+                    };
+                    tickets.push(LaneTicket {
+                        key,
+                        lane,
+                        ticket,
+                        barrier,
+                        ready,
+                    });
+                }
+                LaneTickets::Many(tickets)
+            }
+        }
+    }
+
     fn enter_for_op(&self, op: Opcode, payload: &[u8]) -> LaneTickets {
         match op {
             Opcode::BatchWriteClose => {
                 let Ok(req) = BatchWriteCloseReq::decode(payload) else {
                     return LaneTickets::None;
                 };
-                let mut seen: Vec<(u32, u64)> = Vec::with_capacity(req.items.len());
-                for item in &req.items {
-                    let key = (item.header.vol_id, item.header.fh);
-                    if !seen.contains(&key) {
-                        seen.push(key);
-                    }
-                }
-                match seen.len() {
-                    0 => LaneTickets::None,
-                    1 => LaneTickets::One(self.enter(seen[0], true)),
-                    _ => LaneTickets::Many(seen.into_iter().map(|k| self.enter(k, true)).collect()),
-                }
+                let mut seen: Vec<(u32, u64)> = req
+                    .items
+                    .iter()
+                    .map(|item| (item.header.vol_id, item.header.fh))
+                    .collect();
+                seen.sort_unstable();
+                seen.dedup();
+                self.enter_many(seen, true)
             }
             Opcode::BatchRelease => {
                 let Ok(req) = BatchReleaseReq::decode(payload) else {
                     return LaneTickets::None;
                 };
-                let mut seen: Vec<(u32, u64)> = Vec::with_capacity(req.handles.len());
-                for h in &req.handles {
-                    let key = (h.vol_id, h.fh);
-                    if !seen.contains(&key) {
-                        seen.push(key);
-                    }
-                }
-                match seen.len() {
-                    0 => LaneTickets::None,
-                    1 => LaneTickets::One(self.enter(seen[0], true)),
-                    _ => LaneTickets::Many(seen.into_iter().map(|k| self.enter(k, true)).collect()),
-                }
+                let mut seen: Vec<(u32, u64)> =
+                    req.handles.iter().map(|h| (h.vol_id, h.fh)).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                self.enter_many(seen, true)
             }
             _ => match lane_of(op, payload) {
                 Some((k, b)) => LaneTickets::One(self.enter(k, b)),
@@ -4731,5 +4764,123 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lanes_batch_opposite_order_never_deadlocks() {
+        let make_bwc = |handles: &[(u32, u64)]| {
+            BatchWriteCloseReq {
+                items: handles
+                    .iter()
+                    .map(|&(vol_id, fh)| anymacfs_proto::BatchWriteCloseItem {
+                        header: WriteCloseHeader {
+                            vol_id,
+                            fh,
+                            offset: 0,
+                            flags: anymacfs_proto::WRITE_CLOSE_HAS_DATA,
+                            mtime_sec: 0,
+                            mtime_nsec: 0,
+                        },
+                        data: b"x".to_vec(),
+                    })
+                    .collect(),
+            }
+            .encode()
+            .unwrap()
+        };
+        let make_brel = |handles: &[(u32, u64)]| {
+            BatchReleaseReq {
+                handles: handles
+                    .iter()
+                    .map(|&(vol_id, fh)| anymacfs_proto::fs::HandleTarget::new(vol_id, fh))
+                    .collect(),
+            }
+            .encode()
+            .unwrap()
+        };
+
+        let key_a = (1u32, 10u64);
+        let key_b = (1u32, 20u64);
+        let lanes = Arc::new(Lanes::default());
+
+        // Verify sorting and deduplication on unsorted/duplicated input [B, A, B].
+        let dedup_bwc = lanes.enter_for_op(
+            Opcode::BatchWriteClose,
+            &make_bwc(&[key_b, key_a, key_b]),
+        );
+        match &dedup_bwc {
+            LaneTickets::Many(v) => {
+                let keys: Vec<(u32, u64)> = v.iter().map(|t| t.key).collect();
+                assert_eq!(keys, vec![key_a, key_b]);
+            }
+            _ => panic!("expected LaneTickets::Many for 2 distinct handles"),
+        }
+        dedup_bwc.leave(&lanes);
+
+        let dedup_brel = lanes.enter_for_op(
+            Opcode::BatchRelease,
+            &make_brel(&[key_b, key_a, key_a]),
+        );
+        match &dedup_brel {
+            LaneTickets::Many(v) => {
+                let keys: Vec<(u32, u64)> = v.iter().map(|t| t.key).collect();
+                assert_eq!(keys, vec![key_a, key_b]);
+            }
+            _ => panic!("expected LaneTickets::Many for 2 distinct handles"),
+        }
+        dedup_brel.leave(&lanes);
+
+        // Concurrently submit opposite-order [A, B] and [B, A] batches for both opcodes.
+        let cases = [
+            (
+                Opcode::BatchWriteClose,
+                make_bwc(&[key_a, key_b]),
+                make_bwc(&[key_b, key_a]),
+            ),
+            (
+                Opcode::BatchRelease,
+                make_brel(&[key_a, key_b]),
+                make_brel(&[key_b, key_a]),
+            ),
+        ];
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (op, ab_payload, ba_payload) in cases {
+                for _ in 0..64 {
+                    let start = Arc::new(tokio::sync::Barrier::new(2));
+                    let l1 = Arc::clone(&lanes);
+                    let l2 = Arc::clone(&lanes);
+                    let s1 = Arc::clone(&start);
+                    let s2 = Arc::clone(&start);
+                    let p1 = ab_payload.clone();
+                    let p2 = ba_payload.clone();
+
+                    let t1 = tokio::spawn(async move {
+                        s1.wait().await;
+                        let tickets = l1.enter_for_op(op, &p1);
+                        for (lane, ticket, barrier) in tickets.waiters() {
+                            lane.wait_ready(ticket, barrier).await;
+                        }
+                        tokio::task::yield_now().await;
+                        tickets.leave(&l1);
+                    });
+
+                    let t2 = tokio::spawn(async move {
+                        s2.wait().await;
+                        let tickets = l2.enter_for_op(op, &p2);
+                        for (lane, ticket, barrier) in tickets.waiters() {
+                            lane.wait_ready(ticket, barrier).await;
+                        }
+                        tokio::task::yield_now().await;
+                        tickets.leave(&l2);
+                    });
+
+                    t1.await.unwrap();
+                    t2.await.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("concurrent opposite-order batch lane acquisition must not deadlock");
     }
 }

@@ -470,16 +470,21 @@ fn write_ipc_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<()>
     Ok(())
 }
 
-fn read_ipc_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<Option<T>> {
+pub(super) fn read_ipc_frame_from<R: std::io::Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+) -> Result<Option<T>> {
     let mut len_buf = [0u8; 4];
-    match stream.read(&mut len_buf[..1]) {
-        Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!(),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e).context("读取 IPC 帧头失败"),
+    loop {
+        match reader.read(&mut len_buf[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(1) => break,
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e).context("读取 IPC 帧头失败"),
+        }
     }
-    stream
+    reader
         .read_exact(&mut len_buf[1..])
         .context("读取 IPC 帧长度失败")?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -487,11 +492,15 @@ fn read_ipc_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Resu
         bail!("IPC 帧长度超出上限: {len} 字节");
     }
     let mut payload = vec![0u8; len];
-    stream
+    reader
         .read_exact(&mut payload)
         .context("读取 IPC 帧内容失败")?;
     let msg = serde_json::from_slice(&payload).context("反序列化 IPC 消息失败")?;
     Ok(Some(msg))
+}
+
+fn read_ipc_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<Option<T>> {
+    read_ipc_frame_from(stream)
 }
 
 fn send_ipc_response(writer: &StdMutex<UnixStream>, req_id: u64, resp: IpcResponse) -> Result<()> {
@@ -1223,6 +1232,43 @@ async fn canonical_target_string(raw: &str) -> String {
         .unwrap_or(trimmed)
 }
 
+/// Joins a volume/mount child segment onto `base` while normalizing bare Windows drive letters
+/// (e.g. `"M:"` -> `"M:\\"`) so `join_mount_subpath(Path::new("M:"), "Vol")` yields `"M:\\Vol"`
+/// instead of the invalid drive-relative path `"M:Vol"`.
+pub(crate) fn join_mount_subpath(base: &Path, child: &str) -> PathBuf {
+    let clean_child = child.trim_start_matches(['/', '\\']);
+    if let Some(s) = base.to_str() {
+        let bytes = s.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if clean_child.is_empty() {
+                return PathBuf::from(format!("{s}\\"));
+            }
+            let win_child = clean_child.replace('/', "\\");
+            return PathBuf::from(format!("{s}\\{win_child}"));
+        }
+        if bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            if clean_child.is_empty() {
+                return PathBuf::from(s);
+            }
+            let win_child = if bytes[2] == b'\\' {
+                clean_child.replace('/', "\\")
+            } else {
+                clean_child.replace('\\', "/")
+            };
+            return PathBuf::from(format!("{s}{win_child}"));
+        }
+    }
+    if clean_child.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(clean_child)
+    }
+}
+
 impl LiveWebController {
     fn new(base_cfg: RuntimeConfig, web_mode: bool) -> Arc<Self> {
         let ctrl = Arc::new(Self {
@@ -1787,94 +1833,128 @@ impl LiveWebController {
         base_slug: &str,
     ) -> Result<(PathBuf, String, String, Option<PathBuf>), WebControllerError> {
         let base_slug = base_slug.to_string();
-        let used_roots: HashSet<String> = self
-            .sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|s| s.mount_id != session.mount_id)
-            .map(|s| {
-                s.entry
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .finder_root
-                    .clone()
-            })
-            .collect();
-        let used_mps: HashSet<PathBuf> = self
-            .sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|s| s.mount_id != session.mount_id)
-            .map(|s| {
-                s.entry
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mount_point
-                    .clone()
-            })
-            .collect();
-
-        if session.explicit_mount_point {
-            let req_mp = requested_mp.to_path_buf();
-            if used_mps.contains(&req_mp) {
-                return Err(WebControllerError::Conflict(format!(
-                    "挂载目录 {} 已被其他硬盘使用",
-                    req_mp.display()
-                )));
-            }
-            let mut slug = base_slug.clone();
-            let mut idx = 2usize;
-            while used_roots.contains(&format!("/{slug}")) {
-                slug = format!("{base_slug}-{idx}");
-                idx += 1;
-            }
-            let mp_check = req_mp.clone();
-            tokio::task::spawn_blocking(move || crate::disk::cleanup_stale_fuse_mount(&mp_check))
-                .await
-                .map_err(|e| WebControllerError::Internal(format!("准备挂载目录任务异常: {e}")))?
-                .map_err(|e| WebControllerError::Conflict(e.to_string()))?;
-            let display_name = slug.clone();
-            return Ok((req_mp, format!("/{slug}"), display_name, None));
-        }
-
+        let mount_id = session.mount_id.clone();
+        let explicit_mount_point = session.explicit_mount_point;
+        let req_mp = requested_mp.to_path_buf();
         let base_mp = self.base_cfg.mount_point.clone();
-        let (slug, mp, created_subdir) = tokio::task::spawn_blocking(move || {
-            let mut candidate = base_slug.clone();
-            let mut idx = 2usize;
-            loop {
-                let root = format!("/{candidate}");
-                let mp = base_mp.join(&candidate);
-                let mp_in_use = used_mps.contains(&mp);
-                let non_empty_or_mounted = if mp.exists() {
-                    crate::fuse::is_mountpoint_in_mountinfo(&mp, false)
-                        || fs::read_dir(&mp)
-                            .map(|mut it| it.next().is_some())
-                            .unwrap_or(false)
-                } else {
-                    false
-                };
-                if !used_roots.contains(&root) && !mp_in_use && !non_empty_or_mounted {
-                    let existed_before = mp.exists();
-                    let created = if existed_before { None } else { Some(mp.clone()) };
-                    return (candidate, mp, created);
+        let sessions_arc = Arc::clone(&self.sessions);
+
+        // Hold `self.sessions.write()` across candidate selection and reservation write so
+        // concurrent mount requests sharing the same slug can never race and claim the same path.
+        let (slug, mp, root, created_subdir, prev_entry_state) = tokio::task::spawn_blocking(
+            move || -> Result<(String, PathBuf, String, Option<PathBuf>, Option<(PathBuf, String, String)>), WebControllerError> {
+                let sessions_guard = sessions_arc.write().unwrap_or_else(|e| e.into_inner());
+                let mut used_roots = HashSet::with_capacity(sessions_guard.len());
+                let mut used_mps = HashSet::with_capacity(sessions_guard.len());
+                for s in sessions_guard.values() {
+                    if s.mount_id == mount_id {
+                        continue;
+                    }
+                    let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                    used_roots.insert(e.finder_root.clone());
+                    used_mps.insert(e.mount_point.clone());
                 }
-                candidate = format!("{base_slug}-{idx}");
-                idx += 1;
-            }
-        })
+
+                let (slug, mp, created_subdir) = if explicit_mount_point {
+                    if used_mps.contains(&req_mp) {
+                        return Err(WebControllerError::Conflict(format!(
+                            "挂载目录 {} 已被其他硬盘使用",
+                            req_mp.display()
+                        )));
+                    }
+                    let mut candidate = base_slug.clone();
+                    let mut idx = 2usize;
+                    while used_roots.contains(&format!("/{candidate}")) {
+                        candidate = format!("{base_slug}-{idx}");
+                        idx += 1;
+                    }
+                    (candidate, req_mp, None)
+                } else {
+                    let mut candidate = base_slug.clone();
+                    let mut idx = 2usize;
+                    loop {
+                        let cand_root = format!("/{candidate}");
+                        let cand_mp = join_mount_subpath(&base_mp, &candidate);
+                        let mp_in_use = used_mps.contains(&cand_mp);
+                        let non_empty_or_mounted = if cand_mp.exists() {
+                            crate::fuse::is_mountpoint_in_mountinfo(&cand_mp, false)
+                                || fs::read_dir(&cand_mp)
+                                    .map(|mut it| it.next().is_some())
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !used_roots.contains(&cand_root)
+                            && !mp_in_use
+                            && !non_empty_or_mounted
+                        {
+                            let existed_before = cand_mp.exists();
+                            let created = if existed_before {
+                                None
+                            } else {
+                                Some(cand_mp.clone())
+                            };
+                            break (candidate, cand_mp, created);
+                        }
+                        candidate = format!("{base_slug}-{idx}");
+                        idx += 1;
+                    }
+                };
+
+                let root = format!("/{slug}");
+                let prev_state = sessions_guard.get(&mount_id).map(|sess| {
+                    let mut e = sess.entry.write().unwrap_or_else(|e| e.into_inner());
+                    let prev = (
+                        e.mount_point.clone(),
+                        e.finder_root.clone(),
+                        e.display_name.clone(),
+                    );
+                    e.mount_point = mp.clone();
+                    e.finder_root = root.clone();
+                    e.display_name = slug.clone();
+                    prev
+                });
+
+                Ok((slug, mp, root, created_subdir, prev_state))
+            },
+        )
         .await
-        .map_err(|e| WebControllerError::Internal(format!("分配挂载目录任务异常: {e}")))?;
+        .map_err(|e| WebControllerError::Internal(format!("分配挂载目录任务异常: {e}")))??;
+
+        // If `session` was not yet registered in `self.sessions`, still reflect the reservation.
+        let fallback_prev = if prev_entry_state.is_none() {
+            let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+            let prev = (
+                e.mount_point.clone(),
+                e.finder_root.clone(),
+                e.display_name.clone(),
+            );
+            e.mount_point = mp.clone();
+            e.finder_root = root.clone();
+            e.display_name = slug.clone();
+            Some(prev)
+        } else {
+            prev_entry_state
+        };
 
         let mp_for_clean = mp.clone();
-        tokio::task::spawn_blocking(move || crate::disk::cleanup_stale_fuse_mount(&mp_for_clean))
-            .await
-            .map_err(|e| WebControllerError::Internal(format!("自愈挂载目录任务异常: {e}")))?
-            .map_err(|e| WebControllerError::Conflict(e.to_string()))?;
+        let clean_res =
+            tokio::task::spawn_blocking(move || crate::disk::cleanup_stale_fuse_mount(&mp_for_clean))
+                .await
+                .map_err(|e| WebControllerError::Internal(format!("自愈挂载目录任务异常: {e}")))?;
 
-        let display_name = slug.clone();
-        Ok((mp, format!("/{slug}"), display_name, created_subdir))
+        if let Err(err) = clean_res {
+            if let Some((prev_mp, prev_root, prev_display)) = fallback_prev {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.mount_point = prev_mp;
+                e.finder_root = prev_root;
+                e.display_name = prev_display;
+            }
+            return Err(WebControllerError::Conflict(err.to_string()));
+        }
+
+        let display_name = slug;
+        Ok((mp, root, display_name, created_subdir))
     }
 
     async fn detach_and_clear_slot(
@@ -2328,7 +2408,7 @@ impl LiveWebController {
                 let vol_mount_point = if mounted_volumes.len() == 1 || subpath == "/" {
                     host_mp.clone()
                 } else {
-                    host_mp.join(subpath.trim_start_matches('/'))
+                    join_mount_subpath(&host_mp, &subpath)
                 };
                 MountedVolumeStatus {
                     vol_id: v.vol_id,
@@ -3649,7 +3729,7 @@ impl MountController for LiveWebController {
                     let vol_mount_point = if mounted_volumes.len() == 1 || subpath == "/" {
                         host_mp.clone()
                     } else {
-                        host_mp.join(subpath.trim_start_matches('/'))
+                        join_mount_subpath(&host_mp, &subpath)
                     };
                     let vol_ro = effective_ro || is_read_only_volume_fs(&v.fs_type);
                     MountedVolumeStatus {

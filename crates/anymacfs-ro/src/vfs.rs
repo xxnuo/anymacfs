@@ -25,6 +25,9 @@ pub const DEFAULT_MAX_OPEN_HANDLES: usize = 4096;
 /// Number of independent `RwLock` shards for the open file-handle table.
 const HANDLE_SHARDS: usize = 16;
 
+/// Maximum number of active directories kept in the bounded LRU `readdir` snapshot cache.
+const DIR_CACHE_CAPACITY: usize = 16;
+
 /// Bit shift separating volume index tag from filesystem node ID in deterministic inodes.
 /// Tag occupies bits 54..63 (values 1..=511); bit 63 marks fallback table inodes.
 const NODE_ID_BITS: u32 = 54;
@@ -161,6 +164,44 @@ enum ResolvedInode {
     VolumeNode { vol_idx: usize, node: NodeId },
 }
 
+struct CachedDirEntry {
+    node: NodeId,
+    name: String,
+    kind: RoFileKind,
+}
+
+#[derive(Default)]
+struct DirSnapshotCache {
+    /// Ordered from least-recently-used (front) to most-recently-used (back).
+    entries: Vec<((usize, NodeId), Arc<[CachedDirEntry]>)>,
+}
+
+impl DirSnapshotCache {
+    fn get(&mut self, key: (usize, NodeId)) -> Option<Arc<[CachedDirEntry]>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            self.entries[pos..].rotate_left(1);
+        }
+        Some(Arc::clone(&self.entries[last].1))
+    }
+
+    fn insert(&mut self, key: (usize, NodeId), snapshot: Arc<[CachedDirEntry]>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries[pos].1 = snapshot;
+            let last = self.entries.len() - 1;
+            if pos != last {
+                self.entries[pos..].rotate_left(1);
+            }
+            return;
+        }
+        if self.entries.len() >= DIR_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, snapshot));
+    }
+}
+
 /// Read-only POSIX VFS over one or more mounted Apple volumes.
 ///
 /// Inode mapping is deterministic and lock-free for all volumes with `vol_idx < 511`
@@ -177,6 +218,8 @@ pub struct RoVfs {
     handles: [RwLock<HashMap<u64, OpenHandle>>; HANDLE_SHARDS],
     open_handle_count: AtomicUsize,
     fallback_inodes: Mutex<FallbackInodes>,
+    dir_parents: Mutex<HashMap<u64, u64>>,
+    dir_cache: Mutex<DirSnapshotCache>,
 }
 
 impl RoVfs {
@@ -255,6 +298,14 @@ impl RoVfs {
             });
         }
 
+        let mut dir_parents = HashMap::new();
+        dir_parents.insert(FUSE_ROOT_ID, FUSE_ROOT_ID);
+        if multi_volume {
+            for vol in &vols {
+                dir_parents.insert(vol.synth_ino, FUSE_ROOT_ID);
+            }
+        }
+
         Ok(Self {
             multi_volume,
             vols,
@@ -267,6 +318,8 @@ impl RoVfs {
             handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             open_handle_count: AtomicUsize::new(0),
             fallback_inodes: Mutex::new(FallbackInodes::default()),
+            dir_parents: Mutex::new(dir_parents),
+            dir_cache: Mutex::new(DirSnapshotCache::default()),
         })
     }
 
@@ -326,6 +379,23 @@ impl RoVfs {
                     if self.multi_volume && node == vol.root_node {
                         return Ok((FUSE_ROOT_ID, self.virtual_root_attr()));
                     }
+                    if node == vol.root_node {
+                        let attr = self.volume_node_attr(vol_idx, FUSE_ROOT_ID, node)?;
+                        return Ok((FUSE_ROOT_ID, attr));
+                    }
+                    let parent_ino = {
+                        let parents = self
+                            .dir_parents
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        parents.get(&parent).copied()
+                    };
+                    if let Some(p_ino) = parent_ino {
+                        if let Ok(attr) = self.getattr(p_ino) {
+                            self.bump_fallback_nlookup(p_ino);
+                            return Ok((p_ino, attr));
+                        }
+                    }
                     let attr = self.volume_node_attr(vol_idx, parent, node)?;
                     return Ok((parent, attr));
                 }
@@ -333,6 +403,9 @@ impl RoVfs {
                     .ok_or_else(|| RoError::NotFound(name.to_string()))?;
                 let child_ino = self.encode_inode(vol_idx, child, true);
                 let attr = self.volume_node_attr(vol_idx, child_ino, child)?;
+                if attr.kind == RoFileKind::Directory {
+                    self.record_dir_parent(child_ino, parent);
+                }
                 Ok((child_ino, attr))
             }
         }
@@ -368,6 +441,80 @@ impl RoVfs {
         self.read_dir_impl(dir_ino, offset, max_entries, true)
     }
 
+    fn record_dir_parent(&self, child_ino: u64, parent_ino: u64) {
+        if child_ino == FUSE_ROOT_ID || child_ino == parent_ino {
+            return;
+        }
+        self.dir_parents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_ino, parent_ino);
+    }
+
+    fn record_dir_parents(&self, child_inos: &[u64], parent_ino: u64) {
+        if child_inos.is_empty() {
+            return;
+        }
+        let mut parents = self.dir_parents.lock().unwrap_or_else(|e| e.into_inner());
+        for &child_ino in child_inos {
+            if child_ino != FUSE_ROOT_ID && child_ino != parent_ino {
+                parents.insert(child_ino, parent_ino);
+            }
+        }
+    }
+
+    fn bump_fallback_nlookup(&self, ino: u64) {
+        if ino < FALLBACK_INO_BASE {
+            return;
+        }
+        let mut fb = self.fallback_inodes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fb.by_ino.get_mut(&ino) {
+            entry.nlookup = entry.nlookup.saturating_add(1);
+        }
+    }
+
+    fn load_dir_snapshot(&self, vol_idx: usize, node: NodeId) -> Result<Arc<[CachedDirEntry]>> {
+        let key = (vol_idx, node);
+        if let Some(hit) = self
+            .dir_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Ok(hit);
+        }
+
+        let vol = &self.vols[vol_idx];
+        let mut stream = vol.fs.read_dir(node).map_err(RoError::from)?;
+        let mut batch = DirBatch::with_capacity(256, 256 * 24);
+        let mut collected = Vec::new();
+
+        loop {
+            batch.clear();
+            let progress = stream.next_batch(&mut batch, 256).map_err(RoError::from)?;
+            for entry in batch.iter() {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                collected.push(CachedDirEntry {
+                    node: entry.node,
+                    name: entry.name.to_string(),
+                    kind: RoFileKind::from(entry.kind),
+                });
+            }
+            if progress == DirProgress::Done {
+                break;
+            }
+        }
+
+        let snapshot: Arc<[CachedDirEntry]> = collected.into();
+        self.dir_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
     /// Read all entries of `dir_ino` in a single `FileSystem::read_dir` stream pass.
     ///
     /// Unlike paginated [`Self::readdir`] / [`Self::readdirplus`], this never restarts the
@@ -389,38 +536,28 @@ impl RoVfs {
                 Ok(out)
             }
             ResolvedInode::VolumeNode { vol_idx, node } => {
-                let vol = &self.vols[vol_idx];
-                let mut stream = vol.fs.read_dir(node).map_err(RoError::from)?;
-                let mut batch = DirBatch::with_capacity(256, 256 * 24);
-                let mut out = Vec::new();
-                let mut seen: u64 = 0;
-
-                loop {
-                    batch.clear();
-                    let progress = stream.next_batch(&mut batch, 256).map_err(RoError::from)?;
-                    for entry in batch.iter() {
-                        if entry.name == "." || entry.name == ".." {
-                            continue;
-                        }
-                        seen += 1;
-                        let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
-                        let attr = if with_attr {
-                            Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
-                        } else {
-                            None
-                        };
-                        out.push(RoDirEntry {
-                            ino: child_ino,
-                            off: seen,
-                            name: entry.name.to_string(),
-                            kind: RoFileKind::from(entry.kind),
-                            attr,
-                        });
+                let snapshot = self.load_dir_snapshot(vol_idx, node)?;
+                let mut out = Vec::with_capacity(snapshot.len());
+                let mut dir_children = Vec::new();
+                for (idx, entry) in snapshot.iter().enumerate() {
+                    let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
+                    let attr = if with_attr {
+                        Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
+                    } else {
+                        None
+                    };
+                    if entry.kind == RoFileKind::Directory && child_ino != dir_ino {
+                        dir_children.push(child_ino);
                     }
-                    if progress == DirProgress::Done {
-                        break;
-                    }
+                    out.push(RoDirEntry {
+                        ino: child_ino,
+                        off: idx as u64 + 1,
+                        name: entry.name.clone(),
+                        kind: entry.kind,
+                        attr,
+                    });
                 }
+                self.record_dir_parents(&dir_children, dir_ino);
                 Ok(out)
             }
         }
@@ -462,45 +599,35 @@ impl RoVfs {
                 Ok(out)
             }
             ResolvedInode::VolumeNode { vol_idx, node } => {
-                let vol = &self.vols[vol_idx];
-                let mut stream = vol.fs.read_dir(node).map_err(RoError::from)?;
-                let mut batch = DirBatch::with_capacity(256, 256 * 24);
-                let mut out = Vec::new();
-                let mut seen: u64 = 0;
-
-                loop {
-                    batch.clear();
-                    let progress = stream.next_batch(&mut batch, 256).map_err(RoError::from)?;
-                    for entry in batch.iter() {
-                        if entry.name == "." || entry.name == ".." {
-                            continue;
-                        }
-                        let cur = seen;
-                        seen += 1;
-                        if cur < offset {
-                            continue;
-                        }
-                        let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
-                        let attr = if with_attr {
-                            Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
-                        } else {
-                            None
-                        };
-                        out.push(RoDirEntry {
-                            ino: child_ino,
-                            off: cur + 1,
-                            name: entry.name.to_string(),
-                            kind: RoFileKind::from(entry.kind),
-                            attr,
-                        });
-                        if out.len() >= limit {
-                            return Ok(out);
-                        }
-                    }
-                    if progress == DirProgress::Done {
-                        break;
-                    }
+                let snapshot = self.load_dir_snapshot(vol_idx, node)?;
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= snapshot.len() {
+                    return Ok(Vec::new());
                 }
+                let end = start.saturating_add(limit).min(snapshot.len());
+                let slice = &snapshot[start..end];
+                let mut out = Vec::with_capacity(slice.len());
+                let mut dir_children = Vec::new();
+                for (i, entry) in slice.iter().enumerate() {
+                    let cur = offset + i as u64;
+                    let child_ino = self.encode_inode(vol_idx, entry.node, with_attr);
+                    let attr = if with_attr {
+                        Some(self.volume_node_attr(vol_idx, child_ino, entry.node)?)
+                    } else {
+                        None
+                    };
+                    if entry.kind == RoFileKind::Directory && child_ino != dir_ino {
+                        dir_children.push(child_ino);
+                    }
+                    out.push(RoDirEntry {
+                        ino: child_ino,
+                        off: cur + 1,
+                        name: entry.name.clone(),
+                        kind: entry.kind,
+                        attr,
+                    });
+                }
+                self.record_dir_parents(&dir_children, dir_ino);
                 Ok(out)
             }
         }
@@ -745,9 +872,16 @@ impl RoVfs {
         Ok(())
     }
 
-    /// Release kernel lookup references for fallback (out-of-inline-range) inodes.
+    /// Release kernel lookup references for fallback (out-of-inline-range) inodes
+    /// and clean up cached parent-directory pointers.
     pub fn forget(&self, ino: u64, nlookup: u64) {
         if ino < FALLBACK_INO_BASE {
+            if nlookup > 0 && ino != FUSE_ROOT_ID && !self.vol_by_synth_ino.contains_key(&ino) {
+                self.dir_parents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&ino);
+            }
             return;
         }
         let mut fb = self.fallback_inodes.lock().unwrap_or_else(|e| e.into_inner());
@@ -761,6 +895,11 @@ impl RoVfs {
             if let Some(entry) = fb.by_ino.remove(&ino) {
                 fb.by_key.remove(&(entry.vol_idx, entry.node.0));
             }
+            drop(fb);
+            self.dir_parents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&ino);
         }
     }
 
@@ -1050,6 +1189,7 @@ mod tests {
         name: String,
         root: NodeId,
         nodes: HashMap<NodeId, MockNode>,
+        read_dir_calls: AtomicUsize,
     }
 
     impl MockFs {
@@ -1067,7 +1207,24 @@ mod tests {
                 name: name.to_string(),
                 root,
                 nodes,
+                read_dir_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn add_dir(&mut self, parent: NodeId, id: NodeId, name: &str) {
+            self.nodes.insert(
+                id,
+                MockNode {
+                    kind: NodeKind::Directory,
+                    data: Vec::new(),
+                    children: Vec::new(),
+                },
+            );
+            self.nodes
+                .get_mut(&parent)
+                .unwrap()
+                .children
+                .push((name.to_string(), id));
         }
 
         fn add_file(&mut self, parent: NodeId, id: NodeId, name: &str, data: &[u8]) {
@@ -1160,6 +1317,7 @@ mod tests {
         }
 
         fn read_dir(&self, dir: NodeId) -> AtlasResult<Box<dyn DirStream>> {
+            self.read_dir_calls.fetch_add(1, Ordering::Relaxed);
             let n = self
                 .nodes
                 .get(&dir)
@@ -1389,5 +1547,177 @@ mod tests {
             assert_eq!(attr.kind, RoFileKind::Directory);
             assert_eq!(vfs.lookup(ino, "..").unwrap().0, FUSE_ROOT_ID);
         }
+    }
+
+    #[test]
+    fn lookup_dotdot_returns_true_parent_in_nested_directories_and_cleans_on_forget() {
+        // Single-volume nested hierarchy: / -> dir_a -> dir_b -> dir_c
+        let root = NodeId(2);
+        let dir_a = NodeId(10);
+        let dir_b = NodeId(11);
+        let dir_c = NodeId(12);
+        let mut fs = MockFs::new("Single", root);
+        fs.add_dir(root, dir_a, "a");
+        fs.add_dir(dir_a, dir_b, "b");
+        fs.add_dir(dir_b, dir_c, "c");
+
+        let vfs = RoVfs::new(
+            vec![(mock_vol_info(1, "Single", "AAAA-1111"), Arc::new(fs))],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+
+        let (a_ino, _) = vfs.lookup(FUSE_ROOT_ID, "a").unwrap();
+        let (b_ino, _) = vfs.lookup(a_ino, "b").unwrap();
+        let (c_ino, _) = vfs.lookup(b_ino, "c").unwrap();
+
+        let (p_of_c, p_of_c_attr) = vfs.lookup(c_ino, "..").unwrap();
+        assert_eq!(p_of_c, b_ino);
+        assert_eq!(p_of_c_attr.ino, b_ino);
+        assert_eq!(p_of_c_attr.kind, RoFileKind::Directory);
+
+        let (p_of_b, p_of_b_attr) = vfs.lookup(b_ino, "..").unwrap();
+        assert_eq!(p_of_b, a_ino);
+        assert_eq!(p_of_b_attr.ino, a_ino);
+
+        let (p_of_a, p_of_a_attr) = vfs.lookup(a_ino, "..").unwrap();
+        assert_eq!(p_of_a, FUSE_ROOT_ID);
+        assert_eq!(p_of_a_attr.ino, FUSE_ROOT_ID);
+
+        let (p_of_root, _) = vfs.lookup(FUSE_ROOT_ID, "..").unwrap();
+        assert_eq!(p_of_root, FUSE_ROOT_ID);
+
+        // forget removes cached parent; untraversed/forgotten dir safely falls back to itself.
+        vfs.forget(c_ino, 1);
+        let (fallback_parent, _) = vfs.lookup(c_ino, "..").unwrap();
+        assert_eq!(fallback_parent, c_ino);
+
+        // Multi-volume nested hierarchy discovered via readdir + lookup:
+        // FUSE_ROOT_ID -> VolA -> sub1 -> sub2
+        let mut fs_a = MockFs::new("VolA", NodeId(2));
+        fs_a.add_dir(NodeId(2), NodeId(20), "sub1");
+        fs_a.add_dir(NodeId(20), NodeId(21), "sub2");
+        let fs_b = MockFs::new("VolB", NodeId(2));
+        let mvfs = RoVfs::new(
+            vec![
+                (mock_vol_info(1, "VolA", "1111-AAAA"), Arc::new(fs_a)),
+                (mock_vol_info(2, "VolB", "2222-BBBB"), Arc::new(fs_b)),
+            ],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+
+        let (vol_a_ino, _) = mvfs.lookup(FUSE_ROOT_ID, "VolA").unwrap();
+        // Discover sub1 via readdir (without calling lookup(vol_a_ino, "sub1")).
+        let vol_entries = mvfs.readdir(vol_a_ino, 0, 16).unwrap();
+        assert_eq!(vol_entries.len(), 1);
+        let sub1_ino = vol_entries[0].ino;
+        let (sub2_ino, _) = mvfs.lookup(sub1_ino, "sub2").unwrap();
+
+        assert_eq!(mvfs.lookup(sub2_ino, "..").unwrap().0, sub1_ino);
+        assert_eq!(mvfs.lookup(sub1_ino, "..").unwrap().0, vol_a_ino);
+        assert_eq!(mvfs.lookup(vol_a_ino, "..").unwrap().0, FUSE_ROOT_ID);
+    }
+
+    #[test]
+    fn paginated_readdir_matches_read_dir_all_and_uses_bounded_lru_cache() {
+        let root = NodeId(2);
+        let mut fs = MockFs::new("BigDir", root);
+        let big_dir = NodeId(100);
+        fs.add_dir(root, big_dir, "big");
+        for i in 0..25u64 {
+            fs.add_file(
+                big_dir,
+                NodeId(1000 + i),
+                &format!("file_{i:02}.txt"),
+                format!("content-{i}").as_bytes(),
+            );
+        }
+        // Add DIR_CACHE_CAPACITY + 2 extra directories to verify bounded LRU eviction.
+        let extra_dirs: Vec<NodeId> = (0..(DIR_CACHE_CAPACITY + 2))
+            .map(|i| NodeId(200 + i as u64))
+            .collect();
+        for (i, &dir_id) in extra_dirs.iter().enumerate() {
+            fs.add_dir(root, dir_id, &format!("d{i:02}"));
+            fs.add_file(dir_id, NodeId(3000 + i as u64), "only.txt", b"ok");
+        }
+
+        let fs = Arc::new(fs);
+        let vfs = RoVfs::new(
+            vec![(
+                mock_vol_info(1, "BigDir", "CCCC-3333"),
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+            )],
+            RoVfsOptions::default(),
+        )
+        .unwrap();
+
+        let (big_ino, _) = vfs.lookup(FUSE_ROOT_ID, "big").unwrap();
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), 0);
+
+        // Paginate with small page size (4 entries per page).
+        let mut paginated = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let page = vfs.readdir(big_ino, offset, 4).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset = page.last().unwrap().off;
+            paginated.extend(page);
+        }
+        assert_eq!(paginated.len(), 25);
+        // Only ONE underlying FileSystem::read_dir call across all 7 pages!
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), 1);
+
+        // Matches read_dir_all(..., false) exactly and stays cached.
+        let all_plain = vfs.read_dir_all(big_ino, false).unwrap();
+        assert_eq!(paginated, all_plain);
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), 1);
+
+        // Paginated readdirplus matches read_dir_all(..., true) and reuses cached snapshot.
+        let mut paginated_plus = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let page = vfs.readdirplus(big_ino, offset, 6).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset = page.last().unwrap().off;
+            paginated_plus.extend(page);
+        }
+        let all_plus = vfs.read_dir_all(big_ino, true).unwrap();
+        assert_eq!(paginated_plus, all_plus);
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), 1);
+
+        // Out-of-bounds offset returns empty without extra scan.
+        assert!(vfs.readdir(big_ino, 10_000, 16).unwrap().is_empty());
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), 1);
+
+        // Exercise bounded LRU eviction across DIR_CACHE_CAPACITY + 2 directories.
+        let mut extra_inos = Vec::with_capacity(extra_dirs.len());
+        for i in 0..extra_dirs.len() {
+            let (d_ino, _) = vfs.lookup(FUSE_ROOT_ID, &format!("d{i:02}")).unwrap();
+            let entries = vfs.readdir(d_ino, 0, 16).unwrap();
+            assert_eq!(entries.len(), 1);
+            extra_inos.push(d_ino);
+        }
+        {
+            let cache = vfs.dir_cache.lock().unwrap();
+            assert_eq!(cache.entries.len(), DIR_CACHE_CAPACITY);
+        }
+        let calls_after_fill = fs.read_dir_calls.load(Ordering::Relaxed);
+        assert_eq!(calls_after_fill, 1 + extra_dirs.len());
+
+        // Most-recently-used directory is still cached (no extra read_dir call).
+        let _ = vfs.readdir(*extra_inos.last().unwrap(), 0, 16).unwrap();
+        assert_eq!(fs.read_dir_calls.load(Ordering::Relaxed), calls_after_fill);
+
+        // Oldest directory (`big_ino`) was evicted -> reading it triggers 1 new read_dir call.
+        let _ = vfs.readdir(big_ino, 0, 4).unwrap();
+        assert_eq!(
+            fs.read_dir_calls.load(Ordering::Relaxed),
+            calls_after_fill + 1
+        );
     }
 }

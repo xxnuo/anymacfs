@@ -8,7 +8,8 @@ use anymacfs_proto::control::MountedVolume;
 use anymacfs_proto::fs::{
     linux_to_proto_open_flags, linux_to_proto_rename_flags, linux_to_proto_xattr_flags,
     BatchCreateWriteCloseReq, BatchCreateWriteCloseResp, BatchCreateWriteCloseSlice,
-    BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchUnlinkReq, BatchWriteCloseReq,
+    BatchOpendirReq, BatchOpendirResp, BatchReleaseReq, BatchUnlinkReq, BatchUnlinkResp,
+    BatchWriteCloseReq,
     CopyFileRangeReq, CopyFileRangeResp, FallocateReq, FileKind, FsyncReq, GetattrReq,
     GetxattrReq, GetxattrResp, HandleTarget, LinkReq, ListxattrReq, ListxattrResp, MkdirReq,
     MknodReq, NodeTarget, OpenReq, OpenResp, PathTarget, ReadReq, ReaddirPlusReq, ReaddirPlusResp,
@@ -1505,6 +1506,27 @@ impl CreateWriteCloseBatcher {
         }
     }
 
+    fn invalidate_failed_item(
+        inodes: &RwLock<InodeTable>,
+        cache: &RwLock<MetadataCache>,
+        item: &PendingCreateWriteCloseItem,
+    ) {
+        {
+            let mut ino_tbl = inodes.write().unwrap();
+            if ino_tbl.ino_for_path(item.vol_id, &item.rel_path) == Some(item.child_ino) {
+                let _ = ino_tbl.unlink_path(item.vol_id, &item.rel_path);
+            }
+        }
+        let name = item
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&item.rel_path);
+        let mut c = cache.write().unwrap();
+        c.invalidate_dir_entry(item.parent_ino, name, Some(item.child_ino));
+        c.invalidate_dir_listing(item.parent_ino);
+    }
+
     async fn send_batch(
         pool: &AgentPool,
         inodes: &RwLock<InodeTable>,
@@ -1545,6 +1567,9 @@ impl CreateWriteCloseBatcher {
                 })
                 .collect();
             let Ok(req) = BatchCreateWriteCloseReq::encode_slices(vol_id, &slices) else {
+                for it in chunk {
+                    Self::invalidate_failed_item(inodes, cache, it);
+                }
                 continue;
             };
             let mut out = Vec::new();
@@ -1559,7 +1584,9 @@ impl CreateWriteCloseBatcher {
             {
                 Ok(()) => match BatchCreateWriteCloseResp::decode(&out) {
                     Ok(resp) => {
+                        let mut processed = 0usize;
                         for (it, res) in chunk.iter().zip(resp.results.into_iter()) {
+                            processed += 1;
                             if res.errno == 0 {
                                 if let Some(attr) = res.attr {
                                     Self::apply_created_attr(
@@ -1576,7 +1603,15 @@ impl CreateWriteCloseBatcher {
                                     errno = res.errno,
                                     "deferred BATCH_CREATE_WRITE_CLOSE item failed"
                                 );
+                                Self::invalidate_failed_item(inodes, cache, it);
                             }
+                        }
+                        for it in &chunk[processed..] {
+                            tracing::warn!(
+                                path = %it.rel_path,
+                                "deferred BATCH_CREATE_WRITE_CLOSE response missing item result"
+                            );
+                            Self::invalidate_failed_item(inodes, cache, it);
                         }
                     }
                     Err(e) => {
@@ -1584,6 +1619,9 @@ impl CreateWriteCloseBatcher {
                             error = %e,
                             "failed to decode guest BATCH_CREATE_WRITE_CLOSE response"
                         );
+                        for it in chunk {
+                            Self::invalidate_failed_item(inodes, cache, it);
+                        }
                     }
                 },
                 Err(e) if e == libc::ENOSYS || e == libc::EINVAL => {
@@ -1595,6 +1633,7 @@ impl CreateWriteCloseBatcher {
                             mode: it.mode,
                         })
                         .encode() else {
+                            Self::invalidate_failed_item(inodes, cache, it);
                             continue;
                         };
                         let mut open_out = Vec::new();
@@ -1611,9 +1650,11 @@ impl CreateWriteCloseBatcher {
                                 path = %it.rel_path,
                                 "fallback OPEN failed after BATCH_CREATE_WRITE_CLOSE ENOSYS/EINVAL"
                             );
+                            Self::invalidate_failed_item(inodes, cache, it);
                             continue;
                         };
                         let Ok(open_resp) = OpenResp::decode(&open_out) else {
+                            Self::invalidate_failed_item(inodes, cache, it);
                             continue;
                         };
                         let data: &[u8] = it.pw.as_ref().map_or(&[], |p| p.data.as_slice());
@@ -1652,6 +1693,8 @@ impl CreateWriteCloseBatcher {
                                     errno = fe,
                                     "fallback WRITE_CLOSE failed after BATCH_CREATE_WRITE_CLOSE ENOSYS/EINVAL"
                                 );
+                                Self::invalidate_failed_item(inodes, cache, it);
+                                continue;
                             }
                         } else {
                             let rel_req = ReleaseReq {
@@ -1683,6 +1726,9 @@ impl CreateWriteCloseBatcher {
                         errno = e,
                         "asynchronous guest BATCH_CREATE_WRITE_CLOSE failed"
                     );
+                    for it in chunk {
+                        Self::invalidate_failed_item(inodes, cache, it);
+                    }
                 }
             }
         }
@@ -1793,10 +1839,15 @@ struct UnlinkBatcher {
     timer_armed: AtomicBool,
     pool: Arc<AgentPool>,
     closes: Arc<CloseTracker>,
+    cache: Arc<RwLock<MetadataCache>>,
 }
 
 impl UnlinkBatcher {
-    fn new(pool: Arc<AgentPool>, closes: Arc<CloseTracker>) -> Arc<Self> {
+    fn new(
+        pool: Arc<AgentPool>,
+        closes: Arc<CloseTracker>,
+        cache: Arc<RwLock<MetadataCache>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             items: Mutex::new(Vec::with_capacity(UNLINK_BATCH_MAX_PATHS)),
             pending_count: AtomicUsize::new(0),
@@ -1804,6 +1855,7 @@ impl UnlinkBatcher {
             timer_armed: AtomicBool::new(false),
             pool,
             closes,
+            cache,
         })
     }
 
@@ -1862,7 +1914,22 @@ impl UnlinkBatcher {
         }
     }
 
-    async fn send_batch(pool: &AgentPool, batch: Vec<PendingUnlinkItem>) {
+    fn invalidate_failed_item(cache: &RwLock<MetadataCache>, item: &PendingUnlinkItem) {
+        let name = item
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&item.rel_path);
+        let mut c = cache.write().unwrap();
+        c.invalidate_dir_entry(item.parent_ino, name, None);
+        c.invalidate_dir_listing(item.parent_ino);
+    }
+
+    async fn send_batch(
+        pool: &AgentPool,
+        cache: &RwLock<MetadataCache>,
+        batch: Vec<PendingUnlinkItem>,
+    ) {
         if batch.is_empty() {
             return;
         }
@@ -1886,14 +1953,43 @@ impl UnlinkBatcher {
             .encode()
             {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(_) => {
+                    for it in chunk {
+                        Self::invalidate_failed_item(cache, it);
+                    }
+                    continue;
+                }
             };
             let mut out = Vec::new();
             match call_conn(pool.meta_conn(), Opcode::BatchUnlink, 0, &[&req], &mut out).await {
-                Ok(()) => {}
+                Ok(()) => match BatchUnlinkResp::decode(&out) {
+                    Ok(resp) => {
+                        if resp.first_errno != 0 && resp.first_errno != libc::ENOENT {
+                            tracing::warn!(
+                                first_errno = resp.first_errno,
+                                unlinked = resp.unlinked,
+                                total = chunk.len(),
+                                "asynchronous guest BATCH_UNLINK reported item failure; invalidating caches"
+                            );
+                            for it in chunk {
+                                Self::invalidate_failed_item(cache, it);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to decode guest BATCH_UNLINK response; invalidating caches"
+                        );
+                        for it in chunk {
+                            Self::invalidate_failed_item(cache, it);
+                        }
+                    }
+                },
                 Err(e) if e == libc::ENOSYS || e == libc::EINVAL => {
                     for it in chunk {
                         let Ok(fb_req) = PathTarget::new(it.vol_id, &it.rel_path).encode() else {
+                            Self::invalidate_failed_item(cache, it);
                             continue;
                         };
                         let mut fb_out = Vec::new();
@@ -1912,12 +2008,16 @@ impl UnlinkBatcher {
                                     errno = fe,
                                     "fallback UNLINK failed after BATCH_UNLINK ENOSYS/EINVAL"
                                 );
+                                Self::invalidate_failed_item(cache, it);
                             }
                         }
                     }
                 }
                 Err(e) => {
                     tracing::warn!(errno = e, "asynchronous guest BATCH_UNLINK failed");
+                    for it in chunk {
+                        Self::invalidate_failed_item(cache, it);
+                    }
                 }
             }
         }
@@ -1932,10 +2032,11 @@ impl UnlinkBatcher {
             return;
         }
         let pool = Arc::clone(&self.pool);
+        let cache = Arc::clone(&self.cache);
         let tracker = Arc::clone(&self.closes);
         tokio::spawn(async move {
             let permit = Arc::clone(&tracker.permits).acquire_owned().await.ok();
-            Self::send_batch(&pool, batch).await;
+            Self::send_batch(&pool, &cache, batch).await;
             drop(permit);
             if tracker.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
                 tracker.notify.notify_waiters();
@@ -1954,7 +2055,7 @@ impl UnlinkBatcher {
             }
             self.take_all_locked(&mut g)
         };
-        Self::send_batch(&self.pool, batch).await;
+        Self::send_batch(&self.pool, &self.cache, batch).await;
     }
 
     async fn flush_all_now(&self) {
@@ -1968,7 +2069,7 @@ impl UnlinkBatcher {
             }
             self.take_all_locked(&mut g)
         };
-        Self::send_batch(&self.pool, batch).await;
+        Self::send_batch(&self.pool, &self.cache, batch).await;
     }
 }
 
@@ -2056,9 +2157,11 @@ pub struct AnymacFs {
     bdi_tuner: Arc<BdiReadAheadTuner>,
     /// Negotiated `max_write` (bytes) after `FUSE_INIT`.
     max_write: AtomicU32,
-    /// Flipped to `true` if any Linux-only system/security xattr is explicitly written on this
-    /// mount; while `false`, kernel probes like `security.capability` return `ENODATA` locally.
-    linux_sys_xattr_written: AtomicBool,
+    /// Per-inode bitmask negative cache for Linux kernel/VFS system xattrs (`security.capability`,
+    /// `security.selinux`, `security.ima`, `security.evm`, `system.posix_acl_*`). Pre-existing
+    /// on-disk inodes are probed once so persisted system xattrs remain visible across mounts,
+    /// while newly created inodes and `ENODATA` probe results are cached locally.
+    linux_xattr_neg_cache: Mutex<HashMap<u64, u8>>,
     /// Offset-ordered concurrency limit for bulk (`>= 64 KiB`) reads (keeps APFS/USB BOT
     /// sequential readahead intact without throttling 4K random reads).
     bulk_read_gate: Arc<OrderedBulkGate>,
@@ -2153,7 +2256,8 @@ impl AnymacFs {
             Arc::clone(&cache),
             Arc::clone(&inode_mutation_epochs),
         );
-        let unlink_batcher = UnlinkBatcher::new(Arc::clone(&pool), Arc::clone(&closes));
+        let unlink_batcher =
+            UnlinkBatcher::new(Arc::clone(&pool), Arc::clone(&closes), Arc::clone(&cache));
         Ok(Self {
             pool,
             config,
@@ -2184,7 +2288,7 @@ impl AnymacFs {
             inflight_dir_mutations: Arc::new(AtomicUsize::new(0)),
             bdi_tuner: BdiReadAheadTuner::new_inactive(),
             max_write: AtomicU32::new(FUSE_MAX_WRITE),
-            linux_sys_xattr_written: AtomicBool::new(false),
+            linux_xattr_neg_cache: Mutex::new(HashMap::new()),
             bulk_read_gate,
             bulk_write_gates,
             read_prefetch_enabled: read_prefetch_enabled_from_env(),
@@ -2964,9 +3068,15 @@ impl AnymacFs {
                     || inflight_parent_creates.has_bucket(b)
                     || inflight_parent_unlinks.has_bucket(b)
             };
+            let batch_attr_ver = {
+                let c = cache.read().unwrap();
+                if c.listing_token() != token {
+                    return;
+                }
+                c.attr_version()
+            };
             if shutting_down.load(Ordering::Acquire)
                 || inflight_dir_mutations.load(Ordering::Acquire) != 0
-                || cache.read().unwrap().listing_token() != token
             {
                 return;
             }
@@ -3038,6 +3148,7 @@ impl AnymacFs {
                             entries: item.listing.entries,
                             eof: true,
                             fetched_at: now,
+                            attr_version: batch_attr_ver,
                         });
 
                         let mut child_rels: Vec<(usize, String)> =
@@ -3078,9 +3189,17 @@ impl AnymacFs {
                             && cache_w.listing_token() == token
                         {
                             cache_w.insert_dir_snapshot(sib_ino, Arc::clone(&pf), token, now);
-                            for (idx, c_ino) in resolved {
-                                let entry = &pf.entries[idx];
-                                cache_w.insert_dentry(sib_ino, &entry.name, c_ino, entry.attr, now);
+                            if cache_w.attr_version() == pf.attr_version {
+                                for (idx, c_ino) in resolved {
+                                    let entry = &pf.entries[idx];
+                                    cache_w.insert_dentry(
+                                        sib_ino,
+                                        &entry.name,
+                                        c_ino,
+                                        entry.attr,
+                                        now,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3125,10 +3244,16 @@ impl AnymacFs {
                             || inflight_creates.has_bucket(b)
                             || inflight_unlinks.has_bucket(b)
                     };
+                    let single_attr_ver = {
+                        let c = cache.read().unwrap();
+                        if c.listing_token() != token {
+                            return;
+                        }
+                        c.attr_version()
+                    };
                     if shutting_down.load(Ordering::Acquire)
                         || inflight_dir_mutations.load(Ordering::Acquire) != 0
                         || sib_pending()
-                        || cache.read().unwrap().listing_token() != token
                     {
                         return;
                     }
@@ -3170,6 +3295,7 @@ impl AnymacFs {
                                 entries: batch.entries,
                                 eof: true,
                                 fetched_at: now,
+                                attr_version: single_attr_ver,
                             });
                             let mut cache_w = cache.write().unwrap();
                             if inflight_dir_mutations.load(Ordering::Acquire) == 0
@@ -3534,10 +3660,13 @@ impl AnymacFs {
             }
         }
         if !gone.is_empty() {
-            let mut cache = self.cache.write().unwrap();
-            for ino in gone {
-                cache.forget_inode(ino);
+            {
+                let mut cache = self.cache.write().unwrap();
+                for &ino in &gone {
+                    cache.forget_inode(ino);
+                }
             }
+            self.forget_linux_xattr_neg(&gone);
         }
     }
 
@@ -4294,6 +4423,7 @@ impl AnymacFs {
                     if let Some(ref mut pw) = *pw_guard {
                         pw.pending_mtime = Some((sa_in.mtime as i64, sa_in.mtimensec));
                         drop(pw_guard);
+                        self.cache.read().unwrap().bump_attr_version();
                         self.invalidate_dir_snapshot_for_child(ino);
                         attr.mtime_sec = sa_in.mtime as i64;
                         attr.mtime_nsec = sa_in.mtimensec;
@@ -4319,6 +4449,7 @@ impl AnymacFs {
                         });
                         self.set_handle_pending_write_flag(&file);
                         drop(pw_guard);
+                        self.cache.read().unwrap().bump_attr_version();
                         self.invalidate_dir_snapshot_for_child(ino);
                         attr.mtime_sec = sa_in.mtime as i64;
                         attr.mtime_nsec = sa_in.mtimensec;
@@ -4369,6 +4500,7 @@ impl AnymacFs {
                         }
                     })
                     .await;
+                    self.invalidate_attr_if_cached(ino);
                     attr.mtime_sec = sa_in.mtime as i64;
                     attr.mtime_nsec = sa_in.mtimensec;
                     attr.ctime_sec = sa_in.ctime as i64;
@@ -4523,6 +4655,7 @@ impl AnymacFs {
             let mut cache = self.cache.write().unwrap();
             cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
         }
+        self.mark_new_inode_no_linux_xattrs(child_ino);
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
     }
@@ -4573,6 +4706,7 @@ impl AnymacFs {
             let mut cache = self.cache.write().unwrap();
             cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
         }
+        self.mark_new_inode_no_linux_xattrs(child_ino);
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
     }
@@ -4614,6 +4748,7 @@ impl AnymacFs {
             cache.record_created(parent_ino, name, child_ino, attr, Instant::now());
             cache.mark_new_dir_empty(child_ino, Instant::now());
         }
+        self.mark_new_inode_no_linux_xattrs(child_ino);
         push_pod(resp_buf, &self.to_entry_out(child_ino, gen, attr));
         Ok(())
     }
@@ -5053,6 +5188,7 @@ impl AnymacFs {
                 };
 
                 if let Some((child_ino, gen, synth_attr)) = deferred_alloc {
+                    self.mark_new_inode_no_linux_xattrs(child_ino);
                     let vh = VIRTUAL_CREATE_FH_FLAG
                         | self.next_virtual_fh.fetch_add(1, Ordering::Relaxed);
                     let enable_read_prefetch =
@@ -5138,6 +5274,9 @@ impl AnymacFs {
         {
             let mut cache = self.cache.write().unwrap();
             cache.record_created(parent_ino, name, child_ino, resp.attr, Instant::now());
+        }
+        if (create_in.flags as i32 & libc::O_EXCL) != 0 {
+            self.mark_new_inode_no_linux_xattrs(child_ino);
         }
 
         let out_flags = if direct_io {
@@ -5545,7 +5684,11 @@ impl AnymacFs {
         let file = self.open_files.get(fl_in.fh);
         match file {
             Some(f) => {
-                f.dir_snap_invalidated.store(false, Ordering::Relaxed);
+                if f.dir_snap_invalidated.swap(false, Ordering::AcqRel)
+                    || f.has_pending_write.load(Ordering::Acquire)
+                {
+                    self.cache.read().unwrap().bump_attr_version();
+                }
                 match f.write_err.swap(0, Ordering::AcqRel) {
                     0 => Ok(()),
                     e => Err(e),
@@ -6091,7 +6234,10 @@ impl AnymacFs {
                     .encode()
                     .map_err(|_| libc::EINVAL)?;
                 // Taken before the guest snapshots the directory (see `listing_token`).
-                let token = self.cache.read().unwrap().listing_token();
+                let (token, attr_ver) = {
+                    let c = self.cache.read().unwrap();
+                    (c.listing_token(), c.attr_version())
+                };
                 self.call_rpc(self.pool.meta_conn(), Opcode::Opendir, 0, &req, rpc_scratch)
                     .await?;
                 let (dh, initial) = anymacfs_proto::fs::OpendirResp::decode_ext(rpc_scratch)
@@ -6104,6 +6250,7 @@ impl AnymacFs {
                         entries: batch.entries,
                         eof: batch.eof,
                         fetched_at,
+                        attr_version: attr_ver,
                     })
                 });
                 if cache_enabled {
@@ -6229,7 +6376,10 @@ impl AnymacFs {
                     let req = PathTarget::new(vol_id, &rel_path)
                         .encode()
                         .map_err(|_| libc::EINVAL)?;
-                    let fresh_token = self.cache.read().unwrap().listing_token();
+                    let (fresh_token, fresh_attr_ver) = {
+                        let c = self.cache.read().unwrap();
+                        (c.listing_token(), c.attr_version())
+                    };
                     self.call_rpc(
                         self.pool.meta_conn(),
                         Opcode::Opendir,
@@ -6248,6 +6398,7 @@ impl AnymacFs {
                             entries: batch.entries,
                             eof: batch.eof,
                             fetched_at,
+                            attr_version: fresh_attr_ver,
                         })
                     });
                     if cache_enabled {
@@ -6322,6 +6473,7 @@ impl AnymacFs {
                 if guest_offset == 0 {
                     self.flush_pending_dir_ops(dir_ino).await;
                 }
+                let rdp_attr_ver = self.cache.read().unwrap().attr_version();
                 let req = ReaddirPlusReq {
                     vol_id,
                     dh: guest_dh,
@@ -6343,6 +6495,7 @@ impl AnymacFs {
                     entries: rdp.entries,
                     eof: rdp.eof,
                     fetched_at: Instant::now(),
+                    attr_version: rdp_attr_ver,
                 });
                 if let Some(d) = self.open_dirs.lock().unwrap().get_mut(&rd_in.fh) {
                     d.prefetch = Some(Arc::clone(&pf));
@@ -6448,6 +6601,7 @@ impl AnymacFs {
             d_type: u32,
             ino: u64,
             gen: u64,
+            attr: StatAttr,
         }
 
         let mut running_bytes = resp_buf.len();
@@ -6477,6 +6631,7 @@ impl AnymacFs {
                 d_type: entry.kind.to_dirent_type(),
                 ino: 0,
                 gen: 0,
+                attr: entry.attr,
             });
         }
 
@@ -6508,14 +6663,24 @@ impl AnymacFs {
         }
 
         // Pass 3 (ONE lock on `self.cache`): populate dentries for `READDIRPLUS` when fresh.
+        // Guard with both `listing_token` (namespace mutations) and `attr_version` (attribute
+        // mutations like WRITE/SETATTR/FALLOCATE/FLUSH) so a prefetched snapshot can never
+        // overwrite newer cached inode attributes.
         let batch_ts = pf.fetched_at;
         if plus && !fitting.is_empty() && batch_ts.elapsed() < ENTRY_TTL {
             if let Some(t) = dir_token {
                 let mut cache = self.cache.write().unwrap();
-                if cache.listing_token() == t {
+                if cache.listing_token() == t && cache.attr_version() == pf.attr_version {
                     for item in &fitting {
                         let entry = &pf.entries[item.idx];
                         cache.insert_dentry(dir_ino, &entry.name, item.ino, entry.attr, batch_ts);
+                    }
+                } else {
+                    let now = Instant::now();
+                    for item in &mut fitting {
+                        if let Some(newer) = cache.get_attr(item.ino, now) {
+                            item.attr = newer;
+                        }
                     }
                 }
             }
@@ -6536,7 +6701,7 @@ impl AnymacFs {
                 item.fuse_off,
                 item.d_type,
                 &entry.name,
-                entry.attr,
+                item.attr,
                 plus,
             ) {
                 consumed_all = false;
@@ -6829,9 +6994,12 @@ impl AnymacFs {
     ) -> Result<(), i32> {
         let gx_in = read_pod::<FuseGetxattrIn>(body)?;
         let (name, _) = parse_cstr(&body[size_of::<FuseGetxattrIn>()..])?;
-        if is_linux_kernel_xattr(name) && !self.linux_sys_xattr_written.load(Ordering::Acquire) {
-            self.counters.inc_cache_hits();
-            return Err(libc::ENODATA);
+        let linux_xattr_bit = linux_kernel_xattr_bit(name);
+        if let Some(bit) = linux_xattr_bit {
+            if self.has_neg_linux_xattr(ino, bit) {
+                self.counters.inc_cache_hits();
+                return Err(libc::ENODATA);
+            }
         }
         let (vol_id, rel_path) = match self.resolve_node(ino)? {
             NodeIdentity::VirtualRoot => return Err(libc::ENODATA),
@@ -6896,8 +7064,17 @@ impl AnymacFs {
         .encode()
         .map_err(|_| libc::EINVAL)?;
 
-        self.call_rpc(self.pool.meta_conn(), Opcode::Getxattr, 0, &req, rpc_scratch)
-            .await?;
+        if let Err(e) = self
+            .call_rpc(self.pool.meta_conn(), Opcode::Getxattr, 0, &req, rpc_scratch)
+            .await
+        {
+            if let Some(bit) = linux_xattr_bit {
+                if e == libc::ENODATA || e == libc::EOPNOTSUPP {
+                    self.record_neg_linux_xattr(ino, bit);
+                }
+            }
+            return Err(e);
+        }
         let resp = GetxattrResp::decode(rpc_scratch).map_err(|_| libc::EIO)?;
 
         if gx_in.size == 0 {
@@ -7005,8 +7182,8 @@ impl AnymacFs {
         .encode()
         .map_err(|_| libc::EINVAL)?;
 
-        if is_linux_kernel_xattr(name) {
-            self.linux_sys_xattr_written.store(true, Ordering::Release);
+        if let Some(bit) = linux_kernel_xattr_bit(name) {
+            self.clear_neg_linux_xattr(ino, bit);
         }
         self.call_rpc(self.pool.meta_conn(), Opcode::Setxattr, 0, &req, rpc_scratch)
             .await?;
@@ -7045,8 +7222,57 @@ impl AnymacFs {
             rpc_scratch,
         )
         .await?;
+        if let Some(bit) = linux_kernel_xattr_bit(name) {
+            self.record_neg_linux_xattr(ino, bit);
+        }
         self.cache.write().unwrap().invalidate_inode(ino);
         Ok(())
+    }
+
+    #[inline]
+    fn mark_new_inode_no_linux_xattrs(&self, ino: u64) {
+        let mut neg = self.linux_xattr_neg_cache.lock().unwrap();
+        if neg.len() >= MAX_LINUX_XATTR_NEG_CACHE && !neg.contains_key(&ino) {
+            neg.clear();
+        }
+        neg.insert(ino, LINUX_KERNEL_XATTR_ALL_MASK);
+    }
+
+    #[inline]
+    fn has_neg_linux_xattr(&self, ino: u64, bit: u8) -> bool {
+        self.linux_xattr_neg_cache
+            .lock()
+            .unwrap()
+            .get(&ino)
+            .is_some_and(|mask| (mask & bit) != 0)
+    }
+
+    #[inline]
+    fn record_neg_linux_xattr(&self, ino: u64, bit: u8) {
+        let mut neg = self.linux_xattr_neg_cache.lock().unwrap();
+        if neg.len() >= MAX_LINUX_XATTR_NEG_CACHE && !neg.contains_key(&ino) {
+            neg.clear();
+        }
+        *neg.entry(ino).or_insert(0) |= bit;
+    }
+
+    #[inline]
+    fn clear_neg_linux_xattr(&self, ino: u64, bit: u8) {
+        let mut neg = self.linux_xattr_neg_cache.lock().unwrap();
+        if let Some(mask) = neg.get_mut(&ino) {
+            *mask &= !bit;
+            if *mask == 0 {
+                neg.remove(&ino);
+            }
+        }
+    }
+
+    #[inline]
+    fn forget_linux_xattr_neg(&self, inos: &[u64]) {
+        let mut neg = self.linux_xattr_neg_cache.lock().unwrap();
+        for ino in inos {
+            neg.remove(ino);
+        }
     }
 
     // ========================================================================
@@ -7077,19 +7303,29 @@ impl AnymacFs {
     }
 
     /// Drops cached attributes of `ino` without taking the write lock when nothing is cached
-    /// (the common case during streaming writes).
+    /// (the common case during streaming writes), while always bumping `attr_version`.
     #[inline]
     fn invalidate_attr_if_cached(&self, ino: u64) {
-        if self.cache.read().unwrap().has_attr(ino) {
+        let cached = {
+            let cache = self.cache.read().unwrap();
+            cache.bump_attr_version();
+            cache.has_attr(ino)
+        };
+        if cached {
             self.cache.write().unwrap().invalidate_inode(ino);
         }
     }
 
     /// Marks `ino` stale and bumps its remembered size for write-behind `SETATTR`, taking the
-    /// write lock only when needed.
+    /// write lock only when needed, while always bumping `attr_version`.
     #[inline]
     fn record_write_attr_update(&self, ino: u64, end_offset: u64) {
-        if self.cache.read().unwrap().needs_write_update(ino, end_offset) {
+        let needs = {
+            let cache = self.cache.read().unwrap();
+            cache.bump_attr_version();
+            cache.needs_write_update(ino, end_offset)
+        };
+        if needs {
             self.cache.write().unwrap().record_write_size(ino, end_offset);
         }
     }
@@ -7101,19 +7337,22 @@ fn is_virtual_apple_xattr(name: &str) -> bool {
     matches!(name, VIRTUAL_XATTR_CRTIME_NS | VIRTUAL_XATTR_BSD_FLAGS)
 }
 
-/// Linux-only kernel/VFS xattrs probed automatically on writes (`security.capability`),
-/// `ls -l`/`cp` (`security.selinux`, `system.posix_acl_*`) that do not exist on macOS APFS.
+const MAX_LINUX_XATTR_NEG_CACHE: usize = 16_384;
+const LINUX_KERNEL_XATTR_ALL_MASK: u8 = 0b0011_1111;
+
+/// Maps Linux-only kernel/VFS xattrs probed automatically on writes (`security.capability`),
+/// `ls -l`/`cp` (`security.selinux`, `system.posix_acl_*`) to a compact per-inode bitmask bit.
 #[inline]
-fn is_linux_kernel_xattr(name: &str) -> bool {
-    matches!(
-        name,
-        "security.capability"
-            | "security.selinux"
-            | "security.ima"
-            | "security.evm"
-            | "system.posix_acl_access"
-            | "system.posix_acl_default"
-    )
+fn linux_kernel_xattr_bit(name: &str) -> Option<u8> {
+    match name {
+        "security.capability" => Some(1 << 0),
+        "security.selinux" => Some(1 << 1),
+        "security.ima" => Some(1 << 2),
+        "security.evm" => Some(1 << 3),
+        "system.posix_acl_access" => Some(1 << 4),
+        "system.posix_acl_default" => Some(1 << 5),
+        _ => None,
+    }
 }
 
 /// Issues one multiplexed RPC on `conn` and maps every failure to a Linux errno.
@@ -7145,7 +7384,10 @@ struct OrderedBulkGate {
 struct BulkGateState {
     inflight: usize,
     next_seq: u64,
-    waiters: std::collections::BTreeMap<(u64, u64), tokio::sync::oneshot::Sender<()>>,
+    waiters: std::collections::BTreeMap<
+        (u64, u64),
+        (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>),
+    >,
 }
 
 struct BulkGatePermit {
@@ -7181,23 +7423,27 @@ impl OrderedBulkGate {
                 st.next_seq = st.next_seq.wrapping_add(1);
                 let key = (offset, seq);
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                st.waiters.insert(key, tx);
-                Some((key, rx))
+                let granted = Arc::new(AtomicBool::new(false));
+                st.waiters.insert(key, (tx, Arc::clone(&granted)));
+                Some((key, rx, granted))
             }
         };
 
-        if let Some((key, rx)) = maybe_wait {
+        if let Some((key, rx, granted)) = maybe_wait {
             struct CancelGuard {
                 gate: Arc<OrderedBulkGate>,
                 key: (u64, u64),
-                acquired: bool,
+                granted: Arc<AtomicBool>,
+                disarmed: bool,
             }
             impl Drop for CancelGuard {
                 fn drop(&mut self) {
-                    if !self.acquired {
+                    if !self.disarmed {
                         let mut st = self.gate.state.lock().unwrap();
-                        if st.waiters.remove(&self.key).is_none() {
-                            // A slot was already handed off to us before cancellation; pass it on.
+                        if st.waiters.remove(&self.key).is_none()
+                            && self.granted.load(Ordering::Acquire)
+                        {
+                            // A slot was genuinely handed off to us before cancellation; pass it on.
                             OrderedBulkGate::release_locked(&mut st);
                         }
                     }
@@ -7207,10 +7453,11 @@ impl OrderedBulkGate {
             let mut guard = CancelGuard {
                 gate: Arc::clone(self),
                 key,
-                acquired: false,
+                granted,
+                disarmed: false,
             };
             let _ = rx.await;
-            guard.acquired = true;
+            guard.disarmed = true;
         }
 
         BulkGatePermit {
@@ -7224,11 +7471,13 @@ impl OrderedBulkGate {
     }
 
     fn release_locked(st: &mut BulkGateState) {
-        while let Some((_, tx)) = st.waiters.pop_first() {
+        while let Some((_, (tx, granted))) = st.waiters.pop_first() {
             if tx.send(()).is_ok() {
+                granted.store(true, Ordering::Release);
                 return;
             }
-            // Waiter dropped before receiving; try the next one.
+            // Waiter dropped its receiver before receiving; `granted` stays `false`, so its
+            // `CancelGuard::drop` will not double-release. Try the next waiter.
         }
         st.inflight = st.inflight.saturating_sub(1);
     }
@@ -8514,10 +8763,21 @@ mod tests {
             FuseReply::Ok
         ));
 
-        // Linux-only security.capability probe returns ENODATA locally (cache hit, 0 RPC).
+        // Pre-existing on-disk inodes probe the guest for Linux system xattrs instead of
+        // masking persisted attributes across mounts.
         hdr.opcode = FUSE_GETXATTR;
         let gx_hdr = FuseGetxattrIn { size: 0, padding: 0 };
         let cap_body = [as_bytes(&gx_hdr), b"security.capability\0"].concat();
+        assert!(matches!(
+            fs.dispatch(&hdr, &cap_body, &mut resp, &mut scratch).await,
+            FuseReply::Ok
+        ));
+        let cap_out = read_pod::<FuseGetxattrOut>(&resp).unwrap();
+        assert_eq!(cap_out.size, 3);
+
+        // Once an inode is negatively cached (e.g. newly created or after guest ENODATA),
+        // subsequent security.capability probes short-circuit locally (cache hit, 0 RPC).
+        fs.mark_new_inode_no_linux_xattrs(FUSE_ROOT_ID);
         let hits_before = counters.snapshot().cache_hits;
         assert!(matches!(
             fs.dispatch(&hdr, &cap_body, &mut resp, &mut scratch).await,
@@ -11751,5 +12011,439 @@ mod tests {
             FuseReply::Errno(e) if e == libc::EROFS
         ));
         assert_eq!(agent.count(Opcode::Fallocate), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ordered_bulk_gate_concurrent_cancellation_preserves_inflight_invariant() {
+        let limit = 2usize;
+        let gate = OrderedBulkGate::new(limit);
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        // 1. Targeted race: cancel a waiting task right as the holder drops its permit.
+        for round in 0..400u64 {
+            let p1 = gate.acquire(0, 64 * 1024).await;
+            let p2 = gate.acquire(64 * 1024, 64 * 1024).await;
+
+            let g_wait = Arc::clone(&gate);
+            let waiter = tokio::spawn(async move {
+                let _p = g_wait.acquire(128 * 1024 + round, 64 * 1024).await;
+                tokio::task::yield_now().await;
+            });
+            let g_wait2 = Arc::clone(&gate);
+            let waiter2 = tokio::spawn(async move {
+                let _p = g_wait2.acquire(256 * 1024 + round, 64 * 1024).await;
+            });
+
+            // Let both waiters enqueue.
+            tokio::task::yield_now().await;
+            // Race cancellation of waiter 1 against releasing p1 and p2.
+            waiter.abort();
+            drop(p1);
+            drop(p2);
+            let _ = waiter.await;
+            waiter2.await.unwrap();
+
+            let st = gate.state.lock().unwrap();
+            assert_eq!(st.inflight, 0, "inflight drifted on round {round}");
+            assert!(st.waiters.is_empty(), "waiters leaked on round {round}");
+        }
+
+        // 2. High-concurrency stress with random timeouts/cancellations and normal holders.
+        let mut tasks = Vec::new();
+        for tid in 0..16u64 {
+            let g = Arc::clone(&gate);
+            let act = Arc::clone(&active);
+            let max_s = Arc::clone(&max_seen);
+            tasks.push(tokio::spawn(async move {
+                for iter in 0..120u64 {
+                    let off = ((tid * 17 + iter * 31) % 64) * 64 * 1024;
+                    if (tid + iter) % 3 == 0 {
+                        // Frequently cancel mid-wait via 0/1ms timeout.
+                        let _ = tokio::time::timeout(
+                            Duration::from_micros(((tid + iter) % 50) * 5),
+                            g.acquire(off, 64 * 1024),
+                        )
+                        .await;
+                    } else {
+                        let _permit = g.acquire(off, 64 * 1024).await;
+                        let cur = act.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_s.fetch_max(cur, Ordering::AcqRel);
+                        assert!(cur <= limit, "concurrency {cur} exceeded gate limit {limit}");
+                        tokio::task::yield_now().await;
+                        act.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(max_seen.load(Ordering::Acquire) <= limit);
+        let st = gate.state.lock().unwrap();
+        assert_eq!(st.inflight, 0, "inflight must return to 0 after concurrent cancellation stress");
+        assert!(st.waiters.is_empty(), "waiters must be empty after stress");
+    }
+
+    #[tokio::test]
+    async fn serve_readdir_from_prefetch_does_not_overwrite_newer_inode_attrs() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("d/target.bin", b"1234");
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Lookup `d` and `d/target.bin`.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"d\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let dir_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_LOOKUP, dir_ino, 2), b"target.bin\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let file_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+
+        // Open `d` so `OpenDir` captures a DirPrefetch with the old size=4 snapshot.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPENDIR, dir_ino, 3),
+                as_bytes(&FuseOpenIn::default()),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let dh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+
+        // Case 1: SETATTR updates file size to 4096 AFTER OPENDIR snapshot was taken.
+        let mut sa = FuseSetattrIn::default();
+        sa.valid = FATTR_SIZE;
+        sa.size = 4096;
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_SETATTR, file_ino, 4), as_bytes(&sa), &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let after_setattr = fs
+            .cache
+            .read()
+            .unwrap()
+            .get_attr(file_ino, Instant::now())
+            .expect("SETATTR must cache updated attr");
+        assert_eq!(after_setattr.size, 4096);
+
+        // Now serve READDIRPLUS from the pre-SETATTR DirPrefetch: must NOT overwrite size=4096 with size=4.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_READDIRPLUS, dir_ino, 5),
+                as_bytes(&FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 4096,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let cached_after_rdp = fs
+            .cache
+            .read()
+            .unwrap()
+            .get_attr(file_ino, Instant::now())
+            .expect("updated attr must remain in cache");
+        assert_eq!(
+            cached_after_rdp.size, 4096,
+            "serve_readdir_from_prefetch must not overwrite newer SETATTR size with stale snapshot"
+        );
+
+        // Case 2: WRITE marks cached attr stale; re-reading from prefetch must NOT revive stale size=4.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, file_ino, 6),
+                as_bytes(&FuseOpenIn {
+                    flags: libc::O_RDWR as u32,
+                    open_flags: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let fh = read_pod::<FuseOpenOut>(&resp).unwrap().fh;
+        let wr_in = FuseWriteIn {
+            fh,
+            offset: 4096,
+            size: 8,
+            ..Default::default()
+        };
+        let wr_body = [as_bytes(&wr_in), b"abcdefgh"].concat();
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_WRITE, file_ino, 7), &wr_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert!(
+            fs.cache.read().unwrap().get_attr(file_ino, Instant::now()).is_none(),
+            "WRITE must mark cached attr stale"
+        );
+
+        // Rewind READDIRPLUS on the same dh (serving from the old prefetch): attr must stay stale.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_READDIRPLUS, dir_ino, 8),
+                as_bytes(&FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 4096,
+                    ..Default::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(
+            fs.cache.read().unwrap().get_attr(file_ino, Instant::now()).is_none(),
+            "serve_readdir_from_prefetch must not revive a stale attr after WRITE"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_linux_sys_xattr_survives_remount_and_neg_caches_per_inode() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        agent.seed("with_cap.bin", b"elf");
+        agent.seed("plain.bin", b"txt");
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // Mount 1: persist `security.capability` and `system.posix_acl_access` on `with_cap.bin`.
+        let fs1 = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+        assert!(matches!(
+            fs1.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 1), b"with_cap.bin\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino1 = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        let cap_val = b"\x01\x00\x00\x02cap";
+        let sx_cap = [
+            as_bytes(&FuseSetxattrInCompat {
+                size: cap_val.len() as u32,
+                flags: 0,
+            }),
+            b"security.capability\0",
+            cap_val,
+        ]
+        .concat();
+        assert!(matches!(
+            fs1.dispatch(&make_hdr(FUSE_SETXATTR, ino1, 2), &sx_cap, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let acl_val = b"acl_blob";
+        let sx_acl = [
+            as_bytes(&FuseSetxattrInCompat {
+                size: acl_val.len() as u32,
+                flags: 0,
+            }),
+            b"system.posix_acl_access\0",
+            acl_val,
+        ]
+        .concat();
+        assert!(matches!(
+            fs1.dispatch(&make_hdr(FUSE_SETXATTR, ino1, 3), &sx_acl, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        drop(fs1);
+
+        // Mount 2 (fresh mount instance): persisted system xattrs must still be readable!
+        let fs2 = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+        agent.reset_counts();
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 10), b"with_cap.bin\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino2_cap = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        let gx_read = FuseGetxattrIn { size: 64, padding: 0 };
+        let cap_probe = [as_bytes(&gx_read), b"security.capability\0"].concat();
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, ino2_cap, 11), &cap_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), cap_val);
+
+        let acl_probe = [as_bytes(&gx_read), b"system.posix_acl_access\0"].concat();
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, ino2_cap, 12), &acl_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), acl_val);
+
+        // Pre-existing file without system xattr: first probe hits guest (ENODATA), second hits neg cache (0 RPC).
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 13), b"plain.bin\0", &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let ino2_plain = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        let rpc_before = agent.count(Opcode::Getxattr);
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, ino2_plain, 14), &cap_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+        assert_eq!(agent.count(Opcode::Getxattr), rpc_before + 1);
+
+        let hits_before = fs2.counters().snapshot().cache_hits;
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, ino2_plain, 15), &cap_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+        assert_eq!(
+            agent.count(Opcode::Getxattr),
+            rpc_before + 1,
+            "second probe on same inode must hit per-inode negative cache"
+        );
+        assert_eq!(fs2.counters().snapshot().cache_hits, hits_before + 1);
+
+        // Newly created file (O_EXCL) short-circuits immediately (0 RPC), and SETXATTR clears neg cache.
+        let cr_in = FuseCreateIn {
+            flags: (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        };
+        let cr_body = [as_bytes(&cr_in), b"fresh.bin\0"].concat();
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_CREATE, FUSE_ROOT_ID, 16), &cr_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let fresh_ino = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        let rpc_before_fresh = agent.count(Opcode::Getxattr);
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, fresh_ino, 17), &cap_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::ENODATA
+        ));
+        assert_eq!(agent.count(Opcode::Getxattr), rpc_before_fresh);
+
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_SETXATTR, fresh_ino, 18), &sx_cap, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert!(matches!(
+            fs2.dispatch(&make_hdr(FUSE_GETXATTR, fresh_ino, 19), &cap_probe, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        assert_eq!(resp.as_slice(), cap_val);
+    }
+
+    #[tokio::test]
+    async fn batch_create_and_unlink_failures_invalidate_host_cache() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let fs = make_mock_fs(&agent, FuseMountConfig::default(), &[test_volume()]).await;
+        let now = Instant::now();
+
+        // 1. CreateWriteCloseBatcher failure cleanup: removes InodeTable path, MetadataCache entry,
+        //    and parent directory listing/completeness cache.
+        let parent_ino = FUSE_ROOT_ID;
+        let (child_ino, _) = fs
+            .inodes
+            .write()
+            .unwrap()
+            .lookup_or_insert(1, "failed_create.txt", true);
+        let attr = StatAttr {
+            ino: child_ino,
+            size: 12,
+            mode: 0o100644,
+            nlink: 1,
+            ..Default::default()
+        };
+        {
+            let mut c = fs.cache.write().unwrap();
+            let tok = c.listing_token();
+            c.mark_dir_complete(parent_ino, HashSet::new(), tok, now);
+            c.record_created(parent_ino, "failed_create.txt", child_ino, attr, now);
+        }
+        assert_eq!(fs.inodes.read().unwrap().ino_for_path(1, "failed_create.txt"), Some(child_ino));
+        assert!(fs.cache.read().unwrap().get_dentry(parent_ino, "failed_create.txt", now).is_some());
+        assert!(fs.cache.read().unwrap().is_dir_complete(parent_ino, now));
+
+        let create_item = PendingCreateWriteCloseItem {
+            vol_id: 1,
+            parent_ino,
+            child_ino,
+            rel_path: "failed_create.txt".to_string(),
+            mode: 0o644,
+            proto_flags: PROTO_O_RDWR | PROTO_O_CREAT,
+            write_close_flags: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            pw: None,
+            enqueue_epoch: 0,
+            _wc_guard: fs.inflight_write_closes.enter(child_ino),
+            _parent_guard: fs.inflight_parent_creates.enter(parent_ino),
+        };
+        CreateWriteCloseBatcher::invalidate_failed_item(&fs.inodes, &fs.cache, &create_item);
+        assert_eq!(fs.inodes.read().unwrap().ino_for_path(1, "failed_create.txt"), None);
+        assert!(fs.cache.read().unwrap().get_dentry(parent_ino, "failed_create.txt", now).is_none());
+        assert!(fs.cache.read().unwrap().get_attr(child_ino, now).is_none());
+        assert!(!fs.cache.read().unwrap().is_dir_complete(parent_ino, now));
+
+        // 2. UnlinkBatcher failure cleanup: clears negative cache for child and invalidates parent
+        //    directory listing/completeness cache so subsequent lookups re-query guest.
+        {
+            let mut c = fs.cache.write().unwrap();
+            let tok = c.listing_token();
+            let names: HashSet<String> = ["other.txt"].into_iter().map(String::from).collect();
+            assert!(c.mark_dir_complete(parent_ino, names, tok, now));
+            c.insert_negative(parent_ino, "still_there.txt", now);
+        }
+        assert!(fs.cache.read().unwrap().is_negative(parent_ino, "still_there.txt", now));
+        assert!(fs.cache.read().unwrap().dir_lacks(parent_ino, "still_there.txt", now));
+
+        let unlink_item = PendingUnlinkItem {
+            vol_id: 1,
+            parent_ino,
+            rel_path: "still_there.txt".to_string(),
+            _parent_guard: fs.inflight_parent_unlinks.enter(parent_ino),
+        };
+        UnlinkBatcher::invalidate_failed_item(&fs.cache, &unlink_item);
+        assert!(!fs.cache.read().unwrap().is_negative(parent_ino, "still_there.txt", now));
+        assert!(!fs.cache.read().unwrap().dir_lacks(parent_ino, "still_there.txt", now));
+        assert!(!fs.cache.read().unwrap().is_dir_complete(parent_ino, now));
     }
 }

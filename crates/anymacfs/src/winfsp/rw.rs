@@ -23,7 +23,7 @@ use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anymacfs_proto::control::MountedVolume;
@@ -55,11 +55,15 @@ use crate::fuse::{
 };
 use crate::net::pool::AgentPool;
 use crate::winfsp::core::{
-    build_marker_index, cache_path_key, compute_volume_serial_from_uuid, copy_sd_bytes,
-    is_case_only_rename, is_valid_set_filetime, parse_drive_letter_spec, resolve_marker_start_idx,
-    rpc_error_to_ntstatus, split_parent_child, stat_attr_to_file_info,
-    stat_attr_to_win_attributes, CachedDirSnapshot, CachedWinDirEntry, MetaLookup, RwMetaCache,
-    ALLOCATION_UNIT, FALLBACK_SELF_RELATIVE_SD, MAX_WIN_COMPONENT_WCHARS, STATUS_NOT_SAME_DEVICE,
+    build_marker_index, cache_path_key, clear_active_mount_handles,
+    compute_volume_serial_from_uuid, copy_sd_bytes, dangling_symlink_stat_attr,
+    is_case_only_rename, is_valid_set_filetime, normalize_mount_registry_key,
+    parse_drive_letter_spec, register_active_mount_handle, resolve_marker_start_idx,
+    resolve_symlink_chain, rpc_error_to_ntstatus, split_parent_child, stat_attr_to_file_info,
+    stat_attr_to_win_attributes, ActiveMountHandleGuard, CachedDirSnapshot, CachedWinDirEntry,
+    DirChildLookup, ExplicitMtimeTracker, MetaLookup, OpenGuestHandle, PendingCreateSlot,
+    PendingCreateState, ResolvedSymlink, RwMetaCache, ALLOCATION_UNIT, FALLBACK_SELF_RELATIVE_SD,
+    MAX_WIN_COMPONENT_WCHARS, STATUS_NOT_SAME_DEVICE,
 };
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_CLEANUP_DELETE, FSP_FILE_SYSTEM,
@@ -67,9 +71,8 @@ use crate::winfsp::ffi::{
     FSP_FSCTL_VOLUME_INFO, FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
     FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
-    FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY, FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY,
-    FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
-    FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
+    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
@@ -211,14 +214,6 @@ enum ResolvedTarget {
     },
 }
 
-/// Open guest file handle tracked inside [`RwFileContext`].
-#[derive(Debug, Clone, Copy)]
-struct OpenGuestHandle {
-    vol_id: u32,
-    fh: u64,
-    writable: bool,
-}
-
 /// Coalesced sequential write buffer and bounded async in-flight write pipeline per handle.
 struct WritePipeline {
     buf: Vec<u8>,
@@ -245,22 +240,20 @@ impl WritePipeline {
     }
 }
 
-/// State of a deferred small-file create (`cb_create` -> `cb_write(<=64KiB)` -> `cb_cleanup`).
-enum PendingCreateState {
-    Pending {
-        vol_id: u32,
-        rel_path: String,
-        mode: u32,
-        buf: Vec<u8>,
-        mtime_sec: i64,
+/// Outcome of resolving a symlink inside a mounted R/W volume.
+#[derive(Debug, Clone)]
+enum RwSymlinkResolution {
+    /// Symlink resolved cleanly to a non-symlink target inside the same volume.
+    Target {
+        target_rel: String,
+        target_attr: StatAttr,
+        is_dir: bool,
     },
-    Materialized(OpenGuestHandle),
-    Submitted,
-    Discarded,
-}
-
-struct PendingCreateSlot {
-    state: Mutex<PendingCreateState>,
+    /// Dangling, cyclic, escaping, or depth-exceeded symlink exposed as a read-only regular file.
+    Dangling {
+        fallback_attr: StatAttr,
+        link_text: String,
+    },
 }
 
 struct QueuedCreateItem {
@@ -555,17 +548,29 @@ struct RwFileContext {
     target: RwLock<ResolvedTarget>,
     is_dir: bool,
     is_symlink: bool,
+    /// `true` when this handle represents a dangling/cyclic/depth-exceeded symlink exposed as a
+    /// read-only regular file whose payload is the raw link target string.
+    dangling_symlink: bool,
+    /// Resolved in-volume target relative path for a live symlink (used for data I/O while
+    /// `target` retains the symlink's own path for delete/rename).
+    symlink_target_rel: Option<String>,
     open_handle: Mutex<Option<OpenGuestHandle>>,
     cached_attr: RwLock<Option<StatAttr>>,
     dirty: AtomicBool,
+    explicit_mtime: ExplicitMtimeTracker,
     dir_cache: Mutex<Option<Arc<CachedDirSnapshot>>>,
     prefetch: Option<Arc<HandleReadPrefetch>>,
     write_epoch: Arc<AtomicU64>,
     write_pipe: Mutex<WritePipeline>,
     pending_create: Option<Arc<PendingCreateSlot>>,
     /// Immutable inline payload for read-only opens that hit recently-created small files
-    /// (prevents Windows Defender / AV post-close scans from stalling `OP_BATCH_CREATE_WRITE_CLOSE`).
+    /// (prevents Windows Defender / AV post-close scans from stalling `OP_BATCH_CREATE_WRITE_CLOSE`)
+    /// or dangling/cyclic symlinks exposing raw link target bytes.
     inline_read_data: Option<Arc<Vec<u8>>>,
+    /// RAII handle tracker for `/api/v1/mount/busy`. Released immediately at `cb_cleanup`
+    /// (when the user process closes its handle, even if Windows Cache Manager defers `cb_close`),
+    /// with `Drop` as an additional safety net.
+    active_handle: Mutex<Option<ActiveMountHandleGuard>>,
 }
 
 impl RwFileContext {
@@ -574,21 +579,49 @@ impl RwFileContext {
             target: RwLock::new(target),
             is_dir: true,
             is_symlink: false,
+            dangling_symlink: false,
+            symlink_target_rel: None,
             open_handle: Mutex::new(None),
             cached_attr: RwLock::new(attr),
             dirty: AtomicBool::new(false),
+            explicit_mtime: ExplicitMtimeTracker::new(),
             dir_cache: Mutex::new(None),
             prefetch: None,
             write_epoch: Arc::new(AtomicU64::new(0)),
             write_pipe: Mutex::new(WritePipeline::default()),
             pending_create: None,
             inline_read_data: None,
+            active_handle: Mutex::new(None),
         }
     }
 
+    fn new_dir_symlink(target: ResolvedTarget, target_attr: StatAttr, target_rel: String) -> Self {
+        Self {
+            target: RwLock::new(target),
+            is_dir: true,
+            is_symlink: true,
+            dangling_symlink: false,
+            symlink_target_rel: Some(target_rel),
+            open_handle: Mutex::new(None),
+            cached_attr: RwLock::new(Some(target_attr)),
+            dirty: AtomicBool::new(false),
+            explicit_mtime: ExplicitMtimeTracker::new(),
+            dir_cache: Mutex::new(None),
+            prefetch: None,
+            write_epoch: Arc::new(AtomicU64::new(0)),
+            write_pipe: Mutex::new(WritePipeline::default()),
+            pending_create: None,
+            inline_read_data: None,
+            active_handle: Mutex::new(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_file(
         target: ResolvedTarget,
         is_symlink: bool,
+        dangling_symlink: bool,
+        symlink_target_rel: Option<String>,
         open_handle: Option<OpenGuestHandle>,
         attr: Option<StatAttr>,
         prefetch: Arc<HandleReadPrefetch>,
@@ -599,16 +632,43 @@ impl RwFileContext {
             target: RwLock::new(target),
             is_dir: false,
             is_symlink,
+            dangling_symlink,
+            symlink_target_rel,
             open_handle: Mutex::new(open_handle),
             cached_attr: RwLock::new(attr),
             dirty: AtomicBool::new(false),
+            explicit_mtime: ExplicitMtimeTracker::new(),
             dir_cache: Mutex::new(None),
             prefetch: Some(prefetch),
             write_epoch: Arc::new(AtomicU64::new(0)),
             write_pipe: Mutex::new(WritePipeline::default()),
             pending_create,
             inline_read_data,
+            active_handle: Mutex::new(None),
         }
+    }
+
+    #[inline]
+    fn release_active_handle(&self) {
+        let _ = self
+            .active_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Returns the path to use for data/metadata I/O (resolved symlink target when live,
+    /// otherwise the handle's own relative path). Delete/rename always use `snapshot_target()`.
+    #[inline]
+    fn io_rel_path<'a>(&'a self, own_rel_path: &'a str) -> &'a str {
+        self.symlink_target_rel.as_deref().unwrap_or(own_rel_path)
+    }
+
+    /// Returns `true` when deleting this handle should invoke `rmdir` rather than `unlink`.
+    /// Symlinks pointing to directories MUST always be unlinked so the target directory is never removed.
+    #[inline]
+    fn should_remove_as_dir(&self) -> bool {
+        self.is_dir && !self.is_symlink
     }
 
     fn snapshot_target(&self) -> ResolvedTarget {
@@ -622,8 +682,38 @@ impl RwFileContext {
         *self.target.write().unwrap_or_else(|e| e.into_inner()) = new_target;
     }
 
+    /// Adopts a guest handle materialized in `pending_create` (e.g. by external
+    /// `sync_pending_path`/`sync_pending_dir`/`materialize_all_pending`) into `self.open_handle`
+    /// at most once so it is never leaked or double-released.
+    fn adopt_materialized_handle(&self) -> Option<OpenGuestHandle> {
+        let mut guard = self.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = *guard {
+            return Some(h);
+        }
+        if let Some(ref slot) = self.pending_create {
+            if let Some(h) = slot.take_materialized_handle() {
+                *guard = Some(h);
+                return Some(h);
+            }
+        }
+        None
+    }
+
     fn current_handle(&self) -> Option<OpenGuestHandle> {
-        *self.open_handle.lock().unwrap_or_else(|e| e.into_inner())
+        self.adopt_materialized_handle()
+    }
+
+    /// Takes ownership of the open guest handle (including any externally materialized
+    /// deferred-create handle) at most once for final `OP_WRITE_CLOSE` or `OP_RELEASE`.
+    fn take_handle(&self) -> Option<OpenGuestHandle> {
+        let mut guard = self.open_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.take() {
+            return Some(h);
+        }
+        if let Some(ref slot) = self.pending_create {
+            return slot.take_materialized_handle();
+        }
+        None
     }
 
     fn get_cached_attr(&self) -> Option<StatAttr> {
@@ -634,7 +724,12 @@ impl RwFileContext {
         *self.cached_attr.write().unwrap_or_else(|e| e.into_inner()) = Some(attr);
     }
 
-    fn update_cached_write(&self, new_end: u64, mtime_sec: i64) -> Option<StatAttr> {
+    fn update_cached_write(
+        &self,
+        new_end: u64,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+    ) -> Option<StatAttr> {
         let mut g = self.cached_attr.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut attr) = *g {
             if new_end > attr.size {
@@ -642,9 +737,9 @@ impl RwFileContext {
                 attr.blocks = new_end.div_ceil(512);
             }
             attr.mtime_sec = mtime_sec;
-            attr.mtime_nsec = 0;
+            attr.mtime_nsec = mtime_nsec;
             attr.ctime_sec = mtime_sec;
-            attr.ctime_nsec = 0;
+            attr.ctime_nsec = mtime_nsec;
             Some(*attr)
         } else {
             None
@@ -682,6 +777,7 @@ pub struct WinFspRwFs {
     create_batcher: Arc<WinCreateBatcher>,
     release_batcher: Arc<WinReleaseBatcher>,
     next_synth_ino: AtomicU64,
+    mount_key: OnceLock<String>,
 }
 
 impl WinFspRwFs {
@@ -749,7 +845,23 @@ impl WinFspRwFs {
             create_batcher,
             release_batcher,
             next_synth_ino: AtomicU64::new(0x4000_0000_0000_0000),
+            mount_key: OnceLock::new(),
         }
+    }
+
+    fn set_mount_point(&self, mount_point: &Path) {
+        let _ = self
+            .mount_key
+            .set(normalize_mount_registry_key(mount_point));
+    }
+
+    fn box_context(&self, ctx: Box<RwFileContext>) -> *mut c_void {
+        if let Some(key) = self.mount_key.get() {
+            let pid = self.lib.current_operation_pid();
+            *ctx.active_handle.lock().unwrap_or_else(|e| e.into_inner()) =
+                register_active_mount_handle(key, pid);
+        }
+        Box::into_raw(ctx) as *mut c_void
     }
 
     fn shutdown_flush(&self) {
@@ -860,12 +972,15 @@ impl WinFspRwFs {
     }
 
     /// Materializes a deferred `PendingCreateSlot` into a real open guest handle and flushes
-    /// any buffered initial bytes synchronously.
-    fn materialize_slot(&self, slot: &PendingCreateSlot) -> Result<Option<OpenGuestHandle>, NTSTATUS> {
+    /// any buffered initial bytes synchronously. Ownership of the resulting `OpenGuestHandle`
+    /// remains inside `PendingCreateState::Materialized(Some(handle))` until claimed once by
+    /// the owning `RwFileContext` (via `adopt_materialized_handle` / `take_handle`).
+    fn materialize_slot(&self, slot: &PendingCreateSlot) -> Result<(), NTSTATUS> {
         let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *st {
-            PendingCreateState::Materialized(h) => Ok(Some(*h)),
-            PendingCreateState::Submitted | PendingCreateState::Discarded => Ok(None),
+            PendingCreateState::Materialized(_)
+            | PendingCreateState::Submitted
+            | PendingCreateState::Discarded => Ok(()),
             PendingCreateState::Pending {
                 vol_id,
                 rel_path,
@@ -883,27 +998,40 @@ impl WinFspRwFs {
                     fh: resp.fh,
                     writable: true,
                 };
+                let mut write_err = None;
                 if !data.is_empty() {
                     let mut resp_buf = Vec::new();
                     let mut off = 0usize;
                     while off < data.len() {
                         let end = (off + MAX_IO_CHUNK).min(data.len());
-                        let written =
-                            self.rpc_write(v, resp.fh, off as u64, &data[off..end], &mut resp_buf)?
-                                as usize;
-                        if written == 0 {
-                            break;
+                        match self.rpc_write(v, resp.fh, off as u64, &data[off..end], &mut resp_buf)
+                        {
+                            Ok(written) => {
+                                let w = written as usize;
+                                if w == 0 {
+                                    break;
+                                }
+                                off += w;
+                            }
+                            Err(e) => {
+                                write_err = Some(e);
+                                break;
+                            }
                         }
-                        off += written;
                     }
                 }
-                *st = PendingCreateState::Materialized(handle);
+                // Always store `Some(handle)` even if initial write failed so the owning
+                // `RwFileContext` releases the guest FD on close without leaking it.
+                *st = PendingCreateState::Materialized(Some(handle));
                 drop(st);
                 self.active_pending
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&(v, cache_path_key(&path)));
-                Ok(Some(handle))
+                match write_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -1101,6 +1229,113 @@ impl WinFspRwFs {
         Ok(info)
     }
 
+    /// Resolves a symlink inside `(vol_id, link_rel_path)` up to `MAX_SYMLINK_DEPTH` hops.
+    /// Returns either the resolved in-volume target or a safe read-only dangling fallback.
+    fn resolve_symlink(
+        &self,
+        vol_id: u32,
+        link_rel_path: &str,
+        link_attr: &StatAttr,
+    ) -> RwSymlinkResolution {
+        match resolve_symlink_chain(
+            link_rel_path,
+            false,
+            |p| self.rpc_readlink(vol_id, p).ok(),
+            |p| self.lookup_cached(vol_id, p).ok(),
+            |a| FileKind::from_mode(a.mode) == Some(FileKind::Symlink),
+        ) {
+            ResolvedSymlink::Target { target_rel, target } => {
+                let is_dir = FileKind::from_mode(target.mode) == Some(FileKind::Directory);
+                RwSymlinkResolution::Target {
+                    target_rel,
+                    target_attr: target,
+                    is_dir,
+                }
+            }
+            ResolvedSymlink::Dangling { link_text } => {
+                let fallback_attr = dangling_symlink_stat_attr(link_attr, link_text.len() as u64);
+                RwSymlinkResolution::Dangling {
+                    fallback_attr,
+                    link_text,
+                }
+            }
+        }
+    }
+
+    /// Resolves effective exposed `(StatAttr, effective_read_only)` for a looked-up entry.
+    /// Non-symlinks pass through immediately with zero extra RPCs.
+    fn effective_entry_attr(
+        &self,
+        vol_id: u32,
+        rel_path: &str,
+        attr: StatAttr,
+        read_only: bool,
+    ) -> (StatAttr, bool) {
+        if FileKind::from_mode(attr.mode) != Some(FileKind::Symlink) {
+            return (attr, read_only);
+        }
+        match self.resolve_symlink(vol_id, rel_path, &attr) {
+            RwSymlinkResolution::Target { target_attr, .. } => (target_attr, read_only),
+            RwSymlinkResolution::Dangling { fallback_attr, .. } => (fallback_attr, true),
+        }
+    }
+
+    /// Looks up `child_name` inside `(vol_id, dir_rel)`, preserving exact on-disk casing
+    /// (Windows-sanitized) from cached directory snapshots and falling back to a case-insensitive
+    /// directory scan on case-sensitive macOS volumes when direct `OP_LOOKUP` returns `ENOENT`.
+    ///
+    /// Returns `(sanitized_display_name, disk_child_rel_path, raw_lstat_attr)`.
+    fn lookup_child_in_dir(
+        &self,
+        vol_id: u32,
+        dir_rel: &str,
+        read_only: bool,
+        child_name: &str,
+    ) -> Result<(String, String, StatAttr), NTSTATUS> {
+        let now = Instant::now();
+        match self
+            .meta_cache
+            .lookup_child_in_cached_dir(vol_id, dir_rel, child_name, now)
+        {
+            DirChildLookup::Hit(display_name, attr) => {
+                self.counters.inc_cache_hits();
+                let disk_posix = unsanitize_windows_name(&display_name);
+                let child_rel =
+                    join_rel_path(dir_rel, &disk_posix).map_err(posix_errno_to_ntstatus)?;
+                return Ok((display_name, child_rel, attr));
+            }
+            DirChildLookup::NotFound => {
+                self.counters.inc_cache_hits();
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
+            DirChildLookup::Miss => {}
+        }
+
+        // Always load the parent directory snapshot on cache miss so `GetDirInfoByName` returns
+        // the true on-disk filename casing on both case-insensitive APFS (where a direct
+        // `rpc_lookup` would succeed with the caller's mismatched casing, e.g. after a case-only
+        // rename) and case-sensitive APFS volumes.
+        let dir_target = ResolvedTarget::VolumePath {
+            vol_id,
+            rel_path: dir_rel.to_string(),
+            read_only,
+        };
+        if let Ok(snap) = self.load_dir_snapshot(&dir_target, None) {
+            if let Some((display_name, attr)) = snap.lookup_child_case_insensitive(child_name) {
+                let disk_posix = unsanitize_windows_name(&display_name);
+                let disk_rel =
+                    join_rel_path(dir_rel, &disk_posix).map_err(posix_errno_to_ntstatus)?;
+                return Ok((display_name, disk_rel, attr));
+            }
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+
+        let posix_child = unsanitize_windows_name(child_name);
+        let child_rel = join_rel_path(dir_rel, &posix_child).map_err(posix_errno_to_ntstatus)?;
+        self.lookup_cached(vol_id, &child_rel)
+            .map(|attr| (sanitize_windows_name(&posix_child), child_rel, attr))
+    }
+
     fn rpc_write_close(
         &self,
         vol_id: u32,
@@ -1108,6 +1343,7 @@ impl WinFspRwFs {
         offset: u64,
         data: &[u8],
         mtime_sec: i64,
+        mtime_nsec: u32,
     ) -> Result<(), NTSTATUS> {
         let mut flags = WRITE_CLOSE_SET_MTIME;
         if !data.is_empty() {
@@ -1119,7 +1355,7 @@ impl WinFspRwFs {
             offset,
             flags,
             mtime_sec,
-            mtime_nsec: 0,
+            mtime_nsec,
         }
         .encode();
         let conn = self.pool.write_conn_for_size(data.len());
@@ -1605,14 +1841,18 @@ impl WinFspRwFs {
         ctx: &RwFileContext,
         need_writable: bool,
     ) -> Result<OpenGuestHandle, NTSTATUS> {
-        // Materialize deferred small-file create first if present.
+        if ctx.dangling_symlink {
+            return Err(if need_writable {
+                STATUS_MEDIA_WRITE_PROTECTED
+            } else {
+                STATUS_OBJECT_NAME_NOT_FOUND
+            });
+        }
+
+        // Materialize deferred small-file create first if present, then adopt handle once.
         if let Some(ref slot) = ctx.pending_create {
-            if let Some(h) = self.materialize_slot(slot)? {
-                let mut guard = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(h);
-                }
-            }
+            self.materialize_slot(slot)?;
+            ctx.adopt_materialized_handle();
         }
 
         let mut guard = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1635,17 +1875,18 @@ impl WinFspRwFs {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
         }
 
-        self.sync_pending_path(vol_id, &rel_path);
+        let io_rel = ctx.io_rel_path(&rel_path);
+        self.sync_pending_path(vol_id, io_rel);
 
         let flags = if need_writable {
             PROTO_O_RDWR
         } else {
             PROTO_O_RDONLY
         };
-        let resp = self.rpc_open(vol_id, &rel_path, flags, 0)?;
+        let resp = self.rpc_open(vol_id, io_rel, flags, 0)?;
         ctx.set_cached_attr(resp.attr);
         self.meta_cache
-            .insert_attr(vol_id, &rel_path, resp.attr, Instant::now());
+            .insert_attr(vol_id, io_rel, resp.attr, Instant::now());
         let new_handle = OpenGuestHandle {
             vol_id,
             fh: resp.fh,
@@ -1731,12 +1972,15 @@ impl WinFspRwFs {
                 // Non-root directories must report "." and ".." on Windows.
                 let is_mount_root = !self.multi_volume && rel_path.is_empty();
                 if !is_mount_root {
-                    let self_attr = match self_cached_attr {
-                        Some(a) => a,
-                        None => self.lookup_cached(*vol_id, rel_path)?,
+                    let (self_attr, self_ro) = match self_cached_attr {
+                        Some(a) => (a, *read_only),
+                        None => {
+                            let raw = self.lookup_cached(*vol_id, rel_path)?;
+                            self.effective_entry_attr(*vol_id, rel_path, raw, *read_only)
+                        }
                     };
                     let self_info =
-                        stat_attr_to_file_info(&self_attr, *read_only, self.ignore_permissions);
+                        stat_attr_to_file_info(&self_attr, self_ro, self.ignore_permissions);
                     entries.push(CachedWinDirEntry {
                         name_u16: vec![b'.' as u16],
                         file_info: self_info,
@@ -1764,11 +2008,14 @@ impl WinFspRwFs {
                     if name_u16.is_empty() {
                         continue;
                     }
-                    let fi = stat_attr_to_file_info(
-                        &entry.attr,
-                        *read_only,
-                        self.ignore_permissions,
-                    );
+                    let child_rel = if rel_path.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{rel_path}/{}", entry.name)
+                    };
+                    let (eff_attr, eff_ro) =
+                        self.effective_entry_attr(*vol_id, &child_rel, entry.attr, *read_only);
+                    let fi = stat_attr_to_file_info(&eff_attr, eff_ro, self.ignore_permissions);
                     children_by_lower.insert(
                         cache_path_key(&entry.name),
                         (display_name.clone(), entry.attr),
@@ -1887,6 +2134,7 @@ impl WinFspRwHandle {
             .take();
         if let Some(m) = mounted {
             m.teardown();
+            clear_active_mount_handles(&self.mount_point);
             debug!(
                 mount_point = %self.mount_point.display(),
                 "WinFsp R/W volume unmounted"
@@ -1913,6 +2161,7 @@ impl WinFspRwHandle {
                 path: mp.clone(),
                 reason: format!("WinFsp unmount task panicked: {e}"),
             })?;
+            clear_active_mount_handles(&mp);
             debug!(
                 mount_point = %mp.display(),
                 "WinFsp R/W volume unmounted"
@@ -2103,7 +2352,7 @@ fn mount_and_serve_blocking(
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
         | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY;
     if global_read_only {
-        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME | FSP_VOL_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY;
+        flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME;
     }
 
     let mut params = FSP_FSCTL_VOLUME_PARAMS::default();
@@ -2176,6 +2425,9 @@ fn mount_and_serve_blocking(
             PathBuf::from(s)
         }
     };
+    unsafe {
+        (*session_ptr).set_mount_point(&actual_mount_point);
+    }
 
     let thread_count = if cfg.worker_count > 0 {
         cfg.worker_count.min(u32::MAX as usize) as u32
@@ -2345,11 +2597,13 @@ unsafe extern "C" fn cb_get_security_by_name(
                 rel_path,
                 read_only,
             } => {
-                let attr = match session.lookup_cached(vol_id, &rel_path) {
+                let raw_attr = match session.lookup_cached(vol_id, &rel_path) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
-                stat_attr_to_win_attributes(&attr, read_only, session.ignore_permissions)
+                let (eff_attr, eff_ro) =
+                    session.effective_entry_attr(vol_id, &rel_path, raw_attr, read_only);
+                stat_attr_to_win_attributes(&eff_attr, eff_ro, session.ignore_permissions)
             }
         };
 
@@ -2425,7 +2679,7 @@ unsafe extern "C" fn cb_create(
                 Some(attr),
             ));
             unsafe {
-                *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                *p_file_context = session.box_context(ctx);
                 *file_info = stat_attr_to_file_info(&attr, false, session.ignore_permissions);
             }
             return STATUS_SUCCESS;
@@ -2473,15 +2727,12 @@ unsafe extern "C" fn cb_create(
                 blksize: 4096,
                 flags: 0,
             };
-            let slot = Arc::new(PendingCreateSlot {
-                state: Mutex::new(PendingCreateState::Pending {
-                    vol_id,
-                    rel_path: rel_path.clone(),
-                    mode,
-                    buf: Vec::new(),
-                    mtime_sec: now_secs,
-                }),
-            });
+            let slot = Arc::new(PendingCreateSlot::new_pending(
+                vol_id,
+                rel_path.clone(),
+                mode,
+                now_secs,
+            ));
             session
                 .active_pending
                 .write()
@@ -2496,6 +2747,8 @@ unsafe extern "C" fn cb_create(
                     read_only: false,
                 },
                 false,
+                false,
+                None,
                 None,
                 Some(attr),
                 session.new_handle_prefetch(),
@@ -2503,7 +2756,7 @@ unsafe extern "C" fn cb_create(
                 None,
             ));
             unsafe {
-                *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                *p_file_context = session.box_context(ctx);
                 *file_info = stat_attr_to_file_info(&attr, false, session.ignore_permissions);
             }
             return STATUS_SUCCESS;
@@ -2531,6 +2784,8 @@ unsafe extern "C" fn cb_create(
                 read_only: false,
             },
             false,
+            false,
+            None,
             Some(OpenGuestHandle {
                 vol_id,
                 fh: open_resp.fh,
@@ -2542,7 +2797,7 @@ unsafe extern "C" fn cb_create(
             None,
         ));
         unsafe {
-            *p_file_context = Box::into_raw(ctx) as *mut c_void;
+            *p_file_context = session.box_context(ctx);
             *file_info = stat_attr_to_file_info(&open_resp.attr, false, session.ignore_permissions);
         }
         STATUS_SUCCESS
@@ -2586,7 +2841,7 @@ unsafe extern "C" fn cb_open(
                 }
                 let ctx = Box::new(RwFileContext::new_dir(ResolvedTarget::VirtualRoot, None));
                 unsafe {
-                    *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                    *p_file_context = session.box_context(ctx);
                     *file_info = session.virtual_root_file_info();
                 }
                 STATUS_SUCCESS
@@ -2610,8 +2865,187 @@ unsafe extern "C" fn cb_open(
                 };
 
                 let kind = FileKind::from_mode(attr.mode);
-                let is_dir = kind == Some(FileKind::Directory);
                 let is_symlink = kind == Some(FileKind::Symlink);
+
+                if is_symlink {
+                    match session.resolve_symlink(vol_id, &rel_path, &attr) {
+                        RwSymlinkResolution::Target {
+                            target_rel,
+                            target_attr,
+                            is_dir: true,
+                        } => {
+                            if (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
+                                return STATUS_FILE_IS_A_DIRECTORY;
+                            }
+                            let ctx = Box::new(RwFileContext::new_dir_symlink(
+                                ResolvedTarget::VolumePath {
+                                    vol_id,
+                                    rel_path,
+                                    read_only,
+                                },
+                                target_attr,
+                                target_rel,
+                            ));
+                            unsafe {
+                                *p_file_context = session.box_context(ctx);
+                                *file_info = stat_attr_to_file_info(
+                                    &target_attr,
+                                    read_only,
+                                    session.ignore_permissions,
+                                );
+                            }
+                            return STATUS_SUCCESS;
+                        }
+                        RwSymlinkResolution::Target {
+                            target_rel,
+                            target_attr,
+                            is_dir: false,
+                        } => {
+                            if (create_options & FILE_DIRECTORY_FILE) != 0 {
+                                return STATUS_NOT_A_DIRECTORY;
+                            }
+                            let mut final_attr = target_attr;
+                            let mut inline_read_data: Option<Arc<Vec<u8>>> = None;
+                            let mut dangling_fallback = false;
+                            let mut eff_ro = read_only;
+                            let open_handle = if wants_write_data {
+                                session.invalidate_recent_small_data(vol_id, &target_rel, false);
+                                session.sync_pending_path(vol_id, &target_rel);
+                                match session.rpc_open(vol_id, &target_rel, PROTO_O_RDWR, 0) {
+                                    Ok(resp) => {
+                                        final_attr = resp.attr;
+                                        session.meta_cache.insert_attr(
+                                            vol_id,
+                                            &target_rel,
+                                            resp.attr,
+                                            Instant::now(),
+                                        );
+                                        Some(OpenGuestHandle {
+                                            vol_id,
+                                            fh: resp.fh,
+                                            writable: true,
+                                        })
+                                    }
+                                    Err(st) => return st,
+                                }
+                            } else if wants_read_data {
+                                if !wants_delete_on_close {
+                                    if let Some(cached) =
+                                        session.lookup_recent_small_data(vol_id, &target_rel)
+                                    {
+                                        session.counters.inc_cache_hits();
+                                        inline_read_data = Some(cached);
+                                    }
+                                }
+                                if inline_read_data.is_some() {
+                                    None
+                                } else {
+                                    session.sync_pending_path(vol_id, &target_rel);
+                                    match session.rpc_open(vol_id, &target_rel, PROTO_O_RDONLY, 0) {
+                                        Ok(resp) => {
+                                            final_attr = resp.attr;
+                                            session.meta_cache.insert_attr(
+                                                vol_id,
+                                                &target_rel,
+                                                resp.attr,
+                                                Instant::now(),
+                                            );
+                                            Some(OpenGuestHandle {
+                                                vol_id,
+                                                fh: resp.fh,
+                                                writable: false,
+                                            })
+                                        }
+                                        Err(_) => {
+                                            // Target disappeared or is non-openable concurrently:
+                                            // fall back safely to read-only link target text.
+                                            let link_text = session
+                                                .rpc_readlink(vol_id, &rel_path)
+                                                .unwrap_or_default();
+                                            final_attr = dangling_symlink_stat_attr(
+                                                &attr,
+                                                link_text.len() as u64,
+                                            );
+                                            inline_read_data = Some(Arc::new(link_text.into_bytes()));
+                                            dangling_fallback = true;
+                                            eff_ro = true;
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
+                            let ctx = Box::new(RwFileContext::new_file(
+                                ResolvedTarget::VolumePath {
+                                    vol_id,
+                                    rel_path,
+                                    read_only,
+                                },
+                                true,
+                                dangling_fallback,
+                                if dangling_fallback {
+                                    None
+                                } else {
+                                    Some(target_rel)
+                                },
+                                open_handle,
+                                Some(final_attr),
+                                session.new_handle_prefetch(),
+                                None,
+                                inline_read_data,
+                            ));
+                            unsafe {
+                                *p_file_context = session.box_context(ctx);
+                                *file_info = stat_attr_to_file_info(
+                                    &final_attr,
+                                    eff_ro,
+                                    session.ignore_permissions,
+                                );
+                            }
+                            return STATUS_SUCCESS;
+                        }
+                        RwSymlinkResolution::Dangling {
+                            fallback_attr,
+                            link_text,
+                        } => {
+                            if (create_options & FILE_DIRECTORY_FILE) != 0 {
+                                return STATUS_NOT_A_DIRECTORY;
+                            }
+                            if wants_write_data {
+                                return STATUS_MEDIA_WRITE_PROTECTED;
+                            }
+                            let inline_read_data = Some(Arc::new(link_text.into_bytes()));
+                            let ctx = Box::new(RwFileContext::new_file(
+                                ResolvedTarget::VolumePath {
+                                    vol_id,
+                                    rel_path,
+                                    read_only,
+                                },
+                                true,
+                                true,
+                                None,
+                                None,
+                                Some(fallback_attr),
+                                session.new_handle_prefetch(),
+                                None,
+                                inline_read_data,
+                            ));
+                            unsafe {
+                                *p_file_context = session.box_context(ctx);
+                                *file_info = stat_attr_to_file_info(
+                                    &fallback_attr,
+                                    true,
+                                    session.ignore_permissions,
+                                );
+                            }
+                            return STATUS_SUCCESS;
+                        }
+                    }
+                }
+
+                let is_dir = kind == Some(FileKind::Directory);
 
                 if (create_options & FILE_DIRECTORY_FILE) != 0 && !is_dir {
                     return STATUS_NOT_A_DIRECTORY;
@@ -2630,7 +3064,7 @@ unsafe extern "C" fn cb_open(
                         Some(attr),
                     ));
                     unsafe {
-                        *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                        *p_file_context = session.box_context(ctx);
                         *file_info =
                             stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
                     }
@@ -2685,7 +3119,6 @@ unsafe extern "C" fn cb_open(
                                     writable: false,
                                 })
                             }
-                            Err(_) if is_symlink => None,
                             Err(st) => return st,
                         }
                     }
@@ -2700,7 +3133,9 @@ unsafe extern "C" fn cb_open(
                         rel_path,
                         read_only,
                     },
-                    is_symlink,
+                    false,
+                    false,
+                    None,
                     open_handle,
                     Some(final_attr),
                     session.new_handle_prefetch(),
@@ -2708,7 +3143,7 @@ unsafe extern "C" fn cb_open(
                     inline_read_data,
                 ));
                 unsafe {
-                    *p_file_context = Box::into_raw(ctx) as *mut c_void;
+                    *p_file_context = session.box_context(ctx);
                     *file_info = stat_attr_to_file_info(
                         &final_attr,
                         read_only,
@@ -2746,6 +3181,9 @@ unsafe extern "C" fn cb_overwrite(
         if ctx.is_dir {
             return STATUS_FILE_IS_A_DIRECTORY;
         }
+        if ctx.dangling_symlink {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
 
         let ResolvedTarget::VolumePath {
             vol_id,
@@ -2759,8 +3197,10 @@ unsafe extern "C" fn cb_overwrite(
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
-        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        let io_rel = ctx.io_rel_path(&rel_path).to_string();
+        session.invalidate_recent_small_data(vol_id, &io_rel, false);
         ctx.invalidate_read_prefetch();
+        ctx.explicit_mtime.clear();
         if let Err(st) = session.drain_writes(ctx) {
             return st;
         }
@@ -2780,11 +3220,13 @@ unsafe extern "C" fn cb_overwrite(
                     a.size = 0;
                     a.blocks = 0;
                     a.mtime_sec = now_s;
+                    a.mtime_nsec = 0;
                     a.ctime_sec = now_s;
+                    a.ctime_nsec = 0;
                     ctx.set_cached_attr(a);
                     session
                         .meta_cache
-                        .insert_attr(vol_id, &rel_path, a, Instant::now());
+                        .insert_attr(vol_id, &io_rel, a, Instant::now());
                     if !file_info.is_null() {
                         unsafe {
                             *file_info =
@@ -2798,7 +3240,7 @@ unsafe extern "C" fn cb_overwrite(
 
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
         };
 
         let req = SetattrReq {
@@ -2824,7 +3266,7 @@ unsafe extern "C" fn cb_overwrite(
         ctx.set_cached_attr(attr);
         session
             .meta_cache
-            .insert_attr(vol_id, &rel_path, attr, Instant::now());
+            .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -2851,6 +3293,7 @@ unsafe extern "C" fn cb_cleanup(
         session.touch_activity();
 
         let ctx = unsafe { &*(file_context as *const RwFileContext) };
+        ctx.release_active_handle();
         let is_delete = (flags & FSP_CLEANUP_DELETE) != 0 && !session.global_read_only;
 
         // Handle deferred small-file create at Cleanup time.
@@ -2887,6 +3330,8 @@ unsafe extern "C" fn cb_cleanup(
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&(v, cache_path_key(&p)));
+                let (close_mtime_sec, close_mtime_nsec) =
+                    ctx.explicit_mtime.resolve_close_mtime(mt);
                 let mut wc_flags = WRITE_CLOSE_SET_MTIME;
                 if !data.is_empty() {
                     wc_flags |= WRITE_CLOSE_HAS_DATA;
@@ -2899,8 +3344,8 @@ unsafe extern "C" fn cb_cleanup(
                         mode: m,
                         flags: PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL,
                         write_close_flags: wc_flags,
-                        mtime_sec: mt,
-                        mtime_nsec: 0,
+                        mtime_sec: close_mtime_sec,
+                        mtime_nsec: close_mtime_nsec,
                         data,
                     },
                 );
@@ -2938,9 +3383,12 @@ unsafe extern "C" fn cb_cleanup(
             } = delete_target
             {
                 if !read_only && !rel_path.is_empty() {
+                    // Symlinks (even those pointing to directories) must ALWAYS be unlinked at
+                    // their own link path so we never remove the target directory.
+                    let remove_as_dir = ctx.should_remove_as_dir();
                     session.invalidate_recent_small_data(vol_id, &rel_path, ctx.is_dir);
                     session.sync_pending_path(vol_id, &rel_path);
-                    let res = if ctx.is_dir {
+                    let res = if remove_as_dir {
                         session.rpc_rmdir(vol_id, &rel_path)
                     } else {
                         session.rpc_unlink(vol_id, &rel_path)
@@ -2949,7 +3397,7 @@ unsafe extern "C" fn cb_cleanup(
                         debug!(
                             vol_id,
                             rel_path = %rel_path,
-                            is_dir = ctx.is_dir,
+                            is_dir = remove_as_dir,
                             status = st,
                             "delete during WinFsp Cleanup failed"
                         );
@@ -2997,6 +3445,8 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&(v, cache_path_key(&p)));
+                    let (close_mtime_sec, close_mtime_nsec) =
+                        ctx.explicit_mtime.resolve_close_mtime(mt);
                     let mut wc_flags = WRITE_CLOSE_SET_MTIME;
                     if !data.is_empty() {
                         wc_flags |= WRITE_CLOSE_HAS_DATA;
@@ -3008,8 +3458,8 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                             mode: m,
                             flags: PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL,
                             write_close_flags: wc_flags,
-                            mtime_sec: mt,
-                            mtime_nsec: 0,
+                            mtime_sec: close_mtime_sec,
+                            mtime_nsec: close_mtime_nsec,
                             data,
                         },
                     );
@@ -3017,8 +3467,14 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                 }
             }
 
+            // Reclaim any guest handle materialized externally by `sync_pending_path` /
+            // `sync_pending_dir` / `materialize_all_pending` so it is flushed and released
+            // exactly once (never leaked, never double-released).
+            ctx.adopt_materialized_handle();
+
             // Fast path: if only a single small buffered write remains and no inflight tasks,
-            // combine Write + Release into a single `OP_WRITE_CLOSE` RPC.
+            // combine Write + Release into a single `OP_WRITE_CLOSE` RPC while preserving any
+            // explicit `SetBasicInfo(LastWriteTime)` timestamp.
             let combined_done = {
                 let mut pipe = ctx.write_pipe.lock().unwrap_or_else(|e| e.into_inner());
                 if !pipe.buf.is_empty()
@@ -3026,18 +3482,21 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                     && pipe.first_err.is_none()
                     && pipe.buf.len() <= MAX_IO_CHUNK
                 {
-                    if let Some(h) = ctx.current_handle() {
+                    if let Some(h) = ctx.take_handle() {
                         let data = std::mem::take(&mut pipe.buf);
                         let off = pipe.buf_offset;
                         drop(pipe);
+                        let (close_mtime_sec, close_mtime_nsec) =
+                            ctx.explicit_mtime.resolve_close_mtime(now_epoch_secs());
+                        let _ = ctx.explicit_mtime.take_reapply_mtime();
                         let _ = session.rpc_write_close(
                             h.vol_id,
                             h.fh,
                             off,
                             &data,
-                            now_epoch_secs(),
+                            close_mtime_sec,
+                            close_mtime_nsec,
                         );
-                        *ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         true
                     } else {
                         false
@@ -3049,7 +3508,52 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
 
             if !combined_done {
                 let _ = session.drain_writes(&ctx);
-                if let Some(h) = ctx.current_handle() {
+                // Re-apply explicit `SetBasicInfo(LastWriteTime)` if Windows Cache Manager paging
+                // writes (`ConstrainedIo`) updated the guest file's mtime after `SetBasicInfo`.
+                if let Some((mtime_sec, mtime_nsec)) = ctx.explicit_mtime.take_reapply_mtime() {
+                    if !session.global_read_only && !ctx.dangling_symlink {
+                        if let ResolvedTarget::VolumePath {
+                            vol_id,
+                            rel_path,
+                            read_only,
+                        } = ctx.snapshot_target()
+                        {
+                            if !read_only {
+                                let io_rel = ctx.io_rel_path(&rel_path).to_string();
+                                let node_target = match ctx.current_handle() {
+                                    Some(h) if h.writable => {
+                                        NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh))
+                                    }
+                                    _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
+                                };
+                                let req = SetattrReq {
+                                    target: node_target,
+                                    valid: SETATTR_MTIME,
+                                    mode: 0,
+                                    uid: 0,
+                                    gid: 0,
+                                    size: 0,
+                                    atime_sec: 0,
+                                    atime_nsec: 0,
+                                    mtime_sec,
+                                    mtime_nsec,
+                                    crtime_sec: 0,
+                                    crtime_nsec: 0,
+                                    flags: 0,
+                                };
+                                if let Ok(attr) = session.rpc_setattr(&req) {
+                                    session.meta_cache.insert_attr(
+                                        vol_id,
+                                        &io_rel,
+                                        attr,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(h) = ctx.take_handle() {
                     // Enqueue handle release onto background `OP_BATCH_RELEASE` worker (0ms return).
                     session.release_batcher.enqueue(h.vol_id, h.fh);
                 }
@@ -3383,6 +3887,9 @@ unsafe extern "C" fn cb_write(
         if ctx.is_dir {
             return STATUS_FILE_IS_A_DIRECTORY;
         }
+        if ctx.dangling_symlink {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
 
         let target = ctx.snapshot_target();
         let ResolvedTarget::VolumePath {
@@ -3396,6 +3903,7 @@ unsafe extern "C" fn cb_write(
         if read_only {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
+        let io_rel = ctx.io_rel_path(&rel_path).to_string();
 
         // Fast path: buffer small sequential writes into deferred `PendingCreate` with 0 RPCs.
         if let Some(ref slot) = ctx.pending_create {
@@ -3452,7 +3960,10 @@ unsafe extern "C" fn cb_write(
                     let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, eff_len) };
                     buf.extend_from_slice(src);
                     let now_s = now_epoch_secs();
-                    *mtime_sec = now_s;
+                    ctx.explicit_mtime.on_write(constrained_io != 0);
+                    let (eff_mtime_sec, eff_mtime_nsec) =
+                        ctx.explicit_mtime.resolve_close_mtime(now_s);
+                    *mtime_sec = eff_mtime_sec;
                     drop(st);
 
                     ctx.dirty.store(true, Ordering::Release);
@@ -3460,10 +3971,14 @@ unsafe extern "C" fn cb_write(
                     unsafe {
                         *p_bytes_transferred = eff_len as u32;
                     }
-                    let updated = ctx.update_cached_write(new_end, now_s);
-                    session
-                        .meta_cache
-                        .on_write_update(vol_id, &rel_path, new_end, now_s, Instant::now());
+                    let updated = ctx.update_cached_write(new_end, eff_mtime_sec, eff_mtime_nsec);
+                    session.meta_cache.on_write_update(
+                        vol_id,
+                        &io_rel,
+                        new_end,
+                        eff_mtime_sec,
+                        Instant::now(),
+                    );
                     if !file_info.is_null() {
                         if let Some(attr) = updated {
                             unsafe {
@@ -3539,7 +4054,7 @@ unsafe extern "C" fn cb_write(
             return STATUS_INVALID_PARAMETER;
         }
 
-        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        session.invalidate_recent_small_data(vol_id, &io_rel, false);
         ctx.invalidate_read_prefetch();
         let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, effective_len) };
 
@@ -3594,16 +4109,18 @@ unsafe extern "C" fn cb_write(
 
         let new_end = effective_offset.saturating_add(effective_len as u64);
         let now_s = now_epoch_secs();
+        ctx.explicit_mtime.on_write(constrained_io != 0);
+        let (eff_mtime_sec, eff_mtime_nsec) = ctx.explicit_mtime.resolve_close_mtime(now_s);
         ctx.dirty.store(true, Ordering::Release);
         session.counters.add_write_bytes(effective_len as u64);
         unsafe {
             *p_bytes_transferred = effective_len as u32;
         }
 
-        let updated = ctx.update_cached_write(new_end, now_s);
+        let updated = ctx.update_cached_write(new_end, eff_mtime_sec, eff_mtime_nsec);
         session
             .meta_cache
-            .on_write_update(vol_id, &rel_path, new_end, now_s, Instant::now());
+            .on_write_update(vol_id, &io_rel, new_end, eff_mtime_sec, Instant::now());
 
         // Populate FileInfo directly from locally updated attributes (eliminating the extra
         // `OP_GETATTR` RTT that previously doubled latency on every single Write).
@@ -3700,23 +4217,17 @@ unsafe extern "C" fn cb_flush(
                 // Explicit FlushFileBuffers/os.fsync must materialize deferred creates and
                 // drain all buffered/in-flight writes before syncing on the guest.
                 if let Some(ref slot) = ctx.pending_create {
-                    match session.materialize_slot(slot) {
-                        Ok(Some(h)) => {
-                            let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.is_none() {
-                                *g = Some(h);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(st) => return st,
+                    if let Err(st) = session.materialize_slot(slot) {
+                        return st;
                     }
+                    ctx.adopt_materialized_handle();
                 }
                 if let Err(st) = session.drain_writes(ctx) {
                     return st;
                 }
 
                 let handle = ctx.current_handle();
-                if !session.global_read_only && !read_only {
+                if !session.global_read_only && !read_only && !ctx.dangling_symlink {
                     if let Some(h) = handle {
                         if ctx.dirty.swap(false, Ordering::AcqRel) || h.writable {
                             if let Err(st) = session.rpc_fsync(h.vol_id, h.fh, false) {
@@ -3732,9 +4243,10 @@ unsafe extern "C" fn cb_flush(
 
                 if !file_info.is_null() {
                     let attr_opt = ctx.get_cached_attr().or_else(|| {
+                        let io_rel = ctx.io_rel_path(&rel_path);
                         let node_target = match handle {
                             Some(h) => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-                            None => NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+                            None => NodeTarget::Path(PathTarget::new(vol_id, io_rel.to_string())),
                         };
                         session.rpc_getattr(node_target).ok()
                     });
@@ -3742,7 +4254,7 @@ unsafe extern "C" fn cb_flush(
                         unsafe {
                             *file_info = stat_attr_to_file_info(
                                 &attr,
-                                read_only,
+                                read_only || ctx.dangling_symlink,
                                 session.ignore_permissions,
                             );
                         }
@@ -3785,19 +4297,24 @@ unsafe extern "C" fn cb_get_file_info(
                 if let Some(attr) = ctx.get_cached_attr() {
                     session.counters.inc_cache_hits();
                     unsafe {
-                        *file_info =
-                            stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
+                        *file_info = stat_attr_to_file_info(
+                            &attr,
+                            read_only || ctx.dangling_symlink,
+                            session.ignore_permissions,
+                        );
                     }
                     return STATUS_SUCCESS;
                 }
-                let attr = match session.lookup_cached(vol_id, &rel_path) {
+                let raw_attr = match session.lookup_cached(vol_id, &rel_path) {
                     Ok(a) => a,
                     Err(st) => return st,
                 };
-                ctx.set_cached_attr(attr);
+                let (eff_attr, eff_ro) =
+                    session.effective_entry_attr(vol_id, &rel_path, raw_attr, read_only);
+                ctx.set_cached_attr(eff_attr);
                 unsafe {
                     *file_info =
-                        stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
+                        stat_attr_to_file_info(&eff_attr, eff_ro, session.ignore_permissions);
                 }
                 STATUS_SUCCESS
             }
@@ -3829,6 +4346,9 @@ unsafe extern "C" fn cb_set_basic_info(
         }
 
         let ctx = unsafe { &*(file_context as *const RwFileContext) };
+        if ctx.dangling_symlink {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
         let ResolvedTarget::VolumePath {
             vol_id,
             rel_path,
@@ -3842,20 +4362,19 @@ unsafe extern "C" fn cb_set_basic_info(
         }
 
         if let Some(ref slot) = ctx.pending_create {
-            if let Ok(Some(h)) = session.materialize_slot(slot) {
-                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
-                if g.is_none() {
-                    *g = Some(h);
-                }
+            if let Err(st) = session.materialize_slot(slot) {
+                return st;
             }
+            ctx.adopt_materialized_handle();
         }
         if let Err(st) = session.drain_writes(ctx) {
             return st;
         }
 
+        let io_rel = ctx.io_rel_path(&rel_path).to_string();
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
         };
 
         let mut valid = 0u32;
@@ -3960,10 +4479,14 @@ unsafe extern "C" fn cb_set_basic_info(
             }
         };
 
+        if (valid & SETATTR_MTIME) != 0 {
+            ctx.explicit_mtime.set(mtime_sec, mtime_nsec);
+        }
+
         ctx.set_cached_attr(attr);
         session
             .meta_cache
-            .insert_attr(vol_id, &rel_path, attr, Instant::now());
+            .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -3998,6 +4521,9 @@ unsafe extern "C" fn cb_set_file_size(
         if ctx.is_dir {
             return STATUS_FILE_IS_A_DIRECTORY;
         }
+        if ctx.dangling_symlink {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
 
         let ResolvedTarget::VolumePath {
             vol_id,
@@ -4029,15 +4555,14 @@ unsafe extern "C" fn cb_set_file_size(
             }
         }
 
-        session.invalidate_recent_small_data(vol_id, &rel_path, false);
+        let io_rel = ctx.io_rel_path(&rel_path).to_string();
+        session.invalidate_recent_small_data(vol_id, &io_rel, false);
         ctx.invalidate_read_prefetch();
         if let Some(ref slot) = ctx.pending_create {
-            if let Ok(Some(h)) = session.materialize_slot(slot) {
-                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
-                if g.is_none() {
-                    *g = Some(h);
-                }
+            if let Err(st) = session.materialize_slot(slot) {
+                return st;
             }
+            ctx.adopt_materialized_handle();
         }
         if let Err(st) = session.drain_writes(ctx) {
             return st;
@@ -4045,7 +4570,7 @@ unsafe extern "C" fn cb_set_file_size(
 
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
+            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
         };
 
         if set_allocation_size != 0 {
@@ -4086,11 +4611,14 @@ unsafe extern "C" fn cb_set_file_size(
             Ok(a) => a,
             Err(st) => return st,
         };
+        if set_allocation_size == 0 {
+            ctx.explicit_mtime.clear();
+        }
         ctx.dirty.store(true, Ordering::Release);
         ctx.set_cached_attr(attr);
         session
             .meta_cache
-            .insert_attr(vol_id, &rel_path, attr, Instant::now());
+            .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
             unsafe {
@@ -4149,7 +4677,9 @@ unsafe extern "C" fn cb_can_delete(
             return STATUS_CANNOT_DELETE;
         }
 
-        if ctx.is_dir {
+        // Only real directories require emptiness checks; symlinks pointing to directories are
+        // unlinked as single link entries and never delete their target directory.
+        if ctx.should_remove_as_dir() {
             session.sync_pending_dir(vol_id, &rel_path);
             if let Some(snap) = session
                 .meta_cache
@@ -4240,12 +4770,10 @@ unsafe extern "C" fn cb_rename(
         }
 
         if let Some(ref slot) = ctx.pending_create {
-            if let Ok(Some(h)) = session.materialize_slot(slot) {
-                let mut g = ctx.open_handle.lock().unwrap_or_else(|e| e.into_inner());
-                if g.is_none() {
-                    *g = Some(h);
-                }
+            if let Err(st) = session.materialize_slot(slot) {
+                return st;
             }
+            ctx.adopt_materialized_handle();
         }
         if let Err(st) = session.drain_writes(ctx) {
             return st;
@@ -4473,17 +5001,15 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
                 rel_path,
                 read_only,
             } => {
-                let posix_child = unsanitize_windows_name(&child_name);
-                let child_rel = match join_rel_path(&rel_path, &posix_child) {
-                    Ok(p) => p,
-                    Err(errno) => return posix_errno_to_ntstatus(errno),
-                };
-                let attr = match session.lookup_cached(vol_id, &child_rel) {
-                    Ok(a) => a,
-                    Err(st) => return st,
-                };
-                let fi = stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
-                (sanitize_windows_name(&posix_child), fi)
+                let (display_name, child_rel, raw_attr) =
+                    match session.lookup_child_in_dir(vol_id, &rel_path, read_only, &child_name) {
+                        Ok(v) => v,
+                        Err(st) => return st,
+                    };
+                let (eff_attr, eff_ro) =
+                    session.effective_entry_attr(vol_id, &child_rel, raw_attr, read_only);
+                let fi = stat_attr_to_file_info(&eff_attr, eff_ro, session.ignore_permissions);
+                (display_name, fi)
             }
         };
 
@@ -4611,5 +5137,230 @@ mod tests {
             cache.lookup(1, "ren_diag/after.txt", now),
             MetaLookup::NotFound
         ));
+    }
+
+    fn make_test_prefetch() -> Arc<HandleReadPrefetch> {
+        Arc::new(HandleReadPrefetch::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(PrefetchBufPool::new()),
+        ))
+    }
+
+    #[test]
+    fn deferred_create_external_materialization_reclaimed_once_by_context() {
+        let slot = Arc::new(PendingCreateSlot::new_pending(
+            1,
+            "deferred.txt".into(),
+            0o644,
+            1_700_000_000,
+        ));
+        let ctx = RwFileContext::new_file(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "deferred.txt".into(),
+                read_only: false,
+            },
+            false,
+            false,
+            None,
+            None,
+            Some(sample_attr(20, 0o100_644)),
+            make_test_prefetch(),
+            Some(Arc::clone(&slot)),
+            None,
+        );
+
+        // Still Pending -> no open guest handle yet.
+        assert_eq!(ctx.current_handle(), None);
+
+        // Simulate external materialization (`sync_pending_path` / `sync_pending_dir` / `materialize_all_pending`).
+        let handle = OpenGuestHandle {
+            vol_id: 1,
+            fh: 77,
+            writable: true,
+        };
+        {
+            let mut st = slot.state.lock().unwrap();
+            *st = PendingCreateState::Materialized(Some(handle));
+        }
+
+        // `cb_close` / `adopt_materialized_handle` claims ownership of the handle once.
+        assert_eq!(ctx.adopt_materialized_handle(), Some(handle));
+        assert_eq!(slot.take_materialized_handle(), None);
+
+        // Final `take_handle` returns the handle exactly once (no leak, no double-release).
+        assert_eq!(ctx.take_handle(), Some(handle));
+        assert_eq!(ctx.take_handle(), None);
+        assert_eq!(ctx.current_handle(), None);
+    }
+
+    #[test]
+    fn rw_context_explicit_mtime_preserved_across_paging_io_and_cleared_on_user_write() {
+        let ctx = RwFileContext::new_file(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "ts.bin".into(),
+                read_only: false,
+            },
+            false,
+            false,
+            None,
+            None,
+            Some(sample_attr(21, 0o100_644)),
+            make_test_prefetch(),
+            None,
+            None,
+        );
+
+        ctx.explicit_mtime.set(1_600_000_000, 500_000_000);
+        assert_eq!(
+            ctx.explicit_mtime.resolve_close_mtime(1_700_000_999),
+            (1_600_000_000, 500_000_000)
+        );
+
+        // Paging I/O (`constrained_io == true`) keeps explicit mtime and requests reapply on close.
+        ctx.explicit_mtime.on_write(true);
+        assert_eq!(
+            ctx.explicit_mtime.resolve_close_mtime(1_700_000_999),
+            (1_600_000_000, 500_000_000)
+        );
+        assert_eq!(
+            ctx.explicit_mtime.take_reapply_mtime(),
+            Some((1_600_000_000, 500_000_000))
+        );
+        assert_eq!(ctx.explicit_mtime.take_reapply_mtime(), None);
+
+        // Normal user write (`constrained_io == false`) supersedes explicit mtime.
+        ctx.explicit_mtime.on_write(false);
+        assert_eq!(
+            ctx.explicit_mtime.resolve_close_mtime(1_700_001_234),
+            (1_700_001_234, 0)
+        );
+    }
+
+    #[test]
+    fn rw_context_symlink_io_path_and_delete_semantics() {
+        let dir_attr = sample_attr(30, 0o040_755);
+        let dir_link_ctx = RwFileContext::new_dir_symlink(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "links/to_dir".into(),
+                read_only: false,
+            },
+            dir_attr,
+            "real_dir".into(),
+        );
+        assert!(dir_link_ctx.is_dir);
+        assert!(dir_link_ctx.is_symlink);
+        assert!(!dir_link_ctx.dangling_symlink);
+        // Deleting a directory symlink must unlink the link itself, never `rmdir` the target.
+        assert!(!dir_link_ctx.should_remove_as_dir());
+        assert_eq!(dir_link_ctx.io_rel_path("links/to_dir"), "real_dir");
+
+        let real_dir_ctx = RwFileContext::new_dir(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "real_dir".into(),
+                read_only: false,
+            },
+            Some(dir_attr),
+        );
+        assert!(real_dir_ctx.should_remove_as_dir());
+
+        let file_link_ctx = RwFileContext::new_file(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "links/to_big".into(),
+                read_only: false,
+            },
+            true,
+            false,
+            Some("data/big.bin".into()),
+            None,
+            Some(sample_attr(31, 0o100_644)),
+            make_test_prefetch(),
+            None,
+            None,
+        );
+        assert!(!file_link_ctx.is_dir);
+        assert!(file_link_ctx.is_symlink);
+        assert!(!file_link_ctx.dangling_symlink);
+        assert_eq!(file_link_ctx.io_rel_path("links/to_big"), "data/big.bin");
+
+        let link_text = "../missing_target.txt";
+        let dangling_attr =
+            dangling_symlink_stat_attr(&sample_attr(32, 0o120_777), link_text.len() as u64);
+        let dangling_ctx = RwFileContext::new_file(
+            ResolvedTarget::VolumePath {
+                vol_id: 1,
+                rel_path: "links/dangling".into(),
+                read_only: false,
+            },
+            true,
+            true,
+            None,
+            None,
+            Some(dangling_attr),
+            make_test_prefetch(),
+            None,
+            Some(Arc::new(link_text.as_bytes().to_vec())),
+        );
+        assert!(dangling_ctx.dangling_symlink);
+        assert_eq!(
+            dangling_ctx.get_cached_attr().map(|a| a.size),
+            Some(link_text.len() as u64)
+        );
+        assert_eq!(
+            dangling_ctx.inline_read_data.as_deref().map(|v| v.as_slice()),
+            Some(link_text.as_bytes())
+        );
+    }
+
+    #[test]
+    fn meta_cache_dir_info_by_name_preserves_disk_case_and_sanitized_names() {
+        let cache = RwMetaCache::new();
+        let now = Instant::now();
+        let a_readme = sample_attr(40, 0o100_644);
+        let a_colon = sample_attr(41, 0o100_644);
+        let colon_disp = sanitize_windows_name("Log:2026.txt");
+
+        let mut children_by_lower = HashMap::new();
+        children_by_lower.insert("readme.md".to_string(), ("ReadMe.MD".to_string(), a_readme));
+        children_by_lower.insert(
+            cache_path_key("Log:2026.txt"),
+            (colon_disp.clone(), a_colon),
+        );
+        children_by_lower.insert(cache_path_key(&colon_disp), (colon_disp.clone(), a_colon));
+
+        let snap = Arc::new(CachedDirSnapshot {
+            entries: Vec::new(),
+            marker_index: HashMap::new(),
+            entries_valid: true,
+            children_by_lower,
+            known_complete: true,
+        });
+        cache.insert_dir_snapshot(
+            1,
+            "docs",
+            snap,
+            &[
+                ("ReadMe.MD".into(), a_readme),
+                ("Log:2026.txt".into(), a_colon),
+            ],
+            now,
+        );
+
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", "readme.md", now),
+            DirChildLookup::Hit("ReadMe.MD".to_string(), a_readme)
+        );
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", &sanitize_windows_name("log:2026.TXT"), now),
+            DirChildLookup::Hit(colon_disp, a_colon)
+        );
+        assert_eq!(
+            cache.lookup_child_in_cached_dir(1, "docs", "absent.txt", now),
+            DirChildLookup::NotFound
+        );
     }
 }
