@@ -382,7 +382,6 @@ mod native_glue {
             );
         }
 
-        #[cfg(target_os = "linux")]
         #[test]
         fn daemon_ipc_backend_roundtrips_and_ui_shutdown_keeps_daemon_alive() {
             use anymacfs::{NativeEngineOptions, RunningDaemonServer};
@@ -395,8 +394,14 @@ mod native_glue {
             for sub in ["cache", "run", "mnt"] {
                 std::fs::create_dir_all(sandbox.join(sub)).unwrap();
             }
-            let sock_path = format!("/tmp/amfs-ui-dtest-{}.sock", std::process::id());
-            let _ = std::fs::remove_file(&sock_path);
+            #[cfg(unix)]
+            let sock_path = {
+                let p = format!("/tmp/amfs-ui-dtest-{}.sock", std::process::id());
+                let _ = std::fs::remove_file(&p);
+                p
+            };
+            #[cfg(target_os = "windows")]
+            let sock_path = format!(r"\\.\pipe\io.anymacfs.ui.dtest.{}", std::process::id());
 
             let handle = NativeEngineHandle::start_daemon_with_options(NativeEngineOptions {
                 cache_dir: Some(sandbox.join("cache")),

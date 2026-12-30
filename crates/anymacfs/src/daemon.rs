@@ -1157,7 +1157,7 @@ async fn wait_for_termination_signal() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1201,7 +1201,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[cfg(unix)]
     #[test]
     fn daemon_server_supports_pooled_concurrent_clients_and_survives_client_drop() {
         let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1214,9 +1213,14 @@ mod tests {
         for d in [&cache_dir, &run_dir, &mnt_dir] {
             fs::create_dir_all(d).unwrap();
         }
-        // Keep Unix socket path short (< 108 bytes).
-        let sock_path = format!("/tmp/amfs-dtest-{}.sock", std::process::id());
-        let _ = fs::remove_file(&sock_path);
+        #[cfg(unix)]
+        let sock_path = {
+            let p = format!("/tmp/amfs-dtest-{}.sock", std::process::id());
+            let _ = fs::remove_file(&p);
+            p
+        };
+        #[cfg(target_os = "windows")]
+        let sock_path = format!(r"\\.\pipe\io.anymacfs.dtest.{}", std::process::id());
 
         let engine = NativeEngineHandle::start_daemon_with_options(NativeEngineOptions {
             cache_dir: Some(cache_dir),
@@ -1280,6 +1284,7 @@ mod tests {
         drop(client2);
 
         server.shutdown();
+        #[cfg(unix)]
         assert!(!std::path::Path::new(&sock_path).exists());
         let _ = fs::remove_dir_all(&sandbox);
     }
