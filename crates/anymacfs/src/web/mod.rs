@@ -517,8 +517,6 @@ pub struct WebSessionSnapshot {
     pub kvm_available: bool,
     #[serde(default)]
     pub effective_uid: u32,
-    #[serde(default)]
-    pub can_elevate: bool,
 }
 
 impl WebSessionSnapshot {
@@ -533,7 +531,6 @@ impl WebSessionSnapshot {
         let desktop_gui = crate::config::has_desktop_gui_session();
         let privileged = crate::desktop::is_privileged_user();
         let effective_uid = if privileged { 0 } else { 1000 };
-        let can_elevate = !privileged && crate::desktop::can_elevate_via_pkexec();
         let snapshot_cached = crate::qemu::snapshot::list_snapshots(&cfg.cache_dir)
             .ok()
             .is_some_and(|snaps| snaps.iter().any(|s| s.complete_files));
@@ -583,7 +580,6 @@ impl WebSessionSnapshot {
             runtime_mode,
             kvm_available,
             effective_uid,
-            can_elevate,
         }
     }
 
@@ -1459,7 +1455,6 @@ pub fn build_router(state: WebAppState) -> Router {
             "/api/v1/system/open-folder",
             post(api::post_system_open_folder),
         )
-        .route("/api/v1/system/elevate", post(api::post_system_elevate))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,

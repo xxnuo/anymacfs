@@ -248,6 +248,9 @@ pub enum Command {
     /// Start the WebUI and REST API server
     Web(WebArgs),
 
+    /// Run the privileged local IPC background daemon (systemd / Windows Service)
+    Daemon(DaemonArgs),
+
     /// Manage cached Apple Recovery DMGs, boot.img, and FAST_BOOT snapshots
     Cache(CacheArgs),
 
@@ -349,6 +352,21 @@ pub struct WebArgs {
     /// Do not automatically open the desktop browser on startup (env: WEB_NO_OPEN)
     #[arg(long = "no-open")]
     pub no_open: bool,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct DaemonArgs {
+    /// Local IPC socket path on Unix or Named Pipe path on Windows
+    #[arg(long)]
+    pub socket: Option<String>,
+
+    /// Run under the Windows Service Control Manager (SCM)
+    #[arg(long = "windows-service")]
+    pub windows_service: bool,
+
+    /// Windows Service name when running with --windows-service (default: AnyMacFS)
+    #[arg(long = "service-name")]
+    pub service_name: Option<String>,
 }
 
 #[derive(Debug, Args, Clone)]

@@ -253,6 +253,7 @@ package_tarballs() {
     install -m 0755 "$DIST_DIR/anymacfs" "$WORK_DIR/$desktop_pkg/anymacfs"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.desktop" "$WORK_DIR/$desktop_pkg/anymacfs.desktop"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.svg" "$WORK_DIR/$desktop_pkg/anymacfs.svg"
+    install -m 0644 "$REPO_ROOT/packaging/anymacfs-daemon.service" "$WORK_DIR/$desktop_pkg/anymacfs-daemon.service"
     install -m 0644 "$REPO_ROOT/LICENSE" "$WORK_DIR/$desktop_pkg/LICENSE"
     install -m 0644 "$REPO_ROOT/README.md" "$WORK_DIR/$desktop_pkg/README.md"
     install -m 0644 "$REPO_ROOT/README.zh-CN.md" "$WORK_DIR/$desktop_pkg/README.zh-CN.md"
@@ -281,11 +282,13 @@ package_deb() {
     mkdir -p \
         "$deb_root/DEBIAN" \
         "$deb_root/usr/bin" \
+        "$deb_root/usr/lib/systemd/system" \
         "$deb_root/usr/share/applications" \
         "$deb_root/usr/share/icons/hicolor/scalable/apps" \
         "$deb_root/usr/share/doc/anymacfs"
 
     install -m 0755 "$DIST_DIR/anymacfs" "$deb_root/usr/bin/anymacfs"
+    install -m 0644 "$REPO_ROOT/packaging/anymacfs-daemon.service" "$deb_root/usr/lib/systemd/system/anymacfs-daemon.service"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.desktop" "$deb_root/usr/share/applications/anymacfs.desktop"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.svg" "$deb_root/usr/share/icons/hicolor/scalable/apps/anymacfs.svg"
     install -m 0644 "$REPO_ROOT/LICENSE" "$deb_root/usr/share/doc/anymacfs/LICENSE"
@@ -306,6 +309,37 @@ Description: Native macOS APFS and HFS+ mounter and Finder for Linux
  using Apple's native recovery filesystem stack with zero-port desktop interop.
 EOF
 
+    cat > "$deb_root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+fi
+EOF
+
+    cat > "$deb_root/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+EOF
+
+    cat > "$deb_root/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+EOF
+
+    chmod 0755 "$deb_root/DEBIAN/postinst" "$deb_root/DEBIAN/prerm" "$deb_root/DEBIAN/postrm"
+
     dpkg-deb --build --root-owner-group "$deb_root" "$RELEASE_DIR/anymacfs_${deb_ver}_amd64.deb"
 }
 
@@ -323,6 +357,7 @@ package_rpm() {
 
     mkdir -p "$rpm_top/BUILD" "$rpm_top/BUILDROOT" "$rpm_top/RPMS" "$rpm_top/SOURCES" "$rpm_top/SPECS" "$rpm_top/SRPMS"
     install -m 0755 "$DIST_DIR/anymacfs" "$rpm_top/SOURCES/anymacfs"
+    install -m 0644 "$REPO_ROOT/packaging/anymacfs-daemon.service" "$rpm_top/SOURCES/anymacfs-daemon.service"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.desktop" "$rpm_top/SOURCES/anymacfs.desktop"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.svg" "$rpm_top/SOURCES/anymacfs.svg"
     install -m 0644 "$REPO_ROOT/LICENSE" "$rpm_top/SOURCES/LICENSE"
@@ -347,16 +382,39 @@ using Apple's native recovery filesystem stack with zero-port desktop interop.
 
 %install
 mkdir -p %{buildroot}/usr/bin
+mkdir -p %{buildroot}/usr/lib/systemd/system
 mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
 mkdir -p %{buildroot}/usr/share/licenses/anymacfs
 install -m 0755 %{_sourcedir}/anymacfs %{buildroot}/usr/bin/anymacfs
+install -m 0644 %{_sourcedir}/anymacfs-daemon.service %{buildroot}/usr/lib/systemd/system/anymacfs-daemon.service
 install -m 0644 %{_sourcedir}/anymacfs.desktop %{buildroot}/usr/share/applications/anymacfs.desktop
 install -m 0644 %{_sourcedir}/anymacfs.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/anymacfs.svg
 install -m 0644 %{_sourcedir}/LICENSE %{buildroot}/usr/share/licenses/anymacfs/LICENSE
 
+%post
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "\$1" -eq 1 ]; then
+        systemctl enable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+    else
+        systemctl try-restart anymacfs-daemon.service >/dev/null 2>&1 || true
+    fi
+fi
+
+%preun
+if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+fi
+
+%postun
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
 %files
 /usr/bin/anymacfs
+/usr/lib/systemd/system/anymacfs-daemon.service
 /usr/share/applications/anymacfs.desktop
 /usr/share/icons/hicolor/scalable/apps/anymacfs.svg
 /usr/share/licenses/anymacfs/LICENSE
@@ -373,9 +431,38 @@ package_arch() {
 
     mkdir -p "$arch_dir/build" "$arch_dir/src"
     install -m 0755 "$DIST_DIR/anymacfs" "$arch_dir/anymacfs"
+    install -m 0644 "$REPO_ROOT/packaging/anymacfs-daemon.service" "$arch_dir/anymacfs-daemon.service"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.desktop" "$arch_dir/anymacfs.desktop"
     install -m 0644 "$REPO_ROOT/packaging/anymacfs.svg" "$arch_dir/anymacfs.svg"
     install -m 0644 "$REPO_ROOT/LICENSE" "$arch_dir/LICENSE"
+
+    cat > "$arch_dir/anymacfs.install" <<'EOF'
+post_install() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+    fi
+}
+
+post_upgrade() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl try-restart anymacfs-daemon.service >/dev/null 2>&1 || true
+    fi
+}
+
+pre_remove() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+    fi
+}
+
+post_remove() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+EOF
 
     cat > "$arch_dir/PKGBUILD" <<EOF
 pkgname=anymacfs
@@ -385,12 +472,14 @@ pkgdesc='Native macOS APFS and HFS+ mounter and Finder for Linux'
 arch=('x86_64')
 license=('Apache-2.0')
 depends=('gtk4' 'fuse3')
+install=anymacfs.install
 options=('!strip' '!debug')
-source=('anymacfs' 'anymacfs.desktop' 'anymacfs.svg' 'LICENSE')
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+source=('anymacfs' 'anymacfs.desktop' 'anymacfs.svg' 'anymacfs-daemon.service' 'LICENSE')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
     install -Dm755 "\$srcdir/anymacfs" "\$pkgdir/usr/bin/anymacfs"
+    install -Dm644 "\$srcdir/anymacfs-daemon.service" "\$pkgdir/usr/lib/systemd/system/anymacfs-daemon.service"
     install -Dm644 "\$srcdir/anymacfs.desktop" "\$pkgdir/usr/share/applications/anymacfs.desktop"
     install -Dm644 "\$srcdir/anymacfs.svg" "\$pkgdir/usr/share/icons/hicolor/scalable/apps/anymacfs.svg"
     install -Dm644 "\$srcdir/LICENSE" "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"

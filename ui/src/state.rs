@@ -144,11 +144,9 @@ pub fn is_apple_candidate_disk(disk: &HostDiskInfo) -> bool {
     if disk.has_apple_fs {
         return true;
     }
-    // Under non-elevated Windows/Linux permissions, raw sector access fails (`access_denied = true`)
-    // so APFS/HFS+ partitions cannot yet be inspected. Keep external/removable drives >= 64 MiB
-    // visible in the primary disk list EVEN when a co-resident exFAT/NTFS partition is mounted on
-    // the host (`mounted_on_host = true`), so users can immediately see their hybrid external SSD
-    // and click "Restart as Admin".
+    // When running in portable fallback mode without the privileged background daemon, raw sector
+    // access fails (`access_denied = true`) so APFS/HFS+ partitions cannot be inspected directly.
+    // Keep external/removable drives >= 64 MiB visible so users see the background-service hint.
     disk.access_denied
         && (disk.usb_external || disk.removable)
         && disk.partitions.is_empty()
@@ -216,7 +214,6 @@ pub struct AppStore {
     pub unlock_errors: Signal<HashMap<String, String>>,
     pub unlock_busy: Signal<HashSet<String>>,
     pub action_busy: Signal<bool>,
-    pub elevating: Signal<bool>,
     pub image_path_input: Signal<SharedString>,
     pub image_ro: Signal<bool>,
     pub images_expanded: Signal<bool>,
@@ -270,7 +267,6 @@ impl AppStore {
             unlock_errors: signal(HashMap::new()),
             unlock_busy: signal(HashSet::new()),
             action_busy: signal(false),
-            elevating: signal(false),
             image_path_input: signal(SharedString::default()),
             image_ro: signal(true),
             images_expanded: signal(false),
@@ -940,6 +936,27 @@ impl AppStore {
         });
     }
 
+fn normalize_local_open_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{trimmed}\\"));
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(trimmed.to_owned());
+    }
+    std::path::Path::new(trimmed)
+        .is_absolute()
+        .then(|| trimmed.to_owned())
+}
+
     pub fn open_host_folder(
         self,
         logical_path: Option<String>,
@@ -949,10 +966,12 @@ impl AppStore {
         let store = self;
         store.spawn_root(async move {
             let lang = store.lang.get_untracked();
+            let normalized_local = host_fallback
+                .as_deref()
+                .and_then(Self::normalize_local_open_path);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(backend) = crate::backend::native_backend()
-                && let Some(ref hp) = host_fallback
-                && std::path::Path::new(hp).is_absolute()
+                && let Some(ref hp) = normalized_local
                 && let Ok(()) = backend.open_path(hp)
             {
                 store.show_success(
@@ -973,8 +992,7 @@ impl AppStore {
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if store.is_desktop_native()
-                        && let Some(ref hp) = host_fallback
-                        && std::path::Path::new(hp).is_absolute()
+                        && let Some(ref hp) = normalized_local
                         && open_path(hp).await.is_ok()
                     {
                         store.show_success(
@@ -982,7 +1000,7 @@ impl AppStore {
                         );
                         return;
                     }
-                    let _ = host_fallback;
+                    let _ = normalized_local;
                     store.show_error(err.display_localized(lang));
                 }
             }
@@ -1648,82 +1666,6 @@ impl AppStore {
         });
     }
 
-    pub fn request_elevate_restart(self) {
-        if self.elevating.get_untracked() {
-            return;
-        }
-        let store = self;
-        store.elevating.set(true);
-        store.spawn_root(async move {
-            let lang = store.lang.get_untracked();
-            match store.api.post_system_elevate().await {
-                Ok(resp) if resp.launched => {
-                    let msg = resp
-                        .message
-                        .filter(|m| !m.trim().is_empty())
-                        .map(|m| i18n::localize_backend_text(lang, &m))
-                        .unwrap_or_else(|| {
-                            lang.pick(
-                                "已启动管理员权限实例，正在切换窗口",
-                                "Elevated instance started; switching windows",
-                            )
-                            .to_owned()
-                        });
-                    store.show_info(msg);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if store.is_desktop_native() {
-                        crate::backend::run_blocking(|| crate::backend::run_quit_hook()).await;
-                        nsh_core::element::desktop::quit();
-                    }
-                }
-                Ok(resp) if resp.already_root => {
-                    let msg = resp
-                        .message
-                        .filter(|m| !m.trim().is_empty())
-                        .map(|m| i18n::localize_backend_text(lang, &m))
-                        .unwrap_or_else(|| {
-                            lang.pick(
-                                "当前已具备管理员权限",
-                                "Already running with administrator privileges",
-                            )
-                            .to_owned()
-                        });
-                    store.show_success(msg);
-                    store.poll_once(true).await;
-                }
-                Ok(resp) if resp.cancelled => {
-                    let msg = resp
-                        .message
-                        .filter(|m| !m.trim().is_empty())
-                        .map(|m| i18n::localize_backend_text(lang, &m))
-                        .unwrap_or_else(|| {
-                            lang.pick("已取消管理员授权", "Administrator prompt cancelled")
-                                .to_owned()
-                        });
-                    store.show_warning(msg);
-                }
-                Ok(resp) => {
-                    let msg = resp
-                        .message
-                        .filter(|m| !m.trim().is_empty())
-                        .map(|m| i18n::localize_backend_text(lang, &m))
-                        .unwrap_or_else(|| {
-                            lang.pick(
-                                "管理员权限实例未启动",
-                                "Elevated instance did not start",
-                            )
-                            .to_owned()
-                        });
-                    store.show_error(msg);
-                }
-                Err(err) => {
-                    store.show_error(err.display_localized(lang));
-                }
-            }
-            store.elevating.set(false);
-        });
-    }
-
     pub fn request_safe_quit(self) {
         if self.quitting.get_untracked() {
             return;
@@ -1775,7 +1717,7 @@ impl AppStore {
             let store = self;
             store.spawn_root(async move {
                 let lang = store.lang.get_untracked();
-                let dialog = nsh_core::file_dialog::OpenDialog::files()
+                let dialog = nsh_core::file_dialog::FileDialog::new()
                     .title(lang.pick("选择 macOS 磁盘镜像", "Select macOS Disk Image"))
                     .button_label(lang.pick("选择", "Select"))
                     .filter(nsh_core::file_dialog::FileFilter::new(
@@ -1785,22 +1727,20 @@ impl AppStore {
                             "bin", "dd",
                         ],
                     ));
-                match pick_paths(dialog).await {
-                    Ok(Some(paths)) => {
-                        if let Some(first) = paths.into_iter().next() {
-                            let path_str = first.display().to_string();
-                            if is_readonly_image_extension(&path_str) {
-                                store.image_ro.set(true);
-                            } else {
-                                store.image_ro.set(store.default_mount_read_only());
-                            }
-                            store.image_path_input.set(SharedString::from(path_str));
-                            store.show_image_modal.set(true);
+                match dialog.open_file().await {
+                    Ok(Some(first)) => {
+                        let path_str = first.display().to_string();
+                        if is_readonly_image_extension(&path_str) {
+                            store.image_ro.set(true);
+                        } else {
+                            store.image_ro.set(store.default_mount_read_only());
                         }
+                        store.image_path_input.set(SharedString::from(path_str));
+                        store.show_image_modal.set(true);
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        store.show_error(i18n::file_picker_error(lang, &err.to_string()));
+                        store.show_error(i18n::file_picker_error(lang, &err));
                         store.show_image_modal.set(true);
                     }
                 }
@@ -2043,5 +1983,17 @@ mod tests {
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
         app.wait_for("text:state-tests-ok").unwrap();
+    }
+
+    #[test]
+    fn normalize_local_open_path_handles_drive_letters_and_paths() {
+        assert_eq!(AppStore::normalize_local_open_path("M:").as_deref(), Some(r"M:\"));
+        assert_eq!(AppStore::normalize_local_open_path(r"M:\Vol").as_deref(), Some(r"M:\Vol"));
+        assert_eq!(
+            AppStore::normalize_local_open_path("/home/alice/MacDrives/Disk").as_deref(),
+            Some("/home/alice/MacDrives/Disk")
+        );
+        assert_eq!(AppStore::normalize_local_open_path(""), None);
+        assert_eq!(AppStore::normalize_local_open_path("relative/path"), None);
     }
 }

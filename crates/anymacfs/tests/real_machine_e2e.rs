@@ -843,20 +843,18 @@ fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
 
 #[test]
 fn real_machine_sudo_split_process_ipc_e2e() {
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use anymacfs::{DaemonIpcClient, RunningDaemonServer};
 
     const ROLE_ENV: &str = "ANYMACFS_SUDO_TEST_ROLE";
-    const FD_ENV: &str = "ANYMACFS_TEST_IPC_FD";
+    const SOCK_ENV: &str = "ANYMACFS_TEST_DAEMON_SOCK";
 
     match std::env::var(ROLE_ENV).ok().as_deref() {
         Some("child") => {
             let euid = unsafe { libc::geteuid() };
-            assert_ne!(euid, 0, "split UI child must drop privileges to non-root");
-            let fd: i32 = std::env::var(FD_ENV)
-                .expect("ipc fd env")
-                .parse()
-                .expect("parse ipc fd");
-            let client = Arc::new(unsafe { IpcEngineClient::from_raw_fd(fd) });
+            assert_ne!(euid, 0, "unprivileged UI client must run as non-root");
+            let sock = std::env::var(SOCK_ENV).expect("daemon sock env");
+            let client = DaemonIpcClient::connect_endpoint(&sock).expect("connect daemon IPC");
 
             let rep = client
                 .call_sync(InProcessRequest {
@@ -864,11 +862,10 @@ fn real_machine_sudo_split_process_ipc_e2e() {
                     path_and_query: "/api/v1/status".into(),
                     body: Vec::new(),
                 })
-                .expect("status over split IPC");
+                .expect("status over daemon IPC");
             assert_eq!(rep.status, 200);
             let status: Value = serde_json::from_slice(&rep.body).unwrap();
             assert_eq!(status["effective_uid"], 0);
-            assert_eq!(status["can_elevate"], false);
 
             let drep = client
                 .call_sync(InProcessRequest {
@@ -876,12 +873,12 @@ fn real_machine_sudo_split_process_ipc_e2e() {
                     path_and_query: "/api/v1/disks".into(),
                     body: Vec::new(),
                 })
-                .expect("disks over split IPC");
+                .expect("disks over daemon IPC");
             assert_eq!(drep.status, 200);
             let disks: Value = serde_json::from_slice(&drep.body).unwrap();
             let list = disks["disks"].as_array().expect("disks array");
             if let Some(sdb) = list.iter().find(|d| d["path"] == "/dev/sdb") {
-                assert_eq!(sdb["access_denied"], false, "root scan must read /dev/sdb");
+                assert_eq!(sdb["access_denied"], false, "daemon root scan must read /dev/sdb");
                 let model = sdb["model"].as_str().unwrap_or("");
                 assert!(
                     model.contains("NVME USB") && model.contains("3.2"),
@@ -902,15 +899,24 @@ fn real_machine_sudo_split_process_ipc_e2e() {
                     "generic ATA prefix should be stripped from model: {model}"
                 );
             }
-
-            let _ = client.shutdown();
         }
         Some("parent") => {
-            assert_eq!(unsafe { libc::geteuid() }, 0, "parent role must run as root");
+            assert_eq!(unsafe { libc::geteuid() }, 0, "parent daemon role must run as root");
+            let sudo_uid: u32 = std::env::var("SUDO_UID")
+                .expect("SUDO_UID")
+                .trim()
+                .parse()
+                .expect("parse SUDO_UID");
+            let sudo_gid: u32 = std::env::var("SUDO_GID")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(sudo_uid);
+            assert_ne!(sudo_uid, 0, "SUDO_UID must be non-root");
+
             let repo_root = find_repo_root();
             let sandbox_root = repo_root
                 .join(".tmp")
-                .join(format!("autotest-sudo-{}", std::process::id()));
+                .join(format!("autotest-daemon-{}", std::process::id()));
             let _ = fs::remove_dir_all(&sandbox_root);
             let cache_dir = sandbox_root.join("cache");
             let run_dir = sandbox_root.join("run");
@@ -918,33 +924,58 @@ fn real_machine_sudo_split_process_ipc_e2e() {
             for d in [&cache_dir, &run_dir, &mnt_dir] {
                 fs::create_dir_all(d).unwrap();
             }
+            let sock_path = format!("/tmp/amfs-e2e-daemon-{}.sock", std::process::id());
+            let _ = fs::remove_file(&sock_path);
 
-            let session = anymacfs::desktop::should_split_sudo_desktop_session()
-                .expect("expected sudo desktop session under sudo");
-            let handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+            let handle = NativeEngineHandle::start_daemon_with_options(NativeEngineOptions {
                 cache_dir: Some(cache_dir),
                 run_dir: Some(run_dir),
                 mount_point: Some(mnt_dir),
                 assets_dir: None,
                 idle_timeout_secs: Some(0),
             })
-            .expect("start root engine handle");
+            .expect("start root daemon engine handle");
+            let mut daemon = RunningDaemonServer::start_with_engine(sock_path.clone(), handle)
+                .expect("start RunningDaemonServer");
+
             let exe = std::env::current_exe().expect("current test exe");
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "real_machine_sudo_split_process_ipc_e2e",
+                "--nocapture",
+            ])
+            .env(ROLE_ENV, "child")
+            .env(SOCK_ENV, &sock_path);
             unsafe {
-                std::env::set_var(ROLE_ENV, "child");
+                cmd.pre_exec(move || {
+                    if libc::setgid(sudo_gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(sudo_uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            let child_args = vec![
-                "--exact".to_string(),
-                "real_machine_sudo_split_process_ipc_e2e".to_string(),
-                "--nocapture".to_string(),
-            ];
-            let (mut child, parent_stream) =
-                anymacfs::spawn_sudo_ui_child(&session, &exe, &child_args, FD_ENV)
-                    .expect("spawn_sudo_ui_child");
-            let _ = serve_ipc_stream(handle, parent_stream);
-            let status = child.wait().expect("wait split child");
+            let status = cmd.status().expect("run unprivileged client child");
+            assert!(status.success(), "unprivileged daemon client child failed: {status}");
+
+            // Daemon must remain alive after unprivileged client process exits.
+            let verify_client =
+                DaemonIpcClient::connect_endpoint(&sock_path).expect("daemon still alive");
+            let hrep = verify_client
+                .call_sync(InProcessRequest {
+                    method: "GET".into(),
+                    path_and_query: "/api/v1/health".into(),
+                    body: Vec::new(),
+                })
+                .expect("health after client exit");
+            assert_eq!(hrep.status, 200);
+            drop(verify_client);
+
+            daemon.shutdown();
             let _ = fs::remove_dir_all(&sandbox_root);
-            assert!(status.success(), "split child failed: {status}");
         }
         _ => {
             let passwordless = Command::new("sudo")

@@ -1,4 +1,5 @@
 mod config;
+pub mod daemon;
 pub mod desktop;
 #[cfg(target_os = "windows")]
 mod desktop_win;
@@ -13,7 +14,10 @@ pub mod winfsp;
 
 pub use config::has_desktop_gui_session;
 pub use config::is_container_env;
-pub use desktop::SudoDesktopSession;
+pub use daemon::{
+    default_daemon_endpoint, DaemonIpcClient, DaemonPeerContext, RunningDaemonServer,
+    DAEMON_ENDPOINT_ENV, DEFAULT_DAEMON_ENDPOINT,
+};
 pub use disk::{
     check_host_mount_conflicts, inspect_host_mount_conflicts, resolve_host_mount_conflicts,
     AutoUnmountedHostMount, DiskSafetyError, HostMountConflictItem, HostMountConflictReport,
@@ -21,20 +25,18 @@ pub use disk::{
 pub use web::HotplugPromptEvent;
 
 use std::collections::{BTreeMap, HashSet};
-#[cfg(unix)]
-use std::ffi::CString;
 use std::ffi::OsString;
 use std::fs;
-#[cfg(unix)]
-use std::io::Read as _;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::net::SocketAddr;
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+
+tokio::task_local! {
+    pub(crate) static PEER_MOUNT_BASE: Option<PathBuf>;
+}
 
 const WIRE_ENOENT: i32 = 2;
 const WIRE_EACCES: i32 = 13;
@@ -61,11 +63,8 @@ fn is_rofs_io_error(e: &std::io::Error) -> bool {
 }
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-#[cfg(unix)]
-use std::process::{Child, Command as StdCommand, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
@@ -145,6 +144,9 @@ fn run_cli(cli: Cli) -> Result<()> {
     if let Some(Command::InternalZstd(ref args)) = cli.command {
         return run_internal_zstd(args);
     }
+    if let Some(Command::Daemon(ref args)) = cli.command {
+        return daemon::run_daemon_command(args);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -157,6 +159,7 @@ fn run_cli(cli: Cli) -> Result<()> {
 // Zero-Port In-Process Engine Handle & Anonymous AF_UNIX Socketpair IPC
 // ============================================================================
 
+#[cfg(unix)]
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,26 +205,78 @@ pub struct NativeEngineOptions {
     pub idle_timeout_secs: Option<u64>,
 }
 
-pub struct NativeEngineHandle {
+struct NativeEngineLifecycle {
     runtime: Option<tokio::runtime::Runtime>,
+    bg_tasks: Vec<JoinHandle<()>>,
+}
+
+pub struct NativeEngineHandle {
+    lifecycle: StdMutex<NativeEngineLifecycle>,
     #[allow(dead_code)]
     state: WebAppState,
     controller: Arc<LiveWebController>,
     router: axum::Router,
-    bg_tasks: Vec<JoinHandle<()>>,
+}
+
+fn apply_daemon_default_dirs(cfg: &mut RuntimeConfig, opts: &NativeEngineOptions) {
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        if opts.cache_dir.is_none() && std::env::var_os("CACHE_DIR").is_none() {
+            cfg.cache_dir = std::env::var("CACHE_DIRECTORY")
+                .ok()
+                .map(|s| s.split(':').next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/cache/anymacfs"));
+        }
+        if opts.run_dir.is_none() && std::env::var_os("RUN_DIR").is_none() {
+            cfg.run_dir = std::env::var("RUNTIME_DIRECTORY")
+                .ok()
+                .map(|s| s.split(':').next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/anymacfs"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if desktop::is_privileged_user() {
+        let prog_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("AnyMacFS");
+        if opts.cache_dir.is_none() && std::env::var_os("CACHE_DIR").is_none() {
+            cfg.cache_dir = prog_data.join("cache");
+        }
+        if opts.run_dir.is_none() && std::env::var_os("RUN_DIR").is_none() {
+            cfg.run_dir = prog_data.join("run");
+        }
+    }
 }
 
 impl NativeEngineHandle {
     /// Starts the embedded engine with default configuration, zero TCP ports bound,
     /// and authentication disabled (trusted local in-process or socketpair caller).
     pub fn start() -> Result<Self> {
-        Self::start_with_options(NativeEngineOptions::default())
+        Self::start_inner(NativeEngineOptions::default(), false)
     }
 
     /// Starts the embedded engine with explicit directory / idle overrides for isolated testing.
     pub fn start_with_options(opts: NativeEngineOptions) -> Result<Self> {
+        Self::start_inner(opts, false)
+    }
+
+    /// Starts the privileged background daemon engine using system-wide cache/run directories.
+    pub fn start_daemon_with_options(opts: NativeEngineOptions) -> Result<Self> {
+        Self::start_inner(opts, true)
+    }
+
+    fn start_inner(opts: NativeEngineOptions, daemon_mode: bool) -> Result<Self> {
         let cli = Cli::try_parse_from(["anymacfs"]).context("解析默认配置参数失败")?;
         let mut cfg = RuntimeConfig::from_env_and_cli(&cli, None).context("加载默认配置失败")?;
+        if daemon_mode {
+            apply_daemon_default_dirs(&mut cfg, &opts);
+        }
         if let Some(cache_dir) = opts.cache_dir {
             cfg.cache_dir = cache_dir;
         }
@@ -273,18 +328,30 @@ impl NativeEngineHandle {
         let router = web::build_web_router(state.clone());
 
         Ok(Self {
-            runtime: Some(runtime),
+            lifecycle: StdMutex::new(NativeEngineLifecycle {
+                runtime: Some(runtime),
+                bg_tasks,
+            }),
             state,
             controller,
             router,
-            bg_tasks,
         })
     }
 
     /// Dispatches an API request directly through the in-memory Axum router (no TCP).
     pub fn call_in_process(&self, req: InProcessRequest) -> oneshot::Receiver<InProcessReply> {
+        self.call_in_process_with_peer(req, None)
+    }
+
+    /// Dispatches an API request with optional kernel-verified local daemon peer credentials.
+    pub fn call_in_process_with_peer(
+        &self,
+        req: InProcessRequest,
+        peer: Option<DaemonPeerContext>,
+    ) -> oneshot::Receiver<InProcessReply> {
         let (tx, rx) = oneshot::channel();
-        let Some(ref rt) = self.runtime else {
+        let guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref rt) = guard.runtime else {
             let _ = tx.send(InProcessReply::error_json(
                 503,
                 "engine_stopped",
@@ -327,7 +394,7 @@ impl NativeEngineHandle {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
             }
 
-            let http_req = match builder.body(Body::from(req.body)) {
+            let mut http_req = match builder.body(Body::from(req.body)) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(InProcessReply::error_json(
@@ -338,6 +405,9 @@ impl NativeEngineHandle {
                     return;
                 }
             };
+            if let Some(peer_ctx) = peer {
+                http_req.extensions_mut().insert(peer_ctx);
+            }
 
             let _ = std::future::poll_fn(|cx| {
                 <axum::Router as tower_service::Service<HttpRequest<Body>>>::poll_ready(
@@ -395,22 +465,37 @@ impl NativeEngineHandle {
 
     /// Blocking convenience wrapper around `call_in_process`. Must not be called from inside a Tokio worker thread.
     pub fn call_in_process_sync(&self, req: InProcessRequest) -> InProcessReply {
-        let rx = self.call_in_process(req);
+        self.call_in_process_with_peer_sync(req, None)
+    }
+
+    pub fn call_in_process_with_peer_sync(
+        &self,
+        req: InProcessRequest,
+        peer: Option<DaemonPeerContext>,
+    ) -> InProcessReply {
+        let rx = self.call_in_process_with_peer(req, peer);
         rx.blocking_recv().unwrap_or_else(|_| {
             InProcessReply::error_json(503, "engine_stopped", "引擎已关闭或请求被取消")
         })
     }
 
     /// Cleanly ejects active mounts, stops QEMU, aborts background tasks, and shuts down Tokio.
-    pub fn shutdown(mut self) {
-        self.shutdown_inner();
+    pub fn shutdown(self) {
+        self.shutdown_shared();
     }
 
-    fn shutdown_inner(&mut self) {
-        for task in self.bg_tasks.drain(..) {
+    /// Idempotent thread-safe shutdown usable from shared `Arc<NativeEngineHandle>` owners.
+    pub fn shutdown_shared(&self) {
+        let (tasks, rt_opt) = {
+            let mut guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let tasks = std::mem::take(&mut guard.bg_tasks);
+            let rt_opt = guard.runtime.take();
+            (tasks, rt_opt)
+        };
+        for task in tasks {
             task.abort();
         }
-        if let Some(rt) = self.runtime.take() {
+        if let Some(rt) = rt_opt {
             let controller = Arc::clone(&self.controller);
             rt.block_on(async move {
                 controller.shutdown_active_on_exit().await;
@@ -422,16 +507,18 @@ impl NativeEngineHandle {
 
 impl Drop for NativeEngineHandle {
     fn drop(&mut self) {
-        self.shutdown_inner();
+        self.shutdown_shared();
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 enum IpcCommand {
     Request(InProcessRequest),
     Shutdown,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 enum IpcResponse {
     Reply(InProcessReply),
@@ -439,12 +526,14 @@ enum IpcResponse {
     Error { message: String },
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct IpcRequestFrame {
     req_id: u64,
     cmd: IpcCommand,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct IpcResponseFrame {
     req_id: u64,
@@ -452,7 +541,7 @@ struct IpcResponseFrame {
 }
 
 #[cfg(unix)]
-pub use unix_ipc::{serve_ipc_stream, spawn_sudo_ui_child, IpcEngineClient};
+pub use unix_ipc::{serve_ipc_stream, IpcEngineClient};
 
 #[cfg(unix)]
 mod unix_ipc {
@@ -536,22 +625,29 @@ pub fn serve_ipc_stream(handle: NativeEngineHandle, mut stream: UnixStream) -> R
             IpcCommand::Request(req) => {
                 let rx = handle.call_in_process(req);
                 let writer_bg = Arc::clone(&writer);
-                if let Some(ref rt) = handle.runtime {
-                    rt.spawn(async move {
-                        let reply = rx.await.unwrap_or_else(|_| {
-                            InProcessReply::error_json(
-                                503,
-                                "engine_stopped",
-                                "引擎已关闭或请求被取消",
-                            )
+                let spawned = {
+                    let guard = handle.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref rt) = guard.runtime {
+                        rt.spawn(async move {
+                            let reply = rx.await.unwrap_or_else(|_| {
+                                InProcessReply::error_json(
+                                    503,
+                                    "engine_stopped",
+                                    "引擎已关闭或请求被取消",
+                                )
+                            });
+                            if let Err(e) =
+                                send_ipc_response(&writer_bg, req_id, IpcResponse::Reply(reply))
+                            {
+                                warn!(error = %e, req_id, "IPC 服务端回写响应失败");
+                            }
                         });
-                        if let Err(e) =
-                            send_ipc_response(&writer_bg, req_id, IpcResponse::Reply(reply))
-                        {
-                            warn!(error = %e, req_id, "IPC 服务端回写响应失败");
-                        }
-                    });
-                } else {
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !spawned {
                     let _ = send_ipc_response(
                         &writer,
                         req_id,
@@ -682,141 +778,6 @@ fn drain_pending_ipc(pending: &IpcPendingMap, reason: &str) {
         let _ = tx.send(Err(reason.to_string()));
     }
 }
-
-fn resolve_user_groups(user: &str, primary_gid: u32) -> Vec<libc::gid_t> {
-    let Ok(c_user) = CString::new(user) else {
-        return vec![primary_gid as libc::gid_t];
-    };
-    let mut ngroups: libc::c_int = 64;
-    let mut groups = vec![0 as libc::gid_t; ngroups as usize];
-    let rc = unsafe {
-        libc::getgrouplist(
-            c_user.as_ptr(),
-            primary_gid as libc::gid_t,
-            groups.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-    if rc < 0 && ngroups > 0 {
-        groups.resize(ngroups as usize, 0);
-        let rc2 = unsafe {
-            libc::getgrouplist(
-                c_user.as_ptr(),
-                primary_gid as libc::gid_t,
-                groups.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
-        if rc2 >= 0 {
-            groups.truncate(ngroups as usize);
-            return groups;
-        }
-        return vec![primary_gid as libc::gid_t];
-    }
-    if rc >= 0 {
-        groups.truncate(ngroups as usize);
-        return groups;
-    }
-    vec![primary_gid as libc::gid_t]
-}
-
-/// Spawns a privilege-dropped UI child process connected over an anonymous `AF_UNIX` `socketpair`
-/// (zero TCP ports, zero socket files on disk). The child inherits the socket fd number via
-/// `child_fd_env_key`.
-pub fn spawn_sudo_ui_child(
-    session: &desktop::SudoDesktopSession,
-    exe: &Path,
-    ui_args: &[String],
-    child_fd_env_key: &str,
-) -> Result<(Child, UnixStream)> {
-    let mut fds = [0 as RawFd; 2];
-    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("创建匿名 AF_UNIX socketpair 失败");
-    }
-
-    let parent_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
-    let child_stream = unsafe { UnixStream::from_raw_fd(fds[1]) };
-    let parent_fd = parent_stream.as_raw_fd();
-    let child_fd = child_stream.as_raw_fd();
-
-    unsafe {
-        let p_flags = libc::fcntl(parent_fd, libc::F_GETFD);
-        if p_flags < 0 {
-            return Err(std::io::Error::last_os_error()).context("读取父端 fd 标志失败");
-        }
-        if libc::fcntl(parent_fd, libc::F_SETFD, p_flags | libc::FD_CLOEXEC) < 0 {
-            return Err(std::io::Error::last_os_error()).context("设置父端 FD_CLOEXEC 失败");
-        }
-
-        let c_flags = libc::fcntl(child_fd, libc::F_GETFD);
-        if c_flags < 0 {
-            return Err(std::io::Error::last_os_error()).context("读取子端 fd 标志失败");
-        }
-        if libc::fcntl(child_fd, libc::F_SETFD, c_flags | libc::FD_CLOEXEC) < 0 {
-            return Err(std::io::Error::last_os_error()).context("设置子端 FD_CLOEXEC 失败");
-        }
-    }
-
-    let ui_stderr = if std::env::var_os(desktop::ELEVATE_READY_SOCK_ENV).is_some() {
-        Stdio::null()
-    } else {
-        Stdio::inherit()
-    };
-    let mut cmd = StdCommand::new(exe);
-    cmd.args(ui_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(ui_stderr);
-
-    for kv in desktop::collect_desktop_env_pairs() {
-        if let Some((k, v)) = kv.split_once('=') {
-            cmd.env(k, v);
-        }
-    }
-    cmd.env("HOME", &session.home)
-        .env("USER", &session.user)
-        .env("LOGNAME", &session.user)
-        .env("XDG_RUNTIME_DIR", &session.runtime_dir)
-        .env("DBUS_SESSION_BUS_ADDRESS", &session.dbus_addr)
-        .env_remove(desktop::ELEVATE_READY_SOCK_ENV)
-        .env(child_fd_env_key, child_fd.to_string());
-
-    let uid = session.uid as libc::uid_t;
-    let gid = session.gid as libc::gid_t;
-    let groups = resolve_user_groups(&session.user, session.gid);
-    unsafe {
-        cmd.pre_exec(move || {
-            let c_flags = libc::fcntl(child_fd, libc::F_GETFD);
-            if c_flags < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if (c_flags & libc::FD_CLOEXEC) != 0
-                && libc::fcntl(child_fd, libc::F_SETFD, c_flags & !libc::FD_CLOEXEC) < 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::geteuid() == 0 {
-                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::setgid(gid) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::setuid(uid) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("拉起降权桌面 UI 子进程失败: {}", exe.display()))?;
-    drop(child_stream);
-    Ok((child, parent_stream))
-}
 }
 
 fn run_internal_zstd(args: &InternalZstdArgs) -> Result<()> {
@@ -891,6 +852,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
+        Some(Command::Daemon(_)) => unreachable!("daemon handled synchronously"),
         Some(Command::InternalZstd(_)) => unreachable!("__internal-zstd handled synchronously"),
     }
 }
@@ -976,13 +938,33 @@ fn init_tracing(debug: bool) {
 }
 
 fn handle_list(args: &config::ListArgs) -> Result<()> {
-    let disks = list_disks(&args.paths)?;
+    let disks = if args.paths.is_empty() && !desktop::is_privileged_user() {
+        query_raw_disks_via_daemon().unwrap_or_else(|| list_disks(&args.paths))?
+    } else {
+        list_disks(&args.paths)?
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&disks)?);
     } else {
         println!("{}", format_disk_table(&disks));
     }
     Ok(())
+}
+
+fn query_raw_disks_via_daemon() -> Option<Result<Vec<DiscoveredDisk>>> {
+    let client = DaemonIpcClient::connect_default()?;
+    let reply = client
+        .call_sync(InProcessRequest {
+            method: "GET".to_string(),
+            path_and_query: "/api/v1/disks?raw=1".to_string(),
+            body: Vec::new(),
+        })
+        .ok()?;
+    if reply.status != 200 {
+        return None;
+    }
+    let parsed: Vec<DiscoveredDisk> = serde_json::from_slice(&reply.body).ok()?;
+    Some(Ok(parsed))
 }
 
 // ============================================================================
@@ -1342,8 +1324,11 @@ impl LiveWebController {
 
         let mut cfg = self.base_cfg.clone();
         cfg.target = Some(target);
+        let peer_base = PEER_MOUNT_BASE.try_with(Clone::clone).ok().flatten();
         if let Some(mp) = params.mount_point.take() {
             cfg.mount_point = mp;
+        } else if let Some(ref base) = peer_base {
+            cfg.mount_point = base.clone();
         }
         if let Some(ro) = params.read_only {
             cfg.read_only = ro;
@@ -1356,6 +1341,10 @@ impl LiveWebController {
         }
         if let Some(pgid) = params.pgid {
             cfg.pgid = pgid;
+        }
+        #[cfg(unix)]
+        if let Some(ref base) = peer_base {
+            ensure_peer_mount_base_dir(base, cfg.puid, cfg.pgid);
         }
         if let Some(vol) = params.volume.take() {
             let trimmed = vol.trim().to_string();
@@ -1846,7 +1835,11 @@ impl LiveWebController {
         let mount_id = session.mount_id.clone();
         let explicit_mount_point = session.explicit_mount_point;
         let req_mp = requested_mp.to_path_buf();
-        let base_mp = self.base_cfg.mount_point.clone();
+        let base_mp = if explicit_mount_point {
+            self.base_cfg.mount_point.clone()
+        } else {
+            req_mp.clone()
+        };
         let sessions_arc = Arc::clone(&self.sessions);
 
         // Hold `self.sessions.write()` across candidate selection and reservation write so
@@ -2822,7 +2815,22 @@ impl LifecycleObserver for WebLifecycleObserver {
     }
 }
 
-fn collect_scan_extra_paths(base_cfg: &RuntimeConfig) -> Vec<PathBuf> {
+#[cfg(unix)]
+fn ensure_peer_mount_base_dir(base: &Path, uid: u32, gid: u32) {
+    if unsafe { libc::geteuid() } != 0 || uid == 0 {
+        return;
+    }
+    let existed = base.exists();
+    if !existed && fs::create_dir_all(base).is_ok() {
+        if let Ok(c_path) = std::ffi::CString::new(base.as_os_str().as_encoded_bytes()) {
+            unsafe {
+                let _ = libc::lchown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_scan_extra_paths(base_cfg: &RuntimeConfig) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("/disks")];
     if let Ok(extra_dirs) = std::env::var("ANYMACFS_SCAN_DIRS") {
@@ -3078,7 +3086,7 @@ impl MountController for LiveWebController {
                 Ok(Ok(fmt)) => fmt,
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(WebControllerError::Forbidden(format!(
-                        "无权访问 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                        "无权访问 {}（权限不足）。请确保 AnyMacFS 后台服务正在运行，或以管理员权限启动。",
                         target_path.display()
                     )));
                 }
@@ -3116,7 +3124,7 @@ impl MountController for LiveWebController {
                     Ok(_) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                         Err(format!(
-                            "无权访问 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                            "无权访问 {}（权限不足）。请确保 AnyMacFS 后台服务正在运行，或以管理员权限启动。",
                             preflight_path.display()
                         ))
                     }
@@ -3126,7 +3134,7 @@ impl MountController for LiveWebController {
                             Ok(_) => Ok(()),
                             Err(re) if re.kind() == std::io::ErrorKind::PermissionDenied => {
                                 Err(format!(
-                                    "无权读取 {}（权限不足）。请点击“提权重启”或使用 sudo anymacfs 运行。",
+                                    "无权读取 {}（权限不足）。请确保 AnyMacFS 后台服务正在运行，或以管理员权限启动。",
                                     preflight_path.display()
                                 ))
                             }

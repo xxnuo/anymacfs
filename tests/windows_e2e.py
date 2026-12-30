@@ -2307,18 +2307,27 @@ def run_module_gui_smoke(cfg: E2EConfig, runner: TestRunner) -> None:
                 if p is not None and p.poll() is None:
                     terminate_process_tree(p, timeout=5.0)
 
-    def case_session1_admin_takeover_and_no_white_screen() -> str:
+    def case_session1_daemon_unprivileged_ui_and_no_white_screen() -> str:
         """
-        Verifies real interactive Windows desktop (Session 1) behavior:
-        1. Non-elevated launch renders real UI (never solid white).
-        2. Launching elevated Admin instance while non-elevated instance is running
-           triggers graceful takeover (old non-elevated exits, Admin renders real UI,
-           no hidden WS_EX_NOREDIRECTIONBITMAP white host window is ever shown).
-        3. After closing Admin window to tray, a non-elevated relaunch wakes the
-           Admin instance's real UI window (never white-screens) and exits cleanly.
+        Verifies Route 3 architecture on real interactive Windows desktop (Session 1):
+        1. Starts privileged `anymacfs-cli.exe daemon --socket <test_pipe>` on an isolated
+           test Named Pipe (`ANYMACFS_DAEMON_PIPE`) so it does not collide with any installed
+           system service.
+        2. Unprivileged `anymacfs-cli.exe list --json` (spawned under explorer.exe medium-integrity
+           token with `ANYMACFS_DAEMON_PIPE`) connects to the privileged daemon and returns
+           physical disks with `access_denied == False`.
+        3. Unprivileged `anymacfs.exe` (under explorer.exe token with `ANYMACFS_DAEMON_PIPE`)
+           renders a multi-color non-white UI window (never showing any hidden
+           WS_EX_NOREDIRECTIONBITMAP host window).
+        4. After closing window to tray (WM_CLOSE), launching a second unprivileged `anymacfs.exe`
+           exits cleanly via single-instance guard and wakes the primary instance's real UI window.
+        5. Terminating the unprivileged GUI process leaves the privileged daemon STILL alive
+           (UI disconnect never kills the daemon), then cleanly stops the daemon.
         """
         if not is_windows():
             raise SkipTest("Session 1 GUI test requires Windows")
+        if not cfg.cli_path.is_file():
+            raise SkipTest(f"CLI binary not found: {cfg.cli_path}")
         if not cfg.gui_path.is_file():
             raise SkipTest(f"GUI binary not found: {cfg.gui_path}")
 
@@ -2332,24 +2341,56 @@ def run_module_gui_smoke(cfg: E2EConfig, runner: TestRunner) -> None:
 
         helper_py = cfg.work_dir / "session1_gui_verify.py"
         result_json = cfg.work_dir / "session1_gui_result.json"
-        if result_json.exists():
-            result_json.unlink()
+        list_out_json = cfg.work_dir / "session1_unpriv_list.json"
+        list_err_txt = cfg.work_dir / "session1_unpriv_list.err"
+        daemon_log_txt = cfg.work_dir / "session1_daemon.log"
+        for p in (result_json, list_out_json, list_err_txt, daemon_log_txt):
+            if p.exists():
+                p.unlink()
 
         helper_code = rf'''
 import ctypes, json, os, subprocess, sys, time
 from ctypes import wintypes
 
+CLI = {str(cfg.cli_path)!r}
 GUI = {str(cfg.gui_path)!r}
 OUT = {str(result_json)!r}
+LIST_OUT = {str(list_out_json)!r}
+LIST_ERR = {str(list_err_txt)!r}
+DAEMON_LOG = {str(daemon_log_txt)!r}
+TEST_PIPE = r"\\.\pipe\io.anymacfs.e2e." + str(os.getpid())
+
 WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 GWL_EXSTYLE = -20
 WM_CLOSE = 0x0010
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
+CREATE_NO_WINDOW = 0x08000000
+STILL_ACTIVE = 259
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.DuplicateTokenEx.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+    wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+]
+advapi32.DuplicateTokenEx.restype = wintypes.BOOL
 
 def pid_alive(pid):
     h = kernel32.OpenProcess(0x1000, False, pid)
@@ -2358,7 +2399,7 @@ def pid_alive(pid):
     code = wintypes.DWORD()
     ok = kernel32.GetExitCodeProcess(h, ctypes.byref(code))
     kernel32.CloseHandle(h)
-    return bool(ok and code.value == 259)
+    return bool(ok and code.value == STILL_ACTIVE)
 
 def get_visible_windows(target_pid):
     wins = []
@@ -2397,7 +2438,7 @@ def sample_colors(hwnd, w, h):
     return colors
 
 def assert_real_ui_window(target_pid, stage):
-    deadline = time.monotonic() + 8.0
+    deadline = time.monotonic() + 10.0
     last_wins = []
     last_colors = {{}}
     while time.monotonic() < deadline:
@@ -2426,13 +2467,27 @@ class STARTUPINFO(ctypes.Structure):
 class PROCESS_INFORMATION(ctypes.Structure):
     _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE), ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
 
-def spawn_as_explorer(exe_path):
+advapi32.CreateProcessWithTokenW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPCWSTR,
+    wintypes.LPWSTR,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+    wintypes.LPCWSTR,
+    ctypes.POINTER(STARTUPINFO),
+    ctypes.POINTER(PROCESS_INFORMATION),
+]
+advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
+
+def spawn_as_explorer_cmd(cmd_line, extra_env=None, creation_flags=0):
     ps = subprocess.run(
         ["powershell", "-NoProfile", "-Command", "(Get-Process explorer | Select-Object -First 1).Id"],
         capture_output=True, text=True, check=True,
     )
     exp_pid = int(ps.stdout.strip())
     hp = kernel32.OpenProcess(0x0400, False, exp_pid)
+    assert hp, f"OpenProcess(explorer={{exp_pid}}) failed"
     tok = wintypes.HANDLE()
     assert advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(tok))
     dup = wintypes.HANDLE()
@@ -2440,68 +2495,157 @@ def spawn_as_explorer(exe_path):
     si = STARTUPINFO()
     si.cb = ctypes.sizeof(STARTUPINFO)
     pi = PROCESS_INFORMATION()
-    cmd = ctypes.create_unicode_buffer(f'"{{exe_path}}"')
-    ok = advapi32.CreateProcessWithTokenW(dup, 0, None, cmd, 0, None, None, ctypes.byref(si), ctypes.byref(pi))
+    cmd = ctypes.create_unicode_buffer(cmd_line)
+
+    env_map = os.environ.copy()
+    if extra_env:
+        env_map.update(extra_env)
+    env_str = "\0".join(f"{{k}}={{v}}" for k, v in sorted(env_map.items(), key=lambda kv: kv[0].upper())) + "\0\0"
+    env_buf = ctypes.create_unicode_buffer(env_str)
+
+    flags = creation_flags | CREATE_UNICODE_ENVIRONMENT
+    ok = advapi32.CreateProcessWithTokenW(
+        dup,
+        0,
+        None,
+        cmd,
+        flags,
+        ctypes.cast(env_buf, wintypes.LPVOID),
+        None,
+        ctypes.byref(si),
+        ctypes.byref(pi),
+    )
     err = ctypes.get_last_error()
     kernel32.CloseHandle(dup)
     kernel32.CloseHandle(tok)
     kernel32.CloseHandle(hp)
-    assert ok, f"CreateProcessWithTokenW failed: err={{err}}"
+    assert ok, f"CreateProcessWithTokenW failed: err={{err}} cmd={{cmd_line}}"
     kernel32.CloseHandle(pi.hThread)
     return pi.dwProcessId, pi.hProcess
 
+def read_daemon_log_tail():
+    try:
+        with open(DAEMON_LOG, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+            return "\n".join(lines[-25:])
+    except Exception:
+        return ""
+
 report = {{"ok": False}}
-low_pid = None
-low_h = None
-admin_proc = None
+daemon_proc = None
+daemon_log_fp = None
+ui_pid = None
+ui_h = None
+relaunch_pid = None
 relaunch_h = None
+list_pid = None
+list_h = None
 try:
-    # 1. Start non-elevated instance
-    low_pid, low_h = spawn_as_explorer(GUI)
-    low_hwnd, low_colors = assert_real_ui_window(low_pid, "non_elevated_initial")
-    # Close its main window to tray (simulating user clicking X)
-    user32.PostMessageW(low_hwnd, WM_CLOSE, 0, 0)
-    time.sleep(0.8)
+    # 1. Start privileged daemon on dedicated test Named Pipe
+    daemon_env = os.environ.copy()
+    daemon_env["ANYMACFS_DAEMON_PIPE"] = TEST_PIPE
+    daemon_log_fp = open(DAEMON_LOG, "w", encoding="utf-8", errors="replace")
+    daemon_proc = subprocess.Popen(
+        [CLI, "daemon", "--socket", TEST_PIPE],
+        stdout=daemon_log_fp,
+        stderr=subprocess.STDOUT,
+        env=daemon_env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    pipe_deadline = time.monotonic() + 12.0
+    pipe_ready = False
+    while time.monotonic() < pipe_deadline:
+        if daemon_proc.poll() is not None:
+            daemon_log_fp.flush()
+            raise AssertionError(
+                f"Privileged daemon exited prematurely (rc={{daemon_proc.returncode}}):\n{{read_daemon_log_tail()}}"
+            )
+        if kernel32.WaitNamedPipeW(TEST_PIPE, 200):
+            pipe_ready = True
+            break
+        time.sleep(0.15)
+    assert pipe_ready, f"Timed out waiting for daemon pipe {{TEST_PIPE}}:\n{{read_daemon_log_tail()}}"
 
-    # 2. Launch elevated Admin instance (simulating right-click -> Run as administrator)
-    admin_proc = subprocess.Popen([GUI])
-    # Wait for old non-elevated instance to quit cleanly via TakeoverQuitEvent
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and pid_alive(low_pid):
-        time.sleep(0.2)
-    assert not pid_alive(low_pid), f"Old non-elevated PID {{low_pid}} did not exit after Admin takeover"
-    admin_hwnd, admin_colors = assert_real_ui_window(admin_proc.pid, "admin_after_takeover")
+    extra_env = {{"ANYMACFS_DAEMON_PIPE": TEST_PIPE}}
 
-    # 3. Close Admin window to tray, then double-click again as non-elevated user
-    user32.PostMessageW(admin_hwnd, WM_CLOSE, 0, 0)
+    # 2. Verify unprivileged `anymacfs-cli.exe list --json` via daemon returns physical disks with access_denied == False
+    list_cmd = f'cmd.exe /d /c ""{{CLI}}" list --json > "{{LIST_OUT}}" 2> "{{LIST_ERR}}""'
+    list_pid, list_h = spawn_as_explorer_cmd(list_cmd, extra_env=extra_env, creation_flags=CREATE_NO_WINDOW)
+    wait_res = kernel32.WaitForSingleObject(list_h, 20000)
+    assert wait_res == 0, f"Unprivileged `anymacfs-cli list --json` timed out (wait={{wait_res}})"
+    list_rc = wintypes.DWORD()
+    kernel32.GetExitCodeProcess(list_h, ctypes.byref(list_rc))
+    err_txt = ""
+    if os.path.isfile(LIST_ERR):
+        with open(LIST_ERR, "r", encoding="utf-8", errors="replace") as f:
+            err_txt = f.read().strip()
+    assert list_rc.value == 0, f"Unprivileged `list --json` failed (rc={{list_rc.value}}): {{err_txt}}"
+    assert os.path.isfile(LIST_OUT), f"Missing list --json output file {{LIST_OUT}}"
+    with open(LIST_OUT, "r", encoding="utf-8", errors="replace") as f:
+        disks = json.load(f)
+    assert isinstance(disks, list) and len(disks) > 0, f"Expected non-empty physical disk list from daemon, got: {{disks}}"
+    denied = [d.get("path") or d.get("name") for d in disks if d.get("access_denied") is not False]
+    assert not denied, f"Unprivileged CLI via daemon still saw access_denied disks: {{denied}} (disks={{disks}})"
+
+    # 3. Launch unprivileged desktop GUI under explorer.exe medium-integrity token
+    ui_pid, ui_h = spawn_as_explorer_cmd(f'"{{GUI}}"', extra_env=extra_env)
+    ui_hwnd, ui_colors = assert_real_ui_window(ui_pid, "unprivileged_initial")
+
+    # 4. Close window to tray, spawn second unprivileged GUI -> single-instance guard exits & wakes primary
+    user32.PostMessageW(ui_hwnd, WM_CLOSE, 0, 0)
     time.sleep(0.8)
-    relaunch_pid, relaunch_h = spawn_as_explorer(GUI)
+    relaunch_pid, relaunch_h = spawn_as_explorer_cmd(f'"{{GUI}}"', extra_env=extra_env)
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline and pid_alive(relaunch_pid):
         time.sleep(0.2)
-    assert not pid_alive(relaunch_pid), f"Non-elevated relaunch PID {{relaunch_pid}} did not exit"
-    woke_hwnd, woke_colors = assert_real_ui_window(admin_proc.pid, "admin_woken_by_non_elevated")
+    assert not pid_alive(relaunch_pid), f"Second unprivileged GUI PID {{relaunch_pid}} did not exit (single-instance guard failed)"
+    woke_hwnd, woke_colors = assert_real_ui_window(ui_pid, "unprivileged_woken")
+
+    # 5. Terminate unprivileged GUI and verify privileged daemon stays alive
+    subprocess.run(["taskkill", "/F", "/PID", str(ui_pid)], capture_output=True)
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline and pid_alive(ui_pid):
+        time.sleep(0.2)
+    assert not pid_alive(ui_pid), f"Failed to terminate unprivileged GUI PID {{ui_pid}}"
+    time.sleep(0.8)
+    assert daemon_proc.poll() is None and pid_alive(daemon_proc.pid), (
+        f"Privileged daemon died after unprivileged GUI terminated (rc={{daemon_proc.poll()}}):\n{{read_daemon_log_tail()}}"
+    )
+
+    # 6. Cleanly terminate privileged daemon
+    daemon_proc.terminate()
+    try:
+        daemon_proc.wait(timeout=5.0)
+    except Exception:
+        daemon_proc.kill()
+        daemon_proc.wait(timeout=3.0)
 
     report = {{
         "ok": True,
-        "low_colors": low_colors,
-        "admin_colors": admin_colors,
+        "disk_count": len(disks),
+        "ui_colors": ui_colors,
         "woke_colors": woke_colors,
+        "daemon_survived_ui_exit": True,
     }}
 except Exception as e:
     report = {{"ok": False, "error": f"{{type(e).__name__}}: {{e}}"}}
 finally:
-    if admin_proc is not None and admin_proc.poll() is None:
-        admin_proc.terminate()
-        try:
-            admin_proc.wait(timeout=4)
-        except Exception:
-            admin_proc.kill()
-    for pid, h in ((low_pid, low_h), (None, relaunch_h)):
+    for pid, h in ((ui_pid, ui_h), (relaunch_pid, relaunch_h), (list_pid, list_h)):
         if pid and pid_alive(pid):
             subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
         if h:
             kernel32.CloseHandle(h)
+    if daemon_proc is not None and daemon_proc.poll() is None:
+        daemon_proc.terminate()
+        try:
+            daemon_proc.wait(timeout=4)
+        except Exception:
+            daemon_proc.kill()
+    if daemon_log_fp is not None:
+        try:
+            daemon_log_fp.close()
+        except Exception:
+            pass
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False)
 '''
@@ -2524,7 +2668,7 @@ finally:
             if rr.returncode != 0:
                 raise AssertionError(f"schtasks /Run failed: {rr.stderr.strip()}")
 
-            deadline = time.monotonic() + 35.0
+            deadline = time.monotonic() + 45.0
             while time.monotonic() < deadline and not result_json.is_file():
                 time.sleep(0.5)
             if not result_json.is_file():
@@ -2533,8 +2677,9 @@ finally:
             if not data.get("ok"):
                 raise AssertionError(data.get("error") or f"Session 1 GUI verify failed: {data}")
             return (
-                f"non_elev(colors={data['low_colors']}) -> admin_takeover(colors={data['admin_colors']}) "
-                f"-> cross_integrity_wake(colors={data['woke_colors']}), 0 white-screen"
+                f"daemon_disks={data['disk_count']}(access_denied=False), "
+                f"unpriv_ui(colors={data['ui_colors']}) -> wake(colors={data['woke_colors']}), "
+                f"daemon_survived_ui_exit={data['daemon_survived_ui_exit']}, 0 white-screen"
             )
         finally:
             subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
@@ -2544,8 +2689,8 @@ finally:
     )
     runner.run_case(
         "gui_smoke",
-        "session1_admin_takeover_and_no_white_screen",
-        case_session1_admin_takeover_and_no_white_screen,
+        "session1_daemon_unprivileged_ui_and_no_white_screen",
+        case_session1_daemon_unprivileged_ui_and_no_white_screen,
     )
 
 

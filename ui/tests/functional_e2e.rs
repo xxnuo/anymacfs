@@ -1037,7 +1037,7 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
 
     // 2. Pick synthetic encrypted QCOW2 via native file picker -> defaults to Read-Only mode ->
     //    submit -> real engine rejects unsupported format cleanly -> UI displays real backend error!
-    app.on_pick_paths(vec![fake_qcow2.clone()]);
+    app.on_open_dialog(vec![fake_qcow2.clone()]).unwrap();
     app.press("text:磁盘镜像").unwrap();
     app.wait_for("text:+ 挂载镜像文件").unwrap();
     app.press("text:+ 挂载镜像文件").unwrap();

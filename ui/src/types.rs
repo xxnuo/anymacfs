@@ -310,8 +310,6 @@ pub struct WebSessionSnapshot {
     pub kvm_available: bool,
     #[serde(default)]
     pub effective_uid: u32,
-    #[serde(default)]
-    pub can_elevate: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,16 +603,6 @@ pub struct LogsResponse {
 #[serde(default)]
 pub struct GenericOkResponse {
     pub ok: bool,
-    pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ElevateResponse {
-    pub ok: bool,
-    pub launched: bool,
-    pub already_root: bool,
-    pub cancelled: bool,
     pub message: Option<String>,
 }
 

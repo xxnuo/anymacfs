@@ -135,7 +135,33 @@ pub async fn get_status(State(state): State<WebAppState>) -> impl IntoResponse {
     Json(snap)
 }
 
-pub async fn get_disks(State(state): State<WebAppState>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub struct DisksQuery {
+    #[serde(default)]
+    pub raw: bool,
+}
+
+pub async fn get_disks(
+    State(state): State<WebAppState>,
+    Query(query): Query<DisksQuery>,
+) -> Response {
+    if query.raw {
+        let extra_paths = crate::collect_scan_extra_paths(&state.config);
+        return match tokio::task::spawn_blocking(move || crate::disk::list_disks(&extra_paths)).await
+        {
+            Ok(Ok(disks)) => Json(disks).into_response(),
+            Ok(Err(e)) => err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "scan_failed",
+                format!("扫描磁盘失败: {e}"),
+            ),
+            Err(e) => err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "scan_failed",
+                format!("磁盘扫描任务异常: {e}"),
+            ),
+        };
+    }
     match state.controller.list_disks().await {
         Ok(res) => Json(res).into_response(),
         Err(e) => controller_err_response(e),
@@ -144,8 +170,21 @@ pub async fn get_disks(State(state): State<WebAppState>) -> Response {
 
 pub async fn post_mount(
     State(state): State<WebAppState>,
+    peer_ext: Option<axum::extract::Extension<crate::daemon::DaemonPeerContext>>,
     Json(mut params): Json<MountParams>,
 ) -> Response {
+    let mut peer_mount_base: Option<PathBuf> = None;
+    if let Some(axum::extract::Extension(peer)) = peer_ext {
+        if params.puid.is_none() {
+            params.puid = peer.uid;
+        }
+        if params.pgid.is_none() {
+            params.pgid = peer.gid;
+        }
+        if params.mount_point.is_none() {
+            peer_mount_base = peer.default_mount_base;
+        }
+    }
     let target = params.target.trim().to_string();
     if target.is_empty() {
         return err_response(
@@ -288,6 +327,7 @@ pub async fn post_mount(
         let entry_mp = params
             .mount_point
             .clone()
+            .or_else(|| peer_mount_base.clone())
             .unwrap_or_else(|| state.config.mount_point.clone());
         let entry_ro = params
             .read_only
@@ -362,7 +402,7 @@ pub async fn post_mount(
 
     let st = state.clone();
     let mount_id_bg = mount_id.clone();
-    tokio::spawn(async move {
+    tokio::spawn(crate::PEER_MOUNT_BASE.scope(peer_mount_base, async move {
         if let Err(err) = st.controller.mount_with_id(mount_id_bg.clone(), params).await {
             error!(mount_id = %mount_id_bg, error = %err, "Web API 异步挂载失败");
             st.push_log(format!("挂载失败 [{mount_id_bg}]: {err}")).await;
@@ -378,7 +418,7 @@ pub async fn post_mount(
                 mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
             }
         }
-    });
+    }));
 
     (
         StatusCode::ACCEPTED,
@@ -1779,109 +1819,6 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
         .into_response()
 }
 
-fn elevate_unavailable_message(is_windows: bool) -> &'static str {
-    if is_windows {
-        "当前环境不支持 UAC 自动提权，请右键选择“以管理员身份运行”"
-    } else {
-        "当前环境不支持图形化提权 (pkexec)，请在终端使用 sudo anymacfs 运行"
-    }
-}
-
-fn elevate_launched_log(is_windows: bool) -> &'static str {
-    if is_windows {
-        "已通过 UAC 管理员提权启动新实例，正在切换窗口"
-    } else {
-        "已通过 pkexec 启动管理员权限实例，正在切换窗口"
-    }
-}
-
-fn elevate_cancelled_texts(is_windows: bool) -> (&'static str, &'static str) {
-    if is_windows {
-        ("用户已取消 UAC 管理员授权", "已取消 UAC 管理员授权")
-    } else {
-        ("用户已取消管理员授权", "已取消管理员授权")
-    }
-}
-
-fn elevate_failed_log(is_windows: bool, err: &str) -> String {
-    if is_windows {
-        format!("UAC 管理员提权重启失败: {err}")
-    } else {
-        format!("图形化提权重启失败: {err}")
-    }
-}
-
-pub async fn post_system_elevate(State(state): State<WebAppState>) -> Response {
-    let is_windows = cfg!(target_os = "windows");
-    if crate::desktop::is_privileged_user() {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "launched": false,
-                "already_root": true,
-                "cancelled": false,
-                "message": "当前已具备管理员权限",
-            })),
-        )
-            .into_response();
-    }
-    if !crate::desktop::can_elevate_via_pkexec() {
-        return err_response(
-            StatusCode::BAD_REQUEST,
-            "elevate_unavailable",
-            elevate_unavailable_message(is_windows),
-        );
-    }
-    let outcome = tokio::task::spawn_blocking(|| {
-        crate::desktop::spawn_pkexec_elevated_self_and_wait_ready(
-            &[],
-            std::time::Duration::from_secs(120),
-        )
-    })
-    .await
-    .unwrap_or_else(|e| {
-        crate::desktop::ElevateOutcome::Failed(format!("提权等待任务异常: {e}"))
-    });
-    match outcome {
-        crate::desktop::ElevateOutcome::Launched => {
-            state
-                .push_log(elevate_launched_log(is_windows).to_string())
-                .await;
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "launched": true,
-                    "already_root": false,
-                    "cancelled": false,
-                    "message": "已启动管理员权限实例，正在切换窗口",
-                })),
-            )
-                .into_response()
-        }
-        crate::desktop::ElevateOutcome::Cancelled => {
-            let (log_msg, resp_msg) = elevate_cancelled_texts(is_windows);
-            state.push_log(log_msg.to_string()).await;
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "launched": false,
-                    "already_root": false,
-                    "cancelled": true,
-                    "message": resp_msg,
-                })),
-            )
-                .into_response()
-        }
-        crate::desktop::ElevateOutcome::Failed(e) => {
-            state.push_log(elevate_failed_log(is_windows, &e)).await;
-            err_response(StatusCode::INTERNAL_SERVER_ERROR, "elevate_failed", e)
-        }
-    }
-}
-
 fn normalize_mount_root_path(mount_root: &Path, is_windows: bool) -> PathBuf {
     if is_windows {
         let s = mount_root.to_string_lossy();
@@ -2315,7 +2252,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_usage_guide_and_elevate_messages_avoid_linux_hardcoding() {
+    fn windows_usage_guide_avoids_linux_hardcoding() {
         let snap = crate::web::WebSessionSnapshot {
             state: SessionPhase::Mounted,
             phase: SessionPhase::Mounted,
@@ -2357,7 +2294,6 @@ mod tests {
             runtime_mode: "native".into(),
             kvm_available: false,
             effective_uid: 0,
-            can_elevate: false,
         };
 
         let win = build_windows_usage_guide(&snap);
@@ -2370,11 +2306,5 @@ mod tests {
             .any(|c| c.command.contains("anymacfs-cli unmount M:")));
         assert!(win.commands.iter().all(|c| !c.command.contains("ls -la")));
 
-        let win_unavail = elevate_unavailable_message(true);
-        assert!(win_unavail.contains("UAC"));
-        assert!(!win_unavail.contains("pkexec"));
-        assert!(!win_unavail.contains("sudo"));
-        assert!(elevate_launched_log(true).contains("UAC"));
-        assert!(!elevate_launched_log(true).contains("pkexec"));
     }
 }

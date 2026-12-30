@@ -1639,7 +1639,7 @@ mod tests {
                 return Ok(BackendReply {
                     status: 200,
                     content_type: "application/json".to_owned(),
-                    body: br#"{"phase":"mounted","idle_timeout_secs":300,"can_elevate":true,"mounts":[{"mount_id":"m1","display_name":"MacDisk","target":"/dev/sdb","mount_point":"/mnt/m1","finder_root":"/MacDisk","phase":"mounted","volumes":[{"vol_id":1,"name":"Data","dev":"disk4s1","fs_type":"apfs","capacity_bytes":1000,"free_bytes":500,"finder_path":"/MacDisk/Data"}]}]}"#.to_vec(),
+                    body: br#"{"phase":"mounted","idle_timeout_secs":300,"mounts":[{"mount_id":"m1","display_name":"MacDisk","target":"/dev/sdb","mount_point":"/mnt/m1","finder_root":"/MacDisk","phase":"mounted","volumes":[{"vol_id":1,"name":"Data","dev":"disk4s1","fs_type":"apfs","capacity_bytes":1000,"free_bytes":500,"finder_path":"/MacDisk/Data"}]}]}"#.to_vec(),
                 });
             }
             if method == "GET" && path_and_query == "/api/v1/disks" {
@@ -1739,7 +1739,6 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "phase": "mounted",
                 "idle_timeout_secs": 300,
-                "can_elevate": true,
                 "mounts": [
                     {
                         "mount_id": "m1",
@@ -1787,7 +1786,6 @@ mod tests {
             store.status.set(WebSessionSnapshot {
                 phase: SessionPhase::Mounted,
                 idle_timeout_secs: 300,
-                can_elevate: true,
                 mounts: vec![
                     MountedDiskEntry {
                         mount_id: "m1".to_owned(),
@@ -1859,7 +1857,6 @@ mod tests {
             store.status.set(WebSessionSnapshot {
                 phase: SessionPhase::Mounted,
                 idle_timeout_secs: 300,
-                can_elevate: true,
                 mounts: vec![MountedDiskEntry {
                     mount_id: "m1".to_owned(),
                     display_name: "MacDisk".to_owned(),
@@ -1902,10 +1899,7 @@ mod tests {
         // Host disk summary prioritizes APFS ahead of EFI.
         app.wait_for("text:500.0 GB · APFS / EFI").unwrap();
         app.press("text:USB SSD").unwrap();
-        app.wait_for("text:需要管理员权限").unwrap();
-        app.wait_for("text:提权重启").unwrap();
-        #[cfg(not(target_os = "windows"))]
-        app.wait_for("text:复制 sudo 命令").unwrap();
+        app.wait_for("text:复制服务启动命令").unwrap();
 
         // Trigger sleep -> confirm -> returns 409 mount_busy -> busy modal -> force unmount -> confirm.
         app.press("text:设置与日志").unwrap();
@@ -2164,7 +2158,7 @@ mod tests {
         );
 
         // Image mount modal copy covers new formats and caveats (section is auto-expanded for mounted image).
-        app.on_pick_paths(vec![std::path::PathBuf::from("/images/disc.iso")])
+        app.on_open_dialog(vec![std::path::PathBuf::from("/images/disc.iso")])
             .unwrap();
         app.wait_for("text:磁盘镜像 (1)").unwrap();
         app.wait_for("text:+ 挂载镜像文件").unwrap();

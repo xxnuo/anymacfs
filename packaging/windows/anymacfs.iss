@@ -89,6 +89,8 @@ english.TaskAutoStart=Launch {#MyAppName} automatically when signing in to Windo
 english.TaskEnableWhpx=Enable Windows Hypervisor Platform (WHPX) for fast macOS R/W VM (may require reboot)
 english.ShortcutUninstall=Uninstall {#MyAppName}
 english.StatusInstallingWinFsp=Installing WinFsp filesystem driver silently...
+english.StatusInstallingService=Registering and starting {#MyAppName} background service...
+english.StatusRemovingService=Stopping and removing {#MyAppName} background service...
 english.StatusEnablingWhpx=Enabling Windows Hypervisor Platform (WHPX)...
 english.StatusStoppingRunning=Closing running {#MyAppName} processes...
 english.WinFspInstalledNote=WinFsp filesystem driver is installed and ready.
@@ -103,6 +105,8 @@ chinesesimplified.TaskAutoStart=开机登录 Windows 时自动启动 {#MyAppName
 chinesesimplified.TaskEnableWhpx=启用 Windows Hypervisor 平台 (WHPX) 以硬件加速 macOS 读写虚拟机（可能需要重启）
 chinesesimplified.ShortcutUninstall=卸载 {#MyAppName}
 chinesesimplified.StatusInstallingWinFsp=正在无感安装 WinFsp 文件系统驱动...
+chinesesimplified.StatusInstallingService=正在注册并启动 {#MyAppName} 后台服务...
+chinesesimplified.StatusRemovingService=正在停止并移除 {#MyAppName} 后台服务...
 chinesesimplified.StatusEnablingWhpx=正在启用 Windows Hypervisor 平台 (WHPX)...
 chinesesimplified.StatusStoppingRunning=正在关闭运行中的 {#MyAppName} 进程...
 chinesesimplified.WinFspInstalledNote=WinFsp 文件系统驱动已安装就绪。
@@ -137,7 +141,7 @@ Name: "{autoprograms}\{#MyAppName}\{cm:ShortcutUninstall}"; Filename: "{uninstal
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppIconName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -145,6 +149,8 @@ const
   UserEnvSubKey = 'Environment';
   WinFspUrl = '{#WinFspDownloadURL}';
   MinWinFspMajor = 2;
+  ServiceName = 'AnyMacFS';
+  ServiceDisplayName = 'AnyMacFS Disk Service';
 
 var
   WhpxRebootNeeded: Boolean;
@@ -348,6 +354,108 @@ begin
   Result := not IsWhpxLikelyEnabled();
 end;
 
+procedure StopBackgroundService();
+var
+  ResultCode: Integer;
+begin
+  if Exec(
+    ExpandConstant('{sys}\sc.exe'),
+    'query ' + ServiceName,
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 0) then
+  begin
+    Log('Stopping background service ' + ServiceName + '...');
+    if Exec(
+      ExpandConstant('{sys}\sc.exe'),
+      'stop ' + ServiceName,
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      Log('sc.exe stop ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+      if (ResultCode = 0) or (ResultCode = 1061) then
+        Sleep(1200);
+    end;
+  end;
+end;
+
+procedure InstallAndStartBackgroundService();
+var
+  ScExe, BinPath, BinPathArg, ActionCmd: String;
+  ResultCode: Integer;
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage('StatusInstallingService');
+  ScExe := ExpandConstant('{sys}\sc.exe');
+  BinPath := '"' + ExpandConstant('{app}\{#MyAppCliName}') + '" daemon --windows-service';
+  { Escape inner quotes for sc.exe command-line parsing so SCM stores the quoted executable path }
+  BinPathArg := '"\"' + ExpandConstant('{app}\{#MyAppCliName}') + '\" daemon --windows-service"';
+
+  if Exec(ScExe, 'query ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    ActionCmd := 'config'
+  else
+    ActionCmd := 'create';
+
+  Log('Configuring background service (' + ActionCmd + ') with binPath=' + BinPath);
+  if Exec(
+    ScExe,
+    ActionCmd + ' ' + ServiceName + ' binPath= ' + BinPathArg + ' start= auto DisplayName= "' + ServiceDisplayName + '"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) then
+    Log('sc.exe ' + ActionCmd + ' ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  else
+    Log('Failed to execute sc.exe ' + ActionCmd + ' for ' + ServiceName);
+
+  Exec(
+    ScExe,
+    'description ' + ServiceName + ' "Privileged APFS, HFS+, FileVault, and DMG disk mount service for AnyMacFS"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  Log('sc.exe description ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+
+  Exec(
+    ScExe,
+    'failure ' + ServiceName + ' reset= 86400 actions= restart/3000/restart/3000/restart/3000',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  Log('sc.exe failure ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+
+  if Exec(ScExe, 'start ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('sc.exe start ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  else
+    Log('Failed to execute sc.exe start for ' + ServiceName);
+end;
+
+procedure RemoveBackgroundService();
+var
+  ResultCode: Integer;
+begin
+  Log(CustomMessage('StatusRemovingService'));
+  StopBackgroundService();
+  if Exec(
+    ExpandConstant('{sys}\sc.exe'),
+    'delete ' + ServiceName,
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) then
+    Log('sc.exe delete ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+end;
+
 procedure StopRunningProcesses();
 var
   ResultCode: Integer;
@@ -489,6 +597,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  StopBackgroundService();
   StopRunningProcesses();
   Result := '';
 end;
@@ -505,33 +614,52 @@ begin
     if WizardIsTaskSelected('addtopath') then
       AddDirToPath(ExpandConstant('{app}'));
     InstallBundledWinFspSilently();
+    InstallAndStartBackgroundService();
     EnableWhpxFeatureIfRequested();
   end;
 end;
 
 function InitializeUninstall(): Boolean;
 begin
+  RemoveBackgroundService();
   StopRunningProcesses();
   Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  UserDataDir, CommonDataDir, PurgeList: String;
+  HasUserData, HasCommonData: Boolean;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     RemoveDirFromPath(ExpandConstant('{app}'));
-    DataDir := ExpandConstant('{localappdata}\anymacfs');
-    if DirExists(DataDir) and (not UninstallSilent()) then
+    UserDataDir := ExpandConstant('{localappdata}\AnyMacFS');
+    CommonDataDir := ExpandConstant('{commonappdata}\AnyMacFS');
+    HasUserData := DirExists(UserDataDir);
+    HasCommonData := DirExists(CommonDataDir);
+    if (HasUserData or HasCommonData) and (not UninstallSilent()) then
     begin
+      PurgeList := '';
+      if HasUserData then
+        PurgeList := UserDataDir;
+      if HasCommonData then
+      begin
+        if PurgeList <> '' then
+          PurgeList := PurgeList + #13#10 + CommonDataDir
+        else
+          PurgeList := CommonDataDir;
+      end;
       if MsgBox(
-        FmtMessage(CustomMessage('UninstallPurgeData'), [DataDir]),
+        FmtMessage(CustomMessage('UninstallPurgeData'), [PurgeList]),
         mbConfirmation,
         MB_YESNO or MB_DEFBUTTON2
       ) = IDYES then
       begin
-        DelTree(DataDir, True, True, True);
+        if HasUserData then
+          DelTree(UserDataDir, True, True, True);
+        if HasCommonData then
+          DelTree(CommonDataDir, True, True, True);
       end;
     end;
   end;

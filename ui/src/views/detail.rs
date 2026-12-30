@@ -2463,8 +2463,6 @@ fn host_disk_overview_tab(
     });
     let access_denied_memo =
         computed(move || disk_memo.with(|d| d.as_ref().is_some_and(|x| x.access_denied)));
-    let can_elevate_memo =
-        computed(move || store.is_desktop_native() && store.status.with(|s| s.can_elevate));
     let unsupported_reason_memo = computed(move || {
         disk_memo.with(|d| {
             d.as_ref()
@@ -2565,6 +2563,11 @@ fn host_disk_overview_tab(
                 .child(when(
                     move || access_denied_memo.get(),
                     move || {
+                        #[cfg(target_os = "windows")]
+                        const SERVICE_CMD: &str = "sc start AnyMacFS";
+                        #[cfg(not(target_os = "windows"))]
+                        const SERVICE_CMD: &str = "sudo systemctl start anymacfs-daemon";
+
                         let alert = wp::alert()
                             .warning()
                             .child(wp::alert_description(move || {
@@ -2574,70 +2577,35 @@ fn host_disk_overview_tab(
                                     .unwrap_or_default();
                                 let base = i18n::access_denied_desc(lang, &p);
                                 #[cfg(target_os = "windows")]
-                                {
-                                    let hint = lang.pick(
-                                        "请点击“提权重启”并通过 UAC 管理员授权，或右键选择“以管理员身份运行”。",
-                                        "Click \"Restart as Admin\" and approve the UAC prompt, or run AnyMacFS as Administrator.",
-                                    );
-                                    format!("{base} {hint}")
-                                }
+                                let hint = lang.pick(
+                                    "请使用安装包注册服务，或在管理员终端执行 `sc start AnyMacFS`。",
+                                    "Install via the setup installer, or run `sc start AnyMacFS` in an elevated terminal.",
+                                );
                                 #[cfg(not(target_os = "windows"))]
-                                {
-                                    base
-                                }
+                                let hint = lang.pick(
+                                    "请安装系统发行包，或在终端执行 `sudo systemctl start anymacfs-daemon`。",
+                                    "Install the system package, or run `sudo systemctl start anymacfs-daemon`.",
+                                );
+                                format!("{base} {hint}")
                             }));
 
-                        #[cfg(target_os = "windows")]
-                        let actions = wp::alert_action().child(when(
-                            move || can_elevate_memo.get(),
-                            move || {
-                                wp::button(move || {
-                                    store
+                        let actions = wp::alert_action().child(
+                            wp::button(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("复制服务启动命令", "Copy Service Command")
+                            })
+                                .secondary()
+                                .small()
+                                .on_press(move || {
+                                    let label = store
                                         .lang
-                                        .get()
-                                        .pick("提权重启", "Restart as Admin")
-                                })
-                                    .primary()
-                                    .small()
-                                    .disabled(move || store.elevating.get())
-                                    .on_press(move || store.request_elevate_restart())
-                            },
-                        ));
-
-                        #[cfg(not(target_os = "windows"))]
-                        let actions = wp::alert_action()
-                            .child(when(
-                                move || can_elevate_memo.get(),
-                                move || {
-                                    wp::button(move || {
-                                        store
-                                            .lang
-                                            .get()
-                                            .pick("提权重启", "Restart as Admin")
-                                    })
-                                        .primary()
-                                        .small()
-                                        .disabled(move || store.elevating.get())
-                                        .on_press(move || store.request_elevate_restart())
-                                },
-                            ))
-                            .child(
-                                wp::button(move || {
-                                    store
-                                        .lang
-                                        .get()
-                                        .pick("复制 sudo 命令", "Copy sudo Command")
-                                })
-                                    .secondary()
-                                    .small()
-                                    .on_press(move || {
-                                        let label = store
-                                            .lang
-                                            .get_untracked()
-                                            .pick("启动命令", "launch command");
-                                        store.copy_text("sudo anymacfs", label)
-                                    }),
-                            );
+                                        .get_untracked()
+                                        .pick("服务启动命令", "service command");
+                                    store.copy_text(SERVICE_CMD, label)
+                                }),
+                        );
 
                         alert.child(actions)
                     },

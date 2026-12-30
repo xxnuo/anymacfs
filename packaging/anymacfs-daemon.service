@@ -1,0 +1,19 @@
+[Unit]
+Description=AnyMacFS Privileged Disk Mount Daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/anymacfs daemon
+RuntimeDirectory=anymacfs
+RuntimeDirectoryMode=0755
+CacheDirectory=anymacfs
+CacheDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+LimitMEMLOCK=infinity
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

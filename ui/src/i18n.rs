@@ -267,11 +267,11 @@ pub fn volume_free_text(lang: Lang, free: &str) -> String {
 pub fn access_denied_desc(lang: Lang, path: &str) -> String {
     if lang.is_zh() {
         format!(
-            "当前以普通用户运行，无权直接读写物理块设备 {path}（已通过系统设备信息识别分区）。挂载物理移动硬盘需要管理员权限。"
+            "当前未连接 AnyMacFS 特权后台服务，无权直接读写物理块设备 {path}。请启动后台守护服务后再挂载物理移动硬盘。"
         )
     } else {
         format!(
-            "Running as a standard user without raw access to {path} (partitions read from system metadata). Administrator privileges are required to mount physical drives."
+            "AnyMacFS background service is not running, so raw access to {path} is unavailable. Start the background service to mount physical drives."
         )
     }
 }

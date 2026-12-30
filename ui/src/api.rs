@@ -7,7 +7,7 @@ use nsh_core::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{
-    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult, ElevateResponse,
+    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
     LogsResponse, MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse,
     UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse, UsageGuideResponse,
@@ -500,11 +500,6 @@ impl ApiClient {
             "mount_id": mount_id,
         });
         self.post_json("/api/v1/system/open-folder", &body).await
-    }
-
-    pub async fn post_system_elevate(&self) -> Result<ElevateResponse, ApiError> {
-        let body = serde_json::json!({});
-        self.post_json("/api/v1/system/elevate", &body).await
     }
 }
 
