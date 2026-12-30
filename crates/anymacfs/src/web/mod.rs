@@ -47,6 +47,9 @@ pub enum WebControllerError {
     BadRequest(String),
 
     #[error("{0}")]
+    NotFound(String),
+
+    #[error("{0}")]
     Forbidden(String),
 
     #[error("{0}")]
@@ -72,6 +75,7 @@ impl WebControllerError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::MountBusy { .. } => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
@@ -83,6 +87,7 @@ impl WebControllerError {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "bad_request",
+            Self::NotFound(_) => "not_found",
             Self::Forbidden(_) => "permission_denied",
             Self::Conflict(_) => "conflict",
             Self::MountBusy { .. } => "mount_busy",
@@ -177,6 +182,10 @@ pub struct MountParams {
     #[serde(default)]
     pub disk_bus: Option<String>,
     #[serde(default)]
+    pub read_only_partitions: Vec<u32>,
+    #[serde(default)]
+    pub read_only_volumes: Vec<String>,
+    #[serde(default)]
     pub auto_unmount_host_conflicts: bool,
 }
 
@@ -207,6 +216,8 @@ impl fmt::Debug for MountParams {
             .field("macos_version", &self.macos_version)
             .field("engine", &self.engine)
             .field("disk_bus", &self.disk_bus)
+            .field("read_only_partitions", &self.read_only_partitions)
+            .field("read_only_volumes", &self.read_only_volumes)
             .field(
                 "auto_unmount_host_conflicts",
                 &self.auto_unmount_host_conflicts,
@@ -300,6 +311,51 @@ pub struct UnmountResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetVolumeAccessParams {
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default)]
+    pub vol_id: Option<u32>,
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetVolumeAccessResult {
+    pub ok: bool,
+    pub mount_id: String,
+    pub vol_id: u32,
+    pub device: String,
+    pub name: String,
+    pub read_only: bool,
+    pub can_toggle_read_only: bool,
+    pub message: String,
+}
+
+pub(crate) fn collect_ro_volume_selectors(volumes: &[MountedVolumeStatus]) -> Vec<String> {
+    volumes
+        .iter()
+        .filter(|v| v.read_only && v.can_toggle_read_only)
+        .filter_map(|v| {
+            let uuid = v.uuid.trim();
+            if !uuid.is_empty() {
+                return Some(uuid.to_string());
+            }
+            let dev = v.dev.trim();
+            if !dev.is_empty() {
+                return Some(dev.to_string());
+            }
+            let name = v.name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+            None
+        })
+        .collect()
+}
+
 /// Decoupled controller interface injected by `main.rs` (M3-Integrator) so `web/`
 /// does not directly depend on CLI wiring while cleanly driving disk scan, mount,
 /// FileVault unlock, reverse unmount, and guest `OP_SHELL_PTY`.
@@ -336,6 +392,17 @@ pub trait MountController: Send + Sync {
         dev_id: String,
         snapshot_name: String,
     ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>>;
+
+    fn set_volume_access(
+        &self,
+        _params: SetVolumeAccessParams,
+    ) -> BoxFuture<'_, Result<SetVolumeAccessResult, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "当前控制器不支持动态切换分区读写状态".to_string(),
+            ))
+        })
+    }
 
     fn sleep_now(&self) -> BoxFuture<'_, Result<usize, WebControllerError>> {
         Box::pin(async move {
@@ -1081,23 +1148,22 @@ impl WebAppState {
             if let Some(saved) = by_id.get(&m.mount_id) {
                 out.push(sanitize_mount_params(saved));
             } else if !m.target.trim().is_empty() {
-                out.push(MountParams {
-                    target: m.target.clone(),
-                    mount_point: Some(m.mount_point.clone()),
-                    read_only: Some(m.read_only),
-                    ignore_permissions: Some(m.ignore_permissions),
-                    puid: Some(snap.puid),
-                    pgid: Some(snap.pgid),
-                    volume: self.config.volume.clone(),
-                    snapshot: m.active_snapshot.clone(),
-                    passphrase: None,
-                    key_file: self.config.key_file.clone(),
-                    fast_boot: Some(snap.fast_boot),
-                    macos_version: Some(snap.macos_version.clone()),
-                    engine: m.engine.clone().or_else(|| snap.default_engine.clone()),
-                    disk_bus: m.disk_bus.clone().or_else(|| Some(snap.disk_bus.clone())),
-                    auto_unmount_host_conflicts: false,
-                });
+                let mut p = MountParams::default();
+                p.target = m.target.clone();
+                p.mount_point = Some(m.mount_point.clone());
+                p.read_only = Some(m.read_only);
+                p.ignore_permissions = Some(m.ignore_permissions);
+                p.puid = Some(snap.puid);
+                p.pgid = Some(snap.pgid);
+                p.volume = self.config.volume.clone();
+                p.snapshot = m.active_snapshot.clone();
+                p.key_file = self.config.key_file.clone();
+                p.fast_boot = Some(snap.fast_boot);
+                p.macos_version = Some(snap.macos_version.clone());
+                p.engine = m.engine.clone().or_else(|| snap.default_engine.clone());
+                p.disk_bus = m.disk_bus.clone().or_else(|| Some(snap.disk_bus.clone()));
+                p.read_only_volumes = collect_ro_volume_selectors(&m.volumes);
+                out.push(p);
             }
         }
         if out.is_empty() && snap.mounts.is_empty() && snap.phase == SessionPhase::Mounted {
@@ -1136,23 +1202,22 @@ impl WebAppState {
         if target.trim().is_empty() {
             return None;
         }
-        Some(MountParams {
-            target,
-            mount_point: Some(snap.mount_point),
-            read_only: Some(snap.read_only),
-            ignore_permissions: Some(snap.ignore_permissions),
-            puid: Some(snap.puid),
-            pgid: Some(snap.pgid),
-            volume: self.config.volume.clone(),
-            snapshot: snap.active_snapshot,
-            passphrase: None,
-            key_file: self.config.key_file.clone(),
-            fast_boot: Some(snap.fast_boot),
-            macos_version: Some(snap.macos_version),
-            engine: snap.default_engine,
-            disk_bus: Some(snap.disk_bus),
-            auto_unmount_host_conflicts: false,
-        })
+        let mut p = MountParams::default();
+        p.target = target;
+        p.mount_point = Some(snap.mount_point);
+        p.read_only = Some(snap.read_only);
+        p.ignore_permissions = Some(snap.ignore_permissions);
+        p.puid = Some(snap.puid);
+        p.pgid = Some(snap.pgid);
+        p.volume = self.config.volume.clone();
+        p.snapshot = snap.active_snapshot;
+        p.key_file = self.config.key_file.clone();
+        p.fast_boot = Some(snap.fast_boot);
+        p.macos_version = Some(snap.macos_version);
+        p.engine = snap.default_engine;
+        p.disk_bus = Some(snap.disk_bus);
+        p.read_only_volumes = collect_ro_volume_selectors(&snap.volumes);
+        Some(p)
     }
 
     pub async fn push_log(&self, line: impl Into<String>) {
@@ -1439,6 +1504,7 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/unlock", post(api::post_unlock))
         .route("/api/v1/unmount", post(api::post_unmount))
         .route("/api/v1/eject", post(api::post_unmount))
+        .route("/api/v1/volumes/access", post(api::post_volume_access))
         .route("/api/v1/mount/busy", get(api::get_mount_busy))
         .route("/api/v1/snapshots", get(api::get_snapshots))
         .route("/api/v1/snapshots/create", post(api::post_snapshots_create))
@@ -2234,6 +2300,7 @@ mod tests {
                     mount_point: Some(mp.clone()),
                     finder_path: Some("/TestPlain".into()),
                     read_only: ro,
+                    can_toggle_read_only: !ro,
                     name: "TestPlain".into(),
                     uuid: "UUID-MOCK".into(),
                     dev: "disk2s1".into(),
@@ -3827,25 +3894,16 @@ mod tests {
         let base = format!("http://{addr}");
 
         // Put state into auto_slept with one saved mount
-        state
-            .save_sleep_mounts(vec![MountParams {
-                target: "/dev/sdb".into(),
-                mount_point: Some(PathBuf::from("/mnt/apfs")),
-                read_only: Some(false),
-                ignore_permissions: Some(true),
-                puid: Some(1000),
-                pgid: Some(1000),
-                volume: None,
-                snapshot: None,
-                passphrase: None,
-                key_file: None,
-                fast_boot: Some(true),
-                macos_version: None,
-                engine: Some("vm".into()),
-                disk_bus: None,
-                auto_unmount_host_conflicts: false,
-            }])
-            .await;
+        let mut p = MountParams::default();
+        p.target = "/dev/sdb".into();
+        p.mount_point = Some(PathBuf::from("/mnt/apfs"));
+        p.read_only = Some(false);
+        p.ignore_permissions = Some(true);
+        p.puid = Some(1000);
+        p.pgid = Some(1000);
+        p.fast_boot = Some(true);
+        p.engine = Some("vm".into());
+        state.save_sleep_mounts(vec![p]).await;
         {
             let mut snap = state.snapshot.write().await;
             snap.phase = SessionPhase::Idle;

@@ -34,8 +34,8 @@ use anymacfs_proto::fs::{
     ReaddirPlusResp, ReadlinkResp, ReleaseReq, ReleasedirReq, RenameReq, SetattrReq, StatAttr,
     StatFsInfo, StatfsReq, WriteCloseHeader, WriteHeader, WriteResp, PROTO_O_CREAT, PROTO_O_EXCL,
     PROTO_O_RDONLY, PROTO_O_RDWR, PROTO_RENAME_NOREPLACE, SETATTR_ATIME, SETATTR_CRTIME,
-    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE, STATELESS_EOF_DH_FLAG, WRITE_CLOSE_HAS_DATA,
-    WRITE_CLOSE_SET_MTIME,
+    SETATTR_FLAGS, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE, STATELESS_EOF_DH_FLAG,
+    WRITE_CLOSE_HAS_DATA, WRITE_CLOSE_SET_MTIME,
 };
 use anymacfs_proto::Opcode;
 use tokio::runtime::Handle as TokioHandle;
@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
 };
 
 use crate::fuse::cache::{
@@ -52,6 +52,7 @@ use crate::fuse::cache::{
 };
 use crate::fuse::{
     FuseCounters, FuseError, FuseMountConfig, FuseStatsSnapshot, MountedVolumeRoute,
+    VolumeAccessTable,
 };
 use crate::net::pool::AgentPool;
 use crate::winfsp::core::{
@@ -62,8 +63,8 @@ use crate::winfsp::core::{
     resolve_symlink_chain, rpc_error_to_ntstatus, split_parent_child, stat_attr_to_file_info,
     stat_attr_to_win_attributes, ActiveMountHandleGuard, CachedDirSnapshot, CachedWinDirEntry,
     DirChildLookup, ExplicitMtimeTracker, MetaLookup, OpenGuestHandle, PendingCreateSlot,
-    PendingCreateState, ResolvedSymlink, RwMetaCache, ALLOCATION_UNIT, FALLBACK_SELF_RELATIVE_SD,
-    MAX_WIN_COMPONENT_WCHARS, STATUS_NOT_SAME_DEVICE,
+    PendingCreateState, ResolvedSymlink, RwMetaCache, ALLOCATION_UNIT, DARWIN_UF_HIDDEN,
+    FALLBACK_SELF_RELATIVE_SD, MAX_WIN_COMPONENT_WCHARS, STATUS_NOT_SAME_DEVICE,
 };
 use crate::winfsp::ffi::{
     pick_free_drive_letter, WinFspLibrary, FSP_CLEANUP_DELETE, FSP_FILE_SYSTEM,
@@ -71,9 +72,8 @@ use crate::winfsp::ffi::{
     FSP_FSCTL_VOLUME_INFO, FSP_FSCTL_VOLUME_PARAMS, FSP_VOL_ADD_FLAG_DIR_INFO_TIMEOUT_VALID,
     FSP_VOL_ADD_FLAG_SECURITY_TIMEOUT_VALID, FSP_VOL_ADD_FLAG_VOLUME_INFO_TIMEOUT_VALID,
     FSP_VOL_FLAG_CASE_PRESERVED_NAMES, FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME,
-    FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY, FSP_VOL_FLAG_READ_ONLY_VOLUME,
-    FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2, FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK,
-    FSP_VOL_FLAG_UNICODE_ON_DISK,
+    FSP_VOL_FLAG_READ_ONLY_VOLUME, FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
+    FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK, FSP_VOL_FLAG_UNICODE_ON_DISK,
 };
 use crate::winfsp::util::{
     filetime_to_unix, normalize_winfsp_path, nt_success, posix_errno_to_ntstatus,
@@ -123,13 +123,24 @@ const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
 const FILE_EXECUTE: u32 = 0x0000_0020;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const DELETE: u32 = 0x0001_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 
 const WRITE_DATA_ACCESS_MASK: u32 =
     FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL;
+const MUTATING_OPEN_ACCESS_MASK: u32 = WRITE_DATA_ACCESS_MASK
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER;
 const READ_DATA_ACCESS_MASK: u32 = FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_ALL;
 
 // SDDL revision 1 (`SDDL_REVISION_1`).
@@ -201,7 +212,7 @@ struct VolumeMeta {
     uuid: String,
     capacity_bytes: u64,
     free_bytes: u64,
-    read_only: bool,
+    forced_read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,24 +320,29 @@ impl WinCreateBatcher {
         }
     }
 
-    fn flush_blocking(&self, rt: &TokioHandle) {
+    async fn flush_async(&self) {
         if !self.has_work() {
             return;
         }
         self.flush_requested.store(true, Ordering::Release);
         self.wake.notify_one();
-        rt.block_on(async {
-            loop {
-                let notified = self.drained.notified();
-                if !self.has_work() {
-                    break;
-                }
-                self.flush_requested.store(true, Ordering::Release);
-                self.wake.notify_one();
-                notified.await;
+        loop {
+            let notified = self.drained.notified();
+            if !self.has_work() {
+                break;
             }
-        });
+            self.flush_requested.store(true, Ordering::Release);
+            self.wake.notify_one();
+            notified.await;
+        }
         self.flush_requested.store(false, Ordering::Release);
+    }
+
+    fn flush_blocking(&self, rt: &TokioHandle) {
+        if !self.has_work() {
+            return;
+        }
+        rt.block_on(self.flush_async());
     }
 
     fn shutdown_blocking(&self, rt: &TokioHandle) {
@@ -762,6 +778,7 @@ pub struct WinFspRwFs {
     rt: TokioHandle,
     lib: Arc<WinFspLibrary>,
     volumes: Vec<VolumeMeta>,
+    vol_access: Arc<VolumeAccessTable>,
     multi_volume: bool,
     global_read_only: bool,
     ignore_permissions: bool,
@@ -771,7 +788,8 @@ pub struct WinFspRwFs {
     sd_bytes: Vec<u8>,
     volume_label_u16: Vec<u16>,
     mount_filetime: u64,
-    meta_cache: RwMetaCache,
+    meta_caches: HashMap<u32, RwLock<Arc<RwMetaCache>>>,
+    fallback_meta_cache: Arc<RwMetaCache>,
     prefetch_active: Arc<AtomicUsize>,
     prefetch_pool: Arc<PrefetchBufPool>,
     active_pending: RwLock<HashMap<(u32, String), Arc<PendingCreateSlot>>>,
@@ -806,11 +824,27 @@ impl WinFspRwFs {
                 uuid: sv.uuid.clone(),
                 capacity_bytes: sv.capacity_bytes,
                 free_bytes: sv.free_bytes,
-                read_only: cfg.read_only || sv.read_only,
+                forced_read_only: cfg.read_only || sv.read_only,
             })
             .collect();
 
-        let global_read_only = cfg.read_only || volumes.iter().all(|v| v.read_only);
+        let vol_access = VolumeAccessTable::new(
+            cfg.read_only,
+            inode_table.synthetic_volumes().iter().map(|sv| {
+                (
+                    sv.vol_id,
+                    cfg.read_only || sv.read_only,
+                    cfg.initial_ro_vol_ids.contains(&sv.vol_id),
+                )
+            }),
+        );
+        // Only lock WinFsp VolumeParams to read-only when the entire mount is configured read-only,
+        // so RW mounts with all volumes initially read-only can still toggle back to RW at runtime.
+        let global_read_only = cfg.read_only;
+        let meta_caches: HashMap<u32, RwLock<Arc<RwMetaCache>>> = volumes
+            .iter()
+            .map(|v| (v.vol_id, RwLock::new(Arc::new(RwMetaCache::new()))))
+            .collect();
         let label = if !multi_volume {
             volumes
                 .first()
@@ -830,6 +864,7 @@ impl WinFspRwFs {
             rt,
             lib,
             volumes,
+            vol_access,
             multi_volume,
             global_read_only,
             ignore_permissions: cfg.ignore_permissions,
@@ -839,7 +874,8 @@ impl WinFspRwFs {
             sd_bytes: build_default_security_descriptor(),
             volume_label_u16,
             mount_filetime: unix_to_filetime(now_epoch_secs(), 0),
-            meta_cache: RwMetaCache::new(),
+            meta_caches,
+            fallback_meta_cache: Arc::new(RwMetaCache::new()),
             prefetch_active: Arc::new(AtomicUsize::new(0)),
             prefetch_pool: Arc::new(PrefetchBufPool::new()),
             active_pending: RwLock::new(HashMap::new()),
@@ -960,6 +996,51 @@ impl WinFspRwFs {
         }
         if self.create_batcher.has_work() {
             self.create_batcher.flush_blocking(&self.rt);
+        }
+    }
+
+    #[inline]
+    fn is_vol_read_only(&self, vol_id: u32) -> bool {
+        self.global_read_only || self.vol_access.is_vol_read_only(vol_id)
+    }
+
+    /// Structural/permanent read-only status for Win32 `FILE_ATTRIBUTE_READONLY` synthesis.
+    /// Excludes live toggleable `dynamic_read_only` so WinFsp's kernel `FileInfoTimeout` cache
+    /// never pins `FILE_ATTRIBUTE_READONLY` on writable files across fast `RO -> RW` switches.
+    #[inline]
+    fn is_vol_attr_read_only(&self, vol_id: u32) -> bool {
+        self.global_read_only
+            || self
+                .volumes
+                .iter()
+                .find(|v| v.vol_id == vol_id)
+                .is_some_and(|v| v.forced_read_only)
+    }
+
+    #[inline]
+    fn meta_cache_for(&self, vol_id: u32) -> Arc<RwMetaCache> {
+        self.meta_caches
+            .get(&vol_id)
+            .map(|slot| Arc::clone(&*slot.read().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_else(|| Arc::clone(&self.fallback_meta_cache))
+    }
+
+    fn clear_volume_meta_cache(&self, vol_id: u32) {
+        if let Some(slot) = self.meta_caches.get(&vol_id) {
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(RwMetaCache::new());
+        }
+    }
+
+    fn materialize_pending_for_volume(&self, vol_id: u32) {
+        let slots: Vec<Arc<PendingCreateSlot>> = {
+            let g = self.active_pending.read().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|((v, _), _)| *v == vol_id)
+                .map(|(_, s)| Arc::clone(s))
+                .collect()
+        };
+        for slot in slots {
+            let _ = self.materialize_slot(&slot);
         }
     }
 
@@ -1202,7 +1283,8 @@ impl WinFspRwFs {
     /// Cached lookup over `(vol_id, rel_path)` using `RwMetaCache` (positive + negative + complete dir).
     fn lookup_cached(&self, vol_id: u32, rel_path: &str) -> Result<StatAttr, NTSTATUS> {
         let now = Instant::now();
-        match self.meta_cache.lookup(vol_id, rel_path, now) {
+        let cache = self.meta_cache_for(vol_id);
+        match cache.lookup(vol_id, rel_path, now) {
             MetaLookup::Hit(attr) => {
                 self.counters.inc_cache_hits();
                 return Ok(attr);
@@ -1213,13 +1295,14 @@ impl WinFspRwFs {
             }
             MetaLookup::Miss => {}
         }
+        self.sync_pending_path(vol_id, rel_path);
         match self.rpc_lookup(vol_id, rel_path) {
             Ok(attr) => {
-                self.meta_cache.insert_attr(vol_id, rel_path, attr, now);
+                cache.insert_attr(vol_id, rel_path, attr, now);
                 Ok(attr)
             }
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
-                self.meta_cache.insert_negative(vol_id, rel_path, now);
+                cache.insert_negative(vol_id, rel_path, now);
                 Err(STATUS_OBJECT_NAME_NOT_FOUND)
             }
             Err(st) => Err(st),
@@ -1228,12 +1311,13 @@ impl WinFspRwFs {
 
     fn statfs_cached(&self, vol_id: u32) -> Result<StatFsInfo, NTSTATUS> {
         let now = Instant::now();
-        if let Some(info) = self.meta_cache.get_statfs(vol_id, now) {
+        let cache = self.meta_cache_for(vol_id);
+        if let Some(info) = cache.get_statfs(vol_id, now) {
             self.counters.inc_cache_hits();
             return Ok(info);
         }
         let info = self.rpc_statfs(vol_id)?;
-        self.meta_cache.insert_statfs(vol_id, info, now);
+        cache.insert_statfs(vol_id, info, now);
         Ok(info)
     }
 
@@ -1279,11 +1363,12 @@ impl WinFspRwFs {
         attr: StatAttr,
         read_only: bool,
     ) -> (StatAttr, bool) {
+        let eff_ro = read_only || self.is_vol_attr_read_only(vol_id);
         if FileKind::from_mode(attr.mode) != Some(FileKind::Symlink) {
-            return (attr, read_only);
+            return (attr, eff_ro);
         }
         match self.resolve_symlink(vol_id, rel_path, &attr) {
-            RwSymlinkResolution::Target { target_attr, .. } => (target_attr, read_only),
+            RwSymlinkResolution::Target { target_attr, .. } => (target_attr, eff_ro),
             RwSymlinkResolution::Dangling { fallback_attr, .. } => (fallback_attr, true),
         }
     }
@@ -1301,10 +1386,8 @@ impl WinFspRwFs {
         child_name: &str,
     ) -> Result<(String, String, StatAttr), NTSTATUS> {
         let now = Instant::now();
-        match self
-            .meta_cache
-            .lookup_child_in_cached_dir(vol_id, dir_rel, child_name, now)
-        {
+        let cache = self.meta_cache_for(vol_id);
+        match cache.lookup_child_in_cached_dir(vol_id, dir_rel, child_name, now) {
             DirChildLookup::Hit(display_name, attr) => {
                 self.counters.inc_cache_hits();
                 let disk_posix = unsanitize_windows_name(&display_name);
@@ -1324,7 +1407,7 @@ impl WinFspRwFs {
         // resolution or exact post-rename disk casing is required.
         let posix_child = unsanitize_windows_name(child_name);
         let direct_rel = join_rel_path(dir_rel, &posix_child).map_err(posix_errno_to_ntstatus)?;
-        if !self.meta_cache.needs_dir_casing_refresh(vol_id, dir_rel) {
+        if !cache.needs_dir_casing_refresh(vol_id, dir_rel) {
             match self.lookup_cached(vol_id, &direct_rel) {
                 Ok(attr) => {
                     return Ok((sanitize_windows_name(&posix_child), direct_rel, attr));
@@ -1455,7 +1538,7 @@ impl WinFspRwFs {
             return Ok(ResolvedTarget::VolumePath {
                 vol_id: vol.vol_id,
                 rel_path,
-                read_only: vol.read_only,
+                read_only: self.is_vol_attr_read_only(vol.vol_id),
             });
         }
 
@@ -1484,7 +1567,7 @@ impl WinFspRwFs {
         Ok(ResolvedTarget::VolumePath {
             vol_id: vol.vol_id,
             rel_path,
-            read_only: vol.read_only,
+            read_only: self.is_vol_attr_read_only(vol.vol_id),
         })
     }
 
@@ -1507,7 +1590,7 @@ impl WinFspRwFs {
     fn fallback_volume_dir_info(&self, vol: &VolumeMeta) -> FSP_FSCTL_FILE_INFO {
         FSP_FSCTL_FILE_INFO {
             FileAttributes: FILE_ATTRIBUTE_DIRECTORY
-                | if vol.read_only {
+                | if self.is_vol_attr_read_only(vol.vol_id) {
                     FILE_ATTRIBUTE_READONLY
                 } else {
                     0
@@ -1888,7 +1971,7 @@ impl WinFspRwFs {
         else {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         };
-        if need_writable && (self.global_read_only || read_only) {
+        if need_writable && (self.global_read_only || read_only || self.is_vol_read_only(vol_id)) {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
         }
 
@@ -1902,7 +1985,7 @@ impl WinFspRwFs {
         };
         let resp = self.rpc_open(vol_id, io_rel, flags, 0)?;
         ctx.set_cached_attr(resp.attr);
-        self.meta_cache
+        self.meta_cache_for(vol_id)
             .insert_attr(vol_id, io_rel, resp.attr, Instant::now());
         let new_handle = OpenGuestHandle {
             vol_id,
@@ -1933,7 +2016,7 @@ impl WinFspRwFs {
                         Some(attr) => {
                             let mut fi = stat_attr_to_file_info(
                                 &attr,
-                                vol.read_only,
+                                self.is_vol_attr_read_only(vol.vol_id),
                                 self.ignore_permissions,
                             );
                             fi.IndexNumber = vol.synth_ino;
@@ -1978,7 +2061,9 @@ impl WinFspRwFs {
                 // Ensure any deferred small-file creates in this directory have landed on the guest.
                 self.sync_pending_dir(*vol_id, rel_path);
 
-                if let Some(cached) = self.meta_cache.get_dir(*vol_id, rel_path, now) {
+                let eff_vol_ro = *read_only || self.is_vol_attr_read_only(*vol_id);
+                let cache = self.meta_cache_for(*vol_id);
+                if let Some(cached) = cache.get_dir(*vol_id, rel_path, now) {
                     self.counters.inc_cache_hits();
                     return Ok(cached);
                 }
@@ -1990,10 +2075,10 @@ impl WinFspRwFs {
                 let is_mount_root = !self.multi_volume && rel_path.is_empty();
                 if !is_mount_root {
                     let (self_attr, self_ro) = match self_cached_attr {
-                        Some(a) => (a, *read_only),
+                        Some(a) => (a, eff_vol_ro),
                         None => {
                             let raw = self.lookup_cached(*vol_id, rel_path)?;
-                            self.effective_entry_attr(*vol_id, rel_path, raw, *read_only)
+                            self.effective_entry_attr(*vol_id, rel_path, raw, eff_vol_ro)
                         }
                     };
                     let self_info =
@@ -2031,7 +2116,7 @@ impl WinFspRwFs {
                         format!("{rel_path}/{}", entry.name)
                     };
                     let (eff_attr, eff_ro) =
-                        self.effective_entry_attr(*vol_id, &child_rel, entry.attr, *read_only);
+                        self.effective_entry_attr(*vol_id, &child_rel, entry.attr, eff_vol_ro);
                     let fi = stat_attr_to_file_info(&eff_attr, eff_ro, self.ignore_permissions);
                     children_by_lower.insert(
                         cache_path_key(&entry.name),
@@ -2056,7 +2141,7 @@ impl WinFspRwFs {
                     children_by_lower,
                     known_complete: true,
                 });
-                self.meta_cache.insert_dir_snapshot(
+                cache.insert_dir_snapshot(
                     *vol_id,
                     rel_path,
                     Arc::clone(&snap),
@@ -2090,7 +2175,7 @@ impl MountedWinFspRw {
             (*self.session_ptr).shutdown_flush();
             (self.lib.fsp_file_system_remove_mount_point)(self.fs_ptr);
             (self.lib.fsp_file_system_delete)(self.fs_ptr);
-            drop(Box::from_raw(self.session_ptr));
+            drop(Arc::from_raw(self.session_ptr));
         }
         drop(self.lib);
     }
@@ -2102,6 +2187,8 @@ impl MountedWinFspRw {
 pub struct WinFspRwHandle {
     pub mount_point: PathBuf,
     pub routed_volumes: Vec<MountedVolumeRoute>,
+    vol_access: Arc<VolumeAccessTable>,
+    session: Arc<WinFspRwFs>,
     counters: Arc<FuseCounters>,
     last_activity_ms: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
@@ -2139,6 +2226,40 @@ impl WinFspRwHandle {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn is_volume_read_only(&self, vol_id: u32) -> bool {
+        self.vol_access.is_vol_read_only(vol_id)
+    }
+
+    pub fn can_toggle_volume_read_only(&self, vol_id: u32) -> bool {
+        self.vol_access.can_toggle_vol(vol_id)
+    }
+
+    pub async fn set_volume_read_only(
+        &self,
+        vol_id: u32,
+        read_only: bool,
+    ) -> Result<bool, FuseError> {
+        if !self.vol_access.can_toggle_vol(vol_id) {
+            return self.vol_access.set_vol_read_only(vol_id, read_only);
+        }
+        if read_only {
+            let session_flush = Arc::clone(&self.session);
+            tokio::task::spawn_blocking(move || {
+                session_flush.materialize_pending_for_volume(vol_id);
+            })
+            .await
+            .map_err(|e| {
+                FuseError::Io(std::io::Error::other(format!(
+                    "WinFsp flush pending task panicked: {e}"
+                )))
+            })?;
+            self.session.create_batcher.flush_async().await;
+        }
+        let new_ro = self.vol_access.set_vol_read_only(vol_id, read_only)?;
+        self.session.clear_volume_meta_cache(vol_id);
+        Ok(new_ro)
     }
 
     /// Synchronously unmounts the WinFsp volume. Idempotent.
@@ -2342,7 +2463,7 @@ fn mount_and_serve_blocking(
     let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
-    let session = Box::new(WinFspRwFs::new(
+    let session = Arc::new(WinFspRwFs::new(
         pool,
         rt,
         Arc::clone(&lib),
@@ -2353,22 +2474,20 @@ fn mount_and_serve_blocking(
         Arc::clone(&shutting_down),
     ));
 
+    let vol_access = Arc::clone(&session.vol_access);
     let global_read_only = session.global_read_only;
     let serial = compute_volume_serial(&session.volumes);
 
     let mut routed_volumes = inode_table.routed_volumes();
-    if cfg.read_only {
-        for rv in &mut routed_volumes {
-            rv.read_only = true;
-        }
+    for rv in &mut routed_volumes {
+        rv.read_only = vol_access.is_vol_read_only(rv.vol_id);
     }
 
     let mut flags = FSP_VOL_FLAG_CASE_PRESERVED_NAMES
         | FSP_VOL_FLAG_UNICODE_ON_DISK
         | FSP_VOL_FLAG_PASS_QUERY_DIRECTORY_FILE_NAME
         | FSP_VOL_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2
-        | FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK
-        | FSP_VOL_FLAG_POST_DISPOSITION_WHEN_NECESSARY_ONLY;
+        | FSP_VOL_FLAG_UM_NO_REPARSE_POINTS_DIR_CHECK;
     if global_read_only {
         flags |= FSP_VOL_FLAG_READ_ONLY_VOLUME;
     }
@@ -2412,7 +2531,8 @@ fn mount_and_serve_blocking(
         });
     }
 
-    let session_ptr = Box::into_raw(session);
+    let session_for_handle = Arc::clone(&session);
+    let session_ptr = Arc::into_raw(session) as *mut WinFspRwFs;
     unsafe {
         (*fs_ptr).UserContext = session_ptr as *mut c_void;
     }
@@ -2422,7 +2542,7 @@ fn mount_and_serve_blocking(
     if !nt_success(mount_st) {
         unsafe {
             (lib.fsp_file_system_delete)(fs_ptr);
-            drop(Box::from_raw(session_ptr));
+            drop(Arc::from_raw(session_ptr));
         }
         prepared.restore_on_failure();
         return Err(FuseError::MountFailed {
@@ -2460,7 +2580,7 @@ fn mount_and_serve_blocking(
         unsafe {
             (lib.fsp_file_system_remove_mount_point)(fs_ptr);
             (lib.fsp_file_system_delete)(fs_ptr);
-            drop(Box::from_raw(session_ptr));
+            drop(Arc::from_raw(session_ptr));
         }
         prepared.restore_on_failure();
         return Err(FuseError::MountFailed {
@@ -2482,6 +2602,8 @@ fn mount_and_serve_blocking(
     Ok(WinFspRwHandle {
         mount_point: actual_mount_point,
         routed_volumes,
+        vol_access,
+        session: session_for_handle,
         counters,
         last_activity_ms,
         shutting_down,
@@ -2672,21 +2794,43 @@ unsafe extern "C" fn cb_create(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         if rel_path.is_empty() {
             return STATUS_OBJECT_NAME_COLLISION;
         }
 
+        let want_hidden = (file_attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+
         if (create_options & FILE_DIRECTORY_FILE) != 0 {
             session.sync_pending_path(vol_id, &rel_path);
-            let attr = match session.rpc_mkdir(vol_id, &rel_path, 0o755) {
+            let mut attr = match session.rpc_mkdir(vol_id, &rel_path, 0o755) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
+            if want_hidden {
+                let req = SetattrReq {
+                    target: NodeTarget::Path(PathTarget::new(vol_id, rel_path.clone())),
+                    valid: SETATTR_FLAGS,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    crtime_sec: 0,
+                    crtime_nsec: 0,
+                    flags: attr.flags | DARWIN_UF_HIDDEN,
+                };
+                if let Ok(updated) = session.rpc_setattr(&req) {
+                    attr = updated;
+                }
+            }
             session
-                .meta_cache
+                .meta_cache_for(vol_id)
                 .on_mkdir(vol_id, &rel_path, attr, Instant::now());
             let ctx = Box::new(RwFileContext::new_dir(
                 ResolvedTarget::VolumePath {
@@ -2714,8 +2858,11 @@ unsafe extern "C" fn cb_create(
         // Fast path: defer creation of new regular files whose parent is known to exist and
         // whose path is known absent so small `Create + Write(<=64KiB) + Close` collapses into
         // a single batched `OP_BATCH_CREATE_WRITE_CLOSE` RPC.
-        let can_defer = (create_options & FILE_DELETE_ON_CLOSE) == 0
-            && session.meta_cache.can_defer_create(vol_id, &rel_path, now)
+        let can_defer = !want_hidden
+            && (create_options & FILE_DELETE_ON_CLOSE) == 0
+            && session
+                .meta_cache_for(vol_id)
+                .can_defer_create(vol_id, &rel_path, now)
             && !session
                 .active_pending
                 .read()
@@ -2756,7 +2903,9 @@ unsafe extern "C" fn cb_create(
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert((vol_id, cache_path_key(&rel_path)), Arc::clone(&slot));
-            session.meta_cache.on_create(vol_id, &rel_path, attr, now);
+            session
+                .meta_cache_for(vol_id)
+                .on_create(vol_id, &rel_path, attr, now);
 
             let ctx = Box::new(RwFileContext::new_file(
                 ResolvedTarget::VolumePath {
@@ -2782,7 +2931,7 @@ unsafe extern "C" fn cb_create(
 
         session.invalidate_recent_small_data(vol_id, &rel_path, false);
         session.sync_pending_path(vol_id, &rel_path);
-        let open_resp = match session.rpc_open(
+        let mut open_resp = match session.rpc_open(
             vol_id,
             &rel_path,
             PROTO_O_RDWR | PROTO_O_CREAT | PROTO_O_EXCL,
@@ -2791,8 +2940,28 @@ unsafe extern "C" fn cb_create(
             Ok(r) => r,
             Err(st) => return st,
         };
+        if want_hidden {
+            let req = SetattrReq {
+                target: NodeTarget::Handle(HandleTarget::new(vol_id, open_resp.fh)),
+                valid: SETATTR_FLAGS,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                crtime_sec: 0,
+                crtime_nsec: 0,
+                flags: open_resp.attr.flags | DARWIN_UF_HIDDEN,
+            };
+            if let Ok(updated) = session.rpc_setattr(&req) {
+                open_resp.attr = updated;
+            }
+        }
         session
-            .meta_cache
+            .meta_cache_for(vol_id)
             .on_create(vol_id, &rel_path, open_resp.attr, Instant::now());
 
         let ctx = Box::new(RwFileContext::new_file(
@@ -2848,10 +3017,12 @@ unsafe extern "C" fn cb_open(
         let wants_write_data = (granted_access & WRITE_DATA_ACCESS_MASK) != 0;
         let wants_read_data = (granted_access & READ_DATA_ACCESS_MASK) != 0;
         let wants_delete_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0;
+        let wants_mutation =
+            (granted_access & MUTATING_OPEN_ACCESS_MASK) != 0 || wants_delete_on_close;
 
         match target {
             ResolvedTarget::VirtualRoot => {
-                if wants_write_data || wants_delete_on_close {
+                if wants_mutation {
                     return STATUS_MEDIA_WRITE_PROTECTED;
                 }
                 if (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
@@ -2869,11 +3040,11 @@ unsafe extern "C" fn cb_open(
                 rel_path,
                 read_only,
             } => {
-                if (session.global_read_only || read_only)
-                    && (wants_write_data || wants_delete_on_close)
-                {
+                let is_ro_now = session.global_read_only || read_only || session.is_vol_read_only(vol_id);
+                if is_ro_now && wants_mutation {
                     return STATUS_MEDIA_WRITE_PROTECTED;
                 }
+                let attr_vol_ro = read_only || session.is_vol_attr_read_only(vol_id);
 
                 // Use cached attr populated by preceding GetSecurityByName / ReadDirectory to
                 // eliminate the duplicate OP_LOOKUP RTT on every Open.
@@ -2899,7 +3070,7 @@ unsafe extern "C" fn cb_open(
                                 ResolvedTarget::VolumePath {
                                     vol_id,
                                     rel_path,
-                                    read_only,
+                                    read_only: attr_vol_ro,
                                 },
                                 target_attr,
                                 target_rel,
@@ -2908,7 +3079,7 @@ unsafe extern "C" fn cb_open(
                                 *p_file_context = session.box_context(ctx);
                                 *file_info = stat_attr_to_file_info(
                                     &target_attr,
-                                    read_only,
+                                    attr_vol_ro,
                                     session.ignore_permissions,
                                 );
                             }
@@ -2925,14 +3096,14 @@ unsafe extern "C" fn cb_open(
                             let mut final_attr = target_attr;
                             let mut inline_read_data: Option<Arc<Vec<u8>>> = None;
                             let mut dangling_fallback = false;
-                            let mut eff_ro = read_only;
+                            let mut eff_ro = attr_vol_ro;
                             let open_handle = if wants_write_data {
                                 session.invalidate_recent_small_data(vol_id, &target_rel, false);
                                 session.sync_pending_path(vol_id, &target_rel);
                                 match session.rpc_open(vol_id, &target_rel, PROTO_O_RDWR, 0) {
                                     Ok(resp) => {
                                         final_attr = resp.attr;
-                                        session.meta_cache.insert_attr(
+                                        session.meta_cache_for(vol_id).insert_attr(
                                             vol_id,
                                             &target_rel,
                                             resp.attr,
@@ -2962,7 +3133,7 @@ unsafe extern "C" fn cb_open(
                                     match session.rpc_open(vol_id, &target_rel, PROTO_O_RDONLY, 0) {
                                         Ok(resp) => {
                                             final_attr = resp.attr;
-                                            session.meta_cache.insert_attr(
+                                            session.meta_cache_for(vol_id).insert_attr(
                                                 vol_id,
                                                 &target_rel,
                                                 resp.attr,
@@ -2999,7 +3170,7 @@ unsafe extern "C" fn cb_open(
                                 ResolvedTarget::VolumePath {
                                     vol_id,
                                     rel_path,
-                                    read_only,
+                                    read_only: eff_ro,
                                 },
                                 true,
                                 dangling_fallback,
@@ -3031,7 +3202,7 @@ unsafe extern "C" fn cb_open(
                             if (create_options & FILE_DIRECTORY_FILE) != 0 {
                                 return STATUS_NOT_A_DIRECTORY;
                             }
-                            if wants_write_data {
+                            if wants_mutation {
                                 return STATUS_MEDIA_WRITE_PROTECTED;
                             }
                             let inline_read_data = Some(Arc::new(link_text.into_bytes()));
@@ -3039,7 +3210,7 @@ unsafe extern "C" fn cb_open(
                                 ResolvedTarget::VolumePath {
                                     vol_id,
                                     rel_path,
-                                    read_only,
+                                    read_only: true,
                                 },
                                 true,
                                 true,
@@ -3077,14 +3248,14 @@ unsafe extern "C" fn cb_open(
                         ResolvedTarget::VolumePath {
                             vol_id,
                             rel_path,
-                            read_only,
+                            read_only: attr_vol_ro,
                         },
                         Some(attr),
                     ));
                     unsafe {
                         *p_file_context = session.box_context(ctx);
                         *file_info =
-                            stat_attr_to_file_info(&attr, read_only, session.ignore_permissions);
+                            stat_attr_to_file_info(&attr, attr_vol_ro, session.ignore_permissions);
                     }
                     return STATUS_SUCCESS;
                 }
@@ -3098,7 +3269,7 @@ unsafe extern "C" fn cb_open(
                         Ok(resp) => {
                             final_attr = resp.attr;
                             session
-                                .meta_cache
+                                .meta_cache_for(vol_id)
                                 .insert_attr(vol_id, &rel_path, resp.attr, Instant::now());
                             Some(OpenGuestHandle {
                                 vol_id,
@@ -3125,7 +3296,7 @@ unsafe extern "C" fn cb_open(
                         match session.rpc_open(vol_id, &rel_path, PROTO_O_RDONLY, 0) {
                             Ok(resp) => {
                                 final_attr = resp.attr;
-                                session.meta_cache.insert_attr(
+                                session.meta_cache_for(vol_id).insert_attr(
                                     vol_id,
                                     &rel_path,
                                     resp.attr,
@@ -3149,7 +3320,7 @@ unsafe extern "C" fn cb_open(
                     ResolvedTarget::VolumePath {
                         vol_id,
                         rel_path,
-                        read_only,
+                        read_only: attr_vol_ro,
                     },
                     false,
                     false,
@@ -3164,7 +3335,7 @@ unsafe extern "C" fn cb_open(
                     *p_file_context = session.box_context(ctx);
                     *file_info = stat_attr_to_file_info(
                         &final_attr,
-                        read_only,
+                        attr_vol_ro,
                         session.ignore_permissions,
                     );
                 }
@@ -3177,8 +3348,8 @@ unsafe extern "C" fn cb_open(
 unsafe extern "C" fn cb_overwrite(
     file_system: *mut FSP_FILE_SYSTEM,
     file_context: *mut c_void,
-    _file_attributes: u32,
-    _replace_file_attributes: u8,
+    file_attributes: u32,
+    replace_file_attributes: u8,
     _allocation_size: u64,
     file_info: *mut FSP_FSCTL_FILE_INFO,
 ) -> NTSTATUS {
@@ -3211,7 +3382,7 @@ unsafe extern "C" fn cb_overwrite(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
@@ -3223,47 +3394,85 @@ unsafe extern "C" fn cb_overwrite(
             return st;
         }
 
+        let overwrite_wants_hidden = (file_attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+
         // Fast path if still a deferred create: simply clear its local buffer.
-        if let Some(ref slot) = ctx.pending_create {
-            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let PendingCreateState::Pending {
-                buf, mtime_sec, ..
-            } = &mut *st
-            {
-                buf.clear();
-                let now_s = now_epoch_secs();
-                *mtime_sec = now_s;
-                drop(st);
-                if let Some(mut a) = ctx.get_cached_attr() {
-                    a.size = 0;
-                    a.blocks = 0;
-                    a.mtime_sec = now_s;
-                    a.mtime_nsec = 0;
-                    a.ctime_sec = now_s;
-                    a.ctime_nsec = 0;
-                    ctx.set_cached_attr(a);
-                    session
-                        .meta_cache
-                        .insert_attr(vol_id, &io_rel, a, Instant::now());
-                    if !file_info.is_null() {
-                        unsafe {
-                            *file_info =
-                                stat_attr_to_file_info(&a, false, session.ignore_permissions);
+        if !overwrite_wants_hidden {
+            if let Some(ref slot) = ctx.pending_create {
+                let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let PendingCreateState::Pending {
+                    buf, mtime_sec, ..
+                } = &mut *st
+                {
+                    buf.clear();
+                    let now_s = now_epoch_secs();
+                    *mtime_sec = now_s;
+                    drop(st);
+                    if let Some(mut a) = ctx.get_cached_attr() {
+                        a.size = 0;
+                        a.blocks = 0;
+                        a.mtime_sec = now_s;
+                        a.mtime_nsec = 0;
+                        a.ctime_sec = now_s;
+                        a.ctime_nsec = 0;
+                        ctx.set_cached_attr(a);
+                        session
+                            .meta_cache_for(vol_id)
+                            .insert_attr(vol_id, &io_rel, a, Instant::now());
+                        if !file_info.is_null() {
+                            unsafe {
+                                *file_info =
+                                    stat_attr_to_file_info(&a, false, session.ignore_permissions);
+                            }
                         }
                     }
+                    return STATUS_SUCCESS;
                 }
-                return STATUS_SUCCESS;
             }
+        } else if let Some(ref slot) = ctx.pending_create {
+            if let Err(st) = session.materialize_slot(slot) {
+                return st;
+            }
+            ctx.adopt_materialized_handle();
         }
 
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
+            _ => {
+                session.sync_pending_path(vol_id, &io_rel);
+                NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone()))
+            }
         };
+
+        let mut valid = SETATTR_SIZE;
+        let mut flags = 0u32;
+        if (replace_file_attributes != 0 || overwrite_wants_hidden)
+            && file_attributes != u32::MAX
+        {
+            if let Some(cur) = ctx
+                .get_cached_attr()
+                .or_else(|| session.rpc_getattr(node_target.clone()).ok())
+            {
+                let cur_hidden = (cur.flags & DARWIN_UF_HIDDEN) != 0;
+                let want_hidden = if replace_file_attributes != 0 {
+                    overwrite_wants_hidden
+                } else {
+                    cur_hidden || overwrite_wants_hidden
+                };
+                if want_hidden != cur_hidden {
+                    flags = if want_hidden {
+                        cur.flags | DARWIN_UF_HIDDEN
+                    } else {
+                        cur.flags & !DARWIN_UF_HIDDEN
+                    };
+                    valid |= SETATTR_FLAGS;
+                }
+            }
+        }
 
         let req = SetattrReq {
             target: node_target,
-            valid: SETATTR_SIZE,
+            valid,
             mode: 0,
             uid: 0,
             gid: 0,
@@ -3274,7 +3483,7 @@ unsafe extern "C" fn cb_overwrite(
             mtime_nsec: 0,
             crtime_sec: 0,
             crtime_nsec: 0,
-            flags: 0,
+            flags,
         };
         let attr = match session.rpc_setattr(&req) {
             Ok(a) => a,
@@ -3283,7 +3492,7 @@ unsafe extern "C" fn cb_overwrite(
         ctx.dirty.store(true, Ordering::Release);
         ctx.set_cached_attr(attr);
         session
-            .meta_cache
+            .meta_cache_for(vol_id)
             .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
@@ -3330,7 +3539,7 @@ unsafe extern "C" fn cb_cleanup(
                 let m = *mode;
                 let data = std::mem::take(buf);
                 let mt = *mtime_sec;
-                if is_delete {
+                if is_delete && !session.is_vol_read_only(v) {
                     *st = PendingCreateState::Discarded;
                     drop(st);
                     session
@@ -3338,7 +3547,9 @@ unsafe extern "C" fn cb_cleanup(
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&(v, cache_path_key(&p)));
-                    session.meta_cache.on_remove(v, &p, false, Instant::now());
+                    session
+                        .meta_cache_for(v)
+                        .on_remove(v, &p, false, Instant::now());
                     return;
                 }
                 *st = PendingCreateState::Submitted;
@@ -3400,7 +3611,7 @@ unsafe extern "C" fn cb_cleanup(
                 read_only,
             } = delete_target
             {
-                if !read_only && !rel_path.is_empty() {
+                if !read_only && !session.is_vol_read_only(vol_id) && !rel_path.is_empty() {
                     // Symlinks (even those pointing to directories) must ALWAYS be unlinked at
                     // their own link path so we never remove the target directory.
                     let remove_as_dir = ctx.should_remove_as_dir();
@@ -3421,7 +3632,7 @@ unsafe extern "C" fn cb_cleanup(
                         );
                     } else {
                         session
-                            .meta_cache
+                            .meta_cache_for(vol_id)
                             .on_remove(vol_id, &rel_path, ctx.is_dir, Instant::now());
                     }
                 }
@@ -3537,7 +3748,7 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                             read_only,
                         } = ctx.snapshot_target()
                         {
-                            if !read_only {
+                            if !read_only && !session.is_vol_read_only(vol_id) {
                                 let io_rel = ctx.io_rel_path(&rel_path).to_string();
                                 let node_target = match ctx.current_handle() {
                                     Some(h) if h.writable => {
@@ -3561,7 +3772,7 @@ unsafe extern "C" fn cb_close(file_system: *mut FSP_FILE_SYSTEM, file_context: *
                                     flags: 0,
                                 };
                                 if let Ok(attr) = session.rpc_setattr(&req) {
-                                    session.meta_cache.insert_attr(
+                                    session.meta_cache_for(vol_id).insert_attr(
                                         vol_id,
                                         &io_rel,
                                         attr,
@@ -3924,7 +4135,7 @@ unsafe extern "C" fn cb_write(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         let io_rel = ctx.io_rel_path(&rel_path).to_string();
@@ -3996,7 +4207,7 @@ unsafe extern "C" fn cb_write(
                         *p_bytes_transferred = eff_len as u32;
                     }
                     let updated = ctx.update_cached_write(new_end, eff_mtime_sec, eff_mtime_nsec);
-                    session.meta_cache.on_write_update(
+                    session.meta_cache_for(vol_id).on_write_update(
                         vol_id,
                         &io_rel,
                         new_end,
@@ -4145,7 +4356,7 @@ unsafe extern "C" fn cb_write(
 
         let updated = ctx.update_cached_write(new_end, eff_mtime_sec, eff_mtime_nsec);
         session
-            .meta_cache
+            .meta_cache_for(vol_id)
             .on_write_update(vol_id, &io_rel, new_end, eff_mtime_sec, Instant::now());
 
         // Populate FileInfo directly from locally updated attributes (eliminating the extra
@@ -4191,7 +4402,7 @@ unsafe extern "C" fn cb_flush(
                 let vol_ids: Vec<u32> = session
                     .volumes
                     .iter()
-                    .filter(|v| !v.read_only)
+                    .filter(|v| !v.forced_read_only)
                     .map(|v| v.vol_id)
                     .collect();
                 if !vol_ids.is_empty() {
@@ -4221,6 +4432,7 @@ unsafe extern "C" fn cb_flush(
                 rel_path,
                 read_only,
             } => {
+                let eff_ro = read_only || session.is_vol_read_only(vol_id);
                 if ctx.is_dir {
                     if !file_info.is_null() {
                         if let Ok(attr) = ctx
@@ -4231,7 +4443,7 @@ unsafe extern "C" fn cb_flush(
                             unsafe {
                                 *file_info = stat_attr_to_file_info(
                                     &attr,
-                                    read_only,
+                                    eff_ro,
                                     session.ignore_permissions,
                                 );
                             }
@@ -4280,7 +4492,7 @@ unsafe extern "C" fn cb_flush(
                         unsafe {
                             *file_info = stat_attr_to_file_info(
                                 &attr,
-                                read_only || ctx.dangling_symlink,
+                                eff_ro || ctx.dangling_symlink,
                                 session.ignore_permissions,
                             );
                         }
@@ -4319,13 +4531,14 @@ unsafe extern "C" fn cb_get_file_info(
                 rel_path,
                 read_only,
             } => {
+                let attr_vol_ro = read_only || session.is_vol_attr_read_only(vol_id);
                 // Fast path: return locally maintained handle/cache attributes without an RPC RTT.
                 if let Some(attr) = ctx.get_cached_attr() {
                     session.counters.inc_cache_hits();
                     unsafe {
                         *file_info = stat_attr_to_file_info(
                             &attr,
-                            read_only || ctx.dangling_symlink,
+                            attr_vol_ro || ctx.dangling_symlink,
                             session.ignore_permissions,
                         );
                     }
@@ -4336,7 +4549,7 @@ unsafe extern "C" fn cb_get_file_info(
                     Err(st) => return st,
                 };
                 let (eff_attr, eff_ro) =
-                    session.effective_entry_attr(vol_id, &rel_path, raw_attr, read_only);
+                    session.effective_entry_attr(vol_id, &rel_path, raw_attr, attr_vol_ro);
                 ctx.set_cached_attr(eff_attr);
                 unsafe {
                     *file_info =
@@ -4383,7 +4596,7 @@ unsafe extern "C" fn cb_set_basic_info(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
@@ -4400,7 +4613,10 @@ unsafe extern "C" fn cb_set_basic_info(
         let io_rel = ctx.io_rel_path(&rel_path).to_string();
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
+            _ => {
+                session.sync_pending_path(vol_id, &io_rel);
+                NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone()))
+            }
         };
 
         let mut valid = 0u32;
@@ -4431,24 +4647,34 @@ unsafe extern "C" fn cb_set_basic_info(
             valid |= SETATTR_CRTIME;
         }
 
-        // Reflect Windows FILE_ATTRIBUTE_READONLY toggles onto POSIX mode write bits.
-        if !ctx.is_dir
-            && !session.ignore_permissions
-            && file_attributes != 0
-            && file_attributes != u32::MAX
-        {
+        // Reflect Windows FILE_ATTRIBUTE_READONLY onto POSIX mode write bits and
+        // FILE_ATTRIBUTE_HIDDEN onto macOS BSD UF_HIDDEN (`st_flags`).
+        let mut flags = 0u32;
+        if file_attributes != 0 && file_attributes != u32::MAX {
             let cur_opt = ctx
                 .get_cached_attr()
                 .or_else(|| session.rpc_getattr(node_target.clone()).ok());
             if let Some(cur) = cur_opt {
-                let want_ro = (file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
-                let cur_writable = (cur.mode & 0o222) != 0;
-                if want_ro && cur_writable {
-                    mode = (cur.mode & 0o7777) & !0o222;
-                    valid |= SETATTR_MODE;
-                } else if !want_ro && !cur_writable {
-                    mode = (cur.mode & 0o7777) | 0o200;
-                    valid |= SETATTR_MODE;
+                if !ctx.is_dir && !session.ignore_permissions {
+                    let want_ro = (file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
+                    let cur_writable = (cur.mode & 0o222) != 0;
+                    if want_ro && cur_writable {
+                        mode = (cur.mode & 0o7777) & !0o222;
+                        valid |= SETATTR_MODE;
+                    } else if !want_ro && !cur_writable {
+                        mode = (cur.mode & 0o7777) | 0o200;
+                        valid |= SETATTR_MODE;
+                    }
+                }
+                let want_hidden = (file_attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+                let cur_hidden = (cur.flags & DARWIN_UF_HIDDEN) != 0;
+                if want_hidden != cur_hidden {
+                    flags = if want_hidden {
+                        cur.flags | DARWIN_UF_HIDDEN
+                    } else {
+                        cur.flags & !DARWIN_UF_HIDDEN
+                    };
+                    valid |= SETATTR_FLAGS;
                 }
             }
         }
@@ -4467,7 +4693,7 @@ unsafe extern "C" fn cb_set_basic_info(
                 mtime_nsec,
                 crtime_sec,
                 crtime_nsec,
-                flags: 0,
+                flags,
             };
             match session.rpc_setattr(&req) {
                 Ok(a) => a,
@@ -4511,7 +4737,7 @@ unsafe extern "C" fn cb_set_basic_info(
 
         ctx.set_cached_attr(attr);
         session
-            .meta_cache
+            .meta_cache_for(vol_id)
             .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
@@ -4559,7 +4785,7 @@ unsafe extern "C" fn cb_set_file_size(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
 
@@ -4596,7 +4822,10 @@ unsafe extern "C" fn cb_set_file_size(
 
         let node_target = match ctx.current_handle() {
             Some(h) if h.writable => NodeTarget::Handle(HandleTarget::new(h.vol_id, h.fh)),
-            _ => NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone())),
+            _ => {
+                session.sync_pending_path(vol_id, &io_rel);
+                NodeTarget::Path(PathTarget::new(vol_id, io_rel.clone()))
+            }
         };
 
         if set_allocation_size != 0 {
@@ -4643,7 +4872,7 @@ unsafe extern "C" fn cb_set_file_size(
         ctx.dirty.store(true, Ordering::Release);
         ctx.set_cached_attr(attr);
         session
-            .meta_cache
+            .meta_cache_for(vol_id)
             .insert_attr(vol_id, &io_rel, attr, Instant::now());
 
         if !file_info.is_null() {
@@ -4696,7 +4925,7 @@ unsafe extern "C" fn cb_can_delete(
         else {
             return STATUS_MEDIA_WRITE_PROTECTED;
         };
-        if read_only {
+        if read_only || session.is_vol_read_only(vol_id) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         if rel_path.is_empty() {
@@ -4708,7 +4937,7 @@ unsafe extern "C" fn cb_can_delete(
         if ctx.should_remove_as_dir() {
             session.sync_pending_dir(vol_id, &rel_path);
             if let Some(snap) = session
-                .meta_cache
+                .meta_cache_for(vol_id)
                 .get_dir_membership(vol_id, &rel_path, Instant::now())
             {
                 if !snap.children_by_lower.is_empty() {
@@ -4785,7 +5014,11 @@ unsafe extern "C" fn cb_rename(
         if old_vol != new_vol {
             return STATUS_NOT_SAME_DEVICE;
         }
-        if old_ro || new_ro {
+        if old_ro
+            || new_ro
+            || session.is_vol_read_only(old_vol)
+            || session.is_vol_read_only(new_vol)
+        {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         if old_rel.is_empty() || new_rel.is_empty() {
@@ -4821,7 +5054,7 @@ unsafe extern "C" fn cb_rename(
         }
 
         session
-            .meta_cache
+            .meta_cache_for(old_vol)
             .on_rename(old_vol, &old_rel, &new_rel, ctx.is_dir, Instant::now());
         ctx.set_target(ResolvedTarget::VolumePath {
             vol_id: new_vol,
@@ -4870,11 +5103,11 @@ unsafe extern "C" fn cb_set_security(
         let ctx = unsafe { &*(file_context as *const RwFileContext) };
         match ctx.snapshot_target() {
             ResolvedTarget::VirtualRoot => STATUS_MEDIA_WRITE_PROTECTED,
-            ResolvedTarget::VolumePath { read_only: true, .. } => STATUS_MEDIA_WRITE_PROTECTED,
-            // POSIX/APFS does not persist Windows NTFS ACLs; succeed as a no-op so Explorer/robocopy work.
             ResolvedTarget::VolumePath {
-                read_only: false, ..
-            } => STATUS_SUCCESS,
+                vol_id, read_only, ..
+            } if read_only || session.is_vol_read_only(vol_id) => STATUS_MEDIA_WRITE_PROTECTED,
+            // POSIX/APFS does not persist Windows NTFS ACLs; succeed as a no-op so Explorer/robocopy work.
+            ResolvedTarget::VolumePath { .. } => STATUS_SUCCESS,
         }
     })
 }
@@ -5013,8 +5246,11 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
                 };
                 let fi = match session.lookup_cached(vol.vol_id, "") {
                     Ok(attr) => {
-                        let mut info =
-                            stat_attr_to_file_info(&attr, vol.read_only, session.ignore_permissions);
+                        let mut info = stat_attr_to_file_info(
+                            &attr,
+                            session.is_vol_attr_read_only(vol.vol_id),
+                            session.ignore_permissions,
+                        );
                         info.IndexNumber = vol.synth_ino;
                         info
                     }
@@ -5027,13 +5263,14 @@ unsafe extern "C" fn cb_get_dir_info_by_name(
                 rel_path,
                 read_only,
             } => {
+                let attr_vol_ro = read_only || session.is_vol_attr_read_only(vol_id);
                 let (display_name, child_rel, raw_attr) =
-                    match session.lookup_child_in_dir(vol_id, &rel_path, read_only, &child_name) {
+                    match session.lookup_child_in_dir(vol_id, &rel_path, attr_vol_ro, &child_name) {
                         Ok(v) => v,
                         Err(st) => return st,
                     };
                 let (eff_attr, eff_ro) =
-                    session.effective_entry_attr(vol_id, &child_rel, raw_attr, read_only);
+                    session.effective_entry_attr(vol_id, &child_rel, raw_attr, attr_vol_ro);
                 let fi = stat_attr_to_file_info(&eff_attr, eff_ro, session.ignore_permissions);
                 (display_name, fi)
             }
@@ -5388,5 +5625,52 @@ mod tests {
             cache.lookup_child_in_cached_dir(1, "docs", "absent.txt", now),
             DirChildLookup::NotFound
         );
+    }
+
+    #[test]
+    fn per_volume_meta_cache_swap_and_access_table_preserve_rw_mount() {
+        let now = Instant::now();
+        let meta_caches: HashMap<u32, RwLock<Arc<RwMetaCache>>> = [1u32, 2u32]
+            .into_iter()
+            .map(|id| (id, RwLock::new(Arc::new(RwMetaCache::new()))))
+            .collect();
+        let a1 = sample_attr(50, 0o100_644);
+        let a2 = sample_attr(51, 0o100_644);
+        meta_caches[&1]
+            .read()
+            .unwrap()
+            .insert_attr(1, "a.txt", a1, now);
+        meta_caches[&2]
+            .read()
+            .unwrap()
+            .insert_attr(2, "b.txt", a2, now);
+
+        // Clearing volume 1 cache must not disturb volume 2 cache.
+        *meta_caches[&1].write().unwrap() = Arc::new(RwMetaCache::new());
+        assert!(matches!(
+            meta_caches[&1].read().unwrap().lookup(1, "a.txt", now),
+            MetaLookup::Miss
+        ));
+        assert!(matches!(
+            meta_caches[&2].read().unwrap().lookup(2, "b.txt", now),
+            MetaLookup::Hit(a) if a.ino == 51
+        ));
+
+        // RW mount with all volumes initially RO keeps global_read_only == false so toggling back works.
+        let cfg = FuseMountConfig::default().with_initial_ro_vol_ids([1u32, 2u32].into_iter().collect());
+        let access = VolumeAccessTable::new(
+            cfg.read_only,
+            [
+                (1u32, cfg.read_only, cfg.initial_ro_vol_ids.contains(&1)),
+                (2u32, cfg.read_only, cfg.initial_ro_vol_ids.contains(&2)),
+            ],
+        );
+        assert!(!access.disk_read_only());
+        assert!(access.is_vol_read_only(1));
+        assert!(access.is_vol_read_only(2));
+        assert!(access.can_toggle_vol(1));
+        assert_eq!(access.set_vol_read_only(1, false).unwrap(), false);
+        assert!(!access.is_vol_read_only(1));
+        assert!(access.is_vol_read_only(2));
     }
 }

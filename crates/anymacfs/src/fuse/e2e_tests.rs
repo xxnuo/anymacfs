@@ -74,6 +74,7 @@ async fn mount_with_bus(
         pgid: unsafe { libc::getegid() },
         worker_count: 8,
         fast_disk_bus,
+        initial_ro_vol_ids: Default::default(),
     };
     match mount_and_serve(cfg, Arc::new(pool), &[volume()]).await {
         Ok(handle) => Some(Mounted {

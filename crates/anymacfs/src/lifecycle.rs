@@ -53,7 +53,10 @@ pub const FUSE_UMOUNT_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
 pub const FUSE_UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const GUEST_UNMOUNT_TIMEOUT: Duration = Duration::from_millis(15_000);
+#[cfg(not(target_os = "windows"))]
 pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(150);
+#[cfg(target_os = "windows")]
+pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(240);
 #[cfg(not(target_os = "windows"))]
 pub const COLD_BOOT_RETRY_TIMEOUT: Duration = Duration::from_secs(110);
 #[cfg(target_os = "windows")]
@@ -183,6 +186,8 @@ pub struct MountedVolumeStatus {
     pub finder_path: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub can_toggle_read_only: bool,
     pub name: String,
     pub uuid: String,
     pub dev: String,
@@ -363,6 +368,18 @@ pub trait FuseHandleLike: Send + Sync {
 
     fn routed_subpaths(&self) -> Vec<(u32, String)> {
         Vec::new()
+    }
+
+    fn set_volume_read_only(
+        &self,
+        _vol_id: u32,
+        _read_only: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, LifecycleError>> + Send + '_>> {
+        Box::pin(async {
+            Err(LifecycleError::FuseMount(
+                "当前挂载引擎不支持动态切换分区读写状态".to_string(),
+            ))
+        })
     }
 }
 
@@ -2933,6 +2950,7 @@ pub async fn run_native_ro_mount_flow(
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: None,
                 read_only: true,
+                can_toggle_read_only: false,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -3172,6 +3190,7 @@ pub async fn run_native_ro_mount_flow(
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: Some(subpath.clone()),
                 read_only: true,
+                can_toggle_read_only: false,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -3775,6 +3794,7 @@ where
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: None,
                 read_only: cfg.read_only || cfg.snapshot.is_some() || format_force_ro,
+                can_toggle_read_only: false,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -4011,15 +4031,17 @@ where
                         format!("/{}", v.name)
                     }
                 });
+            let forced_ro = effective_ro
+                || v.read_only
+                || crate::is_read_only_volume_fs(&v.fs_type);
             MountedVolumeStatus {
                 vol_id: v.vol_id,
                 mount_id: None,
                 target: cfg.target.clone(),
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: Some(subpath.clone()),
-                read_only: effective_ro
-                    || v.read_only
-                    || crate::is_read_only_volume_fs(&v.fs_type),
+                read_only: forced_ro,
+                can_toggle_read_only: !forced_ro,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
                 dev: v.dev_id.clone(),
@@ -4715,6 +4737,7 @@ mod tests {
             mount_point: None,
             finder_path: None,
             read_only: false,
+            can_toggle_read_only: true,
             name: "TestPlain".into(),
             uuid: "UUID-1".into(),
             dev: "disk4s1".into(),

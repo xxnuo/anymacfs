@@ -11,8 +11,10 @@ mod e2e_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod mock_agent;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -124,6 +126,39 @@ mod win_bridge {
             }
         }
 
+        pub fn is_volume_read_only(&self, vol_id: u32) -> bool {
+            match &self.inner {
+                WinHandleInner::Ro(_) => true,
+                WinHandleInner::Rw(h) => h.is_volume_read_only(vol_id),
+            }
+        }
+
+        pub fn can_toggle_volume_read_only(&self, vol_id: u32) -> bool {
+            match &self.inner {
+                WinHandleInner::Ro(_) => false,
+                WinHandleInner::Rw(h) => h.can_toggle_volume_read_only(vol_id),
+            }
+        }
+
+        pub async fn set_volume_read_only(
+            &self,
+            vol_id: u32,
+            read_only: bool,
+        ) -> Result<bool, FuseError> {
+            match &self.inner {
+                WinHandleInner::Ro(_) => {
+                    if read_only {
+                        Ok(true)
+                    } else {
+                        Err(FuseError::InvalidConfig(
+                            "只读模式下分区固定为只读状态".to_string(),
+                        ))
+                    }
+                }
+                WinHandleInner::Rw(h) => h.set_volume_read_only(vol_id, read_only).await,
+            }
+        }
+
         pub async fn unmount(&mut self) -> Result<(), FuseError> {
             match &mut self.inner {
                 WinHandleInner::Ro(h) => h.unmount().await,
@@ -218,6 +253,104 @@ mod win_bridge {
 
 use crate::config::RuntimeConfig;
 
+/// Per-volume read-only / read-write access state controlled by disk mode, format support,
+/// and runtime dynamic toggling.
+#[derive(Debug)]
+pub struct VolumeAccessEntry {
+    pub vol_id: u32,
+    pub forced_read_only: bool,
+    dynamic_read_only: AtomicBool,
+}
+
+/// Shared lock-free table tracking per-volume effective read-only state across a mount session.
+#[derive(Debug, Default)]
+pub struct VolumeAccessTable {
+    disk_read_only: bool,
+    entries: HashMap<u32, VolumeAccessEntry>,
+}
+
+impl VolumeAccessTable {
+    pub fn new(
+        disk_read_only: bool,
+        entries: impl IntoIterator<Item = (u32, bool, bool)>,
+    ) -> Arc<Self> {
+        let map = entries
+            .into_iter()
+            .map(|(vol_id, forced_ro, initial_dynamic_ro)| {
+                let forced = disk_read_only || forced_ro;
+                (
+                    vol_id,
+                    VolumeAccessEntry {
+                        vol_id,
+                        forced_read_only: forced,
+                        dynamic_read_only: AtomicBool::new(forced || initial_dynamic_ro),
+                    },
+                )
+            })
+            .collect();
+        Arc::new(Self {
+            disk_read_only,
+            entries: map,
+        })
+    }
+
+    pub fn from_volumes(
+        disk_read_only: bool,
+        volumes: &[anymacfs_proto::control::MountedVolume],
+        initial_ro_vol_ids: &HashSet<u32>,
+    ) -> Arc<Self> {
+        Self::new(
+            disk_read_only,
+            volumes.iter().map(|v| {
+                (
+                    v.vol_id,
+                    disk_read_only || v.read_only,
+                    initial_ro_vol_ids.contains(&v.vol_id),
+                )
+            }),
+        )
+    }
+
+    pub fn disk_read_only(&self) -> bool {
+        self.disk_read_only
+    }
+
+    pub fn is_vol_read_only(&self, vol_id: u32) -> bool {
+        if self.disk_read_only {
+            return true;
+        }
+        match self.entries.get(&vol_id) {
+            Some(e) => e.forced_read_only || e.dynamic_read_only.load(Ordering::Acquire),
+            None => self.disk_read_only,
+        }
+    }
+
+    pub fn can_toggle_vol(&self, vol_id: u32) -> bool {
+        !self.disk_read_only
+            && self
+                .entries
+                .get(&vol_id)
+                .is_some_and(|e| !e.forced_read_only)
+    }
+
+    pub fn set_vol_read_only(&self, vol_id: u32, read_only: bool) -> Result<bool, FuseError> {
+        let entry = self
+            .entries
+            .get(&vol_id)
+            .ok_or_else(|| FuseError::InvalidConfig(format!("未找到分区 vol_id={vol_id}")))?;
+        if (self.disk_read_only || entry.forced_read_only) && !read_only {
+            return Err(FuseError::InvalidConfig(
+                "当前处于只读模式或该分区格式仅支持只读，无法切换为读写".to_string(),
+            ));
+        }
+        entry.dynamic_read_only.store(
+            self.disk_read_only || entry.forced_read_only || read_only,
+            Ordering::Release,
+        );
+        Ok(self.is_vol_read_only(vol_id))
+    }
+}
+
 /// Configuration for mounting and running the pure-Rust `/dev/fuse` filesystem.
 #[derive(Debug, Clone)]
 pub struct FuseMountConfig {
@@ -232,6 +365,8 @@ pub struct FuseMountConfig {
     /// enabling higher bulk I/O overlap (`READ_QD=4`, 16-way sharded `WRITE_QD=3`, `max_readahead=2 MiB`).
     /// `false` preserves `QD=1` ordered bulk I/O and `2 MiB` readahead for single-queue USB BOT.
     pub fast_disk_bus: bool,
+    /// Volume IDs initialized as dynamically read-only while the mount itself stays read-write.
+    pub initial_ro_vol_ids: HashSet<u32>,
 }
 
 impl Default for FuseMountConfig {
@@ -244,6 +379,7 @@ impl Default for FuseMountConfig {
             pgid: 0,
             worker_count: 0,
             fast_disk_bus: false,
+            initial_ro_vol_ids: HashSet::new(),
         }
     }
 }
@@ -261,11 +397,17 @@ impl FuseMountConfig {
             pgid: cfg.pgid,
             worker_count: workers,
             fast_disk_bus: false,
+            initial_ro_vol_ids: HashSet::new(),
         }
     }
 
     pub fn with_fast_disk_bus(mut self, fast_disk_bus: bool) -> Self {
         self.fast_disk_bus = fast_disk_bus;
+        self
+    }
+
+    pub fn with_initial_ro_vol_ids(mut self, ids: HashSet<u32>) -> Self {
+        self.initial_ro_vol_ids = ids;
         self
     }
 
@@ -410,5 +552,86 @@ mod win_tests {
         assert!(!is_mountpoint_in_mountinfo(&nonexistent, false));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod volume_access_tests {
+    use super::*;
+    use anymacfs_proto::control::MountedVolume;
+
+    fn sample_vol(vol_id: u32, read_only: bool) -> MountedVolume {
+        MountedVolume {
+            vol_id,
+            name: format!("Vol{vol_id}"),
+            uuid: format!("00000000-0000-0000-0000-{vol_id:012}"),
+            fs_type: if read_only { "ntfs" } else { "apfs" }.into(),
+            role: "Data".into(),
+            dev_id: format!("disk3s{vol_id}"),
+            guest_mount_path: format!("/Volumes/Vol{vol_id}"),
+            capacity_bytes: 1_000_000,
+            free_bytes: 500_000,
+            block_size: 4096,
+            read_only,
+        }
+    }
+
+    #[test]
+    fn disk_read_only_locks_all_volumes() {
+        let vols = vec![sample_vol(1, false), sample_vol(2, true)];
+        let table = VolumeAccessTable::from_volumes(true, &vols, &HashSet::new());
+
+        assert!(table.disk_read_only());
+        assert!(table.is_vol_read_only(1));
+        assert!(table.is_vol_read_only(2));
+        assert!(table.is_vol_read_only(99));
+        assert!(!table.can_toggle_vol(1));
+        assert!(!table.can_toggle_vol(2));
+        assert_eq!(table.set_vol_read_only(1, true).unwrap(), true);
+        assert!(table.set_vol_read_only(1, false).is_err());
+        assert!(table.set_vol_read_only(99, true).is_err());
+    }
+
+    #[test]
+    fn rw_mode_supports_initial_ro_format_lock_and_repeated_toggles() {
+        let vols = vec![
+            sample_vol(1, false),
+            sample_vol(2, false),
+            sample_vol(3, true),
+        ];
+        let initial_ro: HashSet<u32> = [1u32].into_iter().collect();
+        let cfg = FuseMountConfig::default().with_initial_ro_vol_ids(initial_ro.clone());
+        assert_eq!(cfg.initial_ro_vol_ids, initial_ro);
+
+        let table = VolumeAccessTable::from_volumes(false, &vols, &cfg.initial_ro_vol_ids);
+        assert!(!table.disk_read_only());
+
+        // Vol 1: initially RO, toggleable.
+        assert!(table.is_vol_read_only(1));
+        assert!(table.can_toggle_vol(1));
+        assert_eq!(table.set_vol_read_only(1, false).unwrap(), false);
+        assert!(!table.is_vol_read_only(1));
+        assert_eq!(table.set_vol_read_only(1, true).unwrap(), true);
+        assert!(table.is_vol_read_only(1));
+        assert_eq!(table.set_vol_read_only(1, false).unwrap(), false);
+
+        // Vol 2: initially RW, toggleable.
+        assert!(!table.is_vol_read_only(2));
+        assert!(table.can_toggle_vol(2));
+        assert_eq!(table.set_vol_read_only(2, true).unwrap(), true);
+        assert!(table.is_vol_read_only(2));
+        assert_eq!(table.set_vol_read_only(2, false).unwrap(), false);
+
+        // Vol 3: format-level RO, locked.
+        assert!(table.is_vol_read_only(3));
+        assert!(!table.can_toggle_vol(3));
+        assert_eq!(table.set_vol_read_only(3, true).unwrap(), true);
+        assert!(table.set_vol_read_only(3, false).is_err());
+
+        // Unknown volume: not toggleable and errors on set.
+        assert!(!table.is_vol_read_only(99));
+        assert!(!table.can_toggle_vol(99));
+        assert!(table.set_vol_read_only(99, true).is_err());
+        assert!(table.set_vol_read_only(99, false).is_err());
     }
 }

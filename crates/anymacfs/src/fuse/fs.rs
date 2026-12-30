@@ -33,6 +33,7 @@ use crate::fuse::cache::{
 use crate::fuse::session::{ActiveTasks, BdiReadAheadTuner};
 use crate::fuse::{
     FuseCapabilitiesInfo, FuseCounters, FuseError, FuseMountConfig, MountedVolumeRoute,
+    VolumeAccessTable,
 };
 use crate::net::pool::{AgentPool, PooledConn, RpcError};
 
@@ -2116,6 +2117,7 @@ impl CloseTracker {
 pub struct AnymacFs {
     pool: Arc<AgentPool>,
     config: FuseMountConfig,
+    vol_access: Arc<VolumeAccessTable>,
     inodes: Arc<RwLock<InodeTable>>,
     cache: Arc<RwLock<MetadataCache>>,
     counters: Arc<FuseCounters>,
@@ -2124,6 +2126,9 @@ pub struct AnymacFs {
     next_local_dh: AtomicU64,
     next_virtual_fh: AtomicU64,
     virtual_dirs: Mutex<HashMap<u64, ()>>,
+    /// Inodes whose page-cache writes were rejected with `EROFS` after a live volume RO toggle;
+    /// cleared on next `op_open` by omitting `FOPEN_KEEP_CACHE` so stale kernel pages are dropped.
+    ro_rejected_write_inodes: Mutex<HashSet<u64>>,
     /// 16-shard `RwLock`-backed open file table (`fh -> OpenFile`).
     open_files: ShardedOpenFiles,
     /// Striped count of all open file handles per inode bucket.
@@ -2228,6 +2233,11 @@ impl AnymacFs {
         shutting_down: Arc<AtomicBool>,
         active_tasks: Arc<ActiveTasks>,
     ) -> Result<Self, FuseError> {
+        let vol_access = VolumeAccessTable::from_volumes(
+            config.read_only,
+            volumes,
+            &config.initial_ro_vol_ids,
+        );
         let inodes = Arc::new(RwLock::new(InodeTable::new(volumes)?));
         let cache = Arc::new(RwLock::new(MetadataCache::new()));
         let inode_mutation_epochs: Arc<[AtomicU64; INODE_EPOCH_BUCKETS]> =
@@ -2261,6 +2271,7 @@ impl AnymacFs {
         Ok(Self {
             pool,
             config,
+            vol_access,
             inodes,
             cache,
             counters,
@@ -2269,6 +2280,7 @@ impl AnymacFs {
             next_local_dh: AtomicU64::new(0x2000_0000_0000_0001),
             next_virtual_fh: AtomicU64::new(1),
             virtual_dirs: Mutex::new(HashMap::new()),
+            ro_rejected_write_inodes: Mutex::new(HashSet::new()),
             open_files: ShardedOpenFiles::new(),
             open_handles_by_inode_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
             prefetch_handles_by_bucket: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -3387,7 +3399,53 @@ impl AnymacFs {
     }
 
     pub fn routed_volumes(&self) -> Vec<MountedVolumeRoute> {
-        self.inodes.read().unwrap().routed_volumes()
+        let mut vols = self.inodes.read().unwrap().routed_volumes();
+        for rv in &mut vols {
+            rv.read_only = self.is_vol_read_only(rv.vol_id);
+        }
+        vols
+    }
+
+    pub fn vol_access(&self) -> &Arc<VolumeAccessTable> {
+        &self.vol_access
+    }
+
+    #[inline]
+    fn is_vol_read_only(&self, vol_id: u32) -> bool {
+        self.config.read_only || self.vol_access.is_vol_read_only(vol_id)
+    }
+
+    #[inline]
+    fn check_vol_writable(&self, vol_id: u32) -> Result<(), i32> {
+        if self.is_vol_read_only(vol_id) {
+            return Err(libc::EROFS);
+        }
+        Ok(())
+    }
+
+    pub async fn set_volume_read_only(
+        &self,
+        vol_id: u32,
+        read_only: bool,
+    ) -> Result<bool, FuseError> {
+        if !self.vol_access.can_toggle_vol(vol_id) {
+            return self.vol_access.set_vol_read_only(vol_id, read_only);
+        }
+        if read_only {
+            self.flush_all_deferred_meta().await;
+            let inos: Vec<u64> = self
+                .open_files
+                .collect_matching(|_, f| (f.vol_id == vol_id).then_some(f.ino));
+            let mut seen = HashSet::new();
+            for ino in inos {
+                if seen.insert(ino) {
+                    let _ = self.flush_pending_writes_for_inode(ino).await;
+                }
+            }
+        }
+        let new_ro = self.vol_access.set_vol_read_only(vol_id, read_only)?;
+        self.cache.read().unwrap().bump_attr_version();
+        Ok(new_ro)
     }
 
     #[allow(dead_code)]
@@ -3667,6 +3725,10 @@ impl AnymacFs {
                 }
             }
             self.forget_linux_xattr_neg(&gone);
+            let mut ro_rej = self.ro_rejected_write_inodes.lock().unwrap();
+            for &ino in &gone {
+                ro_rej.remove(&ino);
+            }
         }
     }
 
@@ -3686,6 +3748,13 @@ impl AnymacFs {
             ..FuseEntryOut::default()
         };
         push_pod(resp_buf, &entry);
+    }
+
+    /// Replies an uncached negative dentry (`nodeid == 0, entry_valid == 0`) for case-variant
+    /// collisions on case-insensitive volumes so Linux `vfs_rename` dispatches `FUSE_RENAME` for
+    /// case-only renames without pinning a long-lived negative dentry in kernel dcache.
+    fn push_uncached_negative_entry(&self, resp_buf: &mut Vec<u8>) {
+        push_pod(resp_buf, &FuseEntryOut::default());
     }
 
     /// Pure synchronous in-memory fast-path used by `/dev/fuse` workers to avoid `tokio::spawn`
@@ -3783,13 +3852,16 @@ impl AnymacFs {
                 let now = Instant::now();
                 // Drop `cache` read guard before acquiring `inodes` write lock
                 // (strict lock order: `dir_lookahead -> inodes -> cache`).
-                let (dentry_hit, is_negative_hit) = {
+                let (dentry_hit, is_negative_hit, is_case_miss_in_complete) = {
                     let cache = self.cache.read().unwrap();
                     let hit = cache.get_dentry(hdr.nodeid, name, now);
                     let neg = hit.is_none()
                         && (cache.dir_lacks(hdr.nodeid, name, now)
                             || cache.is_negative(hdr.nodeid, name, now));
-                    (hit, neg)
+                    let case_miss = hit.is_none()
+                        && !neg
+                        && cache.complete_dir_lacks_exact(hdr.nodeid, name, now);
+                    (hit, neg, case_miss)
                 };
                 if let Some((cached_ino, cached_attr)) = dentry_hit {
                     if let Some(gen) = self.inodes.write().unwrap().inc_lookup(cached_ino) {
@@ -3803,6 +3875,12 @@ impl AnymacFs {
                     self.counters.inc_ops();
                     self.counters.inc_cache_hits();
                     self.push_negative_entry(resp_buf);
+                    return Some(InlineFuseReply::Ok);
+                }
+                if is_case_miss_in_complete {
+                    self.counters.inc_ops();
+                    self.counters.inc_cache_hits();
+                    self.push_uncached_negative_entry(resp_buf);
                     return Some(InlineFuseReply::Ok);
                 }
                 None
@@ -4284,13 +4362,16 @@ impl AnymacFs {
         let now = Instant::now();
         // Drop `cache` read guard before acquiring `inodes` write lock
         // (strict lock order: `dir_lookahead -> inodes -> cache`).
-        let (dentry_hit, is_negative_hit) = {
+        let (dentry_hit, is_negative_hit, is_case_miss_in_complete) = {
             let cache = self.cache.read().unwrap();
             let hit = cache.get_dentry(parent_ino, name, now);
             let neg = hit.is_none()
                 && (cache.dir_lacks(parent_ino, name, now)
                     || cache.is_negative(parent_ino, name, now));
-            (hit, neg)
+            let case_miss = hit.is_none()
+                && !neg
+                && cache.complete_dir_lacks_exact(parent_ino, name, now);
+            (hit, neg, case_miss)
         };
         if let Some((cached_ino, cached_attr)) = dentry_hit {
             self.counters.inc_cache_hits();
@@ -4302,6 +4383,11 @@ impl AnymacFs {
         if is_negative_hit {
             self.counters.inc_cache_hits();
             self.push_negative_entry(resp_buf);
+            return Ok(());
+        }
+        if is_case_miss_in_complete {
+            self.counters.inc_cache_hits();
+            self.push_uncached_negative_entry(resp_buf);
             return Ok(());
         }
 
@@ -4316,6 +4402,24 @@ impl AnymacFs {
         {
             Ok(()) => {
                 let attr = StatAttr::decode(rpc_scratch).map_err(|_| libc::EIO)?;
+                let is_dir = (attr.mode & libc::S_IFMT) == libc::S_IFDIR;
+                if self
+                    .cache
+                    .read()
+                    .unwrap()
+                    .complete_dir_lacks_exact(parent_ino, name, Instant::now())
+                    || self.inodes.read().unwrap().has_different_case_sibling(
+                        vol_id,
+                        &rel_path,
+                        name,
+                        attr.ino,
+                        attr.nlink,
+                        is_dir,
+                    )
+                {
+                    self.push_uncached_negative_entry(resp_buf);
+                    return Ok(());
+                }
                 let (child_ino, gen) =
                     self.inodes
                         .write()
@@ -4401,6 +4505,47 @@ impl AnymacFs {
         self.check_writable()?;
         let sa_in = read_pod::<FuseSetattrIn>(body)?;
         let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+        if self.is_vol_read_only(vol_id) {
+            // If `FUSE_WRITEBACK_CACHE` is active and this volume was dynamically toggled to RO,
+            // Linux may emit an internal `fuse_flush_times` (`MTIME|CTIME|FH`) during subsequent
+            // read-only `open("rb")` or close cleanup. Absorb it without mutating the guest and
+            // reply with the authoritative guest attributes (`attr_valid = 0`) so read-only opens
+            // succeed and any rejected page-cache `i_size` extension is rolled back cleanly.
+            if sa_in.valid == (FATTR_MTIME | FATTR_CTIME | FATTR_FH) && sa_in.fh != 0 {
+                let req = GetattrReq {
+                    target: NodeTarget::Path(PathTarget::new(vol_id, rel_path)),
+                }
+                .encode()
+                .map_err(|_| libc::EINVAL)?;
+                let attr = match self
+                    .call_rpc(self.pool.meta_conn(), Opcode::Getattr, 0, &req, rpc_scratch)
+                    .await
+                {
+                    Ok(_) => StatAttr::decode(rpc_scratch).map_err(|_| libc::EIO)?,
+                    Err(_) => self
+                        .cache
+                        .read()
+                        .unwrap()
+                        .peek_attr_any(ino)
+                        .ok_or(libc::EROFS)?,
+                };
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert_attr(ino, attr, Instant::now());
+                push_pod(
+                    resp_buf,
+                    &FuseAttrOut {
+                        attr_valid: 0,
+                        attr_valid_nsec: 0,
+                        dummy: 0,
+                        attr: self.to_fuse_attr(attr, ino),
+                    },
+                );
+                return Ok(());
+            }
+            return Err(libc::EROFS);
+        }
 
         // Write-behind of the kernel's writeback-cache time flush (`fuse_flush_times`: exactly
         // MTIME|CTIME|FH): the kernel owns mtime/ctime of a file it wrote, so the update is
@@ -4633,6 +4778,7 @@ impl AnymacFs {
         let (name, rest) = parse_cstr(body)?;
         let (target, _) = parse_cstr(rest)?;
         let (vol_id, link_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
         self.flush_pending_dir_ops(parent_ino).await;
 
         let req = SymlinkReq {
@@ -4682,6 +4828,7 @@ impl AnymacFs {
         };
         let (name, _) = parse_cstr(name_bytes)?;
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
         self.flush_pending_dir_ops(parent_ino).await;
 
         let req = MknodReq {
@@ -4724,6 +4871,7 @@ impl AnymacFs {
         let mk_in = read_pod::<FuseMkdirIn>(body)?;
         let (name, _) = parse_cstr(&body[size_of::<FuseMkdirIn>()..])?;
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
         self.flush_pending_dir_ops(parent_ino).await;
 
         let req = MkdirReq {
@@ -4768,10 +4916,11 @@ impl AnymacFs {
             return Err(libc::EOPNOTSUPP);
         }
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
 
         // Default-ON coalesced deferred unlink (`UnlinkBatcher`, `OP_BATCH_UNLINK = 0x2C`).
         if self.deferred_unlink_enabled
-            && !self.config.read_only
+            && !self.is_vol_read_only(vol_id)
             && !self.shutting_down.load(Ordering::Acquire)
             && self.unlink_batcher.pending_count() < DEFERRED_UNLINK_MAX_PENDING
         {
@@ -4855,12 +5004,13 @@ impl AnymacFs {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
         let _dir_mut_guard = self.enter_dir_mutation();
-        self.flush_all_deferred_meta().await;
         let (name, _) = parse_cstr(body)?;
         if is_virtual_apple_xattr(name) {
             return Err(libc::EOPNOTSUPP);
         }
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
+        self.flush_all_deferred_meta().await;
 
         let req = PathTarget::new(vol_id, &child_rel)
             .encode()
@@ -4887,7 +5037,6 @@ impl AnymacFs {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
         let _dir_mut_guard = self.enter_dir_mutation();
-        self.flush_all_deferred_meta().await;
 
         let (newdir_ino, linux_flags, rest) = if is_rename2 {
             let r = read_pod::<FuseRename2In>(body)?;
@@ -4903,9 +5052,12 @@ impl AnymacFs {
 
         let (old_vol, old_rel) = self.resolve_child_volume_path(old_parent_ino, old_name)?;
         let (new_vol, new_rel) = self.resolve_child_volume_path(newdir_ino, new_name)?;
+        self.check_vol_writable(old_vol)?;
+        self.check_vol_writable(new_vol)?;
         if old_vol != new_vol {
             return Err(libc::EXDEV);
         }
+        self.flush_all_deferred_meta().await;
 
         let (old_ino, new_ino) = {
             let inodes = self.inodes.read().unwrap();
@@ -4975,6 +5127,8 @@ impl AnymacFs {
 
         let (old_vol, old_rel) = self.resolve_volume_path(link_in.oldnodeid)?;
         let (new_vol, new_rel) = self.resolve_child_volume_path(new_parent_ino, new_name)?;
+        self.check_vol_writable(old_vol)?;
+        self.check_vol_writable(new_vol)?;
         if old_vol != new_vol {
             return Err(libc::EXDEV);
         }
@@ -5020,14 +5174,19 @@ impl AnymacFs {
         let is_mutating_open = acc == PROTO_O_WRONLY
             || acc == PROTO_O_RDWR
             || (proto_flags & (PROTO_O_CREAT | PROTO_O_TRUNC | PROTO_O_APPEND)) != 0;
-        if is_mutating_open {
-            self.check_writable()?;
-        }
-
         let (vol_id, rel_path) = match self.resolve_node(ino)? {
-            NodeIdentity::VirtualRoot => return Err(libc::EISDIR),
+            NodeIdentity::VirtualRoot => {
+                return Err(if is_mutating_open {
+                    libc::EROFS
+                } else {
+                    libc::EISDIR
+                });
+            }
             NodeIdentity::VolumePath { vol_id, rel_path } => (vol_id, rel_path),
         };
+        if is_mutating_open {
+            self.check_vol_writable(vol_id)?;
+        }
         // Ensure any queued/in-flight `OP_WRITE_CLOSE` or buffered small write on this inode has
         // landed before re-open.
         self.flush_pending_writes_for_inode(ino).await?;
@@ -5079,7 +5238,18 @@ impl AnymacFs {
             self.invalidate_dir_snapshot_for_child(ino);
         }
 
-        let out_flags = if direct_io {
+        let had_ro_rejected_write = self
+            .ro_rejected_write_inodes
+            .lock()
+            .unwrap()
+            .contains(&ino);
+        if had_ro_rejected_write {
+            let mut cache = self.cache.write().unwrap();
+            cache.invalidate_inode(ino);
+            cache.insert_attr(ino, resp.attr, Instant::now());
+        }
+
+        let out_flags = if direct_io || had_ro_rejected_write {
             FOPEN_DIRECT_IO
         } else if is_trunc {
             0
@@ -5113,6 +5283,7 @@ impl AnymacFs {
         let create_in = read_pod::<FuseCreateIn>(body)?;
         let (name, _) = parse_cstr(&body[size_of::<FuseCreateIn>()..])?;
         let (vol_id, child_rel) = self.resolve_child_volume_path(parent_ino, name)?;
+        self.check_vol_writable(vol_id)?;
 
         let proto_flags = linux_to_proto_open_flags(create_in.flags as i32) | PROTO_O_CREAT;
         let direct_io = (create_in.flags as i32 & libc::O_DIRECT) != 0;
@@ -5121,7 +5292,7 @@ impl AnymacFs {
         // `OP_BATCH_CREATE_WRITE_CLOSE = 0x3B`): 0 foreground RPCs when parent dir is provably
         // complete and lacks `name` (case-insensitively).
         let eligible_basic = self.deferred_create_enabled
-            && !self.config.read_only
+            && !self.is_vol_read_only(vol_id)
             && !self.shutting_down.load(Ordering::Acquire)
             && (create_in.flags as i32 & (libc::O_DIRECT | libc::O_DIRECTORY)) == 0
             && !is_virtual_apple_xattr(name)
@@ -5251,7 +5422,7 @@ impl AnymacFs {
                 .unwrap()
                 .lookup_or_insert_with_guest(vol_id, &child_rel, resp.attr.ino, true);
         let small_write_eligible =
-            !direct_io && !self.config.read_only && self.small_write_buf_enabled;
+            !direct_io && !self.is_vol_read_only(vol_id) && self.small_write_buf_enabled;
         let enable_read_prefetch =
             self.read_prefetch_enabled && (proto_flags & 3) != PROTO_O_WRONLY;
         if (proto_flags & PROTO_O_TRUNC) != 0 {
@@ -5530,6 +5701,12 @@ impl AnymacFs {
         }
         let data = &body[data_off..data_off + write_len];
         let vol_id = self.resolve_vol_id(ino)?;
+        if self.is_vol_read_only(vol_id) {
+            self.ro_rejected_write_inodes.lock().unwrap().insert(ino);
+            self.cache.write().unwrap().invalidate_inode(ino);
+            return Err(libc::EROFS);
+        }
+        self.ro_rejected_write_inodes.lock().unwrap().remove(&ino);
         // Immediately invalidate any host-RAM read prefetch buffers for this inode before and
         // after the write RPC so concurrent or subsequent reads never observe stale bytes.
         self.invalidate_read_prefetch(ino);
@@ -5961,6 +6138,7 @@ impl AnymacFs {
             _ => return Err(libc::EOPNOTSUPP),
         };
         let (vol_id, _) = self.resolve_volume_path(ino)?;
+        self.check_vol_writable(vol_id)?;
         // Strict flush barrier before fallocate.
         self.flush_pending_writes_for_inode(ino).await?;
         let guest_fh = self.resolve_guest_fh(fa_in.fh).await?;
@@ -6005,6 +6183,7 @@ impl AnymacFs {
 
         let (src_vol_id, src_rel_path) = self.resolve_volume_path(src_ino)?;
         let (dst_vol_id, dst_rel_path) = self.resolve_volume_path(cfr_in.nodeid_out)?;
+        self.check_vol_writable(dst_vol_id)?;
         if src_vol_id != dst_vol_id {
             return Err(libc::EXDEV);
         }
@@ -6968,17 +7147,20 @@ impl AnymacFs {
         rpc_scratch: &mut Vec<u8>,
     ) -> Result<(), i32> {
         let acc_in = read_pod::<FuseAccessIn>(body)?;
-        if (acc_in.mask & libc::W_OK as u32) != 0 && self.config.read_only {
-            return Err(libc::EROFS);
+        if (acc_in.mask & libc::W_OK as u32) != 0 {
+            if self.config.read_only {
+                return Err(libc::EROFS);
+            }
+            match self.resolve_node(ino)? {
+                NodeIdentity::VirtualRoot => return Err(libc::EROFS),
+                NodeIdentity::VolumePath { vol_id, .. } => self.check_vol_writable(vol_id)?,
+            }
         }
         if self.config.ignore_permissions {
             return Ok(());
         }
         let node = self.resolve_node(ino)?;
         if matches!(node, NodeIdentity::VirtualRoot) {
-            if (acc_in.mask & libc::W_OK as u32) != 0 {
-                return Err(libc::EROFS);
-            }
             return Ok(());
         }
         let _ = rpc_scratch;
@@ -7156,6 +7338,8 @@ impl AnymacFs {
     ) -> Result<(), i32> {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
+        let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+        self.check_vol_writable(vol_id)?;
 
         let sx_in = read_pod::<FuseSetxattrInCompat>(body)?;
         let rest = &body[size_of::<FuseSetxattrInCompat>()..];
@@ -7169,7 +7353,6 @@ impl AnymacFs {
         }
         let value = val_bytes[..val_len].to_vec();
         let proto_flags = linux_to_proto_xattr_flags(sx_in.flags as i32)?;
-        let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
         self.flush_pending_writes_for_inode(ino).await?;
 
         let req = SetxattrReq {
@@ -7199,11 +7382,12 @@ impl AnymacFs {
     ) -> Result<(), i32> {
         self.check_writable()?;
         self.check_not_shutting_down_mutation()?;
+        let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
+        self.check_vol_writable(vol_id)?;
         let (name, _) = parse_cstr(body)?;
         if is_virtual_apple_xattr(name) {
             return Err(libc::EOPNOTSUPP);
         }
-        let (vol_id, rel_path) = self.resolve_volume_path(ino)?;
         self.flush_pending_writes_for_inode(ino).await?;
 
         let req = RemovexattrReq {
@@ -8027,6 +8211,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -8104,6 +8289,7 @@ mod tests {
                 pgid: 0,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -8194,6 +8380,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -8243,6 +8430,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -8429,6 +8617,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[v1, v2],
             Arc::new(FuseCounters::new()),
@@ -8495,6 +8684,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -8592,6 +8782,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -8720,6 +8911,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 2,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::clone(&counters),
@@ -8818,6 +9010,7 @@ mod tests {
                 pgid: 1000,
                 worker_count: 0,
                 fast_disk_bus: false,
+                initial_ro_vol_ids: HashSet::new(),
             },
             &[test_volume()],
             Arc::new(FuseCounters::new()),
@@ -10906,6 +11099,7 @@ mod tests {
                     pgid: 1000,
                     worker_count: 4,
                     fast_disk_bus: false,
+                    initial_ro_vol_ids: HashSet::new(),
                 },
                 &[test_volume()],
                 Arc::new(FuseCounters::new()),
@@ -11052,6 +11246,7 @@ mod tests {
                     pgid: 1000,
                     worker_count: 4,
                     fast_disk_bus: false,
+                    initial_ro_vol_ids: HashSet::new(),
                 },
                 &[test_volume()],
                 Arc::new(FuseCounters::new()),
@@ -12445,5 +12640,343 @@ mod tests {
         assert!(!fs.cache.read().unwrap().is_negative(parent_ino, "still_there.txt", now));
         assert!(!fs.cache.read().unwrap().dir_lacks(parent_ino, "still_there.txt", now));
         assert!(!fs.cache.read().unwrap().is_dir_complete(parent_ino, now));
+    }
+
+    #[tokio::test]
+    async fn per_volume_read_only_and_dynamic_toggle_enforce_erofs() {
+        let agent = crate::fuse::mock_agent::spawn().await;
+        let vol1 = MountedVolume {
+            vol_id: 1,
+            name: "VolRoInit".into(),
+            uuid: "11111111-1111-1111".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s1".into(),
+            guest_mount_path: "/Volumes/VolRoInit".into(),
+            capacity_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            block_size: 4096,
+            read_only: false,
+        };
+        let vol2 = MountedVolume {
+            vol_id: 2,
+            name: "VolRw".into(),
+            uuid: "22222222-2222-2222".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s2".into(),
+            guest_mount_path: "/Volumes/VolRw".into(),
+            capacity_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            block_size: 4096,
+            read_only: false,
+        };
+        let vol3 = MountedVolume {
+            vol_id: 3,
+            name: "VolFormatRo".into(),
+            uuid: "33333333-3333-3333".into(),
+            fs_type: "ntfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s3".into(),
+            guest_mount_path: "/Volumes/VolFormatRo".into(),
+            capacity_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            block_size: 4096,
+            read_only: true,
+        };
+
+        let cfg = FuseMountConfig::default()
+            .with_initial_ro_vol_ids([1u32].into_iter().collect());
+        let fs = make_mock_fs(&agent, cfg, &[vol1, vol2, vol3]).await;
+
+        let routes = fs.routed_volumes();
+        assert_eq!(routes.len(), 3);
+        assert!(routes[0].read_only);
+        assert!(!routes[1].read_only);
+        assert!(routes[2].read_only);
+        assert!(fs.vol_access().can_toggle_vol(1));
+        assert!(fs.vol_access().can_toggle_vol(2));
+        assert!(!fs.vol_access().can_toggle_vol(3));
+
+        let make_hdr = |opcode: u32, nodeid: u64, unique: u64| FuseInHeader {
+            opcode,
+            nodeid,
+            unique,
+            ..Default::default()
+        };
+        let mut resp = Vec::new();
+        let mut scratch = Vec::new();
+
+        // VirtualRoot rejects W_OK access and mutating open with EROFS.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_ACCESS, FUSE_ROOT_ID, 1),
+                as_bytes(&FuseAccessIn {
+                    mask: libc::W_OK as u32,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, FUSE_ROOT_ID, 2),
+                as_bytes(&FuseOpenIn {
+                    flags: libc::O_WRONLY as u32,
+                    open_flags: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+
+        // Resolve synthetic root inodes for all three volumes.
+        let mut vol_inos = [0u64; 3];
+        for (idx, name) in [b"VolRoInit\0".as_slice(), b"VolRw\0", b"VolFormatRo\0"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(matches!(
+                fs.dispatch(
+                    &make_hdr(FUSE_LOOKUP, FUSE_ROOT_ID, 10 + idx as u64),
+                    name,
+                    &mut resp,
+                    &mut scratch,
+                )
+                .await,
+                FuseReply::Ok
+            ));
+            vol_inos[idx] = read_pod::<FuseEntryOut>(&resp).unwrap().nodeid;
+        }
+        let [v1_ino, v2_ino, v3_ino] = vol_inos;
+
+        // Initially RO volume 1 rejects mutating ops with EROFS and zero RPCs.
+        let mkdir_before = agent.count(Opcode::Mkdir);
+        let mut mk_body = as_bytes(&FuseMkdirIn {
+            mode: 0o755,
+            umask: 0,
+        })
+        .to_vec();
+        mk_body.extend_from_slice(b"blocked\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_MKDIR, v1_ino, 20), &mk_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert_eq!(agent.count(Opcode::Mkdir), mkdir_before);
+
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_ACCESS, v1_ino, 21),
+                as_bytes(&FuseAccessIn {
+                    mask: libc::W_OK as u32,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+
+        let mut sx_body = as_bytes(&FuseSetxattrInCompat { size: 1, flags: 0 }).to_vec();
+        sx_body.extend_from_slice(b"user.test\0v");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_SETXATTR, v1_ino, 22), &sx_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_REMOVEXATTR, v1_ino, 23),
+                b"user.test\0",
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+
+        // RW volume 2 allows create + write.
+        let mut create_body = as_bytes(&FuseCreateIn {
+            flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        })
+        .to_vec();
+        create_body.extend_from_slice(b"live.txt\0");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_CREATE, v2_ino, 30), &create_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let file_entry = read_pod::<FuseEntryOut>(&resp[..size_of::<FuseEntryOut>()]).unwrap();
+        let file_open = read_pod::<FuseOpenOut>(&resp[size_of::<FuseEntryOut>()..]).unwrap();
+
+        let mut wr_body = as_bytes(&FuseWriteIn {
+            fh: file_open.fh,
+            offset: 0,
+            size: 5,
+            write_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        })
+        .to_vec();
+        wr_body.extend_from_slice(b"hello");
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_WRITE, file_entry.nodeid, 31), &wr_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+
+        // Switch volume 2 to RO while handle is still open.
+        assert_eq!(fs.set_volume_read_only(2, true).await.unwrap(), true);
+        assert!(fs.vol_access().is_vol_read_only(2));
+
+        // Subsequent write and W_OK access on the already-open handle return EROFS.
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_WRITE, file_entry.nodeid, 32), &wr_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_ACCESS, file_entry.nodeid, 33),
+                as_bytes(&FuseAccessIn {
+                    mask: libc::W_OK as u32,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+
+        // Kernel writeback `fuse_flush_times` (MTIME|CTIME|FH) is absorbed cleanly without EROFS,
+        // whereas explicit userland `utimens` (without FH) still returns EROFS.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETATTR, file_entry.nodeid, 330),
+                as_bytes(&FuseSetattrIn {
+                    valid: FATTR_MTIME | FATTR_CTIME | FATTR_FH,
+                    fh: file_open.fh,
+                    mtime: 1_999_999_999,
+                    ctime: 1_999_999_999,
+                    ..FuseSetattrIn::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_SETATTR, file_entry.nodeid, 331),
+                as_bytes(&FuseSetattrIn {
+                    valid: FATTR_MTIME,
+                    fh: 0,
+                    mtime: 1_999_999_999,
+                    ..FuseSetattrIn::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+
+        // Read-only re-open after a rejected write forces FOPEN_DIRECT_IO to bypass stale kernel
+        // page-cache / extended i_size pages.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_OPEN, file_entry.nodeid, 332),
+                as_bytes(&FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    open_flags: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        let ro_reopen = read_pod::<FuseOpenOut>(&resp).unwrap();
+        assert_ne!(ro_reopen.open_flags & FOPEN_DIRECT_IO, 0);
+        let _ = fs
+            .dispatch(
+                &make_hdr(FUSE_RELEASE, file_entry.nodeid, 333),
+                as_bytes(&FuseReleaseIn {
+                    fh: ro_reopen.fh,
+                    ..FuseReleaseIn::default()
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await;
+
+        // Flush and release remain unblocked on the previously opened handle.
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_FLUSH, file_entry.nodeid, 34),
+                as_bytes(&FuseFlushIn {
+                    fh: file_open.fh,
+                    unused: 0,
+                    padding: 0,
+                    lock_owner: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_RELEASE, file_entry.nodeid, 35),
+                as_bytes(&FuseReleaseIn {
+                    fh: file_open.fh,
+                    flags: 0,
+                    release_flags: 0,
+                    lock_owner: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Ok
+        ));
+
+        // Switch volume 2 back to RW and volume 1 to RW; format-RO volume 3 stays locked.
+        assert_eq!(fs.set_volume_read_only(2, false).await.unwrap(), false);
+        assert_eq!(fs.set_volume_read_only(1, false).await.unwrap(), false);
+        assert!(fs.set_volume_read_only(3, false).await.is_err());
+        assert!(matches!(
+            fs.dispatch(
+                &make_hdr(FUSE_ACCESS, v3_ino, 36),
+                as_bytes(&FuseAccessIn {
+                    mask: libc::W_OK as u32,
+                    padding: 0,
+                }),
+                &mut resp,
+                &mut scratch,
+            )
+            .await,
+            FuseReply::Errno(e) if e == libc::EROFS
+        ));
+        assert!(matches!(
+            fs.dispatch(&make_hdr(FUSE_MKDIR, v1_ino, 37), &mk_body, &mut resp, &mut scratch)
+                .await,
+            FuseReply::Ok
+        ));
+        let _ = fs.drain_closes(Duration::from_secs(2)).await;
     }
 }

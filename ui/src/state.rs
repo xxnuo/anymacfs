@@ -11,8 +11,9 @@ use crate::{
     i18n::{self, Lang},
     types::{
         BusyProcessInfo, DiskListResult, EngineMode, HostDiskInfo, HostMountConflictItem,
-        HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus,
-        ResourceUsageSnapshot, SessionPhase, UnmountRequest, WebSessionSnapshot,
+        HostPartitionInfo, HotplugPromptEvent, MountRequest, MountedDiskEntry,
+        MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase, SetVolumeAccessRequest,
+        UnmountRequest, WebSessionSnapshot, is_native_engine,
     },
 };
 
@@ -181,6 +182,35 @@ pub fn is_readonly_image_extension(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+pub fn is_host_partition_format_forced_ro(fs_type: &str) -> bool {
+    matches!(
+        fs_type.trim().to_ascii_lowercase().as_str(),
+        "ntfs" | "cd9660" | "iso9660" | "apple_iso" | "udf"
+    )
+}
+
+pub fn is_host_partition_non_mountable(p: &HostPartitionInfo) -> bool {
+    p.fs_type.trim().eq_ignore_ascii_case("efi")
+        || p.type_guid
+            .trim()
+            .eq_ignore_ascii_case("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+}
+
+pub fn can_toggle_mounted_volume_ro(
+    entry: &MountedDiskEntry,
+    vol: &MountedVolumeStatus,
+) -> bool {
+    !(entry.read_only
+        || is_native_engine(entry.engine.as_deref())
+        || entry.active_snapshot.is_some()
+        || vol.locked
+        || is_host_partition_format_forced_ro(&vol.fs_type))
+}
+
+pub fn volume_access_busy_key(mount_id: &str, vol: &MountedVolumeStatus) -> String {
+    format!("{}:{}", mount_id.trim(), volume_key(vol))
+}
+
 #[derive(Clone, Copy)]
 pub struct AppStore {
     pub root_owner: Owner,
@@ -210,6 +240,8 @@ pub struct AppStore {
     pub tray_notice_seq: Signal<u64>,
     pub last_mount_phases: Signal<HashMap<String, SessionPhase>>,
     pub sticky_ro_map: Signal<HashMap<String, bool>>,
+    pub partition_ro_prefs: Signal<HashMap<(String, u32), bool>>,
+    pub volume_access_busy: Signal<HashSet<String>>,
     pub dismissed_error_ids: Signal<HashSet<String>>,
     pub unlock_errors: Signal<HashMap<String, String>>,
     pub unlock_busy: Signal<HashSet<String>>,
@@ -263,6 +295,8 @@ impl AppStore {
             tray_notice_seq: signal(0),
             last_mount_phases: signal(HashMap::new()),
             sticky_ro_map: signal(HashMap::new()),
+            partition_ro_prefs: signal(HashMap::new()),
+            volume_access_busy: signal(HashSet::new()),
             dismissed_error_ids: signal(HashSet::new()),
             unlock_errors: signal(HashMap::new()),
             unlock_busy: signal(HashSet::new()),
@@ -633,6 +667,126 @@ impl AppStore {
     pub fn set_ro_preferred(self, target: String, ro: bool) {
         self.sticky_ro_map.update(|map| {
             map.insert(target, ro);
+        });
+    }
+
+    pub fn is_partition_ro_effective(
+        self,
+        disk: &HostDiskInfo,
+        part: &HostPartitionInfo,
+    ) -> bool {
+        if self.is_ro_preferred(&disk.path, disk.read_only || disk.format_read_only)
+            || is_host_partition_format_forced_ro(&part.fs_type)
+        {
+            return true;
+        }
+        let key = (disk.path.trim().to_owned(), part.index);
+        self.partition_ro_prefs
+            .with(|map| map.get(&key).copied().unwrap_or(false))
+    }
+
+    pub fn set_partition_ro_pref(self, disk_path: String, part_index: u32, ro: bool) {
+        let key = (disk_path.trim().to_owned(), part_index);
+        self.partition_ro_prefs.update(|map| {
+            if ro {
+                map.insert(key, true);
+            } else {
+                map.remove(&key);
+            }
+        });
+    }
+
+    pub fn configured_ro_partitions_for_target(self, target: &str) -> Vec<u32> {
+        let trimmed = target.trim();
+        let mut out: Vec<u32> = self.partition_ro_prefs.with(|map| {
+            map.iter()
+                .filter(|((path, _), ro)| **ro && path.trim() == trimmed)
+                .map(|((_, idx), _)| *idx)
+                .collect()
+        });
+        out.sort_unstable();
+        out
+    }
+
+    pub fn is_volume_access_busy(self, mount_id: &str, vol: &MountedVolumeStatus) -> bool {
+        let key = volume_access_busy_key(mount_id, vol);
+        self.volume_access_busy.with(|s| s.contains(&key))
+    }
+
+    pub fn set_mounted_volume_read_only(
+        self,
+        mount_id: String,
+        vol: MountedVolumeStatus,
+        read_only: bool,
+    ) {
+        let busy_key = volume_access_busy_key(&mount_id, &vol);
+        if self.volume_access_busy.with_untracked(|s| s.contains(&busy_key)) {
+            return;
+        }
+        let busy_key_done = busy_key.clone();
+        self.volume_access_busy.update(|s| {
+            s.insert(busy_key);
+        });
+        let store = self;
+        store.spawn_root(async move {
+            let lang = store.lang.get_untracked();
+            let req = SetVolumeAccessRequest {
+                mount_id: (!mount_id.trim().is_empty()).then_some(mount_id.clone()),
+                vol_id: Some(vol.vol_id),
+                device: (!vol.dev.trim().is_empty()).then_some(vol.dev.clone()),
+                read_only,
+            };
+            match store.api.post_volume_access(&req).await {
+                Ok(resp) => {
+                    store.status.update(|snap| {
+                        let apply_vol = |vols: &mut [MountedVolumeStatus]| {
+                            for v in vols.iter_mut() {
+                                let matches_resp = (resp.vol_id != 0 && v.vol_id == resp.vol_id)
+                                    || (!resp.device.trim().is_empty()
+                                        && v.dev.trim() == resp.device.trim());
+                                let matches_req = v.vol_id == vol.vol_id
+                                    && (vol.dev.trim().is_empty()
+                                        || v.dev.trim() == vol.dev.trim());
+                                if matches_resp || matches_req {
+                                    v.read_only = resp.read_only;
+                                    v.can_toggle_read_only = resp.can_toggle_read_only;
+                                }
+                            }
+                        };
+                        if snap.mounts.is_empty() {
+                            apply_vol(&mut snap.volumes);
+                        } else {
+                            for m in &mut snap.mounts {
+                                if m.mount_id == mount_id
+                                    || (!resp.mount_id.trim().is_empty()
+                                        && m.mount_id == resp.mount_id)
+                                {
+                                    apply_vol(&mut m.volumes);
+                                }
+                            }
+                        }
+                    });
+                    let name = if !resp.name.trim().is_empty() {
+                        resp.name.as_str()
+                    } else if !vol.name.trim().is_empty() {
+                        vol.name.as_str()
+                    } else {
+                        vol.dev.as_str()
+                    };
+                    store.show_success(i18n::volume_access_updated_toast(
+                        lang,
+                        name,
+                        resp.read_only,
+                    ));
+                    store.poll_once(false).await;
+                }
+                Err(err) => {
+                    store.show_error(err.display_localized(lang));
+                }
+            }
+            store.volume_access_busy.update(|s| {
+                s.remove(&busy_key_done);
+            });
         });
     }
 
@@ -1223,6 +1377,11 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
         } else {
             "vm".to_owned()
         };
+        let read_only_partitions = if effective_ro {
+            Vec::new()
+        } else {
+            self.configured_ro_partitions_for_target(&trimmed)
+        };
         let store = self;
         store.action_busy.set(true);
         store.spawn_root(async move {
@@ -1231,6 +1390,7 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
                 target: trimmed.clone(),
                 read_only: Some(effective_ro),
                 engine: Some(engine),
+                read_only_partitions,
                 auto_unmount_host_conflicts,
                 ..MountRequest::default()
             };
@@ -1839,6 +1999,77 @@ mod tests {
         assert!(is_readonly_image_extension("installer.iso"));
         assert!(is_readonly_image_extension("master.cdr"));
         assert!(!is_readonly_image_extension("disk.qcow2"));
+
+        assert!(is_host_partition_format_forced_ro("ntfs"));
+        assert!(is_host_partition_format_forced_ro(" ISO9660 "));
+        assert!(is_host_partition_format_forced_ro("cd9660"));
+        assert!(is_host_partition_format_forced_ro("apple_iso"));
+        assert!(is_host_partition_format_forced_ro("UDF"));
+        assert!(!is_host_partition_format_forced_ro("apfs"));
+        assert!(!is_host_partition_format_forced_ro("hfs+"));
+        assert!(!is_host_partition_format_forced_ro("exfat"));
+
+        assert!(is_host_partition_non_mountable(&HostPartitionInfo {
+            fs_type: "EFI".into(),
+            ..Default::default()
+        }));
+        assert!(is_host_partition_non_mountable(&HostPartitionInfo {
+            type_guid: "c12a7328-f81f-11d2-ba4b-00a0c93ec93b".into(),
+            ..Default::default()
+        }));
+        assert!(!is_host_partition_non_mountable(&HostPartitionInfo {
+            fs_type: "apfs".into(),
+            type_guid: "7C3457EF-0000-11AA-AA11-00306543ECAC".into(),
+            ..Default::default()
+        }));
+
+        let rw_entry = MountedDiskEntry {
+            mount_id: "m-rw".into(),
+            engine: Some("vm".into()),
+            read_only: false,
+            ..Default::default()
+        };
+        let rw_vol = MountedVolumeStatus {
+            vol_id: 1,
+            fs_type: "apfs".into(),
+            ..Default::default()
+        };
+        assert!(can_toggle_mounted_volume_ro(&rw_entry, &rw_vol));
+        assert!(!can_toggle_mounted_volume_ro(
+            &MountedDiskEntry {
+                read_only: true,
+                ..rw_entry.clone()
+            },
+            &rw_vol
+        ));
+        assert!(!can_toggle_mounted_volume_ro(
+            &MountedDiskEntry {
+                engine: Some("native".into()),
+                ..rw_entry.clone()
+            },
+            &rw_vol
+        ));
+        assert!(!can_toggle_mounted_volume_ro(
+            &MountedDiskEntry {
+                active_snapshot: Some("snap-1".into()),
+                ..rw_entry.clone()
+            },
+            &rw_vol
+        ));
+        assert!(!can_toggle_mounted_volume_ro(
+            &rw_entry,
+            &MountedVolumeStatus {
+                locked: true,
+                ..rw_vol.clone()
+            }
+        ));
+        assert!(!can_toggle_mounted_volume_ro(
+            &rw_entry,
+            &MountedVolumeStatus {
+                fs_type: "ntfs".into(),
+                ..rw_vol
+            }
+        ));
     }
 
     #[test]
@@ -1881,6 +2112,48 @@ mod tests {
             assert!(store.is_ro_preferred("/dev/sdb", true));
             store.set_ro_preferred("/dev/sdb".into(), true);
             assert!(store.is_ro_preferred("/dev/sdb", false));
+
+            // 2b. Per-partition RO prefs are forced read-only in RO mode or for RO formats,
+            //     and preserve sorted indices in RW mode.
+            let multi_disk = HostDiskInfo {
+                path: "/dev/sdy".into(),
+                ..Default::default()
+            };
+            let part_apfs = HostPartitionInfo {
+                index: 2,
+                fs_type: "apfs".into(),
+                ..Default::default()
+            };
+            let part_exfat = HostPartitionInfo {
+                index: 4,
+                fs_type: "exfat".into(),
+                ..Default::default()
+            };
+            let part_ntfs = HostPartitionInfo {
+                index: 3,
+                fs_type: "ntfs".into(),
+                ..Default::default()
+            };
+            store.set_ro_preferred("/dev/sdy".into(), true);
+            store.set_partition_ro_pref("/dev/sdy".into(), 4, true);
+            store.set_partition_ro_pref("/dev/sdy".into(), 2, false);
+            assert!(store.is_partition_ro_effective(&multi_disk, &part_apfs));
+            assert!(store.is_partition_ro_effective(&multi_disk, &part_exfat));
+            assert!(store.is_partition_ro_effective(&multi_disk, &part_ntfs));
+            store.set_ro_preferred("/dev/sdy".into(), false);
+            assert!(!store.is_partition_ro_effective(&multi_disk, &part_apfs));
+            assert!(store.is_partition_ro_effective(&multi_disk, &part_exfat));
+            assert!(store.is_partition_ro_effective(&multi_disk, &part_ntfs));
+            store.set_partition_ro_pref("/dev/sdy".into(), 2, true);
+            assert_eq!(
+                store.configured_ro_partitions_for_target("/dev/sdy"),
+                vec![2, 4]
+            );
+            store.set_partition_ro_pref("/dev/sdy".into(), 2, false);
+            assert_eq!(
+                store.configured_ro_partitions_for_target("/dev/sdy"),
+                vec![4]
+            );
 
             // 3. Status pill & mounted_count transitions across Idle -> Booting -> Mounted -> AutoSlept.
             store.lang.set(Lang::En);

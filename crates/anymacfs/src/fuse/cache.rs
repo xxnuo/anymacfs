@@ -497,6 +497,39 @@ impl InodeTable {
         self.lookup_or_insert_with_guest(vol_id, rel_path, 0, count_lookup)
     }
 
+    /// Returns `true` when `guest_ino` is already registered under the same parent directory
+    /// `parent_rel` with a different exact leaf filename and cannot be a distinct hardlink
+    /// (`is_dir || nlink <= 1`). Prevents case-insensitive APFS/HFS+ lookups from aliasing a
+    /// different-case variant to the same FUSE inode (which would cause Linux `vfs_rename` to
+    /// short-circuit case-only renames as same-inode hardlink no-ops).
+    pub fn has_different_case_sibling(
+        &self,
+        vol_id: u32,
+        parent_rel: &str,
+        name: &str,
+        guest_ino: u64,
+        nlink: u32,
+        is_dir: bool,
+    ) -> bool {
+        if guest_ino == 0 || (!is_dir && nlink > 1) {
+            return false;
+        }
+        let Some(&ino) = self.guest_to_ino.get(&(vol_id, guest_ino)) else {
+            return false;
+        };
+        let Some(entry) = self.ino_to_entry.get(&ino) else {
+            return false;
+        };
+        let norm_parent = normalize_rel_path(parent_rel);
+        entry.aliases.iter().any(|alias| {
+            let (alias_parent, alias_leaf) = match alias.rsplit_once('/') {
+                Some((p, l)) => (p, l),
+                None => ("", alias.as_str()),
+            };
+            alias_parent == norm_parent && alias_leaf != name
+        })
+    }
+
     /// Registers a newly created hardlink `new_rel` pointing to `existing_ino` (and records `guest_ino`).
     pub fn link_path(
         &mut self,
@@ -935,6 +968,14 @@ impl MetadataCache {
         self.complete_dirs.get(&parent_ino).is_some_and(|d| {
             now < d.expires_at && !d.lower_counts.contains_key(&name.to_ascii_lowercase())
         })
+    }
+
+    /// `true` when `parent_ino` is a known-complete directory that does NOT contain an entry with
+    /// the exact byte-for-byte filename `name` (even if a case-folded variant exists).
+    pub fn complete_dir_lacks_exact(&self, parent_ino: u64, name: &str, now: Instant) -> bool {
+        self.complete_dirs
+            .get(&parent_ino)
+            .is_some_and(|d| now < d.expires_at && !d.names.contains(name))
     }
 
     #[allow(dead_code)]
@@ -3249,5 +3290,28 @@ mod tests {
         assert!(!cache.dir_lacks(dir_ino, "b", now));
         assert_eq!(cache.get_dentry(dir_ino, "a", now), Some((ino_a, attr)));
         assert_eq!(cache.get_dentry(dir_ino, "b", now), Some((ino_a, attr)));
+    }
+
+    #[test]
+    fn different_case_sibling_detection_preserves_hardlinks_and_blocks_single_link_aliasing() {
+        let vols = vec![make_vol(1, "Vol", "12345678")];
+        let mut table = InodeTable::new(&vols).unwrap();
+        let _ = table.lookup_or_insert_with_guest(1, "edges/CaseMixItem.txt", 77, true);
+
+        // Single-link file (nlink=1) in same parent with different case -> blocked as case alias.
+        assert!(table.has_different_case_sibling(1, "edges", "casemixitem.txt", 77, 1, false));
+        // Exact same case -> not a different-case sibling.
+        assert!(!table.has_different_case_sibling(1, "edges", "CaseMixItem.txt", 77, 1, false));
+        // True multi-link hardlink (nlink=2) -> allowed so distinct hardlinks still coalesce.
+        assert!(!table.has_different_case_sibling(1, "edges", "hl_other.txt", 77, 2, false));
+        // Directory even with nlink >= 2 cannot have distinct hardlinks -> blocked as case alias.
+        assert!(table.has_different_case_sibling(1, "edges", "casemixitem.txt", 77, 3, true));
+
+        let mut cache = MetadataCache::new();
+        let now = Instant::now();
+        let names: HashSet<String> = ["CaseMixItem.txt"].into_iter().map(String::from).collect();
+        assert!(cache.mark_dir_complete(900, names, cache.listing_token(), now));
+        assert!(!cache.complete_dir_lacks_exact(900, "CaseMixItem.txt", now));
+        assert!(cache.complete_dir_lacks_exact(900, "casemixitem.txt", now));
     }
 }

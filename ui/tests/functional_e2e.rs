@@ -15,8 +15,9 @@ use anymacfs_ui::backend::{
     BackendReply, NativeBackend, clear_native_backend, register_native_backend,
 };
 use anymacfs_ui::types::{
-    ApfsSnapshotInfo, DiskListResult, HotplugPromptEvent, MountRequest, MountedDiskEntry,
-    MountedVolumeStatus, SessionPhase, UnmountRequest, WebSessionSnapshot,
+    ApfsSnapshotInfo, DiskListResult, HostDiskInfo, HostPartitionInfo, HotplugPromptEvent,
+    MountRequest, MountedDiskEntry, MountedVolumeStatus, SessionPhase, SetVolumeAccessRequest,
+    UnmountRequest, WebSessionSnapshot,
 };
 use anymacfs_ui::AnymacfsApp;
 use nsh_core::{Size as Viewport, platform::Os, prelude::*};
@@ -81,6 +82,7 @@ struct MockServerState {
     unlock_password: String,
     mount_requests: Vec<MountRequest>,
     unmount_requests: Vec<UnmountRequest>,
+    volume_access_requests: Vec<SetVolumeAccessRequest>,
     snapshot_mount_calls: Vec<(Option<String>, Option<String>)>,
     opened_paths: Vec<String>,
     next_unmount_busy: bool,
@@ -375,6 +377,76 @@ impl NativeBackend for StatefulFunctionalBackend {
             return Ok(json_reply(
                 200,
                 json!({ "ok": true, "message": "安全弹出完成" }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/volumes/access" {
+            let req: SetVolumeAccessRequest = serde_json::from_slice(&body).unwrap();
+            st.volume_access_requests.push(req.clone());
+            let mut found = None;
+            for m in &mut st.status.mounts {
+                if req.mount_id.as_deref().is_none_or(|id| id == m.mount_id) {
+                    if m.read_only || m.engine.as_deref() == Some("native") {
+                        return Ok(json_reply(
+                            409,
+                            json!({
+                                "ok": false,
+                                "error": "read_only_mode",
+                                "message": "当前为只读模式，无法切换为可读写"
+                            }),
+                        ));
+                    }
+                    for v in &mut m.volumes {
+                        let match_vol = req.vol_id.is_some_and(|id| v.vol_id == id)
+                            || req
+                                .device
+                                .as_deref()
+                                .is_some_and(|d| !d.is_empty() && v.dev == d);
+                        if match_vol {
+                            if v.fs_type.eq_ignore_ascii_case("ntfs") {
+                                return Ok(json_reply(
+                                    409,
+                                    json!({
+                                        "ok": false,
+                                        "error": "format_read_only",
+                                        "message": "该分区为只读格式，无法切换为可读写"
+                                    }),
+                                ));
+                            }
+                            v.read_only = req.read_only;
+                            found = Some((m.mount_id.clone(), v.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((mid, vol)) = found {
+                let msg = if vol.read_only {
+                    format!("已将 {} 设为只读", vol.name)
+                } else {
+                    format!("已将 {} 设为可读写", vol.name)
+                };
+                return Ok(json_reply(
+                    200,
+                    json!({
+                        "ok": true,
+                        "mount_id": mid,
+                        "vol_id": vol.vol_id,
+                        "device": vol.dev,
+                        "name": vol.name,
+                        "read_only": vol.read_only,
+                        "can_toggle_read_only": vol.can_toggle_read_only,
+                        "message": msg
+                    }),
+                ));
+            }
+            return Ok(json_reply(
+                404,
+                json!({
+                    "ok": false,
+                    "error": "volume_not_found",
+                    "message": "未找到指定分区"
+                }),
             ));
         }
 
@@ -925,6 +997,261 @@ fn e2e_windows_os_english_locale_and_responsive_viewport_layout() {
         "eject button clipped off compact viewport: {:?}",
         compact_eject.bounds
     );
+}
+
+#[test]
+fn e2e_unmounted_multi_partition_ro_lock_and_rw_toggle_mount() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            default_engine: Some("auto".to_owned()),
+            idle_timeout_secs: 300,
+            ..Default::default()
+        },
+        disks: DiskListResult {
+            disks: vec![HostDiskInfo {
+                path: "/dev/sdb".to_owned(),
+                model: "MultiPartSSD".to_owned(),
+                size_bytes: 1_000_000_000_000,
+                usb_external: true,
+                has_apple_fs: true,
+                partitions: vec![
+                    HostPartitionInfo {
+                        index: 1,
+                        name: "EFI".to_owned(),
+                        type_guid: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B".to_owned(),
+                        fs_type: "EFI".to_owned(),
+                        start_lba: 40,
+                        size_bytes: 200_000_000,
+                        encrypted: false,
+                    },
+                    HostPartitionInfo {
+                        index: 2,
+                        name: "MacData".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        start_lba: 409640,
+                        size_bytes: 500_000_000_000,
+                        encrypted: false,
+                        ..Default::default()
+                    },
+                    HostPartitionInfo {
+                        index: 3,
+                        name: "SharedExfat".to_owned(),
+                        fs_type: "exfat".to_owned(),
+                        start_lba: 1000000,
+                        size_bytes: 300_000_000_000,
+                        encrypted: false,
+                        ..Default::default()
+                    },
+                    HostPartitionInfo {
+                        index: 4,
+                        name: "WinNTFS".to_owned(),
+                        fs_type: "ntfs".to_owned(),
+                        start_lba: 2000000,
+                        size_bytes: 200_000_000_000,
+                        encrypted: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            guest_disks: None,
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:MultiPartSSD").unwrap();
+    app.wait_for("text:读写状态").unwrap();
+    app.wait_for("role:switch[MacData 读写状态]").unwrap();
+    app.wait_for("role:switch[SharedExfat 读写状态]").unwrap();
+    app.wait_for("role:switch[WinNTFS 读写状态]").unwrap();
+    // EFI partition is non-mountable so it renders "-" instead of a switch.
+    assert!(!app.screen().matches("role:switch[EFI 读写状态]").unwrap_or(false));
+
+    // In default Read-Only mode, partition switches are locked to Read-Only (clicking has no effect).
+    let _ = app.press("role:switch[MacData 读写状态]");
+    let _ = app.press("role:switch[SharedExfat 读写状态]");
+    app.settle();
+    assert!(!app.screen().texts().iter().any(|t| *t == "读写"));
+
+    // Switch disk mount mode to Read-Write -> APFS & exFAT become RW, NTFS stays locked RO.
+    app.press("role:radio[读写模式]").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while app.screen().texts().iter().filter(|t| **t == "读写").count() != 2
+        && std::time::Instant::now() < deadline
+    {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        app.screen().texts().iter().filter(|t| **t == "读写").count(),
+        2
+    );
+    let _ = app.press("role:switch[WinNTFS 读写状态]");
+    app.settle();
+    assert_eq!(
+        app.screen().texts().iter().filter(|t| **t == "读写").count(),
+        2
+    );
+
+    // Toggle SharedExfat (partition 3) individually to Read-Only.
+    app.press("role:switch[SharedExfat 读写状态]").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while app.screen().texts().iter().filter(|t| **t == "读写").count() != 1
+        && std::time::Instant::now() < deadline
+    {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        app.screen().texts().iter().filter(|t| **t == "读写").count(),
+        1
+    );
+
+    // Mount drive -> verify /api/v1/mount carries read_only_partitions: [3].
+    app.press("text:挂载硬盘").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().mount_requests.is_empty() && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = state.lock().unwrap();
+    assert_eq!(st.mount_requests.len(), 1);
+    assert_eq!(st.mount_requests[0].target, "/dev/sdb");
+    assert_eq!(st.mount_requests[0].read_only, Some(false));
+    assert_eq!(st.mount_requests[0].engine.as_deref(), Some("vm"));
+    assert_eq!(st.mount_requests[0].read_only_partitions, vec![3]);
+}
+
+#[test]
+fn e2e_mounted_multi_volume_access_toggle_rw_and_ro_lock() {
+    let _guard = BackendGuard;
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![
+                MountedDiskEntry {
+                    mount_id: "m-rw".to_owned(),
+                    display_name: "RwDisk".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/rw".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: false,
+                    engine: Some("vm".to_owned()),
+                    volumes: vec![
+                        MountedVolumeStatus {
+                            vol_id: 1,
+                            mount_id: Some("m-rw".to_owned()),
+                            name: "WorkAPFS".to_owned(),
+                            dev: "disk4s1".to_owned(),
+                            fs_type: "apfs".to_owned(),
+                            read_only: false,
+                            can_toggle_read_only: true,
+                            capacity_bytes: 200_000_000_000,
+                            free_bytes: 100_000_000_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            mount_id: Some("m-rw".to_owned()),
+                            name: "ArchiveExfat".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            read_only: false,
+                            can_toggle_read_only: true,
+                            capacity_bytes: 100_000_000_000,
+                            free_bytes: 50_000_000_000,
+                            ..Default::default()
+                        },
+                        MountedVolumeStatus {
+                            vol_id: 3,
+                            mount_id: Some("m-rw".to_owned()),
+                            name: "WinNTFS".to_owned(),
+                            dev: "disk4s3".to_owned(),
+                            fs_type: "ntfs".to_owned(),
+                            read_only: true,
+                            can_toggle_read_only: false,
+                            capacity_bytes: 80_000_000_000,
+                            free_bytes: 40_000_000_000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                MountedDiskEntry {
+                    mount_id: "m-ro".to_owned(),
+                    display_name: "RoDisk".to_owned(),
+                    target: "/dev/sdc".to_owned(),
+                    mount_point: "/mnt/ro".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: true,
+                    engine: Some("native".to_owned()),
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-ro".to_owned()),
+                        name: "ReadOnlyHD".to_owned(),
+                        dev: "disk5s1".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        capacity_bytes: 120_000_000_000,
+                        free_bytes: 60_000_000_000,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:RwDisk").unwrap();
+    app.wait_for("role:switch[ArchiveExfat 读写状态]").unwrap();
+
+    // 1. Toggle ArchiveExfat from RW to RO in the mounted volumes table.
+    app.press("role:switch[ArchiveExfat 读写状态]").unwrap();
+    app.wait_for("text:已将 ArchiveExfat 设为只读").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("text:已将 ArchiveExfat 设为只读", Duration::from_millis(500))
+        .unwrap();
+
+    // Clicking disabled NTFS switch must not send a request.
+    let _ = app.press("role:switch[WinNTFS 读写状态]");
+    app.settle();
+
+    // 2. Navigate to ArchiveExfat volume detail and toggle back to RW.
+    app.press("text:ArchiveExfat >> nth=0").unwrap();
+    app.wait_for("role:switch[ArchiveExfat 读写状态]").unwrap();
+    app.press("role:switch[ArchiveExfat 读写状态]").unwrap();
+    app.wait_for("text:已将 ArchiveExfat 设为可读写").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("text:已将 ArchiveExfat 设为可读写", Duration::from_millis(500))
+        .unwrap();
+
+    // 3. Switch to Read-Only mode disk -> switch is locked RO and sends no access request.
+    app.press("text:RoDisk").unwrap();
+    app.wait_for("role:switch[ReadOnlyHD 读写状态]").unwrap();
+    let _ = app.press("role:switch[ReadOnlyHD 读写状态]");
+    app.settle();
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.volume_access_requests.len(), 2);
+    assert_eq!(st.volume_access_requests[0].mount_id.as_deref(), Some("m-rw"));
+    assert_eq!(st.volume_access_requests[0].vol_id, Some(2));
+    assert_eq!(st.volume_access_requests[0].device.as_deref(), Some("disk4s2"));
+    assert!(st.volume_access_requests[0].read_only);
+    assert!(!st.volume_access_requests[1].read_only);
 }
 
 #[cfg(all(target_os = "linux", feature = "native-engine"))]

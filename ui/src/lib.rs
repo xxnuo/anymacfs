@@ -4280,4 +4280,178 @@ mod tests {
         );
         wp::dismiss_all_toasts();
     }
+
+    #[test]
+    fn volume_access_mount_request_and_dynamic_toggle_api_flow() {
+        wp::dismiss_all_toasts();
+        let captured_mounts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_access = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        struct AccessMock {
+            mounts: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            access: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        }
+        impl NativeBackend for AccessMock {
+            fn request(
+                &self,
+                method: &str,
+                path_and_query: &str,
+                body: Vec<u8>,
+            ) -> Result<BackendReply, String> {
+                if method == "POST" && path_and_query == "/api/v1/mount" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    self.mounts.lock().unwrap().push(j);
+                    return Ok(BackendReply {
+                        status: 202,
+                        content_type: "application/json".to_owned(),
+                        body: br#"{"ok":true,"mount_id":"m-rw","state":"mounted","message":"mounted"}"#
+                            .to_vec(),
+                    });
+                }
+                if method == "POST" && path_and_query == "/api/v1/volumes/access" {
+                    let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let ro = j.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                    self.access.lock().unwrap().push(j);
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "mount_id": "m-rw",
+                        "vol_id": 2,
+                        "device": "disk4s2",
+                        "name": "SharedExfat",
+                        "read_only": ro,
+                        "can_toggle_read_only": true,
+                        "message": if ro { "已将 SharedExfat 设为只读" } else { "已将 SharedExfat 设为可读写" }
+                    });
+                    return Ok(BackendReply {
+                        status: 200,
+                        content_type: "application/json".to_owned(),
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                Ok(BackendReply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "phase": "mounted",
+                        "mounts": [{
+                            "mount_id": "m-rw",
+                            "display_name": "MultiDisk",
+                            "target": "/dev/sdb",
+                            "mount_point": "/mnt/multi",
+                            "phase": "mounted",
+                            "read_only": false,
+                            "engine": "vm",
+                            "volumes": [{
+                                "vol_id": 2,
+                                "mount_id": "m-rw",
+                                "name": "SharedExfat",
+                                "dev": "disk4s2",
+                                "fs_type": "exfat",
+                                "read_only": true,
+                                "can_toggle_read_only": true
+                            }]
+                        }]
+                    }))
+                    .unwrap(),
+                })
+            }
+        }
+        let _guard = NativeBackendGuard;
+        register_native_backend(Arc::new(AccessMock {
+            mounts: Arc::clone(&captured_mounts),
+            access: Arc::clone(&captured_access),
+        }));
+
+        #[component]
+        fn AccessFlowHarness() -> impl IntoElement {
+            init_system_theme();
+            let store = AppStore::create();
+            install_locale_sync(store);
+            store.connected.set(true);
+            store.status.set(WebSessionSnapshot {
+                phase: SessionPhase::Mounted,
+                mounts: vec![MountedDiskEntry {
+                    mount_id: "m-rw".to_owned(),
+                    display_name: "MultiDisk".to_owned(),
+                    target: "/dev/sdb".to_owned(),
+                    mount_point: "/mnt/multi".to_owned(),
+                    phase: SessionPhase::Mounted,
+                    read_only: false,
+                    engine: Some("vm".to_owned()),
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 2,
+                        mount_id: Some("m-rw".to_owned()),
+                        name: "SharedExfat".to_owned(),
+                        dev: "disk4s2".to_owned(),
+                        fs_type: "exfat".to_owned(),
+                        read_only: false,
+                        can_toggle_read_only: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            store.set_partition_ro_pref("/dev/sdb".to_owned(), 3, true);
+            store.set_partition_ro_pref("/dev/sdb".to_owned(), 2, true);
+            // RO mount omits read_only_partitions; RW mount includes sorted indices.
+            store.mount_target("/dev/sdb".to_owned(), true);
+            view()
+                .child(wp::button("TriggerRwMount").on_press(move || {
+                    store.mount_target("/dev/sdb".to_owned(), false);
+                }))
+                .child(wp::button("TriggerVolRo").on_press(move || {
+                    store.set_mounted_volume_read_only(
+                        "m-rw".to_owned(),
+                        MountedVolumeStatus {
+                            vol_id: 2,
+                            mount_id: Some("m-rw".to_owned()),
+                            name: "SharedExfat".to_owned(),
+                            dev: "disk4s2".to_owned(),
+                            fs_type: "exfat".to_owned(),
+                            can_toggle_read_only: true,
+                            ..Default::default()
+                        },
+                        true,
+                    );
+                }))
+                .child(text(move || {
+                    let ro = store
+                        .status
+                        .with(|s| s.mounts.first().and_then(|m| m.volumes.first()).map(|v| v.read_only));
+                    format!("vol_ro={ro:?}")
+                }))
+        }
+
+        let mut app = start_headless::<AccessFlowHarness>(Viewport::new(px(640.0), px(480.0)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while captured_mounts.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        app.press("text:TriggerRwMount").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while captured_mounts.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            let _ = app.settle();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let mounts = captured_mounts.lock().unwrap();
+            assert_eq!(mounts.len(), 2);
+            assert!(mounts[0].get("read_only_partitions").is_none());
+            assert_eq!(
+                mounts[1].get("read_only_partitions"),
+                Some(&serde_json::json!([2, 3]))
+            );
+        }
+
+        app.press("text:TriggerVolRo").unwrap();
+        app.wait_for("text:vol_ro=Some(true)").unwrap();
+        let access = captured_access.lock().unwrap();
+        assert_eq!(access.len(), 1);
+        assert_eq!(access[0]["mount_id"], "m-rw");
+        assert_eq!(access[0]["vol_id"], 2);
+        assert_eq!(access[0]["device"], "disk4s2");
+        assert_eq!(access[0]["read_only"], true);
+        wp::dismiss_all_toasts();
+    }
 }

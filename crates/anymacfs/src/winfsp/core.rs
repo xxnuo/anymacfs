@@ -144,10 +144,14 @@ pub(crate) const MAX_SYMLINK_DEPTH: usize = 8;
 
 /// Windows `FILE_ATTRIBUTE_READONLY` (`0x0000_0001`).
 pub(crate) const WIN_FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+/// Windows `FILE_ATTRIBUTE_HIDDEN` (`0x0000_0002`).
+pub(crate) const WIN_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 /// Windows `FILE_ATTRIBUTE_DIRECTORY` (`0x0000_0010`).
 pub(crate) const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 /// Windows `FILE_ATTRIBUTE_ARCHIVE` (`0x0000_0020`).
 pub(crate) const WIN_FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+/// Darwin/BSD `UF_HIDDEN` (`0x0000_8000`) in `st_flags`.
+pub(crate) const DARWIN_UF_HIDDEN: u32 = 0x0000_8000;
 
 /// NTSTATUS `STATUS_NOT_SAME_DEVICE` (`0xC00000D4`), returned on cross-volume renames.
 pub(crate) const STATUS_NOT_SAME_DEVICE: NTSTATUS = 0xC000_00D4u32 as i32;
@@ -393,7 +397,7 @@ pub(crate) fn stat_attr_to_win_attributes(
     ignore_permissions: bool,
 ) -> u32 {
     let is_dir = FileKind::from_mode(attr.mode) == Some(FileKind::Directory);
-    if is_dir {
+    let mut win_attrs = if is_dir {
         if read_only {
             WIN_FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_READONLY
         } else {
@@ -405,7 +409,11 @@ pub(crate) fn stat_attr_to_win_attributes(
         WIN_FILE_ATTRIBUTE_ARCHIVE | WIN_FILE_ATTRIBUTE_READONLY
     } else {
         WIN_FILE_ATTRIBUTE_ARCHIVE
+    };
+    if (attr.flags & DARWIN_UF_HIDDEN) != 0 {
+        win_attrs |= WIN_FILE_ATTRIBUTE_HIDDEN;
     }
+    win_attrs
 }
 
 /// Converts a guest [`StatAttr`] to [`FSP_FSCTL_FILE_INFO`].
@@ -985,7 +993,10 @@ impl RwMetaCache {
                 old.size != attr.size
                     || old.mtime_sec != attr.mtime_sec
                     || old.mtime_nsec != attr.mtime_nsec
+                    || old.crtime_sec != attr.crtime_sec
+                    || old.crtime_nsec != attr.crtime_nsec
                     || old.mode != attr.mode
+                    || old.flags != attr.flags
                     || old.ino != attr.ino
             })
             .unwrap_or(false);
@@ -1651,6 +1662,36 @@ mod tests {
 
         let fi_ro_vol = stat_attr_to_file_info(&rw_file, true, true);
         assert_eq!(fi_ro_vol.FileAttributes, WIN_FILE_ATTRIBUTE_READONLY);
+
+        // macOS UF_HIDDEN <-> Windows FILE_ATTRIBUTE_HIDDEN mapping + cache sync
+        let mut hidden_file = sample_stat_attr(4, 0o100_644, 16);
+        hidden_file.flags = DARWIN_UF_HIDDEN;
+        assert_eq!(
+            stat_attr_to_win_attributes(&hidden_file, false, true),
+            WIN_FILE_ATTRIBUTE_ARCHIVE | WIN_FILE_ATTRIBUTE_HIDDEN
+        );
+        let mut hidden_dir = sample_stat_attr(5, 0o040_755, 0);
+        hidden_dir.flags = DARWIN_UF_HIDDEN;
+        assert_eq!(
+            stat_attr_to_win_attributes(&hidden_dir, true, true),
+            WIN_FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_READONLY | WIN_FILE_ATTRIBUTE_HIDDEN
+        );
+        let cache = RwMetaCache::new();
+        let now = Instant::now();
+        let visible_file = sample_stat_attr(4, 0o100_644, 16);
+        cache.insert_dir_snapshot(
+            1,
+            "edges",
+            make_dir_snapshot(&["win_attr_hidden.txt"], &[visible_file]),
+            &[("win_attr_hidden.txt".to_string(), visible_file)],
+            now,
+        );
+        cache.insert_attr(1, "edges/win_attr_hidden.txt", hidden_file, now);
+        assert!(cache.get_dir(1, "edges", now).is_none());
+        assert!(matches!(
+            cache.lookup(1, "edges/win_attr_hidden.txt", now),
+            MetaLookup::Hit(a) if (a.flags & DARWIN_UF_HIDDEN) != 0
+        ));
 
         // SetBasicInfo FILETIME sentinels
         assert!(!is_valid_set_filetime(0));

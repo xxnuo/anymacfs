@@ -89,7 +89,41 @@ pub fn localize_backend_text(lang: Lang, raw: &str) -> String {
         "正在处理..." => return "Processing...".to_owned(),
         "挂载失败" => return "Mount failed".to_owned(),
         "未知错误" => return "Unknown error".to_owned(),
+        "当前为只读模式，无法切换为可读写" => {
+            return "Read-Only mode is active; cannot switch to Read-Write".to_owned();
+        }
+        "该分区为只读格式，无法切换为可读写" => {
+            return "This volume format is read-only and cannot be switched to Read-Write"
+                .to_owned();
+        }
+        "快照只读模式下无法切换读写状态" => {
+            return "Cannot change read/write access while mounted from a snapshot".to_owned();
+        }
+        "开源 Rust 只读驱动仅支持只读模式" => {
+            return "Open-source Rust read-only driver supports read-only mode only".to_owned();
+        }
+        "未找到指定分区" => return "Specified volume not found".to_owned(),
+        "无法切换分区读写状态" => {
+            return "Unable to change volume read/write access".to_owned();
+        }
+        "当前卷已处于目标状态" => {
+            return "Volume is already in the requested access mode".to_owned();
+        }
         _ => {}
+    }
+    if let Some(rest) = trimmed.strip_prefix("已将 ") {
+        if let Some(name) = rest.strip_suffix(" 设为只读") {
+            return format!("{name} set to Read-Only");
+        }
+        if let Some(name) = rest.strip_suffix(" 设为可读写") {
+            return format!("{name} set to Read-Write");
+        }
+        if let Some(name) = rest.strip_suffix(" 切换为只读") {
+            return format!("{name} switched to Read-Only");
+        }
+        if let Some(name) = rest.strip_suffix(" 切换为可读写") {
+            return format!("{name} switched to Read-Write");
+        }
     }
     if trimmed.contains("已开始挂载流程") || trimmed.contains("/api/") || trimmed.contains("轮询")
     {
@@ -185,6 +219,15 @@ pub fn eject_done_toast(lang: Lang, display_name: &str) -> String {
         format!("{display_name} 已安全弹出，可安全拔出硬盘")
     } else {
         format!("{display_name} safely ejected. You may unplug the drive.")
+    }
+}
+
+pub fn volume_access_updated_toast(lang: Lang, name: &str, read_only: bool) -> String {
+    match (lang, read_only) {
+        (Lang::Zh, true) => format!("已将 {name} 设为只读"),
+        (Lang::Zh, false) => format!("已将 {name} 设为可读写"),
+        (Lang::En, true) => format!("{name} set to Read-Only"),
+        (Lang::En, false) => format!("{name} set to Read-Write"),
     }
 }
 
@@ -464,6 +507,16 @@ mod tests {
                 eject_done_toast(Lang::En, "MacSSD"),
             ),
             (
+                "volume_access_updated_toast(ro)",
+                volume_access_updated_toast(Lang::Zh, "Archive", true),
+                volume_access_updated_toast(Lang::En, "Archive", true),
+            ),
+            (
+                "volume_access_updated_toast(rw)",
+                volume_access_updated_toast(Lang::Zh, "Archive", false),
+                volume_access_updated_toast(Lang::En, "Archive", false),
+            ),
+            (
                 "idle_updated_toast",
                 idle_updated_toast(Lang::Zh, "5 min"),
                 idle_updated_toast(Lang::En, "5 min"),
@@ -634,6 +687,35 @@ mod tests {
             ("网络请求失败: timeout", "Network error: timeout"),
             ("响应解析失败: eof", "Response parse error: eof"),
             ("请求失败 (HTTP 500)", "Request failed (HTTP 500)"),
+            ("已将 Archive 设为只读", "Archive set to Read-Only"),
+            ("已将 Archive 设为可读写", "Archive set to Read-Write"),
+            ("已将 Data 切换为只读", "Data switched to Read-Only"),
+            ("已将 Data 切换为可读写", "Data switched to Read-Write"),
+            (
+                "当前为只读模式，无法切换为可读写",
+                "Read-Only mode is active; cannot switch to Read-Write",
+            ),
+            (
+                "该分区为只读格式，无法切换为可读写",
+                "This volume format is read-only and cannot be switched to Read-Write",
+            ),
+            (
+                "快照只读模式下无法切换读写状态",
+                "Cannot change read/write access while mounted from a snapshot",
+            ),
+            (
+                "开源 Rust 只读驱动仅支持只读模式",
+                "Open-source Rust read-only driver supports read-only mode only",
+            ),
+            ("未找到指定分区", "Specified volume not found"),
+            (
+                "无法切换分区读写状态",
+                "Unable to change volume read/write access",
+            ),
+            (
+                "当前卷已处于目标状态",
+                "Volume is already in the requested access mode",
+            ),
         ];
 
         for (raw, expected_en) in cases {

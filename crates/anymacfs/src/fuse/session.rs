@@ -467,6 +467,39 @@ impl FuseSessionHandle {
         self.shutting_down.load(Ordering::Acquire)
     }
 
+    pub fn is_volume_read_only(&self, vol_id: u32) -> bool {
+        match &self.fs {
+            Some(fs) => fs.vol_access().is_vol_read_only(vol_id),
+            None => true,
+        }
+    }
+
+    pub fn can_toggle_volume_read_only(&self, vol_id: u32) -> bool {
+        match &self.fs {
+            Some(fs) => fs.vol_access().can_toggle_vol(vol_id),
+            None => false,
+        }
+    }
+
+    pub async fn set_volume_read_only(
+        &self,
+        vol_id: u32,
+        read_only: bool,
+    ) -> Result<bool, FuseError> {
+        match &self.fs {
+            Some(fs) => fs.set_volume_read_only(vol_id, read_only).await,
+            None => {
+                if read_only {
+                    Ok(true)
+                } else {
+                    Err(FuseError::InvalidConfig(
+                        "只读模式下分区固定为只读状态".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
     /// Cleanly unmounts the FUSE filesystem (`umount2` -> retries -> `fusermount3 -uz` -> `fusermount -uz` -> `umount -l`)
     /// and awaits termination of all `/dev/fuse` worker tasks. Idempotent.
     pub async fn unmount(&mut self) -> Result<(), FuseError> {
@@ -3741,6 +3774,7 @@ mod tests {
             pgid: 1000,
             worker_count: 2,
             fast_disk_bus: false,
+            initial_ro_vol_ids: std::collections::HashSet::new(),
         };
 
         let mut seen_opts: Vec<Vec<String>> = Vec::new();

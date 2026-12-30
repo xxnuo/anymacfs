@@ -10,8 +10,8 @@ use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
     LogsResponse, MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse,
-    UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse, UsageGuideResponse,
-    WebSessionSnapshot,
+    SetVolumeAccessRequest, SetVolumeAccessResponse, UnlockRequest, UnlockResponse,
+    UnmountRequest, UnmountResponse, UsageGuideResponse, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -393,6 +393,13 @@ impl ApiClient {
 
     pub async fn post_mount(&self, req: &MountRequest) -> Result<MountResponse, ApiError> {
         self.post_json("/api/v1/mount", req).await
+    }
+
+    pub async fn post_volume_access(
+        &self,
+        req: &SetVolumeAccessRequest,
+    ) -> Result<SetVolumeAccessResponse, ApiError> {
+        self.post_json("/api/v1/volumes/access", req).await
     }
 
     pub async fn post_unlock(&self, req: &UnlockRequest) -> Result<UnlockResponse, ApiError> {

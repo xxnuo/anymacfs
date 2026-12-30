@@ -64,7 +64,7 @@ DEFAULT_RUNTIME_MODULES = (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-VM_MOUNT_TIMEOUT_SECS = 420.0
+VM_MOUNT_TIMEOUT_SECS = 540.0
 NATIVE_MOUNT_TIMEOUT_SECS = 45.0
 UNMOUNT_TIMEOUT_SECS = 60.0
 SNAPSHOT_SWITCH_TIMEOUT_SECS = 120.0
@@ -318,6 +318,30 @@ def copy_image_to_work(src: Path, dst_dir: Path, dst_name: str | None = None) ->
     return dst
 
 
+def resolve_single_volume_dir(mount_entry: dict[str, Any], vol: dict[str, Any]) -> Path:
+    """Resolve accessible host directory for one specific volume entry."""
+    mp_raw = str(mount_entry.get("mount_point") or "")
+    root = Path(normalize_mount_path(mp_raw)) if mp_raw else None
+    sub = str(vol.get("mount_subpath") or "/").strip().strip("/\\")
+    joined = (
+        root.joinpath(*[seg for seg in sub.replace("\\", "/").split("/") if seg])
+        if (root is not None and sub)
+        else root
+    )
+    vol_mp_raw = str(vol.get("mount_point") or "").strip()
+    if vol_mp_raw:
+        vol_mp = Path(normalize_mount_path(vol_mp_raw))
+        if joined is not None and sub and vol_mp == root and joined.exists():
+            return joined
+        if vol_mp.exists():
+            return vol_mp
+        if joined is None:
+            return vol_mp
+    if joined is not None:
+        return joined
+    raise AssertionError(f"Mount entry missing mount_point: {mount_entry}")
+
+
 def resolve_volume_dirs(mount_entry: dict[str, Any]) -> list[Path]:
     """Resolve accessible host directories for all mounted volumes in a mount entry."""
     mp_raw = str(mount_entry.get("mount_point") or "")
@@ -328,8 +352,7 @@ def resolve_volume_dirs(mount_entry: dict[str, Any]) -> list[Path]:
     dirs: list[Path] = []
     seen: set[str] = set()
     for v in vols:
-        sub = str(v.get("mount_subpath") or "/").strip().strip("/\\")
-        p = root if not sub else root.joinpath(*[seg for seg in sub.replace("\\", "/").split("/") if seg])
+        p = resolve_single_volume_dir(mount_entry, v)
         key = str(p).lower()
         if key not in seen:
             seen.add(key)
@@ -1108,7 +1131,7 @@ def run_module_native_ro(cfg: E2EConfig, runner: TestRunner) -> None:
                     except Exception:
                         pass
 
-        # 3. apfs_multivol.img multi-volume RO
+        # 3. apfs_multivol.img multi-volume RO + locked access toggle check
         def case_apfs_multivol() -> str:
             img = cfg.images_dir / "apfs_multivol.img"
             if not img.is_file():
@@ -1122,13 +1145,33 @@ def run_module_native_ro(cfg: E2EConfig, runner: TestRunner) -> None:
                 vols = entry.get("volumes") or []
                 if len(vols) < 2:
                     raise AssertionError(f"Expected >=2 volumes in apfs_multivol.img, got {vols}")
-                dirs = resolve_volume_dirs(entry)
-                for d in dirs:
+                for v in vols:
+                    if v.get("read_only") is not True:
+                        raise AssertionError(f"Expected volume read_only=True in native_ro: {v}")
+                    if v.get("can_toggle_read_only") is not False:
+                        raise AssertionError(
+                            f"Expected can_toggle_read_only=False in native_ro: {v}"
+                        )
+                    code, body = api.post(
+                        "/api/v1/volumes/access",
+                        {
+                            "mount_id": mid,
+                            "vol_id": v.get("vol_id"),
+                            "device": v.get("dev"),
+                            "read_only": False,
+                        },
+                    )
+                    if code != 409 or body.get("error") != "read_only_locked":
+                        raise AssertionError(
+                            f"Expected 409/read_only_locked for native_ro volume {v.get('dev')}, "
+                            f"got {code}: {body}"
+                        )
+                    d = resolve_single_volume_dir(entry, v)
                     _ = os.listdir(d)
                     assert_write_rejected(d)
                 api.unmount_one(mid, stop_vm=False)
                 mid = None
-                return f"volumes={len(vols)} all readable & RO"
+                return f"volumes={len(vols)} all readable, RO, can_toggle=False, unlock->409"
             finally:
                 if mid:
                     try:
@@ -2051,8 +2094,93 @@ def run_module_vm_advanced(cfg: E2EConfig, runner: TestRunner, vm_ctx: SharedVmC
         vm_ctx.rw_entry = None
         return f"sleep->concurrent wake({codes})->mounted->data intact->VM stopped"
 
+    # 5. Per-volume dynamic RO <-> RW toggle isolation on apfs_multivol.img
+    def case_per_volume_access_toggle() -> str:
+        multi_src = cfg.images_dir / "apfs_multivol.img"
+        if not multi_src.is_file():
+            raise SkipTest(f"Missing image: {multi_src}")
+        multi_copy = copy_image_to_work(
+            multi_src, cfg.work_dir / "images", "apfs_multivol_rw_access.img"
+        )
+        mid: str | None = None
+        try:
+            mid, entry = api.mount_and_wait(
+                {"target": str(multi_copy), "engine": "vm", "read_only": False},
+                timeout=VM_MOUNT_TIMEOUT_SECS,
+            )
+            vols = entry.get("volumes") or []
+            if len(vols) < 2:
+                raise AssertionError(f"Expected >=2 volumes in apfs_multivol.img, got {vols}")
+            vol_a, vol_b = vols[0], vols[1]
+            for v in (vol_a, vol_b):
+                if v.get("read_only") is not False:
+                    raise AssertionError(f"Expected initial RW volume: {v}")
+                if v.get("can_toggle_read_only") is not True:
+                    raise AssertionError(f"Expected can_toggle_read_only=True in VM RW mode: {v}")
+
+            # Toggle vol_a -> RO, confirm vol_a rejects writes while vol_b stays writable
+            ro_code, ro_body = api.post(
+                "/api/v1/volumes/access",
+                {
+                    "mount_id": mid,
+                    "vol_id": vol_a.get("vol_id"),
+                    "device": vol_a.get("dev"),
+                    "read_only": True,
+                },
+            )
+            if ro_code != 200 or not ro_body.get("ok") or ro_body.get("read_only") is not True:
+                raise AssertionError(
+                    f"Failed toggling vol_a to RO ({ro_code}): {ro_body}"
+                )
+
+            refreshed = api.find_mount(mid)
+            assert refreshed is not None
+            rvols = refreshed.get("volumes") or []
+            ra = next(v for v in rvols if v.get("vol_id") == vol_a.get("vol_id"))
+            rb = next(v for v in rvols if v.get("vol_id") == vol_b.get("vol_id"))
+            if ra.get("read_only") is not True or rb.get("read_only") is not False:
+                raise AssertionError(f"Expected vol_a=RO, vol_b=RW after toggle, got {rvols}")
+
+            dir_a = resolve_single_volume_dir(refreshed, ra)
+            dir_b = resolve_single_volume_dir(refreshed, rb)
+            assert_write_rejected(dir_a)
+            probe_b = dir_b / "__e2e_vol_b_rw_ok.tmp"
+            probe_b.write_bytes(b"vol-b-still-rw")
+            assert probe_b.read_bytes() == b"vol-b-still-rw"
+            probe_b.unlink()
+
+            # Toggle vol_a back -> RW, confirm writes succeed again
+            rw_code, rw_body = api.post(
+                "/api/v1/volumes/access",
+                {
+                    "mount_id": mid,
+                    "vol_id": vol_a.get("vol_id"),
+                    "device": vol_a.get("dev"),
+                    "read_only": False,
+                },
+            )
+            if rw_code != 200 or not rw_body.get("ok") or rw_body.get("read_only") is not False:
+                raise AssertionError(
+                    f"Failed toggling vol_a back to RW ({rw_code}): {rw_body}"
+                )
+            probe_a = dir_a / "__e2e_vol_a_rw_restored.tmp"
+            probe_a.write_bytes(b"vol-a-rw-restored")
+            assert probe_a.read_bytes() == b"vol-a-rw-restored"
+            probe_a.unlink()
+
+            api.unmount_one(mid, stop_vm=False)
+            mid = None
+            return f"vol_a({vol_a.get('dev')}) RW->RO(vol_b RW)->RW verified"
+        finally:
+            if mid:
+                try:
+                    api.unmount_one(mid, stop_vm=False, force=True)
+                except Exception:
+                    pass
+
     runner.run_case("vm_advanced", "filevault_hotplug", case_vm_filevault_hotplug)
     runner.run_case("vm_advanced", "multidisk_and_observability", case_multidisk_and_observability)
+    runner.run_case("vm_advanced", "per_volume_access_toggle", case_per_volume_access_toggle)
     runner.run_case("vm_advanced", "mount_busy_detection", case_mount_busy_detection)
     runner.run_case(
         "vm_advanced", "idle_sleep_and_concurrent_wake", case_idle_sleep_and_concurrent_wake

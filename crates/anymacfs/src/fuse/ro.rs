@@ -1914,6 +1914,7 @@ mod tests {
             pgid: unsafe { libc::getegid() },
             worker_count: 8,
             fast_disk_bus: false,
+            initial_ro_vol_ids: Default::default(),
         };
         let handle = mount_and_serve_ro(cfg, vfs, &[])
             .await
@@ -2016,6 +2017,7 @@ mod tests {
             pgid: unsafe { libc::getegid() },
             worker_count: 8,
             fast_disk_bus: false,
+            initial_ro_vol_ids: Default::default(),
         };
         let handle = mount_and_serve_ro(cfg, vfs, &[])
             .await
@@ -2097,6 +2099,7 @@ mod tests {
             pgid: unsafe { libc::getegid() },
             worker_count: 8,
             fast_disk_bus: false,
+            initial_ro_vol_ids: Default::default(),
         };
         let handle = mount_and_serve_ro(cfg, vfs, &[])
             .await

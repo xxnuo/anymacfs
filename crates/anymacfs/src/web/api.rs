@@ -10,8 +10,9 @@ use tracing::{error, info};
 
 use crate::lifecycle::{IoStatsSnapshot, MountedDiskEntry, SessionPhase};
 use crate::web::{
-    detect_busy_processes_for_mountpoints, format_host_usage_hint_for_mode, MountParams,
-    UnlockParams, UnmountParams, WebAppState, WebControllerError,
+    collect_ro_volume_selectors, detect_busy_processes_for_mountpoints,
+    format_host_usage_hint_for_mode, MountParams, SetVolumeAccessParams, UnlockParams,
+    UnmountParams, WebAppState, WebControllerError,
 };
 
 async fn canonical_target_key(raw: &str) -> String {
@@ -752,6 +753,87 @@ pub async fn post_unmount(State(state): State<WebAppState>, body: Bytes) -> Resp
             state.push_log(format!("安全卸载失败: {e}")).await;
             controller_err_response(e)
         }
+    }
+}
+
+pub async fn post_volume_access(
+    State(state): State<WebAppState>,
+    Json(params): Json<SetVolumeAccessParams>,
+) -> Response {
+    match state.controller.set_volume_access(params).await {
+        Ok(res) => {
+            let (updated_ro_selectors, entry_target, single_mount) = {
+                let mut snap = state.snapshot.write().await;
+                let mut entry_target = None;
+                let mut ro_selectors = None;
+                let single_mount = snap.mounts.len() <= 1;
+
+                if let Some(entry) = snap.mounts.iter_mut().find(|m| m.mount_id == res.mount_id) {
+                    entry_target = Some(entry.target.clone());
+                    if let Some(vol) = entry.volumes.iter_mut().find(|v| v.vol_id == res.vol_id) {
+                        vol.read_only = res.read_only;
+                        vol.can_toggle_read_only = res.can_toggle_read_only;
+                    }
+                    ro_selectors = Some(collect_ro_volume_selectors(&entry.volumes));
+                }
+
+                for vol in &mut snap.volumes {
+                    let matches_mount = vol.mount_id.as_deref() == Some(res.mount_id.as_str())
+                        || (vol.mount_id.is_none() && single_mount);
+                    if matches_mount && vol.vol_id == res.vol_id {
+                        vol.read_only = res.read_only;
+                        vol.can_toggle_read_only = res.can_toggle_read_only;
+                    }
+                }
+
+                (ro_selectors, entry_target, single_mount)
+            };
+
+            if let Some(ro_selectors) = updated_ro_selectors {
+                {
+                    let mut by_id = state.mount_params_by_id.write().await;
+                    if let Some(saved) = by_id.get_mut(&res.mount_id) {
+                        saved.read_only_volumes = ro_selectors.clone();
+                        saved.read_only_partitions.clear();
+                    }
+                }
+                {
+                    let mut last_guard = state.last_mount_params.write().await;
+                    if let Some(last) = last_guard.as_mut() {
+                        let same_target = single_mount
+                            || entry_target
+                                .as_deref()
+                                .is_some_and(|t| last.target.trim() == t.trim());
+                        if same_target {
+                            last.read_only_volumes = ro_selectors;
+                            last.read_only_partitions.clear();
+                        }
+                    }
+                }
+            }
+
+            state
+                .push_log(format!(
+                    "分区访问模式已更新 [{} / {} ({})]: {}",
+                    res.mount_id,
+                    res.name,
+                    res.device,
+                    if res.read_only { "只读 (RO)" } else { "读写 (RW)" }
+                ))
+                .await;
+
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(WebControllerError::NotFound(msg)) => {
+            err_response(StatusCode::NOT_FOUND, "not_found", msg)
+        }
+        Err(WebControllerError::BadRequest(msg)) => {
+            err_response(StatusCode::BAD_REQUEST, "bad_request", msg)
+        }
+        Err(WebControllerError::Conflict(msg)) => {
+            err_response(StatusCode::CONFLICT, "read_only_locked", msg)
+        }
+        Err(err) => controller_err_response(err),
     }
 }
 
@@ -2305,6 +2387,359 @@ mod tests {
             .iter()
             .any(|c| c.command.contains("anymacfs-cli unmount M:")));
         assert!(win.commands.iter().all(|c| !c.command.contains("ls -la")));
+    }
 
+    struct AccessTestController {
+        captured_mount: std::sync::Arc<tokio::sync::Mutex<Option<MountParams>>>,
+        locked_ro: bool,
+    }
+
+    impl crate::web::MountController for AccessTestController {
+        fn list_disks(
+            &self,
+        ) -> crate::web::BoxFuture<'_, Result<crate::web::DiskListResult, WebControllerError>> {
+            Box::pin(async { Ok(crate::web::DiskListResult::default()) })
+        }
+
+        fn mount(
+            &self,
+            params: MountParams,
+        ) -> crate::web::BoxFuture<'_, Result<(), WebControllerError>> {
+            self.mount_with_id("m-1".into(), params)
+        }
+
+        fn mount_with_id(
+            &self,
+            _mount_id: String,
+            params: MountParams,
+        ) -> crate::web::BoxFuture<'_, Result<(), WebControllerError>> {
+            let captured = std::sync::Arc::clone(&self.captured_mount);
+            Box::pin(async move {
+                *captured.lock().await = Some(params);
+                Ok(())
+            })
+        }
+
+        fn unlock(
+            &self,
+            _params: UnlockParams,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::UnlockVolumeResponse, WebControllerError>,
+        > {
+            Box::pin(async {
+                Err(WebControllerError::ServiceUnavailable("unused".into()))
+            })
+        }
+
+        fn unmount(
+            &self,
+            _params: UnmountParams,
+        ) -> crate::web::BoxFuture<'_, Result<crate::web::UnmountResult, WebControllerError>> {
+            Box::pin(async { Ok(crate::web::UnmountResult::default()) })
+        }
+
+        fn list_snapshots(
+            &self,
+            _dev_id: String,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::ListSnapshotsResponse, WebControllerError>,
+        > {
+            Box::pin(async {
+                Err(WebControllerError::ServiceUnavailable("unused".into()))
+            })
+        }
+
+        fn create_snapshot(
+            &self,
+            _dev_id: String,
+            _snapshot_name: String,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::CreateSnapshotResponse, WebControllerError>,
+        > {
+            Box::pin(async {
+                Err(WebControllerError::ServiceUnavailable("unused".into()))
+            })
+        }
+
+        fn set_volume_access(
+            &self,
+            params: SetVolumeAccessParams,
+        ) -> crate::web::BoxFuture<'_, Result<crate::web::SetVolumeAccessResult, WebControllerError>>
+        {
+            let locked_ro = self.locked_ro;
+            Box::pin(async move {
+                if locked_ro && !params.read_only {
+                    return Err(WebControllerError::Conflict(
+                        "当前处于只读模式或该分区格式仅支持只读，固定为只读状态".into(),
+                    ));
+                }
+                let vol_id = params.vol_id.unwrap_or(1);
+                Ok(crate::web::SetVolumeAccessResult {
+                    ok: true,
+                    mount_id: params.mount_id.unwrap_or_else(|| "m-1".into()),
+                    vol_id,
+                    device: params.device.unwrap_or_else(|| format!("disk3s{vol_id}")),
+                    name: if vol_id == 1 {
+                        "DataA".into()
+                    } else {
+                        "DataB".into()
+                    },
+                    read_only: if locked_ro { true } else { params.read_only },
+                    can_toggle_read_only: !locked_ro,
+                    message: "ok".into(),
+                })
+            })
+        }
+    }
+
+    async fn spawn_api_test_server(
+        locked_ro: bool,
+    ) -> (
+        std::net::SocketAddr,
+        WebAppState,
+        std::sync::Arc<tokio::sync::Mutex<Option<MountParams>>>,
+    ) {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = PathBuf::from(".tmp/api-test-cache");
+        cfg.run_dir = PathBuf::from(".tmp/api-test-run");
+        cfg.mount_point = PathBuf::from(".tmp/api-test-mnt");
+        cfg.web_no_auth = true;
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let ctrl = std::sync::Arc::new(AccessTestController {
+            captured_mount: std::sync::Arc::clone(&captured),
+            locked_ro,
+        });
+        let state = WebAppState::new(cfg, SessionPhase::Idle, true, ctrl);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::web::build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, state, captured)
+    }
+
+    fn make_test_volume_status(
+        mount_id: &str,
+        vol_id: u32,
+        dev: &str,
+        name: &str,
+        uuid: &str,
+        read_only: bool,
+        can_toggle: bool,
+    ) -> crate::lifecycle::MountedVolumeStatus {
+        crate::lifecycle::MountedVolumeStatus {
+            vol_id,
+            mount_id: Some(mount_id.into()),
+            target: Some("/tmp/fake.img".into()),
+            mount_point: Some(PathBuf::from(format!(".tmp/api-test-mnt/{name}"))),
+            finder_path: Some(format!("/Disk/{name}")),
+            read_only,
+            can_toggle_read_only: can_toggle,
+            name: name.into(),
+            uuid: uuid.into(),
+            dev: dev.into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            encrypted: false,
+            locked: false,
+            mount_subpath: format!("/{name}"),
+            capacity_bytes: 1_000_000,
+            free_bytes: 500_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_access_toggles_single_volume_and_syncs_sleep_params() {
+        let (addr, state, _captured) = spawn_api_test_server(false).await;
+        let base = format!("http://{addr}");
+        let v1 = make_test_volume_status("m-1", 1, "disk3s1", "DataA", "UUID-A", false, true);
+        let v2 = make_test_volume_status("m-1", 2, "disk3s2", "DataB", "UUID-B", false, true);
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.mounts.push(MountedDiskEntry {
+                mount_id: "m-1".into(),
+                canon_target: "/tmp/fake.img".into(),
+                slot_serial: None,
+                engine: Some("vm".into()),
+                disk_bus: Some("virtio-blk".into()),
+                phase: SessionPhase::Mounted,
+                target: "/tmp/fake.img".into(),
+                display_name: "Disk".into(),
+                mount_point: PathBuf::from(".tmp/api-test-mnt"),
+                finder_root: "/Disk".into(),
+                host_usage_hint: None,
+                read_only: false,
+                ignore_permissions: true,
+                active_snapshot: None,
+                locked_devices: Vec::new(),
+                stage: None,
+                stage_detail: None,
+                stage_pct: None,
+                volumes: vec![v1.clone(), v2.clone()],
+                stats: IoStatsSnapshot::default(),
+                error: None,
+            });
+            snap.recompute_aggregate_from_mounts(&state.config);
+        }
+        let mut init_mp = MountParams::default();
+        init_mp.target = "/tmp/fake.img".into();
+        init_mp.read_only_partitions = vec![2];
+        state.save_mount_params_for_id("m-1", &init_mp).await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/api/v1/volumes/access"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "mount_id": "m-1",
+                    "vol_id": 1,
+                    "device": "disk3s1",
+                    "read_only": true
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["read_only"], true);
+        assert_eq!(body["can_toggle_read_only"], true);
+
+        let status_resp = client
+            .get(format!("{base}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&status_resp.bytes().await.unwrap()).unwrap();
+        let vols = status["mounts"][0]["volumes"].as_array().unwrap();
+        assert_eq!(vols[0]["read_only"], true);
+        assert_eq!(vols[1]["read_only"], false);
+        assert_eq!(status["volumes"][0]["read_only"], true);
+        assert_eq!(status["volumes"][1]["read_only"], false);
+
+        let saved = state
+            .mount_params_by_id
+            .read()
+            .await
+            .get("m-1")
+            .cloned()
+            .unwrap();
+        assert_eq!(saved.read_only_volumes, vec!["UUID-A"]);
+        assert!(saved.read_only_partitions.is_empty());
+
+        let last = state.last_mount_params.read().await.clone().unwrap();
+        assert_eq!(last.read_only_volumes, vec!["UUID-A"]);
+        assert!(last.read_only_partitions.is_empty());
+
+        // Toggle back to RW
+        let resp2 = client
+            .post(format!("{base}/api/v1/volumes/access"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "mount_id": "m-1",
+                    "vol_id": 1,
+                    "device": "disk3s1",
+                    "read_only": false
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let saved2 = state
+            .mount_params_by_id
+            .read()
+            .await
+            .get("m-1")
+            .cloned()
+            .unwrap();
+        assert!(saved2.read_only_volumes.is_empty());
+        assert!(saved2.read_only_partitions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn volume_access_returns_409_when_read_only_locked() {
+        let (addr, _state, _captured) = spawn_api_test_server(true).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/v1/volumes/access"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "mount_id": "m-1",
+                    "vol_id": 1,
+                    "read_only": false
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "read_only_locked");
+    }
+
+    #[tokio::test]
+    async fn mount_forwards_read_only_partitions_and_volumes() {
+        let (addr, state, captured) = spawn_api_test_server(false).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/v1/mount"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "target": ".tmp/nonexistent-ro-preset.img",
+                    "engine": "vm",
+                    "read_only": false,
+                    "read_only_partitions": [2, 3],
+                    "read_only_volumes": ["UUID-RO", "disk3s2"]
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        let mount_id = body["mount_id"].as_str().unwrap().to_string();
+
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(params) = captured.lock().await.clone() {
+                got = Some(params);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let got = got.expect("mount_with_id called");
+        assert_eq!(got.read_only_partitions, vec![2, 3]);
+        assert_eq!(got.read_only_volumes, vec!["UUID-RO", "disk3s2"]);
+
+        let saved = state
+            .mount_params_by_id
+            .read()
+            .await
+            .get(&mount_id)
+            .cloned()
+            .expect("saved mount params");
+        assert_eq!(saved.read_only_partitions, vec![2, 3]);
+        assert_eq!(saved.read_only_volumes, vec!["UUID-RO", "disk3s2"]);
     }
 }

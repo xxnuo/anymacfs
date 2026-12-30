@@ -19,15 +19,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.server
 import json
+import mimetypes
 import os
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -106,6 +110,316 @@ def find_anymacfs_bin() -> Path:
 def http_get_json(url: str, timeout: float = 3.0) -> object:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+class MockWebServer:
+    """In-process stdlib HTTP mock server serving ui/dist-web/ plus access-toggle APIs."""
+
+    def __init__(self, dist_web: Path) -> None:
+        self.dist_web = dist_web.resolve()
+        self.lock = threading.Lock()
+        self.mount_requests: list[dict] = []
+        self.volume_access_requests: list[dict] = []
+        self.status: dict = {
+            "state": "idle",
+            "phase": "idle",
+            "default_engine": "auto",
+            "idle_timeout_secs": 300,
+            "mount_point": "/mnt/mock",
+            "mounts": [],
+            "volumes": [],
+            "desktop_gui": False,
+            "web_mode": True,
+            "auth_required": False,
+        }
+        self.disks: dict = {
+            "disks": [
+                {
+                    "path": "/dev/sdb",
+                    "kind": "disk",
+                    "size_bytes": 1_000_000_000_000,
+                    "model": "MockMultiSSD",
+                    "removable": True,
+                    "read_only": False,
+                    "mounted_on_host": False,
+                    "is_system_disk": False,
+                    "has_apple_fs": True,
+                    "usb_external": True,
+                    "partitions": [
+                        {
+                            "index": 1,
+                            "name": "EFI",
+                            "type_guid": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                            "fs_type": "EFI",
+                            "start_lba": 40,
+                            "size_bytes": 200_000_000,
+                            "encrypted": False,
+                        },
+                        {
+                            "index": 2,
+                            "name": "MacData",
+                            "fs_type": "apfs",
+                            "start_lba": 409640,
+                            "size_bytes": 500_000_000_000,
+                            "encrypted": False,
+                        },
+                        {
+                            "index": 3,
+                            "name": "SharedExfat",
+                            "fs_type": "exfat",
+                            "start_lba": 1000000,
+                            "size_bytes": 300_000_000_000,
+                            "encrypted": False,
+                        },
+                        {
+                            "index": 4,
+                            "name": "WinNTFS",
+                            "fs_type": "ntfs",
+                            "start_lba": 2000000,
+                            "size_bytes": 200_000_000_000,
+                            "encrypted": False,
+                        },
+                    ],
+                }
+            ],
+            "guest_disks": None,
+        }
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def _send_json(self, code: int, payload: object) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self) -> dict:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                if path == "/api/v1/health":
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/v1/status":
+                    with owner.lock:
+                        self._send_json(200, owner.status)
+                    return
+                if path == "/api/v1/disks":
+                    with owner.lock:
+                        self._send_json(200, owner.disks)
+                    return
+                if path == "/api/v1/usage":
+                    self._send_json(200, {"mount_point": "/mnt/mock", "commands": []})
+                    return
+                if path == "/api/v1/logs":
+                    self._send_json(200, {"lines": ["INFO mock web server ready"]})
+                    return
+                rel = "index.html" if path == "/" else path.lstrip("/")
+                target = (owner.dist_web / rel).resolve()
+                if owner.dist_web not in target.parents and target != owner.dist_web:
+                    self.send_error(403)
+                    return
+                if not target.is_file():
+                    target = owner.dist_web / "index.html"
+                ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+                if target.suffix == ".wasm":
+                    ctype = "application/wasm"
+                data = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                body = self._read_json()
+                if path == "/api/v1/mount":
+                    with owner.lock:
+                        owner.mount_requests.append(body)
+                        target = str(body.get("target") or "/dev/sdb")
+                        ro = bool(body.get("read_only")) or body.get("engine") == "native"
+                        ro_parts = {int(i) for i in (body.get("read_only_partitions") or [])}
+                        engine = str(body.get("engine") or ("auto" if ro else "vm"))
+                        vols = [
+                            {
+                                "vol_id": 1,
+                                "mount_id": "m-rw",
+                                "name": "MacData",
+                                "dev": "disk4s1",
+                                "fs_type": "apfs",
+                                "read_only": ro or (2 in ro_parts),
+                                "can_toggle_read_only": not ro,
+                                "capacity_bytes": 500_000_000_000,
+                                "free_bytes": 250_000_000_000,
+                            },
+                            {
+                                "vol_id": 2,
+                                "mount_id": "m-rw",
+                                "name": "SharedExfat",
+                                "dev": "disk4s2",
+                                "fs_type": "exfat",
+                                "read_only": ro or (3 in ro_parts),
+                                "can_toggle_read_only": not ro,
+                                "capacity_bytes": 300_000_000_000,
+                                "free_bytes": 150_000_000_000,
+                            },
+                            {
+                                "vol_id": 3,
+                                "mount_id": "m-rw",
+                                "name": "WinNTFS",
+                                "dev": "disk4s3",
+                                "fs_type": "ntfs",
+                                "read_only": True,
+                                "can_toggle_read_only": False,
+                                "capacity_bytes": 200_000_000_000,
+                                "free_bytes": 100_000_000_000,
+                            },
+                        ]
+                        owner.status["state"] = "mounted"
+                        owner.status["phase"] = "mounted"
+                        owner.status["engine"] = engine
+                        owner.status["read_only"] = ro
+                        owner.status["mounts"] = [
+                            {
+                                "mount_id": "m-rw",
+                                "display_name": "MockMultiSSD",
+                                "target": target,
+                                "mount_point": "/mnt/mock/rw",
+                                "phase": "mounted",
+                                "read_only": ro,
+                                "engine": engine,
+                                "volumes": vols,
+                            },
+                            {
+                                "mount_id": "m-ro",
+                                "display_name": "MockRoDisk",
+                                "target": "/dev/sdc",
+                                "mount_point": "/mnt/mock/ro",
+                                "phase": "mounted",
+                                "read_only": True,
+                                "engine": "native",
+                                "volumes": [
+                                    {
+                                        "vol_id": 1,
+                                        "mount_id": "m-ro",
+                                        "name": "LockedHD",
+                                        "dev": "disk5s1",
+                                        "fs_type": "apfs",
+                                        "read_only": True,
+                                        "can_toggle_read_only": False,
+                                        "capacity_bytes": 120_000_000_000,
+                                        "free_bytes": 60_000_000_000,
+                                    }
+                                ],
+                            },
+                        ]
+                    self._send_json(
+                        202,
+                        {
+                            "ok": True,
+                            "mount_id": "m-rw",
+                            "state": "mounted",
+                            "message": "已挂载",
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/volumes/access":
+                    with owner.lock:
+                        owner.volume_access_requests.append(body)
+                        mid = body.get("mount_id")
+                        vid = body.get("vol_id")
+                        dev = str(body.get("device") or "")
+                        want_ro = bool(body.get("read_only"))
+                        for m in owner.status["mounts"]:
+                            if mid and m["mount_id"] != mid:
+                                continue
+                            if m.get("read_only") or m.get("engine") == "native":
+                                self._send_json(
+                                    409,
+                                    {
+                                        "ok": False,
+                                        "error": "read_only_mode",
+                                        "message": "当前为只读模式，无法切换为可读写",
+                                    },
+                                )
+                                return
+                            for v in m["volumes"]:
+                                if (vid is not None and v["vol_id"] == vid) or (
+                                    dev and v["dev"] == dev
+                                ):
+                                    if v["fs_type"].lower() == "ntfs":
+                                        self._send_json(
+                                            409,
+                                            {
+                                                "ok": False,
+                                                "error": "format_read_only",
+                                                "message": "该分区为只读格式，无法切换为可读写",
+                                            },
+                                        )
+                                        return
+                                    v["read_only"] = want_ro
+                                    name = v["name"]
+                                    msg = (
+                                        f"已将 {name} 设为只读"
+                                        if want_ro
+                                        else f"已将 {name} 设为可读写"
+                                    )
+                                    self._send_json(
+                                        200,
+                                        {
+                                            "ok": True,
+                                            "mount_id": m["mount_id"],
+                                            "vol_id": v["vol_id"],
+                                            "device": v["dev"],
+                                            "name": name,
+                                            "read_only": want_ro,
+                                            "can_toggle_read_only": bool(
+                                                v.get("can_toggle_read_only")
+                                            ),
+                                            "message": msg,
+                                        },
+                                    )
+                                    return
+                    self._send_json(
+                        404,
+                        {
+                            "ok": False,
+                            "error": "volume_not_found",
+                            "message": "未找到指定分区",
+                        },
+                    )
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not_found"})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 class SimpleCdpClient:
@@ -526,7 +840,162 @@ def main() -> int:
         wait_dom_text("Read-Write")
         click_dom_text("Cancel")
 
-        # 6. Resize viewport and capture screenshot.
+        # 6. Mock Web Server E2E: per-partition Read-Only lock & Read-Write individual toggle
+        #    covering read_only_partitions on POST /api/v1/mount and POST /api/v1/volumes/access.
+        mock_srv = MockWebServer(dist_web)
+        mock_srv.start()
+        try:
+            mock_events_start = len(cdp.events)
+            cdp.call("Page.navigate", {"url": f"{mock_srv.base_url}/"})
+            wait_dom_text("MockMultiSSD", timeout=15.0)
+            cdp.pump_events(0.5)
+
+            def get_switch_state(label_substr: str) -> dict | None:
+                return eval_js(
+                    f"""(() => {{
+                        const needle = {json.dumps(label_substr)};
+                        const nodes = document.querySelectorAll('[role="switch"]');
+                        for (const el of nodes) {{
+                            const lbl = el.getAttribute('aria-label') || '';
+                            if (lbl.includes(needle)) {{
+                                const r = el.getBoundingClientRect();
+                                return {{
+                                    label: lbl,
+                                    checked: el.getAttribute('aria-checked'),
+                                    disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'),
+                                    x: r.left + r.width / 2,
+                                    y: r.top + r.height / 2,
+                                    width: r.width,
+                                    height: r.height,
+                                }};
+                            }}
+                        }}
+                        return null;
+                    }})()"""
+                )
+
+            def click_switch(label_substr: str) -> dict:
+                st = get_switch_state(label_substr)
+                assert st is not None and st["width"] > 0 and st["height"] > 0, (
+                    f"switch {label_substr!r} not found or hidden: {st}"
+                )
+                x, y = float(st["x"]), float(st["y"])
+                cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                cdp.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+                )
+                cdp.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+                )
+                cdp.pump_events(0.35)
+                return st
+
+            # EFI partition must not render a switch.
+            assert get_switch_state("EFI") is None, "EFI partition must not render a RW switch"
+
+            # In default Read-Only mode, switches are locked unchecked (read-only) and disabled.
+            mac_ro = get_switch_state("MacData")
+            exfat_ro = get_switch_state("SharedExfat")
+            ntfs_ro = get_switch_state("WinNTFS")
+            assert mac_ro is not None and mac_ro["checked"] == "false" and mac_ro["disabled"], mac_ro
+            assert exfat_ro is not None and exfat_ro["checked"] == "false" and exfat_ro["disabled"], exfat_ro
+            assert ntfs_ro is not None and ntfs_ro["checked"] == "false" and ntfs_ro["disabled"], ntfs_ro
+
+            # Switch disk mode to Read-Write (supports zh or en locale).
+            mock_body = str(eval_js("document.body ? document.body.innerText : ''") or "")
+            rw_radio_label = "读写模式" if "读写模式" in mock_body else "Read-Write"
+            mount_btn_label = "挂载硬盘" if "挂载硬盘" in mock_body else "Mount Drive"
+            click_dom_text(rw_radio_label)
+            cdp.pump_events(0.35)
+
+            mac_rw = get_switch_state("MacData")
+            exfat_rw = get_switch_state("SharedExfat")
+            ntfs_still_ro = get_switch_state("WinNTFS")
+            assert mac_rw is not None and mac_rw["checked"] == "true" and not mac_rw["disabled"], mac_rw
+            assert exfat_rw is not None and exfat_rw["checked"] == "true" and not exfat_rw["disabled"], exfat_rw
+            assert ntfs_still_ro is not None and ntfs_still_ro["checked"] == "false" and ntfs_still_ro["disabled"], ntfs_still_ro
+
+            # Toggle SharedExfat individually to Read-Only and mount.
+            click_switch("SharedExfat")
+            exfat_after = get_switch_state("SharedExfat")
+            assert exfat_after is not None and exfat_after["checked"] == "false", exfat_after
+
+            click_dom_text(mount_btn_label)
+            mount_deadline = time.monotonic() + 8.0
+            while time.monotonic() < mount_deadline:
+                with mock_srv.lock:
+                    if mock_srv.mount_requests:
+                        break
+                cdp.pump_events(0.2)
+            with mock_srv.lock:
+                assert len(mock_srv.mount_requests) == 1, mock_srv.mount_requests
+                mreq = mock_srv.mount_requests[0]
+            assert mreq.get("read_only") is False, mreq
+            assert mreq.get("read_only_partitions") == [3], mreq
+
+            # Wait for mounted multi-volume view -> SharedExfat starts RO, MacData starts RW, WinNTFS locked RO.
+            wait_dom_text("MockRoDisk", timeout=8.0)
+            cdp.pump_events(0.4)
+            m_mac = get_switch_state("MacData")
+            m_exfat = get_switch_state("SharedExfat")
+            m_ntfs = get_switch_state("WinNTFS")
+            assert m_mac is not None and m_mac["checked"] == "true" and not m_mac["disabled"], m_mac
+            assert m_exfat is not None and m_exfat["checked"] == "false" and not m_exfat["disabled"], m_exfat
+            assert m_ntfs is not None and m_ntfs["checked"] == "false" and m_ntfs["disabled"], m_ntfs
+
+            # Toggle mounted SharedExfat from Read-Only to Read-Write via POST /api/v1/volumes/access.
+            click_switch("SharedExfat")
+            access_deadline = time.monotonic() + 5.0
+            while time.monotonic() < access_deadline:
+                with mock_srv.lock:
+                    has_req = bool(mock_srv.volume_access_requests)
+                st_exfat = get_switch_state("SharedExfat")
+                if has_req and st_exfat is not None and st_exfat["checked"] == "true":
+                    break
+                cdp.pump_events(0.2)
+            with mock_srv.lock:
+                assert len(mock_srv.volume_access_requests) == 1, mock_srv.volume_access_requests
+                areq = mock_srv.volume_access_requests[0]
+            assert areq.get("mount_id") == "m-rw", areq
+            assert areq.get("vol_id") == 2, areq
+            assert areq.get("device") == "disk4s2", areq
+            assert areq.get("read_only") is False, areq
+
+            m_exfat_rw = get_switch_state("SharedExfat")
+            assert m_exfat_rw is not None and m_exfat_rw["checked"] == "true", m_exfat_rw
+
+            # Read-Only mounted disk keeps its switch locked to Read-Only and sends no request.
+            click_dom_text("MockRoDisk")
+            cdp.pump_events(0.4)
+            ro_sw = get_switch_state("LockedHD")
+            assert ro_sw is not None and ro_sw["checked"] == "false" and ro_sw["disabled"], ro_sw
+            click_switch("LockedHD")
+            with mock_srv.lock:
+                assert len(mock_srv.volume_access_requests) == 1, mock_srv.volume_access_requests
+
+            for ev in cdp.events[mock_events_start:]:
+                method = ev.get("method", "")
+                params = ev.get("params", {})
+                if method == "Network.responseReceived":
+                    resp = params.get("response", {})
+                    url = resp.get("url", "")
+                    code = int(resp.get("status", 0))
+                    if code >= 400 and "favicon" not in url:
+                        failed_requests.append(f"HTTP {code} {url}")
+                elif method == "Runtime.exceptionThrown":
+                    details = params.get("exceptionDetails", {})
+                    text = details.get("text") or details.get("exception", {}).get("description", "")
+                    js_exceptions.append(str(text))
+                elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                    args = [a.get("value") or a.get("description") or "" for a in params.get("args", [])]
+                    console_errors.append(" ".join(str(x) for x in args))
+            seen_idx = len(cdp.events)
+        finally:
+            mock_srv.stop()
+
+        # 7. Resize viewport and capture screenshot.
         cdp.call(
             "Emulation.setDeviceMetricsOverride",
             {"width": 960, "height": 640, "deviceScaleFactor": 1, "mobile": False},

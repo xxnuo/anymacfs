@@ -109,9 +109,10 @@ use lifecycle::{
 use net::{AgentPool, RpcError};
 use qemu::{AttachedDiskSlot, QemuVm};
 use web::{
-    format_host_usage_hint_for_mode, serve_web_with_listener, BoxFuture, DiskListResult,
-    HostDiskInfo, HostPartitionInfo, MountController, MountParams, UnlockParams, UnmountParams,
-    UnmountResult, WebAppState, WebControllerError,
+    collect_ro_volume_selectors, format_host_usage_hint_for_mode, serve_web_with_listener,
+    BoxFuture, DiskListResult, HostDiskInfo, HostPartitionInfo, MountController, MountParams,
+    SetVolumeAccessParams, SetVolumeAccessResult, UnlockParams, UnmountParams, UnmountResult,
+    WebAppState, WebControllerError,
 };
 
 pub fn run_cli_from_env() -> Result<()> {
@@ -1190,6 +1191,77 @@ pub(crate) fn is_read_only_volume_fs(fs_type: &str) -> bool {
     )
 }
 
+fn parse_disk_partition_index(disk_dev: &str, dev_id: &str) -> Option<u32> {
+    let disk = lifecycle::normalize_dev_id(disk_dev);
+    let dev = lifecycle::normalize_dev_id(dev_id);
+    if disk.is_empty() {
+        return None;
+    }
+    let suffix = dev.strip_prefix(&disk)?.strip_prefix('s')?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
+pub(crate) fn resolve_guest_volume_partition_index(
+    disk_dev_id: &str,
+    containers: &[anymacfs_proto::control::ApfsContainerInfo],
+    vol_dev_id: &str,
+) -> Option<u32> {
+    let disk_norm = lifecycle::normalize_dev_id(disk_dev_id);
+    let vol_norm = lifecycle::normalize_dev_id(vol_dev_id);
+    if let Some(idx) = parse_disk_partition_index(&disk_norm, &vol_norm) {
+        return Some(idx);
+    }
+    for cont in containers {
+        let cont_norm = lifecycle::normalize_dev_id(&cont.container_dev);
+        if vol_norm == cont_norm || parse_disk_partition_index(&cont_norm, &vol_norm).is_some() {
+            for store in cont.physical_store.split(',') {
+                let s = store.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(idx) = parse_disk_partition_index(&disk_norm, s) {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn volume_matches_ro_selector(
+    v: &anymacfs_proto::control::MountedVolume,
+    selectors: &[String],
+) -> bool {
+    let v_dev_norm = lifecycle::normalize_dev_id(&v.dev_id);
+    selectors.iter().any(|raw| {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let s_dev_norm = lifecycle::normalize_dev_id(s);
+        v.dev_id.eq_ignore_ascii_case(s)
+            || v_dev_norm.eq_ignore_ascii_case(&s_dev_norm)
+            || (!v.uuid.is_empty() && v.uuid.eq_ignore_ascii_case(s))
+            || (!v.name.is_empty() && v.name == s)
+    })
+}
+
+fn volume_status_matches_selector(v: &MountedVolumeStatus, selector: &str) -> bool {
+    let s = selector.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let v_dev_norm = lifecycle::normalize_dev_id(&v.dev);
+    let s_dev_norm = lifecycle::normalize_dev_id(s);
+    v.dev.eq_ignore_ascii_case(s)
+        || v_dev_norm.eq_ignore_ascii_case(&s_dev_norm)
+        || (!v.uuid.is_empty() && v.uuid.eq_ignore_ascii_case(s))
+        || (!v.name.is_empty() && v.name == s)
+}
+
 fn format_lifecycle_error(err: &LifecycleError) -> String {
     match err {
         LifecycleError::Rpc(RpcError::RemoteErrno {
@@ -2231,6 +2303,7 @@ impl LiveWebController {
                         mount_point: Some(mount_cfg.mount_point.clone()),
                         finder_path: None,
                         read_only: true,
+                        can_toggle_read_only: false,
                         name: v.name.clone(),
                         uuid: v.uuid.clone(),
                         dev: v.dev_id.clone(),
@@ -2420,6 +2493,7 @@ impl LiveWebController {
                     mount_point: Some(vol_mount_point),
                     finder_path: Some(finder_path),
                     read_only: true,
+                    can_toggle_read_only: false,
                     name: v.name.clone(),
                     uuid: v.uuid.clone(),
                     dev: v.dev_id.clone(),
@@ -3060,6 +3134,8 @@ impl MountController for LiveWebController {
                 .as_ref()
                 .is_some_and(|mp| mp != &self.base_cfg.mount_point);
             let auto_unmount_host = params.auto_unmount_host_conflicts;
+            let read_only_partitions = params.read_only_partitions.clone();
+            let read_only_volumes = params.read_only_volumes.clone();
             let mount_cfg = self.build_mount_cfg(params)?;
             let target_str = mount_cfg
                 .target
@@ -3488,6 +3564,7 @@ impl MountController for LiveWebController {
                                 mount_point: Some(mount_cfg.mount_point.clone()),
                                 finder_path: None,
                                 read_only: effective_ro,
+                                can_toggle_read_only: false,
                                 name: v.name.clone(),
                                 uuid: v.uuid.clone(),
                                 dev: v.dev_id.clone(),
@@ -3589,6 +3666,7 @@ impl MountController for LiveWebController {
                                     mount_point: Some(mount_cfg.mount_point.clone()),
                                     finder_path: None,
                                     read_only: effective_ro,
+                                    can_toggle_read_only: false,
                                     name: v.name.clone(),
                                     uuid: v.uuid.clone(),
                                     dev: v.dev_id.clone(),
@@ -3703,11 +3781,29 @@ impl MountController for LiveWebController {
             // Step 8: Start Linux FUSE3 server strictly for this disk's volumes.
             self.set_session_stage(&session, "starting_fuse", "正在接入本地文件目录...", 92)
                 .await;
+            let initial_ro_vol_ids: HashSet<u32> = if !effective_ro {
+                mounted_volumes
+                    .iter()
+                    .filter(|v| {
+                        let matched_part = resolve_guest_volume_partition_index(
+                            &selection.disk.dev_id,
+                            &selection.containers,
+                            &v.dev_id,
+                        )
+                        .is_some_and(|idx| read_only_partitions.contains(&idx));
+                        matched_part || volume_matches_ro_selector(v, &read_only_volumes)
+                    })
+                    .map(|v| v.vol_id)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             let mut effective_fuse_cfg = mount_cfg.clone();
             effective_fuse_cfg.mount_point = host_mp.clone();
             effective_fuse_cfg.read_only = effective_ro;
             let fuse_cfg = FuseMountConfig::from_runtime_config(&effective_fuse_cfg)
-                .with_fast_disk_bus(fast_disk_bus);
+                .with_fast_disk_bus(fast_disk_bus)
+                .with_initial_ro_vol_ids(initial_ro_vol_ids.clone());
             let handle = match mount_and_serve(fuse_cfg, Arc::clone(&pool), &mounted_volumes).await
             {
                 Ok(h) => h,
@@ -3749,7 +3845,10 @@ impl MountController for LiveWebController {
                     } else {
                         join_mount_subpath(&host_mp, &subpath)
                     };
-                    let vol_ro = effective_ro || is_read_only_volume_fs(&v.fs_type);
+                    let forced_ro =
+                        effective_ro || v.read_only || is_read_only_volume_fs(&v.fs_type);
+                    let vol_ro = forced_ro || initial_ro_vol_ids.contains(&v.vol_id);
+                    let can_toggle_read_only = !forced_ro;
                     MountedVolumeStatus {
                         vol_id: v.vol_id,
                         mount_id: Some(mount_id.clone()),
@@ -3757,6 +3856,7 @@ impl MountController for LiveWebController {
                         mount_point: Some(vol_mount_point),
                         finder_path: Some(finder_path),
                         read_only: vol_ro,
+                        can_toggle_read_only,
                         name: v.name.clone(),
                         uuid: v.uuid.clone(),
                         dev: v.dev_id.clone(),
@@ -4281,26 +4381,25 @@ impl MountController for LiveWebController {
                         if let Some(p) = by_id.get(id) {
                             saved.push(web::sanitize_mount_params(p));
                         } else {
-                            saved.push(MountParams {
-                                target: entry.target.clone(),
-                                mount_point: Some(mp.clone()),
-                                read_only: Some(entry.read_only),
-                                ignore_permissions: Some(entry.ignore_permissions),
-                                puid: Some(snap.puid),
-                                pgid: Some(snap.pgid),
-                                volume: self.base_cfg.volume.clone(),
-                                snapshot: entry.active_snapshot.clone(),
-                                passphrase: None,
-                                key_file: self.base_cfg.key_file.clone(),
-                                fast_boot: Some(snap.fast_boot),
-                                macos_version: Some(snap.macos_version.clone()),
-                                engine: entry.engine.clone().or_else(|| snap.default_engine.clone()),
-                                disk_bus: entry
-                                    .disk_bus
-                                    .clone()
-                                    .or_else(|| Some(snap.disk_bus.clone())),
-                                auto_unmount_host_conflicts: false,
-                            });
+                            let mut p = MountParams::default();
+                            p.target = entry.target.clone();
+                            p.mount_point = Some(mp.clone());
+                            p.read_only = Some(entry.read_only);
+                            p.ignore_permissions = Some(entry.ignore_permissions);
+                            p.puid = Some(snap.puid);
+                            p.pgid = Some(snap.pgid);
+                            p.volume = self.base_cfg.volume.clone();
+                            p.snapshot = entry.active_snapshot.clone();
+                            p.key_file = self.base_cfg.key_file.clone();
+                            p.fast_boot = Some(snap.fast_boot);
+                            p.macos_version = Some(snap.macos_version.clone());
+                            p.engine = entry.engine.clone().or_else(|| snap.default_engine.clone());
+                            p.disk_bus = entry
+                                .disk_bus
+                                .clone()
+                                .or_else(|| Some(snap.disk_bus.clone()));
+                            p.read_only_volumes = collect_ro_volume_selectors(&entry.volumes);
+                            saved.push(p);
                         }
                     }
                     state.save_sleep_mounts(saved).await;
@@ -4338,6 +4437,178 @@ impl MountController for LiveWebController {
             }
 
             Ok(slept_count)
+        })
+    }
+
+    fn set_volume_access(
+        &self,
+        params: SetVolumeAccessParams,
+    ) -> BoxFuture<'_, Result<SetVolumeAccessResult, WebControllerError>> {
+        Box::pin(async move {
+            let req_mount_id = params
+                .mount_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let req_dev = params
+                .device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let session = {
+                let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mid) = req_mount_id {
+                    map.get(mid).cloned().ok_or_else(|| {
+                        WebControllerError::NotFound(format!("未找到对应的挂载会话: {mid}"))
+                    })?
+                } else if let Some(ref dev) = req_dev {
+                    map.values()
+                        .find(|s| {
+                            let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                            e.phase == SessionPhase::Mounted
+                                && e.volumes
+                                    .iter()
+                                    .any(|v| volume_status_matches_selector(v, dev))
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            WebControllerError::NotFound(format!(
+                                "未找到包含分区 {dev} 的已挂载会话"
+                            ))
+                        })?
+                } else {
+                    let mounted: Vec<Arc<ManagedDiskSession>> = map
+                        .values()
+                        .filter(|s| {
+                            s.entry.read().unwrap_or_else(|e| e.into_inner()).phase
+                                == SessionPhase::Mounted
+                        })
+                        .cloned()
+                        .collect();
+                    match mounted.len() {
+                        1 => mounted.into_iter().next().unwrap(),
+                        0 => {
+                            return Err(WebControllerError::NotFound(
+                                "当前没有已挂载的硬盘会话".to_string(),
+                            ));
+                        }
+                        _ => {
+                            return Err(WebControllerError::BadRequest(
+                                "当前挂载了多块硬盘，请指定 mount_id 或 device".to_string(),
+                            ));
+                        }
+                    }
+                }
+            };
+
+            let is_native_ro = session
+                .ro_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            let (mount_id, target_vol, vol_locked) = {
+                let e = session.entry.read().unwrap_or_else(|e| e.into_inner());
+                if e.phase != SessionPhase::Mounted {
+                    return Err(WebControllerError::Conflict(format!(
+                        "当前硬盘处于 {:?} 状态，仅已挂载状态支持切换分区读写权限",
+                        e.phase
+                    )));
+                }
+                let target_idx = if let Some(vid) = params.vol_id {
+                    e.volumes.iter().position(|v| v.vol_id == vid)
+                } else if let Some(ref dev) = req_dev {
+                    e.volumes
+                        .iter()
+                        .position(|v| volume_status_matches_selector(v, dev))
+                } else if e.volumes.len() == 1 {
+                    Some(0)
+                } else {
+                    return Err(WebControllerError::BadRequest(
+                        "请指定要切换的分区 vol_id 或 device".to_string(),
+                    ));
+                };
+                let Some(idx) = target_idx else {
+                    return Err(WebControllerError::NotFound(
+                        "未找到匹配的目标分区".to_string(),
+                    ));
+                };
+                let vol = e.volumes[idx].clone();
+                let session_ro_locked = is_native_ro || e.read_only || e.active_snapshot.is_some();
+                let locked = session_ro_locked || !vol.can_toggle_read_only;
+                (e.mount_id.clone(), vol, locked)
+            };
+
+            if vol_locked {
+                if !params.read_only {
+                    return Err(WebControllerError::Conflict(
+                        "当前处于只读模式或该分区格式仅支持只读，固定为只读状态".to_string(),
+                    ));
+                }
+                return Ok(SetVolumeAccessResult {
+                    ok: true,
+                    mount_id,
+                    vol_id: target_vol.vol_id,
+                    device: target_vol.dev,
+                    name: target_vol.name,
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    message: "当前处于只读模式或该分区格式仅支持只读，固定为只读状态".to_string(),
+                });
+            }
+
+            let applied_ro = {
+                let fh_guard = session.fuse_handle.lock().await;
+                let Some(ref fh) = *fh_guard else {
+                    return Err(WebControllerError::Conflict(
+                        "当前挂载引擎不支持动态切换分区读写状态".to_string(),
+                    ));
+                };
+                fh.set_volume_read_only(target_vol.vol_id, params.read_only)
+                    .await
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        if msg.contains("只读")
+                            || msg.contains("不支持")
+                            || msg.contains("固定")
+                            || lower.contains("read-only")
+                            || lower.contains("read_only")
+                            || lower.contains("locked")
+                            || lower.contains("unsupported")
+                        {
+                            WebControllerError::Conflict(msg)
+                        } else {
+                            WebControllerError::Internal(msg)
+                        }
+                    })?
+            };
+
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(v) = e.volumes.iter_mut().find(|v| v.vol_id == target_vol.vol_id) {
+                    v.read_only = applied_ro;
+                }
+            }
+            self.sync_snapshot_from_sessions().await;
+
+            let message = if applied_ro {
+                format!("分区 {} 已切换为只读", target_vol.name)
+            } else {
+                format!("分区 {} 已切换为读写", target_vol.name)
+            };
+            Ok(SetVolumeAccessResult {
+                ok: true,
+                mount_id,
+                vol_id: target_vol.vol_id,
+                device: target_vol.dev,
+                name: target_vol.name,
+                read_only: applied_ro,
+                can_toggle_read_only: true,
+                message,
+            })
         })
     }
 }
@@ -4537,6 +4808,19 @@ impl FuseHandleLike for FuseSessionAdapter {
             .iter()
             .map(|v| (v.vol_id, v.mount_subpath.clone()))
             .collect()
+    }
+
+    fn set_volume_read_only(
+        &self,
+        vol_id: u32,
+        read_only: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, LifecycleError>> + Send + '_>> {
+        Box::pin(async move {
+            self.handle
+                .set_volume_read_only(vol_id, read_only)
+                .await
+                .map_err(|e| LifecycleError::FuseMount(e.to_string()))
+        })
     }
 }
 
@@ -5392,4 +5676,75 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn resolve_guest_volume_partition_index_and_ro_selector_match_accurately() {
+        let containers = vec![
+            anymacfs_proto::control::ApfsContainerInfo {
+                container_dev: "disk3".into(),
+                uuid: "CONT-3".into(),
+                physical_store: "disk2s3".into(),
+                capacity_bytes: 100,
+                free_bytes: 50,
+                volumes: vec![],
+            },
+            anymacfs_proto::control::ApfsContainerInfo {
+                container_dev: "disk10".into(),
+                uuid: "CONT-10".into(),
+                physical_store: "disk10s2".into(),
+                capacity_bytes: 100,
+                free_bytes: 50,
+                volumes: vec![],
+            },
+        ];
+
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "disk2s4"),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "/dev/rdisk2s2"),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "disk3s1"),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "disk3"),
+            Some(3)
+        );
+        // Prevent prefix collision: disk1 must not match disk10s1/disk10s2.
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk1", &containers, "disk10s1"),
+            None
+        );
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "disk2s2a"),
+            None
+        );
+        assert_eq!(
+            resolve_guest_volume_partition_index("disk2", &containers, "disk9s1"),
+            None
+        );
+
+        let vol = anymacfs_proto::control::MountedVolume {
+            vol_id: 7,
+            name: "WorkData".into(),
+            uuid: "ABCD-1234".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            dev_id: "disk3s2".into(),
+            guest_mount_path: "/Volumes/WorkData".into(),
+            capacity_bytes: 1000,
+            free_bytes: 500,
+            block_size: 4096,
+            read_only: false,
+        };
+        assert!(volume_matches_ro_selector(&vol, &["  DISK3S2  ".into()]));
+        assert!(volume_matches_ro_selector(&vol, &["/dev/rdisk3s2".into()]));
+        assert!(volume_matches_ro_selector(&vol, &["abcd-1234".into()]));
+        assert!(volume_matches_ro_selector(&vol, &["WorkData".into()]));
+        assert!(!volume_matches_ro_selector(&vol, &["workdata".into()]));
+        assert!(!volume_matches_ro_selector(&vol, &["   ".into(), "disk3s1".into()]));
+    }
 }

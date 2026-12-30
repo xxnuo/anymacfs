@@ -222,6 +222,8 @@ pub struct MountedVolumeStatus {
     pub mount_subpath: String,
     pub capacity_bytes: u64,
     pub free_bytes: u64,
+    #[serde(default)]
+    pub can_toggle_read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,8 +449,37 @@ pub struct MountRequest {
     pub disk_bus: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_partitions: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_volumes: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_unmount_host_conflicts: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetVolumeAccessRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vol_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetVolumeAccessResponse {
+    pub ok: bool,
+    pub mount_id: String,
+    pub vol_id: u32,
+    pub device: String,
+    pub name: String,
+    pub read_only: bool,
+    pub can_toggle_read_only: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,7 +874,7 @@ mod tests {
         assert_eq!(partial.phase, SessionPhase::Idle);
         assert!(partial.mounts.is_empty());
 
-        // MountRequest omits None/false optional fields and roundtrips cleanly.
+        // MountRequest omits None/false/empty optional fields and roundtrips cleanly.
         let req = MountRequest {
             target: "/tmp/test.dmg".into(),
             read_only: Some(true),
@@ -856,10 +887,56 @@ mod tests {
         assert_eq!(req_val["read_only"], true);
         assert_eq!(req_val["engine"], "native");
         assert!(req_val.get("passphrase").is_none());
+        assert!(req_val.get("read_only_partitions").is_none());
+        assert!(req_val.get("read_only_volumes").is_none());
         assert!(req_val.get("auto_unmount_host_conflicts").is_none());
         let req_back: MountRequest = serde_json::from_value(req_val).unwrap();
         assert_eq!(req_back.target, req.target);
         assert_eq!(req_back.engine, req.engine);
+
+        let rw_req = MountRequest {
+            target: "/dev/sdb".into(),
+            read_only: Some(false),
+            engine: Some("vm".into()),
+            read_only_partitions: vec![2, 4],
+            read_only_volumes: vec!["disk4s2".into()],
+            ..Default::default()
+        };
+        let rw_val = serde_json::to_value(&rw_req).unwrap();
+        assert_eq!(rw_val["read_only_partitions"], serde_json::json!([2, 4]));
+        assert_eq!(
+            rw_val["read_only_volumes"],
+            serde_json::json!(["disk4s2"])
+        );
+        let rw_back: MountRequest = serde_json::from_value(rw_val).unwrap();
+        assert_eq!(rw_back.read_only_partitions, vec![2, 4]);
+        assert_eq!(rw_back.read_only_volumes, vec!["disk4s2"]);
+
+        let access_req = SetVolumeAccessRequest {
+            mount_id: Some("m-1".into()),
+            vol_id: Some(2),
+            device: Some("disk4s2".into()),
+            read_only: true,
+        };
+        let access_val = serde_json::to_value(&access_req).unwrap();
+        assert_eq!(access_val["mount_id"], "m-1");
+        assert_eq!(access_val["vol_id"], 2);
+        assert_eq!(access_val["device"], "disk4s2");
+        assert_eq!(access_val["read_only"], true);
+
+        let access_resp = SetVolumeAccessResponse {
+            ok: true,
+            mount_id: "m-1".into(),
+            vol_id: 2,
+            device: "disk4s2".into(),
+            name: "Archive".into(),
+            read_only: true,
+            can_toggle_read_only: true,
+            message: "已将 Archive 设为只读".into(),
+        };
+        let access_json = serde_json::to_string(&access_resp).unwrap();
+        let access_back: SetVolumeAccessResponse = serde_json::from_str(&access_json).unwrap();
+        assert_eq!(access_back, access_resp);
     }
 
     #[test]
