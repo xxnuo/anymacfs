@@ -957,7 +957,7 @@ fn query_raw_disks_via_daemon() -> Option<Result<Vec<DiscoveredDisk>>> {
     let reply = client
         .call_sync(InProcessRequest {
             method: "GET".to_string(),
-            path_and_query: "/api/v1/disks?raw=1".to_string(),
+            path_and_query: "/api/v1/disks?raw=true".to_string(),
             body: Vec::new(),
         })
         .ok()?;

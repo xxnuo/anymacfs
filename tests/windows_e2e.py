@@ -2812,8 +2812,267 @@ finally:
         finally:
             subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
 
+    def case_daemon_unprivileged_medium_token_ipc() -> str:
+        """
+        Verifies Route 3 privileged daemon <-> genuinely unprivileged Medium-Integrity client
+        even on headless Windows sessions without explorer.exe:
+        1. Launches privileged `anymacfs-cli.exe daemon --socket <test_pipe>`.
+        2. Spawns a restricted Medium-Integrity non-admin child process (Administrators SIDs
+           disabled) and confirms direct raw open of PhysicalDrive0 fails with ERROR_ACCESS_DENIED.
+        3. Verifies unprivileged `anymacfs-cli.exe list --json` over `ANYMACFS_DAEMON_PIPE`
+           returns physical disks with `access_denied == False`.
+        4. Verifies unprivileged Named Pipe IPC mount with omitted `mount_point` resolves
+           `<user_profile>\\MacDrives\\<slug>` via `ImpersonateNamedPipeClient`, lists files,
+           unmounts cleanly, and leaves the daemon alive after client exit.
+        """
+        if not is_windows():
+            raise SkipTest("Windows Named Pipe token test requires Windows")
+        if not cfg.cli_path.is_file():
+            raise SkipTest(f"CLI binary not found: {cfg.cli_path}")
+        plain_img = cfg.images_dir / "apfs_plain.img"
+        if not plain_img.is_file():
+            raise SkipTest(f"Missing image: {plain_img}")
+
+        test_pipe = rf"\\.\pipe\io.anymacfs.e2e.unpriv.{os.getpid()}"
+        worker_py = cfg.work_dir / "unpriv_medium_worker.py"
+        worker_out = cfg.work_dir / "unpriv_medium_worker.log"
+        if worker_out.exists():
+            worker_out.unlink()
+
+        worker_code = rf'''
+import ctypes, json, os, struct, subprocess, sys, time
+from ctypes import wintypes
+
+CLI = {str(cfg.cli_path)!r}
+IMG = {str(plain_img)!r}
+PIPE = {test_pipe!r}
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+]
+kernel32.CreateFileW.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+# 1. Confirm direct raw disk open is denied under restricted Medium-Integrity token
+h = kernel32.CreateFileW(r"\\.\PhysicalDrive0", 0x80000000, 3, None, 3, 0, None)
+err = ctypes.get_last_error()
+if h != ctypes.c_void_p(-1).value and h is not None:
+    kernel32.CloseHandle(h)
+    raise AssertionError("Restricted token unexpectedly opened PhysicalDrive0 directly")
+assert err == 5, f"Expected ERROR_ACCESS_DENIED (5), got {{err}}"
+
+# 2. Unprivileged CLI list via ANYMACFS_DAEMON_PIPE
+env = os.environ.copy()
+env["ANYMACFS_DAEMON_PIPE"] = PIPE
+r = subprocess.run([CLI, "list", "--json"], capture_output=True, text=True, env=env, timeout=30)
+assert r.returncode == 0, f"CLI list failed (rc={{r.returncode}}): {{r.stderr}}"
+disks = json.loads(r.stdout)
+phys = [d for d in disks if "PhysicalDrive" in d.get("path", "")]
+assert len(phys) >= 1, f"Expected >=1 physical disk, got {{disks}}"
+denied = [d["path"] for d in phys if d.get("access_denied")]
+assert not denied, f"Physical disks reported access_denied via daemon: {{denied}}"
+
+# 3. Unprivileged Named Pipe IPC mount without mount_point -> <user_profile>\MacDrives\<slug>
+def ipc_call(req_id, method, path, body_obj=None):
+    body_bytes = json.dumps(body_obj).encode("utf-8") if body_obj is not None else b""
+    frame = json.dumps({{
+        "req_id": req_id,
+        "req": {{"method": method, "path_and_query": path, "body": list(body_bytes)}},
+    }}).encode("utf-8")
+    with open(PIPE, "r+b", buffering=0) as f:
+        f.write(struct.pack(">I", len(frame)) + frame)
+        hdr = f.read(4)
+        assert len(hdr) == 4
+        rlen = struct.unpack(">I", hdr)[0]
+        payload = b""
+        while len(payload) < rlen:
+            chunk = f.read(rlen - len(payload))
+            assert chunk
+            payload += chunk
+    rep = json.loads(payload.decode("utf-8"))["reply"]["Ok"]
+    return rep["status"], json.loads(bytes(rep["body"]).decode("utf-8"))
+
+st, mresp = ipc_call(1, "POST", "/api/v1/mount", {{"target": IMG, "engine": "native", "read_only": True}})
+assert st in (200, 202), f"mount failed: {{st}} {{mresp}}"
+mid = mresp["mount_id"]
+mounted_mp = None
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    _, snap = ipc_call(2, "GET", "/api/v1/status")
+    entries = [m for m in snap.get("mounts", []) if m.get("mount_id") == mid]
+    if entries and entries[0].get("phase") == "mounted":
+        mounted_mp = entries[0]["mount_point"]
+        break
+    if entries and entries[0].get("phase") == "error":
+        raise AssertionError(f"daemon mount error: {{entries[0]}}")
+    time.sleep(0.3)
+assert mounted_mp and "macdrives" in mounted_mp.lower() and "systemprofile" not in mounted_mp.lower(), f"bad mount_point: {{mounted_mp}}"
+entries = os.listdir(mounted_mp)
+assert len(entries) > 0
+ust, uresp = ipc_call(3, "POST", "/api/v1/unmount", {{"mount_id": mid, "force": False}})
+assert ust == 200 and uresp.get("ok") is True, f"unmount failed: {{ust}} {{uresp}}"
+print(json.dumps({{"phys_count": len(phys), "mount_point": mounted_mp, "entry_count": len(entries)}}))
+'''
+        worker_py.write_text(worker_code, encoding="utf-8")
+
+        daemon_env = os.environ.copy()
+        daemon_env["RUN_DIR"] = str(cfg.work_dir / "d-run")
+        daemon_proc = subprocess.Popen(
+            [
+                str(cfg.cli_path),
+                "daemon",
+                "--socket",
+                test_pipe,
+                "--cache-dir",
+                str(cfg.work_dir / "d-cache"),
+            ],
+            env=daemon_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            wintypes = ctypes.wintypes
+
+            kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+            kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+            ready = False
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if daemon_proc.poll() is not None:
+                    raise AssertionError(f"daemon exited early (rc={daemon_proc.returncode})")
+                if os.path.exists(test_pipe) or kernel32.WaitNamedPipeW(test_pipe, 200):
+                    ready = True
+                    break
+                time.sleep(0.2)
+            if not ready:
+                raise AssertionError(f"daemon pipe {test_pipe} not ready within 15s")
+
+            class SID_AND_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+            class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+                _fields_ = [("Label", SID_AND_ATTRIBUTES)]
+
+            class TOKEN_DEFAULT_DACL(ctypes.Structure):
+                _fields_ = [("DefaultDacl", ctypes.c_void_p)]
+
+            class STARTUPINFOW(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+                    ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+                    ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+                    ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+                    ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+                    ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+                ]
+
+            class PROCESS_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+                ]
+
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+            ]
+            advapi32.GetSecurityDescriptorDacl.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+            ]
+            advapi32.CreateRestrictedToken.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SID_AND_ATTRIBUTES),
+                wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.HANDLE),
+            ]
+            advapi32.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+            advapi32.CreateProcessAsUserW.argtypes = [
+                wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+            ]
+
+            h_tok = wintypes.HANDLE()
+            assert advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x008B, ctypes.byref(h_tok))
+            admin_sid = ctypes.c_void_p()
+            ladmin_sid = ctypes.c_void_p()
+            assert advapi32.ConvertStringSidToSidW("S-1-5-32-544", ctypes.byref(admin_sid))
+            assert advapi32.ConvertStringSidToSidW("S-1-5-114", ctypes.byref(ladmin_sid))
+            sids = (SID_AND_ATTRIBUTES * 2)()
+            sids[0].Sid = admin_sid
+            sids[1].Sid = ladmin_sid
+            rtok = wintypes.HANDLE()
+            assert advapi32.CreateRestrictedToken(h_tok, 1, 2, sids, 0, None, 0, None, ctypes.byref(rtok))
+
+            sd = ctypes.c_void_p()
+            assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;BU)", 1, ctypes.byref(sd), None
+            )
+            present = wintypes.BOOL()
+            p_dacl = ctypes.c_void_p()
+            defaulted = wintypes.BOOL()
+            assert advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(p_dacl), ctypes.byref(defaulted))
+            tdd = TOKEN_DEFAULT_DACL(p_dacl)
+            assert advapi32.SetTokenInformation(rtok, 6, ctypes.byref(tdd), ctypes.sizeof(tdd))
+
+            med_sid = ctypes.c_void_p()
+            assert advapi32.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(med_sid))
+            tml = TOKEN_MANDATORY_LABEL(SID_AND_ATTRIBUTES(med_sid, 0x20))
+            assert advapi32.SetTokenInformation(
+                rtok, 25, ctypes.byref(tml), ctypes.sizeof(TOKEN_MANDATORY_LABEL) + advapi32.GetLengthSid(med_sid)
+            )
+
+            cmd_str = f'cmd.exe /c ""{sys.executable}" "{worker_py}" > "{worker_out}" 2>&1"'
+            cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+            si = STARTUPINFOW()
+            si.cb = ctypes.sizeof(STARTUPINFOW)
+            pi = PROCESS_INFORMATION()
+            ok = advapi32.CreateProcessAsUserW(
+                rtok, None, cmd_buf, None, None, False, 0, None, None, ctypes.byref(si), ctypes.byref(pi)
+            )
+            err = ctypes.get_last_error()
+            kernel32.LocalFree(sd)
+            kernel32.CloseHandle(rtok)
+            kernel32.CloseHandle(h_tok)
+            if not ok:
+                raise AssertionError(f"CreateProcessAsUserW failed (err={err})")
+            kernel32.CloseHandle(pi.hThread)
+            kernel32.WaitForSingleObject(pi.hProcess, 60000)
+            rc = wintypes.DWORD(999)
+            kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(rc))
+            kernel32.CloseHandle(pi.hProcess)
+            out_txt = worker_out.read_text(encoding="utf-8", errors="replace").strip() if worker_out.is_file() else ""
+            if rc.value != 0:
+                raise AssertionError(f"Restricted Medium-Integrity worker failed (rc={rc.value}): {out_txt}")
+            if daemon_proc.poll() is not None:
+                raise AssertionError("Daemon exited when unprivileged client disconnected")
+            info = json.loads(out_txt.splitlines()[-1])
+            return (
+                f"phys_disks={info['phys_count']}(access_denied=False), "
+                f"mount={info['mount_point']}({info['entry_count']} entries), daemon_alive=True"
+            )
+        finally:
+            terminate_process_tree(daemon_proc, timeout=5.0)
+
     runner.run_case(
         "gui_smoke", "single_instance_and_clean_exit", case_gui_single_instance_and_clean_exit
+    )
+    runner.run_case(
+        "gui_smoke",
+        "daemon_unprivileged_medium_token_ipc",
+        case_daemon_unprivileged_medium_token_ipc,
     )
     runner.run_case(
         "gui_smoke",

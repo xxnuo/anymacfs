@@ -117,7 +117,8 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> Result<O
 fn serve_client_connection<S: Read + Write>(
     mut stream: S,
     engine: Arc<NativeEngineHandle>,
-    peer: DaemonPeerContext,
+    mut peer: Option<DaemonPeerContext>,
+    mut resolve_peer: impl FnMut(&S) -> DaemonPeerContext,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -129,7 +130,8 @@ fn serve_client_connection<S: Read + Write>(
                 break;
             }
         };
-        let reply = engine.call_in_process_with_peer_sync(frame.req, Some(peer.clone()));
+        let peer_ctx = peer.get_or_insert_with(|| resolve_peer(&stream)).clone();
+        let reply = engine.call_in_process_with_peer_sync(frame.req, Some(peer_ctx));
         let resp = DaemonResponseFrame {
             req_id: frame.req_id,
             reply: Ok(reply),
@@ -544,7 +546,13 @@ mod unix_daemon {
                 .name("anymacfs-daemon-client".to_string())
                 .spawn(move || {
                     let _ = stream.set_nonblocking(false);
-                    serve_client_connection(stream, eng, peer, st);
+                    serve_client_connection(
+                        stream,
+                        eng,
+                        Some(peer),
+                        |_| DaemonPeerContext::default(),
+                        st,
+                    );
                 });
         }
 
@@ -569,7 +577,8 @@ fn connect_client_conn(endpoint: &str) -> Result<ClientConn> {
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
     let wide: Vec<u16> = endpoint.encode_utf16().chain(std::iter::once(0)).collect();
-    for attempt in 0..3 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -585,13 +594,19 @@ fn connect_client_conn(endpoint: &str) -> Result<ClientConn> {
             return Ok(unsafe { fs::File::from_raw_handle(handle as _) });
         }
         let err = unsafe { GetLastError() };
-        if err == ERROR_PIPE_BUSY && attempt < 2 {
-            let _ = unsafe { WaitNamedPipeW(wide.as_ptr(), 1_000) };
-            continue;
+        if err == ERROR_PIPE_BUSY {
+            let now = std::time::Instant::now();
+            if now < deadline {
+                let wait_ms = (deadline - now).as_millis().clamp(1, 250) as u32;
+                if unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) } == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                continue;
+            }
+            bail!("打开命名管道 {endpoint} 超时 (ERROR_PIPE_BUSY)");
         }
         bail!("打开命名管道 {endpoint} 失败 (Win32 error={err})");
     }
-    bail!("打开命名管道 {endpoint} 超时 (ERROR_PIPE_BUSY)")
 }
 
 #[cfg(target_os = "windows")]
@@ -650,11 +665,16 @@ mod win_daemon {
     }
 
     impl PipeSecurityAttrs {
-        /// Protected DACL granting full control to `LocalSystem` (SY) and `Administrators` (BA),
-        /// and read/write access to interactive logged-on desktop users (`IU`).
-        fn interactive_users_pipe() -> Result<Self> {
+        /// Protected DACL granting full control to `LocalSystem` (`SY`) and `Administrators` (`BA`),
+        /// read/write access to local human user accounts (`INTERACTIVE` `IU` + `BUILTIN\Users` `BU`,
+        /// paired with `PIPE_REJECT_REMOTE_CLIENTS` to block remote SMB access and excluding
+        /// `LOCAL SERVICE` / `NETWORK SERVICE`), plus an explicit Medium Mandatory Integrity Label
+        /// (`S:(ML;;NW;;;ME)`) so Medium-Integrity desktop clients can connect to the Session 0
+        /// `LocalSystem` pipe while Low-Integrity/AppContainer sandboxes are rejected.
+        fn local_users_pipe() -> Result<Self> {
             const SDDL_REVISION_1: u32 = 1;
-            let sddl = to_wide_nul("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+            let sddl =
+                to_wide_nul("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;BU)S:(ML;;NW;;;ME)");
             let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -699,7 +719,7 @@ mod win_daemon {
         }
     }
 
-    fn resolve_pipe_peer_context(pipe: HANDLE) -> DaemonPeerContext {
+    pub(super) fn resolve_pipe_peer_context(pipe: HANDLE) -> DaemonPeerContext {
         if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
             return DaemonPeerContext::default();
         }
@@ -781,7 +801,7 @@ mod win_daemon {
         ready_tx: Option<std::sync::mpsc::Sender<()>>,
     ) -> Result<()> {
         let pipe_w = to_wide_nul(endpoint);
-        let sec = PipeSecurityAttrs::interactive_users_pipe()?;
+        let sec = PipeSecurityAttrs::local_users_pipe()?;
         let pipe_mode =
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
@@ -867,14 +887,21 @@ mod win_daemon {
                 break;
             }
 
-            let peer = resolve_pipe_peer_context(pipe);
+            // Defer ImpersonateNamedPipeClient until after the first client frame is read,
+            // since Win32 Named Pipes require at least one read before impersonation succeeds.
             let server_conn = OwnedPipeServer(pipe);
             let eng = Arc::clone(&engine);
             let st = Arc::clone(&stop);
             let _ = std::thread::Builder::new()
                 .name("anymacfs-daemon-client".to_string())
                 .spawn(move || {
-                    serve_client_connection(server_conn, eng, peer, st);
+                    serve_client_connection(
+                        server_conn,
+                        eng,
+                        None,
+                        |conn| resolve_pipe_peer_context(conn.0),
+                        st,
+                    );
                 });
         }
 
@@ -1281,11 +1308,86 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rep2.status, 200);
+        let raw_disks = client2
+            .call_sync(InProcessRequest {
+                method: "GET".into(),
+                path_and_query: "/api/v1/disks?raw=true".into(),
+                body: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(raw_disks.status, 200);
+        let _: Vec<crate::disk::DiscoveredDisk> =
+            serde_json::from_slice(&raw_disks.body).expect("parse raw DiscoveredDisk list");
         drop(client2);
 
         server.shutdown();
         #[cfg(unix)]
         assert!(!std::path::Path::new(&sock_path).exists());
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_pipe_impersonation_resolves_client_profile_after_first_read() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        let pipe_name = format!(r"\\.\pipe\io.anymacfs.imp.{}", std::process::id());
+        let pipe_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let server_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                2,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(server_pipe != INVALID_HANDLE_VALUE && !server_pipe.is_null());
+
+        let client_name = pipe_name.clone();
+        let client_thread = std::thread::spawn(move || {
+            let mut client = connect_client_conn(&client_name).expect("connect test pipe");
+            client.write_all(b"ping").expect("write byte");
+            client.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let _ = unsafe { ConnectNamedPipe(server_pipe, std::ptr::null_mut()) };
+        let mut buf = [0u8; 4];
+        {
+            use std::os::windows::io::FromRawHandle;
+            let mut f = unsafe { fs::File::from_raw_handle(server_pipe as _) };
+            f.read_exact(&mut buf).expect("server read first bytes");
+            let _ = f.as_raw_handle();
+            std::mem::forget(f);
+        }
+        assert_eq!(&buf, b"ping");
+
+        let peer = win_daemon::resolve_pipe_peer_context(server_pipe);
+        let base = peer
+            .default_mount_base
+            .expect("ImpersonateNamedPipeClient after read must resolve user MacDrives base");
+        assert!(
+            base.ends_with("MacDrives"),
+            "expected <profile>\\MacDrives, got {}",
+            base.display()
+        );
+
+        client_thread.join().unwrap();
+        unsafe {
+            let _ = DisconnectNamedPipe(server_pipe);
+            let _ = CloseHandle(server_pipe);
+        }
     }
 }
