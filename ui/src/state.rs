@@ -2262,10 +2262,27 @@ mod tests {
     fn normalize_local_open_path_handles_drive_letters_and_paths() {
         assert_eq!(AppStore::normalize_local_open_path("M:").as_deref(), Some(r"M:\"));
         assert_eq!(AppStore::normalize_local_open_path(r"M:\Vol").as_deref(), Some(r"M:\Vol"));
+        assert_eq!(AppStore::normalize_local_open_path("m:/Vol").as_deref(), Some("m:/Vol"));
+        #[cfg(unix)]
         assert_eq!(
             AppStore::normalize_local_open_path("/home/alice/MacDrives/Disk").as_deref(),
             Some("/home/alice/MacDrives/Disk")
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                AppStore::normalize_local_open_path("/home/alice/MacDrives/Disk"),
+                None
+            );
+            assert_eq!(
+                AppStore::normalize_local_open_path(r"C:\Users\alice\MacDrives\Disk").as_deref(),
+                Some(r"C:\Users\alice\MacDrives\Disk")
+            );
+            assert_eq!(
+                AppStore::normalize_local_open_path(r"\\server\share\Disk").as_deref(),
+                Some(r"\\server\share\Disk")
+            );
+        }
         assert_eq!(AppStore::normalize_local_open_path(""), None);
         assert_eq!(AppStore::normalize_local_open_path("relative/path"), None);
     }

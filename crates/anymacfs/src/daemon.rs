@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -114,11 +114,37 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> Result<O
     Ok(Some(msg))
 }
 
+fn request_uses_default_mount_base(req: &InProcessRequest) -> bool {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let path = req
+        .path_and_query
+        .split('?')
+        .next()
+        .unwrap_or(&req.path_and_query);
+    if path != "/api/v1/mount" {
+        return false;
+    }
+    if req.body.is_empty() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+        return false;
+    };
+    match val.get("mount_point") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn serve_client_connection<S: Read + Write>(
     mut stream: S,
     engine: Arc<NativeEngineHandle>,
     mut peer: Option<DaemonPeerContext>,
     mut resolve_peer: impl FnMut(&S) -> DaemonPeerContext,
+    mut prepare_peer_for_req: impl FnMut(&S, &DaemonPeerContext, &InProcessRequest),
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -131,6 +157,7 @@ fn serve_client_connection<S: Read + Write>(
             }
         };
         let peer_ctx = peer.get_or_insert_with(|| resolve_peer(&stream)).clone();
+        prepare_peer_for_req(&stream, &peer_ctx, &frame.req);
         let reply = engine.call_in_process_with_peer_sync(frame.req, Some(peer_ctx));
         let resp = DaemonResponseFrame {
             req_id: frame.req_id,
@@ -551,6 +578,7 @@ mod unix_daemon {
                         eng,
                         Some(peer),
                         |_| DaemonPeerContext::default(),
+                        |_, _, _| {},
                         st,
                     );
                 });
@@ -748,10 +776,174 @@ mod win_daemon {
         {
             return DaemonPeerContext::default();
         }
+        let mac_drives = PathBuf::from(profile).join("MacDrives");
+        // Do NOT create `<profile>\MacDrives` eagerly during read-only handshake/status/list calls:
+        // an elevated admin probe (`TokenOwner = BUILTIN\Administrators`) would prematurely create
+        // `MacDrives` with Administrators ownership even when no default mount was requested.
         DaemonPeerContext {
             uid: None,
             gid: None,
-            default_mount_base: Some(PathBuf::from(profile).join("MacDrives")),
+            default_mount_base: Some(mac_drives),
+        }
+    }
+
+    fn query_token_sid_bytes(tok: HANDLE, info_class: i32) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Security::{
+            GetLengthSid, GetTokenInformation, IsValidSid, SID_AND_ATTRIBUTES,
+        };
+        let mut needed: u32 = 0;
+        unsafe {
+            let _ = GetTokenInformation(tok, info_class, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                tok,
+                info_class,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 || (needed as usize) < std::mem::size_of::<SID_AND_ATTRIBUTES>() {
+            return None;
+        }
+        // Both `TOKEN_USER` (1) and `TOKEN_OWNER` (4) begin with a `PSID` pointer at offset 0.
+        let psid = unsafe { *(buf.as_ptr().cast::<*mut std::ffi::c_void>()) };
+        if psid.is_null() || unsafe { IsValidSid(psid) } == 0 {
+            return None;
+        }
+        let len = unsafe { GetLengthSid(psid) } as usize;
+        if !(8..=68).contains(&len) {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(psid.cast::<u8>(), len) }.to_vec())
+    }
+
+    fn enable_process_privilege_best_effort(priv_name: &str) {
+        use windows_sys::Win32::Foundation::LUID;
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut tok,
+            )
+        } == 0
+            || tok.is_null()
+        {
+            return;
+        }
+        let name_w = to_wide_nul(priv_name);
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), name_w.as_ptr(), &mut luid) } != 0 {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            unsafe {
+                let _ = AdjustTokenPrivileges(
+                    tok,
+                    0,
+                    &tp,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        unsafe {
+            CloseHandle(tok);
+        }
+    }
+
+    fn set_path_owner_sid_best_effort(path: &Path, user_sid: &[u8]) {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SetNamedSecurityInfoW(
+                pObjectName: *mut u16,
+                ObjectType: i32,
+                SecurityInfo: u32,
+                psidOwner: *mut std::ffi::c_void,
+                psidGroup: *mut std::ffi::c_void,
+                pDacl: *mut std::ffi::c_void,
+                pSacl: *mut std::ffi::c_void,
+            ) -> u32;
+        }
+
+        const SE_FILE_OBJECT: i32 = 1;
+        const OWNER_SECURITY_INFORMATION: u32 = 1;
+        // Skip `NT AUTHORITY\SYSTEM` (`S-1-5-18`: revision=1, subauth_count=1, authority=5, rid=18).
+        const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        if user_sid == LOCAL_SYSTEM_SID {
+            return;
+        }
+
+        enable_process_privilege_best_effort("SeRestorePrivilege");
+        enable_process_privilege_best_effort("SeTakeOwnershipPrivilege");
+        let mut path_w = to_wide_nul(&path.to_string_lossy());
+        unsafe {
+            let _ = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                user_sid.as_ptr() as *mut std::ffi::c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Ensures `<profile>\MacDrives` exists right when a default-directory `POST /api/v1/mount`
+    /// arrives over the Named Pipe: creates it while impersonating the client (inheriting the
+    /// user profile's DACL) and ensures its Owner SID matches the client's `TokenUser` SID
+    /// (rather than `NT AUTHORITY\SYSTEM` or split-token `BUILTIN\Administrators`).
+    pub(super) fn ensure_pipe_peer_mount_base(pipe: HANDLE, mac_drives: &Path) {
+        if mac_drives.exists() {
+            return;
+        }
+        let mut user_sid: Option<Vec<u8>> = None;
+        let mut owner_sid: Option<Vec<u8>> = None;
+        let created = {
+            if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+                return;
+            }
+            let _revert = RevertImpersonationGuard;
+            let mut tok: HANDLE = std::ptr::null_mut();
+            if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut tok) } != 0
+                && !tok.is_null()
+            {
+                // TokenUser = 1, TokenOwner = 4
+                user_sid = query_token_sid_bytes(tok, 1);
+                owner_sid = query_token_sid_bytes(tok, 4);
+                unsafe {
+                    CloseHandle(tok);
+                }
+            }
+            !mac_drives.exists() && fs::create_dir_all(mac_drives).is_ok()
+        };
+        if created {
+            if let Some(ref u_sid) = user_sid {
+                if owner_sid.as_deref() != Some(u_sid.as_slice()) {
+                    set_path_owner_sid_best_effort(mac_drives, u_sid);
+                }
+            }
         }
     }
 
@@ -900,6 +1092,13 @@ mod win_daemon {
                         eng,
                         None,
                         |conn| resolve_pipe_peer_context(conn.0),
+                        |conn, peer_ctx, req| {
+                            if request_uses_default_mount_base(req) {
+                                if let Some(ref base) = peer_ctx.default_mount_base {
+                                    ensure_pipe_peer_mount_base(conn.0, base);
+                                }
+                            }
+                        },
                         st,
                     );
                 });
@@ -1326,6 +1525,40 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
     }
 
+    #[test]
+    fn request_uses_default_mount_base_filters_readonly_and_explicit_mountpoint() {
+        assert!(!request_uses_default_mount_base(&InProcessRequest {
+            method: "GET".into(),
+            path_and_query: "/api/v1/health".into(),
+            body: Vec::new(),
+        }));
+        assert!(!request_uses_default_mount_base(&InProcessRequest {
+            method: "GET".into(),
+            path_and_query: "/api/v1/status".into(),
+            body: Vec::new(),
+        }));
+        assert!(!request_uses_default_mount_base(&InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: br#"{"target":"a.img","mount_point":"W:"}"#.to_vec(),
+        }));
+        assert!(request_uses_default_mount_base(&InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: br#"{"target":"a.img"}"#.to_vec(),
+        }));
+        assert!(request_uses_default_mount_base(&InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: br#"{"target":"a.img","mount_point":null}"#.to_vec(),
+        }));
+        assert!(request_uses_default_mount_base(&InProcessRequest {
+            method: "POST".into(),
+            path_and_query: "/api/v1/mount".into(),
+            body: br#"{"target":"a.img","mount_point":"  "}"#.to_vec(),
+        }));
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_pipe_impersonation_resolves_client_profile_after_first_read() {
@@ -1383,6 +1616,18 @@ mod tests {
             "expected <profile>\\MacDrives, got {}",
             base.display()
         );
+        let sandbox_base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("imp-macdrives-{}", std::process::id()))
+            .join("MacDrives");
+        let _ = fs::remove_dir_all(sandbox_base.parent().unwrap());
+        win_daemon::ensure_pipe_peer_mount_base(server_pipe, &sandbox_base);
+        assert!(
+            sandbox_base.is_dir(),
+            "expected ensure_pipe_peer_mount_base to create directory: {}",
+            sandbox_base.display()
+        );
+        let _ = fs::remove_dir_all(sandbox_base.parent().unwrap());
 
         client_thread.join().unwrap();
         unsafe {

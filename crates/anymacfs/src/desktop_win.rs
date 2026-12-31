@@ -167,13 +167,23 @@ pub fn open_in_desktop_session(target: &str) -> Result<(), String> {
         .map_err(|code| format!("ShellExecuteExW(open, {target}) failed with error {code}"))
 }
 
-/// Best-effort focus/restore the current process's real, ALREADY-VISIBLE main UI window.
-/// Never calls `ShowWindow` on hidden `nsh` host windows (which carry `WS_EX_NOREDIRECTIONBITMAP`
-/// and render solid white if forcibly shown).
+/// Best-effort focus/restore the current process's real, ALREADY-VISIBLE top-level main UI window.
+///
+/// Never calls `ShowWindow` on invisible `nsh` host windows (`IsWindowVisible(hwnd) == 0`).
+/// Note: `nsh >= 0.11.1` renders its visible DirectComposition main window with
+/// `WS_EX_NOREDIRECTIONBITMAP`, so we filter strictly by process ID, visibility, unowned
+/// top-level status, non-trivial bounds (or iconic state), and exact window title.
 pub fn focus_own_visible_main_window(title: &str) -> bool {
     const SW_RESTORE: i32 = 9;
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+    const GW_OWNER: u32 = 4;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -184,7 +194,8 @@ pub fn focus_own_visible_main_window(title: &str) -> bool {
         fn GetWindowThreadProcessId(hWnd: *mut std::ffi::c_void, lpdwProcessId: *mut u32) -> u32;
         fn IsWindowVisible(hWnd: *mut std::ffi::c_void) -> i32;
         fn IsIconic(hWnd: *mut std::ffi::c_void) -> i32;
-        fn GetWindowLongW(hWnd: *mut std::ffi::c_void, nIndex: i32) -> i32;
+        fn GetWindow(hWnd: *mut std::ffi::c_void, uCmd: u32) -> *mut std::ffi::c_void;
+        fn GetWindowRect(hWnd: *mut std::ffi::c_void, lpRect: *mut Rect) -> i32;
         fn GetWindowTextW(hWnd: *mut std::ffi::c_void, lpString: *mut u16, nMaxCount: i32) -> i32;
         fn ShowWindow(hWnd: *mut std::ffi::c_void, nCmdShow: i32) -> i32;
         fn SetForegroundWindow(hWnd: *mut std::ffi::c_void) -> i32;
@@ -206,9 +217,22 @@ pub fn focus_own_visible_main_window(title: &str) -> bool {
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
-        let exstyle = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-        if (exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0 {
+        if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
             return 1;
+        }
+        if unsafe { IsIconic(hwnd) } == 0 {
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                return 1;
+            }
+            if (rect.right - rect.left) <= 100 || (rect.bottom - rect.top) <= 100 {
+                return 1;
+            }
         }
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };

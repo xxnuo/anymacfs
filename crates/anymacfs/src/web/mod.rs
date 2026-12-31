@@ -273,7 +273,7 @@ impl Drop for UnlockParams {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnmountParams {
     #[serde(default)]
     pub mount_id: Option<String>,

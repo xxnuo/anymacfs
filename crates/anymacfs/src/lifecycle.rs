@@ -1875,16 +1875,81 @@ pub fn ctrl_sock_path(cfg: &RuntimeConfig) -> PathBuf {
     cfg.run_dir.join("ctrl.sock")
 }
 
+pub fn has_explicit_run_dir() -> bool {
+    std::env::var("RUN_DIR")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn system_ctrl_sock_fallback() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("AnyMacFS")
+            .join("run")
+            .join("ctrl.sock")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("/run/anymacfs/ctrl.sock")
+    }
+}
+
 pub fn resolve_existing_ctrl_sock(cfg: &RuntimeConfig) -> PathBuf {
     let primary = ctrl_sock_path(cfg);
-    if primary.exists() {
+    if primary.exists() || has_explicit_run_dir() {
         return primary;
     }
-    let fallback = PathBuf::from("/run/anymacfs/ctrl.sock");
+    let fallback = system_ctrl_sock_fallback();
     if fallback.exists() {
         return fallback;
     }
     primary
+}
+
+/// Normalizes a CLI mount point or target query for exact cross-platform comparison
+/// (unifying Windows `M:`, `M:\`, `m:/`, `\\?\`, `\\.\PhysicalDriveN`, case, and trailing slashes).
+pub fn normalize_cli_mount_query(raw: &str, is_windows: bool) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+    if is_windows {
+        let lower_check = s.to_ascii_lowercase();
+        if let Some(rest) = lower_check
+            .strip_prefix(r"\\.\physicaldrive")
+            .or_else(|| lower_check.strip_prefix(r"\\?\physicaldrive"))
+            .or_else(|| lower_check.strip_prefix("//./physicaldrive"))
+            .or_else(|| lower_check.strip_prefix("//?/physicaldrive"))
+        {
+            return format!("//./physicaldrive{}", rest.trim_end_matches(['\\', '/']));
+        }
+        if lower_check.starts_with(r"\\?\unc\") {
+            s = format!(r"\\{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        s = s.replace('\\', "/");
+        let bytes = s.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            s.push('/');
+        }
+        while s.len() > 1 && s.ends_with('/') {
+            if s.len() == 3 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+                break;
+            }
+            s.pop();
+        }
+        s.to_lowercase()
+    } else {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
 }
 
 pub struct CtrlSockServer {
@@ -2010,11 +2075,21 @@ fn target_or_mount_matches(status: &CtrlStatusResponse, filter: &str) -> bool {
     if f.is_empty() {
         return true;
     }
-    if status.mount_point.to_string_lossy() == f {
+    let is_win = cfg!(target_os = "windows");
+    let norm_f = normalize_cli_mount_query(f, is_win);
+    let mp_str = status.mount_point.to_string_lossy();
+    if mp_str == f || (!norm_f.is_empty() && normalize_cli_mount_query(&mp_str, is_win) == norm_f) {
         return true;
     }
-    if status.target.as_deref() == Some(f) {
-        return true;
+    if let Some(ref t) = status.target {
+        if t == f || (!norm_f.is_empty() && normalize_cli_mount_query(t, is_win) == norm_f) {
+            return true;
+        }
+        if let (Ok(canon_f), Ok(canon_t)) = (fs::canonicalize(f), fs::canonicalize(t)) {
+            if canon_f == canon_t {
+                return true;
+            }
+        }
     }
     if let (Ok(canon_f), Ok(canon_mp)) = (fs::canonicalize(f), fs::canonicalize(&status.mount_point)) {
         if canon_f == canon_mp {

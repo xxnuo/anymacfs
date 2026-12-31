@@ -710,6 +710,11 @@ mod imp {
     pub type FnFspFileSystemDelete = unsafe extern "C" fn(FileSystem: *mut FSP_FILE_SYSTEM);
     pub type FnFspFileSystemSetMountPoint =
         unsafe extern "C" fn(FileSystem: *mut FSP_FILE_SYSTEM, MountPoint: *mut u16) -> NTSTATUS;
+    pub type FnFspFileSystemSetMountPointEx = unsafe extern "C" fn(
+        FileSystem: *mut FSP_FILE_SYSTEM,
+        MountPoint: *mut u16,
+        SecurityDescriptor: *mut c_void,
+    ) -> NTSTATUS;
     pub type FnFspFileSystemRemoveMountPoint =
         unsafe extern "C" fn(FileSystem: *mut FSP_FILE_SYSTEM);
     pub type FnFspFileSystemStartDispatcher =
@@ -736,6 +741,7 @@ mod imp {
         pub fsp_file_system_create: FnFspFileSystemCreate,
         pub fsp_file_system_delete: FnFspFileSystemDelete,
         pub fsp_file_system_set_mount_point: FnFspFileSystemSetMountPoint,
+        pub fsp_file_system_set_mount_point_ex: Option<FnFspFileSystemSetMountPointEx>,
         pub fsp_file_system_remove_mount_point: FnFspFileSystemRemoveMountPoint,
         pub fsp_file_system_start_dispatcher: FnFspFileSystemStartDispatcher,
         pub fsp_file_system_stop_dispatcher: FnFspFileSystemStopDispatcher,
@@ -801,6 +807,8 @@ mod imp {
                     unsafe { resolve_proc(module, c"FspFileSystemDelete")? };
                 let fsp_file_system_set_mount_point: FnFspFileSystemSetMountPoint =
                     unsafe { resolve_proc(module, c"FspFileSystemSetMountPoint")? };
+                let fsp_file_system_set_mount_point_ex: Option<FnFspFileSystemSetMountPointEx> =
+                    unsafe { resolve_proc(module, c"FspFileSystemSetMountPointEx").ok() };
                 let fsp_file_system_remove_mount_point: FnFspFileSystemRemoveMountPoint =
                     unsafe { resolve_proc(module, c"FspFileSystemRemoveMountPoint")? };
                 let fsp_file_system_start_dispatcher: FnFspFileSystemStartDispatcher =
@@ -825,6 +833,7 @@ mod imp {
                     fsp_file_system_create,
                     fsp_file_system_delete,
                     fsp_file_system_set_mount_point,
+                    fsp_file_system_set_mount_point_ex,
                     fsp_file_system_remove_mount_point,
                     fsp_file_system_start_dispatcher,
                     fsp_file_system_stop_dispatcher,
@@ -846,6 +855,29 @@ mod imp {
 
         pub fn dll_path(&self) -> &Path {
             &self.dll_path
+        }
+
+        /// Sets the mount point for `fs_ptr`, passing `security_descriptor` via
+        /// `FspFileSystemSetMountPointEx` when available in the loaded WinFsp DLL and
+        /// seamlessly falling back to `FspFileSystemSetMountPoint` on older DLLs.
+        ///
+        /// # Safety
+        /// `fs_ptr` and `mount_point` must be valid pointers accepted by WinFsp.
+        #[inline]
+        pub unsafe fn set_mount_point_with_sd(
+            &self,
+            fs_ptr: *mut FSP_FILE_SYSTEM,
+            mount_point: *mut u16,
+            security_descriptor: Option<&[u8]>,
+        ) -> NTSTATUS {
+            if let (Some(set_ex), Some(sd)) = (
+                self.fsp_file_system_set_mount_point_ex,
+                security_descriptor.filter(|b| !b.is_empty()),
+            ) {
+                unsafe { set_ex(fs_ptr, mount_point, sd.as_ptr() as *mut c_void) }
+            } else {
+                unsafe { (self.fsp_file_system_set_mount_point)(fs_ptr, mount_point) }
+            }
         }
 
         /// Returns the originating Windows process ID for the current WinFsp callback thread,

@@ -783,24 +783,63 @@ class E2EConfig:
 
 def run_module_cargo(cfg: E2EConfig, runner: TestRunner) -> None:
     print("\n=== Module: cargo ===", flush=True)
+    # Disable full DWARF/PDB debuginfo generation during E2E test builds so linking large UI/workspace
+    # test binaries on 16 GiB Windows hosts does not balloon linker RAM by multi-GB PDBs and trigger
+    # heavy pagefile thrashing.
+    no_debug_cfg = [
+        "--config",
+        "profile.test.debug=0",
+        "--config",
+        "profile.dev.debug=0",
+    ]
     commands: list[tuple[str, list[str]]] = [
         (
             "workspace_lib_bins",
-            ["cargo", "test", "--workspace", "--lib", "--bins", "--", "--test-threads=1"],
+            [
+                "cargo",
+                "test",
+                *no_debug_cfg,
+                "--workspace",
+                "--lib",
+                "--bins",
+                "--",
+                "--test-threads=1",
+            ],
         ),
         (
             "anymacfs_dmg_tests",
-            ["cargo", "test", "-p", "anymacfs-dmg", "--test", "*", "--", "--test-threads=1"],
+            [
+                "cargo",
+                "test",
+                *no_debug_cfg,
+                "-p",
+                "anymacfs-dmg",
+                "--test",
+                "*",
+                "--",
+                "--test-threads=1",
+            ],
         ),
         (
             "anymacfs_ro_tests",
-            ["cargo", "test", "-p", "anymacfs-ro", "--test", "*", "--", "--test-threads=1"],
+            [
+                "cargo",
+                "test",
+                *no_debug_cfg,
+                "-p",
+                "anymacfs-ro",
+                "--test",
+                "*",
+                "--",
+                "--test-threads=1",
+            ],
         ),
         (
             "host_integration",
             [
                 "cargo",
                 "test",
+                *no_debug_cfg,
                 "-p",
                 "anymacfs",
                 "--test",
@@ -811,7 +850,15 @@ def run_module_cargo(cfg: E2EConfig, runner: TestRunner) -> None:
         ),
         (
             "ui_tests",
-            ["cargo", "test", "--manifest-path", "ui/Cargo.toml", "--", "--test-threads=1"],
+            [
+                "cargo",
+                "test",
+                *no_debug_cfg,
+                "--manifest-path",
+                "ui/Cargo.toml",
+                "--",
+                "--test-threads=1",
+            ],
         ),
     ]
 
@@ -825,7 +872,12 @@ def run_module_cargo(cfg: E2EConfig, runner: TestRunner) -> None:
                     raise AssertionError(
                         f"Command failed (rc={res.returncode}): {' '.join(c)}\n{tail_out}"
                     )
-                return f"rc=0 ({' '.join(c[:4])}...)"
+                brief = [
+                    tok
+                    for i, tok in enumerate(c)
+                    if tok != "--config" and (i == 0 or c[i - 1] != "--config")
+                ]
+                return f"rc=0 ({' '.join(brief[:4])}...)"
 
             return _run
 
@@ -1092,34 +1144,55 @@ def run_module_native_ro(cfg: E2EConfig, runner: TestRunner) -> None:
                 entries = os.listdir(drive_root)
                 assert_write_rejected(drive_root)
 
-                # Validate POST /api/v1/system/open-folder escape rejection without launching Explorer
+                # Validate POST /api/v1/system/open-folder escape rejection without launching Explorer.
+                # Even in Session 0 / headless SSH sessions, escape & existence checks MUST execute
+                # before the final `no_desktop_gui` guard.
                 open_notes: list[str] = []
                 for bad_path in (r"..\secret", r"C:\Windows", r"\\server\share"):
                     code, body = api.post(
                         "/api/v1/system/open-folder",
                         {"mount_id": mid, "path": bad_path},
                     )
-                    if code == 400 and body.get("error") == "no_desktop_gui":
-                        open_notes.append("headless_session")
-                        break
+                    if body.get("error") == "no_desktop_gui":
+                        raise AssertionError(
+                            f"open-folder short-circuited '{bad_path}' with no_desktop_gui before path escape check: {body}"
+                        )
                     if code not in (400, 403):
                         raise AssertionError(
                             f"open-folder should reject '{bad_path}' with 400/403, got {code}: {body}"
                         )
-                else:
-                    # Probe a non-existent relative subpath under `W:` so backend executes
-                    # normalize_mount_root_path("W:") -> canonicalize("W:\\") without opening Explorer.
-                    # Must return 404 with error="not_found" (NOT "mount_missing" / "invalid_path").
-                    code, body = api.post(
-                        "/api/v1/system/open-folder",
-                        {"mount_id": mid, "path": "/__e2e_nonexistent_probe_xyz__"},
+
+                # Probe a non-existent relative subpath under `W:` so backend executes
+                # normalize_mount_root_path("W:") -> canonicalize("W:\\") without opening Explorer.
+                # Must return 404 with error="not_found" (NOT "mount_missing" / "invalid_path" / "no_desktop_gui").
+                code, body = api.post(
+                    "/api/v1/system/open-folder",
+                    {"mount_id": mid, "path": "/__e2e_nonexistent_probe_xyz__"},
+                )
+                if code != 404 or body.get("error") != "not_found":
+                    raise AssertionError(
+                        f"Expected 404/not_found proving '{drive}' canonicalized to '{drive}\\', "
+                        f"got {code}: {body}"
                     )
-                    if code != 404 or body.get("error") != "not_found":
-                        raise AssertionError(
-                            f"Expected 404/not_found proving '{drive}' canonicalized to '{drive}\\', "
-                            f"got {code}: {body}"
+                open_notes.append("escape=400/403,drive_root_canon=ok")
+
+                # If the test runner (and thus the spawned WebServerHandle) is in Session 0,
+                # also verify a valid existing path hits the final `400 no_desktop_gui` guard
+                # without spawning any Session 0 explorer.exe.
+                if is_windows():
+                    cur_sid = wintypes.DWORD(999)
+                    _k32.ProcessIdToSessionId(_k32.GetCurrentProcessId(), ctypes.byref(cur_sid))
+                    if cur_sid.value == 0:
+                        s0_code, s0_body = api.post(
+                            "/api/v1/system/open-folder",
+                            {"mount_id": mid, "path": ""},
                         )
-                    open_notes.append("escape=400/403,drive_root_canon=ok")
+                        if s0_code != 400 or s0_body.get("error") != "no_desktop_gui":
+                            raise AssertionError(
+                                f"Expected Session 0 open-folder on valid root to return 400/no_desktop_gui, "
+                                f"got {s0_code}: {s0_body}"
+                            )
+                        open_notes.append("s0_valid_root=no_desktop_gui")
 
                 api.unmount_one(mid, stop_vm=False)
                 mid = None
@@ -2445,8 +2518,9 @@ def run_module_gui_smoke(cfg: E2EConfig, runner: TestRunner) -> None:
            token with `ANYMACFS_DAEMON_PIPE`) connects to the privileged daemon and returns
            physical disks with `access_denied == False`.
         3. Unprivileged `anymacfs.exe` (under explorer.exe token with `ANYMACFS_DAEMON_PIPE`)
-           renders a multi-color non-white UI window (never showing any hidden
-           WS_EX_NOREDIRECTIONBITMAP host window).
+           exposes strictly 1 visible top-level window (>100x100, proving the hidden host window
+           remains invisible) and renders a multi-color UI (`PrintWindow` distinct RGB >= 3,
+           never solid white or solid black).
         4. After closing window to tray (WM_CLOSE), launching a second unprivileged `anymacfs.exe`
            exits cleanly via single-instance guard and wakes the primary instance's real UI window.
         5. Terminating the unprivileged GUI process leaves the privileged daemon STILL alive
@@ -2459,9 +2533,14 @@ def run_module_gui_smoke(cfg: E2EConfig, runner: TestRunner) -> None:
         if not cfg.gui_path.is_file():
             raise SkipTest(f"GUI binary not found: {cfg.gui_path}")
 
-        # Check if an interactive explorer.exe exists (skip on headless CI without desktop)
+        # Check if an interactive non-Session-0 explorer.exe exists (skip on headless CI without desktop)
         exp_check = run_cmd(
-            ["powershell", "-NoProfile", "-Command", "(Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -First 1).Id"],
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 } | Select-Object -First 1).Id",
+            ],
             timeout=10.0,
         )
         if not exp_check.stdout.strip().isdigit():
@@ -2488,8 +2567,8 @@ LIST_ERR = {str(list_err_txt)!r}
 DAEMON_LOG = {str(daemon_log_txt)!r}
 TEST_PIPE = r"\\.\pipe\io.anymacfs.e2e." + str(os.getpid())
 
-WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 GWL_EXSTYLE = -20
+PW_RENDERFULLCONTENT = 2
 WM_CLOSE = 0x0010
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 CREATE_NO_WINDOW = 0x08000000
@@ -2553,12 +2632,13 @@ def sample_colors(hwnd, w, h):
     hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
     hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
     old = gdi32.SelectObject(hdc_mem, hbmp)
-    user32.PrintWindow(hwnd, hdc_mem, 2)
+    user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
     colors = {{}}
     for yy in range(40, max(41, h - 10), max(1, h // 10)):
         for xx in range(20, max(21, w - 20), max(1, w // 10)):
             c = gdi32.GetPixel(hdc_mem, xx, yy) & 0xffffff
-            colors[hex(c)] = colors.get(hex(c), 0) + 1
+            key = f"0x{{c:06x}}"
+            colors[key] = colors.get(key, 0) + 1
     gdi32.SelectObject(hdc_mem, old)
     gdi32.DeleteObject(hbmp)
     gdi32.DeleteDC(hdc_mem)
@@ -2572,15 +2652,29 @@ def assert_real_ui_window(target_pid, stage):
     while time.monotonic() < deadline:
         wins = get_visible_windows(target_pid)
         last_wins = wins
-        for hwnd, title, w, h, exstyle in wins:
-            if (exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0:
-                raise AssertionError(f"[{{stage}}] Hidden white host window became visible: hwnd={{hwnd}} exstyle={{hex(exstyle)}}")
+        if len(wins) > 1:
+            raise AssertionError(
+                f"[{{stage}}] Expected strictly 1 visible top-level window (>100x100) for pid={{target_pid}}, "
+                f"found {{len(wins)}} (hidden host window leaked?): {{wins}}"
+            )
+        if len(wins) == 1:
+            hwnd, title, w, h, exstyle = wins[0]
             colors = sample_colors(hwnd, w, h)
             last_colors = colors
-            if len(colors) >= 3 and not (len(colors) == 1 and "0xffffff" in colors):
-                return hwnd, len(colors)
+            ckeys = set(colors.keys())
+            if len(ckeys) >= 3 and ckeys != {{"0xffffff"}} and ckeys != {{"0x000000"}}:
+                recheck = get_visible_windows(target_pid)
+                if len(recheck) > 1:
+                    raise AssertionError(
+                        f"[{{stage}}] Extra visible top-level window (>100x100) appeared: {{recheck}}"
+                    )
+                if len(recheck) == 1:
+                    return hwnd, len(ckeys)
         time.sleep(0.3)
-    raise AssertionError(f"[{{stage}}] No valid non-white UI window for pid={{target_pid}}: wins={{last_wins}} colors={{last_colors}}")
+    raise AssertionError(
+        f"[{{stage}}] Expected strictly 1 visible multi-color UI window (distinct RGB >= 3, non-white/non-black) "
+        f"for pid={{target_pid}}: wins={{last_wins}} colors={{last_colors}}"
+    )
 
 class STARTUPINFO(ctypes.Structure):
     _fields_ = [
@@ -2610,16 +2704,31 @@ advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
 
 def spawn_as_explorer_cmd(cmd_line, extra_env=None, creation_flags=0):
     ps = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", "(Get-Process explorer | Select-Object -First 1).Id"],
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -ne 0 }} | Select-Object -First 1).Id",
+        ],
         capture_output=True, text=True, check=True,
     )
     exp_pid = int(ps.stdout.strip())
+    exp_sid = wintypes.DWORD(0)
+    assert kernel32.ProcessIdToSessionId(exp_pid, ctypes.byref(exp_sid)) and exp_sid.value != 0, (
+        f"Selected explorer.exe PID {{exp_pid}} is in invalid/Session 0 (sid={{exp_sid.value}})"
+    )
     hp = kernel32.OpenProcess(0x0400, False, exp_pid)
     assert hp, f"OpenProcess(explorer={{exp_pid}}) failed"
     tok = wintypes.HANDLE()
     assert advapi32.OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, ctypes.byref(tok))
     dup = wintypes.HANDLE()
     assert advapi32.DuplicateTokenEx(tok, 0x02000000, None, 2, 1, ctypes.byref(dup))
+    elev = wintypes.DWORD(1)
+    ret_len = wintypes.DWORD(0)
+    assert advapi32.GetTokenInformation(
+        dup, 20, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
+    ), f"GetTokenInformation(TokenElevation) failed: err={{ctypes.get_last_error()}}"
+    assert elev.value == 0, f"Expected unprivileged explorer.exe token (TokenIsElevated==0), got {{elev.value}}"
     si = STARTUPINFO()
     si.cb = ctypes.sizeof(STARTUPINFO)
     pi = PROCESS_INFORMATION()
@@ -2779,6 +2888,7 @@ finally:
 '''
         helper_py.write_text(helper_code, encoding="utf-8")
         task_name = "AnyMacFS_E2E_Session1GUI"
+        subprocess.run(["schtasks", "/End", "/TN", task_name], capture_output=True)
         subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
         try:
             cr = run_cmd(
@@ -2810,6 +2920,7 @@ finally:
                 f"daemon_survived_ui_exit={data['daemon_survived_ui_exit']}, 0 white-screen"
             )
         finally:
+            subprocess.run(["schtasks", "/End", "/TN", task_name], capture_output=True)
             subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
 
     def case_daemon_unprivileged_medium_token_ipc() -> str:

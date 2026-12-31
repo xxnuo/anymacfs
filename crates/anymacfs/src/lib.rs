@@ -4849,7 +4849,9 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
             match err.kind() {
                 std::io::ErrorKind::NotFound => bail!("目标设备或镜像不存在: {target}"),
                 std::io::ErrorKind::PermissionDenied => {
-                    bail!("无权访问物理磁盘 {target}（请以管理员身份运行）")
+                    bail!(
+                        "无权直接访问物理磁盘 {target}（请打开 AnyMacFS 桌面客户端挂载，或以管理员身份运行终端）"
+                    )
                 }
                 _ => {}
             }
@@ -4936,11 +4938,333 @@ async fn handle_mount(cfg: &RuntimeConfig) -> Result<()> {
     res.map_err(anyhow::Error::from)
 }
 
+fn web_snapshot_to_ctrl_status(snap: web::WebSessionSnapshot) -> CtrlStatusResponse {
+    CtrlStatusResponse {
+        phase: snap.phase,
+        pid: snap.pid,
+        target: snap.target,
+        mount_point: snap.mount_point,
+        read_only: snap.read_only,
+        ignore_permissions: snap.ignore_permissions,
+        puid: snap.puid,
+        pgid: snap.pgid,
+        macos_version: snap.macos_version,
+        engine: snap.engine,
+        disk_bus: snap.disk_bus,
+        network_mode: snap.network_mode,
+        mtu: snap.mtu,
+        fast_boot: snap.fast_boot,
+        active_snapshot: snap.active_snapshot,
+        stage: snap.stage,
+        stage_detail: snap.stage_detail,
+        stage_pct: snap.stage_pct,
+        volumes: snap.volumes,
+        mounts: snap.mounts,
+        stats: snap.stats,
+        error: snap.error,
+    }
+}
+
+pub(crate) fn daemon_mount_entry_matches_query(
+    entry: &MountedDiskEntry,
+    query: &str,
+    is_windows: bool,
+) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    if entry.mount_id == q
+        || entry.target == q
+        || (!entry.canon_target.is_empty() && entry.canon_target == q)
+    {
+        return true;
+    }
+
+    let norm_q = lifecycle::normalize_cli_mount_query(q, is_windows);
+    if norm_q.is_empty() {
+        return false;
+    }
+
+    if lifecycle::normalize_cli_mount_query(&entry.target, is_windows) == norm_q {
+        return true;
+    }
+    if !entry.canon_target.is_empty()
+        && lifecycle::normalize_cli_mount_query(&entry.canon_target, is_windows) == norm_q
+    {
+        return true;
+    }
+    let mp_str = entry.mount_point.to_string_lossy();
+    if mp_str == q || lifecycle::normalize_cli_mount_query(&mp_str, is_windows) == norm_q {
+        return true;
+    }
+
+    if let Ok(canon_q) = fs::canonicalize(q) {
+        if let Ok(canon_t) = fs::canonicalize(&entry.target) {
+            if canon_q == canon_t {
+                return true;
+            }
+        }
+        if let Ok(canon_mp) = fs::canonicalize(&entry.mount_point) {
+            if canon_q == canon_mp {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn query_status_via_daemon_endpoint(endpoint: &str) -> Result<Option<CtrlStatusResponse>> {
+    let Ok(client) = DaemonIpcClient::connect_endpoint(endpoint) else {
+        return Ok(None);
+    };
+    let reply = client
+        .call_sync(InProcessRequest {
+            method: "GET".to_string(),
+            path_and_query: "/api/v1/status".to_string(),
+            body: Vec::new(),
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if reply.status != 200 {
+        bail!(
+            "后台服务状态查询返回 HTTP {}: {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+    let snap: web::WebSessionSnapshot =
+        serde_json::from_slice(&reply.body).context("解析后台服务状态 JSON 失败")?;
+    Ok(Some(web_snapshot_to_ctrl_status(snap)))
+}
+
+fn extract_daemon_error_message(body: &[u8], status: u16) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return msg.to_string();
+        }
+    }
+    let raw = String::from_utf8_lossy(body).trim().to_string();
+    if raw.is_empty() {
+        format!("后台服务请求失败 (status={status})")
+    } else {
+        raw
+    }
+}
+
+fn trigger_unmount_via_daemon_endpoint(
+    endpoint: &str,
+    target_or_mount: Option<&str>,
+) -> Result<Option<CtrlUnmountResponse>> {
+    let Ok(client) = DaemonIpcClient::connect_endpoint(endpoint) else {
+        return Ok(None);
+    };
+
+    let filter_opt = target_or_mount.map(str::trim).filter(|s| !s.is_empty());
+    let unmount_requests: Vec<UnmountParams> = if let Some(filter) = filter_opt {
+        let st_reply = client
+            .call_sync(InProcessRequest {
+                method: "GET".to_string(),
+                path_and_query: "/api/v1/status".to_string(),
+                body: Vec::new(),
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if st_reply.status != 200 {
+            bail!(
+                "{}",
+                extract_daemon_error_message(&st_reply.body, st_reply.status)
+            );
+        }
+        let snap: web::WebSessionSnapshot =
+            serde_json::from_slice(&st_reply.body).context("解析后台服务状态 JSON 失败")?;
+        let is_windows = cfg!(target_os = "windows");
+        let matched_ids: Vec<String> = snap
+            .mounts
+            .iter()
+            .filter(|m| daemon_mount_entry_matches_query(m, filter, is_windows))
+            .map(|m| m.mount_id.clone())
+            .collect();
+
+        // CRITICAL SAFETY GUARD: Never send an empty `/api/v1/unmount` request when a specific
+        // target/mountpoint was requested and did not match, otherwise all mounted disks would be ejected!
+        if matched_ids.is_empty() {
+            if snap.mounts.is_empty() {
+                bail!("当前没有已挂载的磁盘（未找到匹配 '{filter}' 的挂载项）");
+            }
+            let active_desc: Vec<String> = snap
+                .mounts
+                .iter()
+                .map(|m| format!("{} -> {}", m.target, m.mount_point.display()))
+                .collect();
+            bail!(
+                "未找到匹配 '{filter}' 的已挂载磁盘（当前已挂载: {}）",
+                active_desc.join(", ")
+            );
+        }
+
+        matched_ids
+            .into_iter()
+            .map(|mid| UnmountParams {
+                mount_id: Some(mid),
+                target: None,
+                all: false,
+                force: false,
+                stop_vm: true,
+            })
+            .collect()
+    } else {
+        vec![UnmountParams {
+            mount_id: None,
+            target: None,
+            all: true,
+            force: false,
+            stop_vm: true,
+        }]
+    };
+
+    let mut warnings = Vec::new();
+    let mut last_msg = "安全弹出完成".to_string();
+    for params in unmount_requests {
+        let body = serde_json::to_vec(&params).context("序列化后台服务卸载请求失败")?;
+        let reply = client
+            .call_sync(InProcessRequest {
+                method: "POST".to_string(),
+                path_and_query: "/api/v1/unmount".to_string(),
+                body,
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if reply.status != 200 {
+            return Ok(Some(CtrlUnmountResponse {
+                ok: false,
+                message: extract_daemon_error_message(&reply.body, reply.status),
+                warnings,
+            }));
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&reply.body).context("解析后台服务卸载响应失败")?;
+        if let Some(arr) = val.get("warnings").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    warnings.push(s.to_string());
+                }
+            }
+        }
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            last_msg = msg.to_string();
+        }
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(Some(CtrlUnmountResponse {
+                ok: false,
+                message: last_msg,
+                warnings,
+            }));
+        }
+    }
+
+    Ok(Some(CtrlUnmountResponse {
+        ok: true,
+        message: last_msg,
+        warnings,
+    }))
+}
+
+async fn resolve_cli_status_with(
+    cfg: &RuntimeConfig,
+    explicit_run_dir: bool,
+    daemon_endpoint: Option<String>,
+) -> Result<CtrlStatusResponse> {
+    let sock_path = if explicit_run_dir {
+        ctrl_sock_path(cfg)
+    } else {
+        resolve_existing_ctrl_sock(cfg)
+    };
+    match query_status_via_sock(&sock_path).await {
+        Ok(st) => Ok(st),
+        Err(sock_err) => {
+            if explicit_run_dir {
+                return Err(anyhow::Error::from(sock_err));
+            }
+            if let Some(ep) = daemon_endpoint {
+                if let Some(st) =
+                    tokio::task::spawn_blocking(move || query_status_via_daemon_endpoint(&ep))
+                        .await
+                        .context("查询后台守护服务状态任务异常")??
+                {
+                    return Ok(st);
+                }
+            }
+            Err(anyhow::Error::from(sock_err))
+        }
+    }
+}
+
+async fn resolve_cli_unmount_with(
+    cfg: &RuntimeConfig,
+    target_or_mount: Option<&str>,
+    explicit_run_dir: bool,
+    daemon_endpoint: Option<String>,
+) -> Result<CtrlUnmountResponse> {
+    let sock_path = if explicit_run_dir {
+        ctrl_sock_path(cfg)
+    } else {
+        resolve_existing_ctrl_sock(cfg)
+    };
+    let has_specific_filter = target_or_mount
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    match trigger_unmount_via_sock(&sock_path, target_or_mount, false).await {
+        Ok(resp) if resp.ok => Ok(resp),
+        Ok(local_resp) => {
+            // Only fall through to the background daemon when the local foreground instance
+            // explicitly reported a target/mountpoint mismatch and RUN_DIR was not overridden.
+            if !explicit_run_dir
+                && has_specific_filter
+                && local_resp.message.starts_with("未找到匹配")
+            {
+                if let Some(ep) = daemon_endpoint {
+                    let filter_owned = target_or_mount.map(str::to_string);
+                    if let Some(daemon_resp) = tokio::task::spawn_blocking(move || {
+                        trigger_unmount_via_daemon_endpoint(&ep, filter_owned.as_deref())
+                    })
+                    .await
+                    .context("请求后台守护服务卸载任务异常")??
+                    {
+                        return Ok(daemon_resp);
+                    }
+                }
+            }
+            Ok(local_resp)
+        }
+        Err(sock_err) => {
+            if explicit_run_dir {
+                return Err(anyhow::Error::from(sock_err));
+            }
+            if let Some(ep) = daemon_endpoint {
+                let filter_owned = target_or_mount.map(str::to_string);
+                if let Some(daemon_resp) = tokio::task::spawn_blocking(move || {
+                    trigger_unmount_via_daemon_endpoint(&ep, filter_owned.as_deref())
+                })
+                .await
+                .context("请求后台守护服务卸载任务异常")??
+                {
+                    return Ok(daemon_resp);
+                }
+            }
+            Err(anyhow::Error::from(sock_err))
+        }
+    }
+}
+
 async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
-    let sock_path = resolve_existing_ctrl_sock(cfg);
-    let resp = trigger_unmount_via_sock(&sock_path, args.target_or_mount.as_deref(), false)
-        .await
-        .map_err(anyhow::Error::from)?;
+    let explicit_run_dir = lifecycle::has_explicit_run_dir();
+    let resp = resolve_cli_unmount_with(
+        cfg,
+        args.target_or_mount.as_deref(),
+        explicit_run_dir,
+        Some(default_daemon_endpoint()),
+    )
+    .await?;
 
     for w in &resp.warnings {
         warn!(warning = %w, "卸载警告");
@@ -4954,10 +5278,8 @@ async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
 }
 
 async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
-    let sock_path = resolve_existing_ctrl_sock(cfg);
-    let st = query_status_via_sock(&sock_path)
-        .await
-        .map_err(anyhow::Error::from)?;
+    let explicit_run_dir = lifecycle::has_explicit_run_dir();
+    let st = resolve_cli_status_with(cfg, explicit_run_dir, Some(default_daemon_endpoint())).await?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&st)?);
@@ -4998,6 +5320,20 @@ async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
     }
     if let Some(ref err) = st.error {
         println!("  最近错误: {err}");
+    }
+    if st.mounts.len() > 1 {
+        println!("  已挂载磁盘 ({} 个):", st.mounts.len());
+        for m in &st.mounts {
+            println!(
+                "    - [{}] {} -> {} ({}, engine={}, phase={:?})",
+                m.mount_id,
+                m.target,
+                m.mount_point.display(),
+                if m.read_only { "RO" } else { "RW" },
+                m.engine.as_deref().unwrap_or("-"),
+                m.phase,
+            );
+        }
     }
     println!("  已挂载卷 ({} 个):", st.volumes.len());
     for v in &st.volumes {
@@ -5746,5 +6082,254 @@ mod tests {
         assert!(volume_matches_ro_selector(&vol, &["WorkData".into()]));
         assert!(!volume_matches_ro_selector(&vol, &["workdata".into()]));
         assert!(!volume_matches_ro_selector(&vol, &["   ".into(), "disk3s1".into()]));
+    }
+
+    #[test]
+    fn daemon_mount_entry_query_matching_handles_windows_drives_dirs_and_devices() {
+        let drive_entry = MountedDiskEntry {
+            mount_id: "m-drive".into(),
+            canon_target: String::new(),
+            slot_serial: None,
+            engine: Some("vm".into()),
+            disk_bus: Some("virtio-blk".into()),
+            phase: SessionPhase::Mounted,
+            target: r"\\.\PhysicalDrive2".into(),
+            display_name: "PhysicalDrive2".into(),
+            mount_point: PathBuf::from(r"M:\"),
+            finder_root: "/PhysicalDrive2".into(),
+            host_usage_hint: None,
+            read_only: false,
+            ignore_permissions: true,
+            active_snapshot: None,
+            locked_devices: Vec::new(),
+            stage: None,
+            stage_detail: None,
+            stage_pct: None,
+            volumes: Vec::new(),
+            stats: IoStatsSnapshot::default(),
+            error: None,
+        };
+
+        for matching in [
+            "m-drive",
+            "M:",
+            r"M:\",
+            "m:/",
+            r"\\?\M:\",
+            r"\\.\PhysicalDrive2",
+            r"\\?\physicaldrive2",
+        ] {
+            assert!(
+                daemon_mount_entry_matches_query(&drive_entry, matching, true),
+                "expected Windows drive entry to match '{matching}'"
+            );
+        }
+        for non_matching in ["", "   ", "W:", r"M:\SubDir", r"\\.\PhysicalDrive20"] {
+            assert!(
+                !daemon_mount_entry_matches_query(&drive_entry, non_matching, true),
+                "expected Windows drive entry NOT to match '{non_matching}'"
+            );
+        }
+
+        let dir_entry = MountedDiskEntry {
+            mount_point: PathBuf::from(r"C:\Users\alice\MacDrives\MyDisk"),
+            target: r"C:\Images\test.img".into(),
+            ..drive_entry.clone()
+        };
+        assert!(daemon_mount_entry_matches_query(
+            &dir_entry,
+            r"c:\users\alice\macdrives\mydisk\",
+            true
+        ));
+        assert!(daemon_mount_entry_matches_query(
+            &dir_entry,
+            "C:/Images/TEST.img",
+            true
+        ));
+        assert!(!daemon_mount_entry_matches_query(
+            &dir_entry,
+            r"C:\Users\alice\MacDrives\MyDisk2",
+            true
+        ));
+
+        let unix_entry = MountedDiskEntry {
+            mount_point: PathBuf::from("/mnt/apfs"),
+            target: "/dev/sdb".into(),
+            ..drive_entry
+        };
+        assert!(daemon_mount_entry_matches_query(&unix_entry, "/mnt/apfs/", false));
+        assert!(daemon_mount_entry_matches_query(&unix_entry, "/dev/sdb", false));
+        assert!(!daemon_mount_entry_matches_query(&unix_entry, "/mnt/apfs2", false));
+    }
+
+    #[test]
+    fn cli_status_and_unmount_isolate_explicit_run_dir_and_prevent_accidental_eject_all() {
+        // Keep relative paths short under `.tmp/` so AF_UNIX `ctrl.sock` and `d.sock` stay well below SUN_LEN (108 bytes).
+        let sandbox = PathBuf::from(format!(".tmp/cfb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let d_cache = sandbox.join("dc");
+        let d_run = sandbox.join("dr");
+        let d_mnt = sandbox.join("dm");
+        let local_run = sandbox.join("lr");
+        let empty_run = sandbox.join("er");
+        for d in [&d_cache, &d_run, &d_mnt, &local_run, &empty_run] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        #[cfg(unix)]
+        let daemon_ep = sandbox.join("d.sock").to_string_lossy().into_owned();
+        #[cfg(target_os = "windows")]
+        let daemon_ep = format!(r"\\.\pipe\io.anymacfs.clifb.{}", std::process::id());
+
+        let engine = NativeEngineHandle::start_daemon_with_options(NativeEngineOptions {
+            cache_dir: Some(d_cache),
+            run_dir: Some(d_run),
+            mount_point: Some(d_mnt.clone()),
+            assets_dir: None,
+            idle_timeout_secs: Some(0),
+        })
+        .expect("start test daemon engine");
+
+        let mp_one = d_mnt.join("DiskOne");
+        let mp_two = d_mnt.join("DiskTwo");
+        // Populate two active mount entries in the daemon snapshot to verify status schema
+        // mapping, exact target/mountpoint matching, and protection against accidental eject-all.
+        {
+            let state = engine.state.clone();
+            let guard = engine.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = guard.runtime.as_ref().unwrap();
+            rt.block_on(async {
+                let mut snap = state.snapshot.write().await;
+                for (mid, tgt, mp) in [
+                    ("m-1", "/disks/one.img", mp_one.clone()),
+                    ("m-2", "/disks/two.img", mp_two.clone()),
+                ] {
+                    snap.mounts.push(MountedDiskEntry {
+                        mount_id: mid.into(),
+                        canon_target: tgt.into(),
+                        slot_serial: None,
+                        engine: Some("native".into()),
+                        disk_bus: Some("virtio-blk".into()),
+                        phase: SessionPhase::Mounted,
+                        target: tgt.into(),
+                        display_name: mid.into(),
+                        mount_point: mp,
+                        finder_root: format!("/{mid}"),
+                        host_usage_hint: None,
+                        read_only: true,
+                        ignore_permissions: true,
+                        active_snapshot: None,
+                        locked_devices: Vec::new(),
+                        stage: None,
+                        stage_detail: None,
+                        stage_pct: None,
+                        volumes: Vec::new(),
+                        stats: IoStatsSnapshot::default(),
+                        error: None,
+                    });
+                }
+                snap.recompute_aggregate_from_mounts(&state.config);
+            });
+        }
+
+        let mut server =
+            RunningDaemonServer::start_with_engine(daemon_ep.clone(), engine).expect("start daemon");
+
+        let test_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        test_rt.block_on(async {
+            let cli = Cli::try_parse_from(["anymacfs"]).unwrap();
+            let mut cfg_empty = RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+            cfg_empty.run_dir = empty_run.clone();
+
+            // 1. Iron Rule 1: Explicit RUN_DIR MUST NEVER fall back to the background daemon.
+            assert!(
+                resolve_cli_status_with(&cfg_empty, true, Some(daemon_ep.clone()))
+                    .await
+                    .is_err(),
+                "explicit RUN_DIR status must not leak to background daemon"
+            );
+            assert!(
+                resolve_cli_unmount_with(&cfg_empty, None, true, Some(daemon_ep.clone()))
+                    .await
+                    .is_err(),
+                "explicit RUN_DIR unmount must not leak to background daemon"
+            );
+
+            // 2. Iron Rule 2: Without explicit RUN_DIR and without local ctrl.sock,
+            // status falls back to daemon and maps cleanly to CtrlStatusResponse.
+            let st = resolve_cli_status_with(&cfg_empty, false, Some(daemon_ep.clone()))
+                .await
+                .expect("status via daemon fallback");
+            assert_eq!(st.phase, SessionPhase::Mounted);
+            assert_eq!(st.mounts.len(), 2);
+
+            // 3. Local active ctrl.sock takes priority over background daemon.
+            let mut cfg_local = cfg_empty.clone();
+            cfg_local.run_dir = local_run.clone();
+            cfg_local.target = Some("/disks/local-fg.img".into());
+            cfg_local.mount_point = sandbox.join("local-fg-mp");
+            let coord = ShutdownCoordinator::new(&cfg_local);
+            let mut local_sock =
+                CtrlSockServer::bind(ctrl_sock_path(&cfg_local), Arc::clone(&coord))
+                    .expect("bind local ctrl.sock");
+
+            let local_st = resolve_cli_status_with(&cfg_local, false, Some(daemon_ep.clone()))
+                .await
+                .expect("status prefers local ctrl.sock");
+            assert_eq!(local_st.target.as_deref(), Some("/disks/local-fg.img"));
+
+            // 4. Iron Rule 3: Non-matching target_or_mount MUST fail with error and NEVER
+            // eject m-1 or m-2 on the background daemon!
+            let miss_err = resolve_cli_unmount_with(
+                &cfg_empty,
+                Some("/definitely/unmounted/target"),
+                false,
+                Some(daemon_ep.clone()),
+            )
+            .await;
+            assert!(miss_err.is_err(), "non-matching unmount target must fail");
+            let st_after_miss =
+                resolve_cli_status_with(&cfg_empty, false, Some(daemon_ep.clone()))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                st_after_miss.mounts.len(),
+                2,
+                "non-matching unmount must not eject any daemon mount"
+            );
+
+            // 5. When local foreground ctrl.sock has a different target, specifying a daemon
+            // mount point falls through to the daemon and unmounts ONLY that matched mount_id.
+            let um_one = resolve_cli_unmount_with(
+                &cfg_local,
+                Some(&mp_one.to_string_lossy()),
+                false,
+                Some(daemon_ep.clone()),
+            )
+            .await
+            .expect("unmount specific daemon mount point");
+            assert!(um_one.ok);
+            assert!(
+                !coord.is_shutdown_requested(),
+                "local foreground mount must remain untouched"
+            );
+
+            let st_remaining =
+                resolve_cli_status_with(&cfg_empty, false, Some(daemon_ep.clone()))
+                    .await
+                    .unwrap();
+            assert_eq!(st_remaining.mounts.len(), 1);
+            assert_eq!(st_remaining.mounts[0].mount_id, "m-2");
+
+            local_sock.shutdown();
+        });
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&sandbox);
+        let _ = fs::remove_dir(".tmp");
     }
 }

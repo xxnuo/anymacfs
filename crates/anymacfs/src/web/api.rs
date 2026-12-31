@@ -2063,6 +2063,14 @@ pub async fn post_system_open_folder(
     State(state): State<WebAppState>,
     body: Bytes,
 ) -> Response {
+    handle_system_open_folder_inner(state, body, crate::config::has_desktop_gui_session()).await
+}
+
+async fn handle_system_open_folder_inner(
+    state: WebAppState,
+    body: Bytes,
+    has_gui_session: bool,
+) -> Response {
     let req: OpenFolderBody = if body.is_empty() {
         OpenFolderBody::default()
     } else {
@@ -2077,14 +2085,6 @@ pub async fn post_system_open_folder(
             }
         }
     };
-
-    if !crate::config::has_desktop_gui_session() {
-        return err_response(
-            StatusCode::BAD_REQUEST,
-            "no_desktop_gui",
-            "当前运行于无图形桌面或容器环境，无法打开系统文件管理器",
-        );
-    }
 
     let mount_id_opt = req
         .mount_id
@@ -2197,6 +2197,14 @@ pub async fn post_system_open_folder(
             );
         }
     };
+
+    if !has_gui_session {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "no_desktop_gui",
+            "当前运行于无图形桌面或后台服务会话，无法打开系统文件管理器",
+        );
+    }
 
     let path_for_open = open_path.clone();
     match tokio::task::spawn_blocking(move || {
@@ -2741,5 +2749,116 @@ mod tests {
             .expect("saved mount params");
         assert_eq!(saved.read_only_partitions, vec![2, 3]);
         assert_eq!(saved.read_only_volumes, vec!["UUID-RO", "disk3s2"]);
+    }
+
+    #[tokio::test]
+    async fn open_folder_validates_escape_and_existence_before_no_desktop_gui_check() {
+        let (_addr, state, _captured) = spawn_api_test_server(false).await;
+        let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("open-folder-order-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let mnt_root = sandbox.join("mnt");
+        let outside_dir = sandbox.join("outside");
+        std::fs::create_dir_all(mnt_root.join("Photos")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(mnt_root.join("Photos").join("img.jpg"), b"ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, mnt_root.join("escape_link")).unwrap();
+
+        let call_headless = |payload: serde_json::Value| {
+            let st = state.clone();
+            async move {
+                let resp = handle_system_open_folder_inner(
+                    st,
+                    Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                    false,
+                )
+                .await;
+                let code = resp.status();
+                let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                (code, json)
+            }
+        };
+
+        // 1. No active mount -> 409 not_mounted (not 400 no_desktop_gui).
+        let (code, body) = call_headless(serde_json::json!({})).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "not_mounted");
+
+        // Register an active mounted disk entry.
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.mounts.push(MountedDiskEntry {
+                mount_id: "m-open".into(),
+                canon_target: "/tmp/fake.img".into(),
+                slot_serial: None,
+                engine: Some("native".into()),
+                disk_bus: Some("virtio-blk".into()),
+                phase: SessionPhase::Mounted,
+                target: "/tmp/fake.img".into(),
+                display_name: "Disk".into(),
+                mount_point: mnt_root.clone(),
+                finder_root: "/Disk".into(),
+                host_usage_hint: None,
+                read_only: true,
+                ignore_permissions: true,
+                active_snapshot: None,
+                locked_devices: Vec::new(),
+                stage: None,
+                stage_detail: None,
+                stage_pct: None,
+                volumes: Vec::new(),
+                stats: IoStatsSnapshot::default(),
+                error: None,
+            });
+            snap.recompute_aggregate_from_mounts(&state.config);
+        }
+
+        // 2. Unknown mount_id -> 404 not_found.
+        let (code, body) =
+            call_headless(serde_json::json!({ "mount_id": "m-missing", "path": "" })).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "not_found");
+
+        // 3. Relative escape path -> 400 invalid_path even in headless / Session 0 mode.
+        let (code, body) =
+            call_headless(serde_json::json!({ "mount_id": "m-open", "path": "../secret" })).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_path");
+
+        // 4. Symlink escaping outside mount root -> 403 path_escape even in headless mode.
+        #[cfg(unix)]
+        {
+            let (code, body) = call_headless(
+                serde_json::json!({ "mount_id": "m-open", "path": "/Disk/escape_link" }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"], "path_escape");
+        }
+
+        // 5. Non-existent subpath -> 404 not_found even in headless / Session 0 mode.
+        let (code, body) = call_headless(
+            serde_json::json!({ "mount_id": "m-open", "path": "/Disk/__missing_probe__" }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "not_found");
+
+        // 6. Valid existing root / directory / file -> reaches final guard and returns 400 no_desktop_gui.
+        for valid_path in ["", "/Disk/Photos", "/Disk/Photos/img.jpg"] {
+            let (code, body) = call_headless(
+                serde_json::json!({ "mount_id": "m-open", "path": valid_path }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "path={valid_path}");
+            assert_eq!(body["error"], "no_desktop_gui", "path={valid_path}");
+        }
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

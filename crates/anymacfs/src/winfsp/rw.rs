@@ -2537,8 +2537,13 @@ fn mount_and_serve_blocking(
         (*fs_ptr).UserContext = session_ptr as *mut c_void;
     }
 
-    let mount_st =
-        unsafe { (lib.fsp_file_system_set_mount_point)(fs_ptr, mount_point_w.as_mut_ptr()) };
+    let mount_st = unsafe {
+        lib.set_mount_point_with_sd(
+            fs_ptr,
+            mount_point_w.as_mut_ptr(),
+            Some(&session_for_handle.sd_bytes),
+        )
+    };
     if !nt_success(mount_st) {
         unsafe {
             (lib.fsp_file_system_delete)(fs_ptr);

@@ -988,17 +988,33 @@ pub fn probe_whpx_available() -> bool {
     present
 }
 
-/// Returns `true` when running on a native desktop GUI session (X11/Wayland on Linux, always true on Windows).
+/// Returns `true` when running in an interactive desktop GUI session
+/// (X11/Wayland on Linux, non-Session-0 interactive user session on Windows).
 pub fn has_desktop_gui_session() -> bool {
     #[cfg(target_os = "windows")]
     {
-        true
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+        }
+
+        let mut session_id: u32 = 0;
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
+        is_windows_interactive_session(ok != 0, session_id)
     }
     #[cfg(not(target_os = "windows"))]
     {
         !is_container_env()
             && (env_nonempty("WAYLAND_DISPLAY").is_some() || env_nonempty("DISPLAY").is_some())
     }
+}
+
+#[inline]
+#[allow(dead_code)]
+const fn is_windows_interactive_session(query_succeeded: bool, session_id: u32) -> bool {
+    query_succeeded && session_id != 0
 }
 
 fn resolve_desktop_user_info<F, L, U>(
@@ -1826,5 +1842,27 @@ mod tests {
         };
         let cfg_auto = RuntimeConfig::from_env_and_cli(&cli_auto, Some(m_auto)).unwrap();
         assert_eq!(cfg_auto.engine, MountEngine::Auto);
+    }
+
+    #[test]
+    fn windows_interactive_session_classification_rejects_session_zero() {
+        assert!(!is_windows_interactive_session(false, 0));
+        assert!(!is_windows_interactive_session(false, 1));
+        assert!(!is_windows_interactive_session(true, 0));
+        assert!(is_windows_interactive_session(true, 1));
+        assert!(is_windows_interactive_session(true, 2));
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+            }
+            let mut sid: u32 = 0;
+            let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+            assert_ne!(ok, 0);
+            assert_eq!(has_desktop_gui_session(), sid != 0);
+        }
     }
 }
