@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -114,6 +114,7 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> Result<O
     Ok(Some(msg))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn request_uses_default_mount_base(req: &InProcessRequest) -> bool {
     if !req.method.eq_ignore_ascii_case("POST") {
         return false;
@@ -641,6 +642,7 @@ fn connect_client_conn(endpoint: &str) -> Result<ClientConn> {
 mod win_daemon {
     use super::*;
     use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE,

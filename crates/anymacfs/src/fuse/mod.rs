@@ -257,7 +257,6 @@ use crate::config::RuntimeConfig;
 /// and runtime dynamic toggling.
 #[derive(Debug)]
 pub struct VolumeAccessEntry {
-    pub vol_id: u32,
     pub forced_read_only: bool,
     dynamic_read_only: AtomicBool,
 }
@@ -281,7 +280,6 @@ impl VolumeAccessTable {
                 (
                     vol_id,
                     VolumeAccessEntry {
-                        vol_id,
                         forced_read_only: forced,
                         dynamic_read_only: AtomicBool::new(forced || initial_dynamic_ro),
                     },
@@ -294,6 +292,7 @@ impl VolumeAccessTable {
         })
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn from_volumes(
         disk_read_only: bool,
         volumes: &[anymacfs_proto::control::MountedVolume],
@@ -311,6 +310,7 @@ impl VolumeAccessTable {
         )
     }
 
+    #[cfg(test)]
     pub fn disk_read_only(&self) -> bool {
         self.disk_read_only
     }
@@ -476,6 +476,7 @@ impl FuseCounters {
 }
 
 /// Negotiated kernel FUSE protocol capabilities reported after `FUSE_INIT`.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FuseCapabilitiesInfo {
     pub proto_major: u32,

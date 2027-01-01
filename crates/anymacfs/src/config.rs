@@ -1191,6 +1191,7 @@ const fn is_windows_interactive_session(query_succeeded: bool, session_id: u32) 
     query_succeeded && session_id != 0
 }
 
+#[cfg(not(target_os = "windows"))]
 fn resolve_desktop_user_info<F, L, U>(
     euid: u32,
     get_env: &F,
@@ -1304,6 +1305,7 @@ fn resolve_default_id(
     Ok(current_id)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn resolve_default_cache_dir_with<F, L, U>(
     container_mode: bool,
     euid: u32,
@@ -1399,6 +1401,7 @@ where
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn lookup_passwd_home(username: &str, passwd_content: &str) -> Option<PathBuf> {
     for line in passwd_content.lines() {
         let trimmed = line.trim();
@@ -1418,6 +1421,7 @@ fn lookup_passwd_home(username: &str, passwd_content: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "windows"))]
 fn lookup_system_user_home(username: &str) -> Option<PathBuf> {
     if let Ok(content) = std::fs::read_to_string("/etc/passwd") {
         if let Some(dir) = lookup_passwd_home(username, &content) {
@@ -1432,6 +1436,7 @@ fn lookup_system_user_home(username: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn resolve_desktop_user_home<F, L>(euid: u32, get_env: &F, lookup_home: L) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
@@ -1441,6 +1446,7 @@ where
         .map(|(_, _, home)| home)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn resolve_default_mount_point_with<F, L>(
     container_mode: bool,
     euid: u32,
@@ -1511,6 +1517,7 @@ pub fn parse_ram_size_mib(raw: &str) -> Result<u64, ConfigError> {
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn default_cache_dir() -> PathBuf {
     let container_cache = Path::new("/cache");
     if container_cache.is_dir() {
@@ -1529,6 +1536,7 @@ fn default_assets_dir() -> PathBuf {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn default_run_dir() -> PathBuf {
     let sys_run = Path::new("/run");
     if sys_run.is_dir() && can_write_dir(sys_run) {
@@ -1538,6 +1546,7 @@ fn default_run_dir() -> PathBuf {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn can_write_dir(dir: &Path) -> bool {
     let probe = dir.join(format!(".anymacfs-probe-{}", std::process::id()));
     if std::fs::OpenOptions::new()

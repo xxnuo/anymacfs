@@ -25,8 +25,6 @@ use anymacfs_proto::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-#[cfg(target_os = "linux")]
-use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -1262,6 +1260,7 @@ impl PooledConn {
     }
 
     /// Whether this channel multiplexes many in-flight requests over one socket.
+    #[cfg(test)]
     pub fn is_multiplexed(&self) -> bool {
         self.mux.is_some()
     }
@@ -1503,6 +1502,7 @@ impl PooledConn {
     }
 
     /// Single-slice convenience wrapper over [`Self::call_vectored_into`].
+    #[cfg(any(target_os = "windows", test))]
     pub async fn call_into(
         &self,
         opcode: Opcode,

@@ -85,7 +85,6 @@ pub struct PrivateNetns {
     user_fd: Option<OwnedFd>,
     net_fd: OwnedFd,
     helper_pid: libc::pid_t,
-    pub rootless: bool,
     pub tap: NetnsTapInfo,
 }
 
@@ -482,7 +481,6 @@ impl PrivateNetns {
             user_fd,
             net_fd,
             helper_pid: pid,
-            rootless,
             tap,
         }))
     }
