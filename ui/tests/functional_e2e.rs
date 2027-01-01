@@ -16,7 +16,8 @@ use anymacfs_ui::backend::{
 use anymacfs_ui::types::{
     ApfsSnapshotInfo, DiskHealthInfo, DiskListResult, HostDiskInfo, HostPartitionInfo,
     HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot,
-    SessionPhase, SetVolumeAccessRequest, UnmountRequest, WebSessionSnapshot,
+    SessionPhase, SetVolumeAccessRequest, TimeMachineBackupEntry, TimeMachineTimelineResponse,
+    UnmountRequest, WebSessionSnapshot,
 };
 use anymacfs_ui::AnymacfsApp;
 use nsh_core::{Size as Viewport, platform::Os, prelude::*};
@@ -126,6 +127,8 @@ struct MockServerState {
     pref_ro_volumes_by_target: std::collections::BTreeMap<String, Vec<String>>,
     disk_health_by_device: std::collections::HashMap<String, DiskHealthInfo>,
     health_requests: Vec<(String, bool)>,
+    tm_timelines: std::collections::HashMap<String, TimeMachineTimelineResponse>,
+    tm_timeline_requests: Vec<(Option<String>, Option<String>)>,
 }
 
 struct StatefulFunctionalBackend {
@@ -262,6 +265,42 @@ impl NativeBackend for StatefulFunctionalBackend {
                     "snapshots": st.snapshots,
                 }),
             ));
+        }
+
+        if method == "GET" && path_and_query.starts_with("/api/v1/timemachine/timeline") {
+            let query = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut mount_id = None;
+            let mut device = None;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let val = v.replace("%2F", "/").replace("%2f", "/");
+                    if k == "mount_id" && !val.is_empty() {
+                        mount_id = Some(val);
+                    } else if k == "device" && !val.is_empty() {
+                        device = Some(val);
+                    }
+                }
+            }
+            st.tm_timeline_requests
+                .push((mount_id.clone(), device.clone()));
+            let key_full = format!(
+                "{}:{}",
+                mount_id.as_deref().unwrap_or(""),
+                device.as_deref().unwrap_or("")
+            );
+            let resp = st
+                .tm_timelines
+                .get(&key_full)
+                .or_else(|| mount_id.as_deref().and_then(|m| st.tm_timelines.get(m)))
+                .cloned()
+                .unwrap_or_else(|| TimeMachineTimelineResponse {
+                    ok: true,
+                    mount_id: mount_id.unwrap_or_default(),
+                    is_time_machine_volume: false,
+                    format: "none".to_owned(),
+                    ..Default::default()
+                });
+            return Ok(json_reply(200, serde_json::to_value(resp).unwrap()));
         }
 
         if method == "POST" && path_and_query == "/api/v1/snapshots/create" {
@@ -1975,4 +2014,278 @@ fn e2e_physical_disk_smart_health_card_refresh_and_image_exclusion() {
             st.health_requests
         );
     }
+}
+
+#[test]
+fn e2e_timemachine_apfs_timeline_filter_and_browse_snapshot() {
+    let _guard = BackendGuard::acquire();
+    let mut tm_map = std::collections::HashMap::new();
+    tm_map.insert(
+        "m-tm-apfs:disk4s1".to_owned(),
+        TimeMachineTimelineResponse {
+            ok: true,
+            mount_id: "m-tm-apfs".to_owned(),
+            volume_name: Some("Backups of MacBook".to_owned()),
+            is_time_machine_volume: true,
+            format: "apfs_snapshots".to_owned(),
+            active_snapshot: None,
+            machine_names: Vec::new(),
+            total_count: 2,
+            earliest_iso: Some("2026-12-25T09:15:00".to_owned()),
+            latest_iso: Some("2026-12-28T14:30:15".to_owned()),
+            entries: vec![
+                TimeMachineBackupEntry {
+                    id: "com.apple.TimeMachine.2026-12-28-143015.backup".to_owned(),
+                    kind: "apfs_backup".to_owned(),
+                    timestamp_iso: "2026-12-28T14:30:15".to_owned(),
+                    date_group: "2026-12-28".to_owned(),
+                    time_label: "14:30:15".to_owned(),
+                    machine_name: None,
+                    snapshot_name: Some(
+                        "com.apple.TimeMachine.2026-12-28-143015.backup".to_owned(),
+                    ),
+                    browse_path: None,
+                    dev: Some("disk4s1".to_owned()),
+                    xid: Some(808),
+                    uuid: Some("SNAP-1".to_owned()),
+                    purgeable: Some(false),
+                    is_latest: true,
+                    active: false,
+                },
+                TimeMachineBackupEntry {
+                    id: "com.apple.TimeMachine.2026-12-25-091500.local".to_owned(),
+                    kind: "apfs_local".to_owned(),
+                    timestamp_iso: "2026-12-25T09:15:00".to_owned(),
+                    date_group: "2026-12-25".to_owned(),
+                    time_label: "09:15:00".to_owned(),
+                    machine_name: None,
+                    snapshot_name: Some("com.apple.TimeMachine.2026-12-25-091500.local".to_owned()),
+                    browse_path: None,
+                    dev: Some("disk4s1".to_owned()),
+                    xid: Some(700),
+                    uuid: Some("SNAP-2".to_owned()),
+                    purgeable: Some(true),
+                    is_latest: false,
+                    active: false,
+                },
+            ],
+        },
+    );
+
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-tm-apfs".to_owned(),
+                display_name: "TimeMachineSSD".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/tm-apfs".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-tm-apfs".to_owned()),
+                    name: "Backups of MacBook".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    role: "Backup".to_owned(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 1_000_000_000_000,
+                    free_bytes: 400_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        tm_timelines: tm_map,
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(860.0)));
+    app.wait_for("text:时间机器备份时间线").unwrap();
+    app.wait_for("text:APFS 时间机器").unwrap();
+    app.wait_for("text:2 个备份点").unwrap();
+    app.wait_for("text:2026-12-28").unwrap();
+    app.wait_for("text:14:30:15").unwrap();
+    app.wait_for("text:2026-12-25").unwrap();
+    app.wait_for("text:09:15:00").unwrap();
+    assert!(
+        !app.screen().matches("text:APFS 快照").unwrap_or(false),
+        "generic APFS snapshots panel must stay hidden under native RO driver"
+    );
+
+    // Filter by kind: Local Snapshots
+    app.press("role:button[本地快照]").unwrap();
+    app.settle();
+    assert!(app.screen().matches("text:09:15:00").unwrap_or(false));
+    assert!(!app.screen().matches("text:14:30:15").unwrap_or(false));
+
+    // Switch back to All
+    app.press("role:button[全部]").unwrap();
+    app.wait_for("text:14:30:15").unwrap();
+
+    // Filter by date keyword and clear
+    app.type_text("text:按日期或时间过滤（如 2026-12-28）", "2026-12-28")
+        .unwrap();
+    app.settle();
+    assert!(app.screen().matches("text:14:30:15").unwrap_or(false));
+    assert!(!app.screen().matches("text:09:15:00").unwrap_or(false));
+    app.press("role:button[清空]").unwrap();
+    app.wait_for("text:09:15:00").unwrap();
+
+    // Click "浏览此时间点" on the first entry -> POST /api/v1/snapshots/mount
+    app.press("text:浏览此时间点 >> nth=0").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().snapshot_mount_calls.is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.snapshot_mount_calls,
+            vec![(
+                Some("disk4s1".to_owned()),
+                Some("com.apple.TimeMachine.2026-12-28-143015.backup".to_owned()),
+            )]
+        );
+    }
+    app.wait_for("text:当前浏览").unwrap();
+    app.wait_for("text:返回最新实时卷").unwrap();
+}
+
+#[test]
+fn e2e_timemachine_hfs_backupdb_machines_and_open_backup() {
+    let _guard = BackendGuard::acquire();
+    let mut tm_map = std::collections::HashMap::new();
+    tm_map.insert(
+        "m-tm-hfs:disk6s2".to_owned(),
+        TimeMachineTimelineResponse {
+            ok: true,
+            mount_id: "m-tm-hfs".to_owned(),
+            volume_name: Some("Time Machine Backups".to_owned()),
+            is_time_machine_volume: true,
+            format: "hfs_backupdb".to_owned(),
+            active_snapshot: None,
+            machine_names: vec!["Mac-Studio".to_owned(), "MacBook-Pro".to_owned()],
+            total_count: 2,
+            earliest_iso: Some("2026-12-25T22:10:05".to_owned()),
+            latest_iso: Some("2026-12-28T14:30:15".to_owned()),
+            entries: vec![
+                TimeMachineBackupEntry {
+                    id: "MacBook-Pro/2026-12-28-143015".to_owned(),
+                    kind: "hfs_backupdb".to_owned(),
+                    timestamp_iso: "2026-12-28T14:30:15".to_owned(),
+                    date_group: "2026-12-28".to_owned(),
+                    time_label: "14:30:15".to_owned(),
+                    machine_name: Some("MacBook-Pro".to_owned()),
+                    snapshot_name: None,
+                    browse_path: Some(
+                        "/mnt/hfs-tm/Backups.backupdb/MacBook-Pro/2026-12-28-143015".to_owned(),
+                    ),
+                    dev: None,
+                    xid: None,
+                    uuid: None,
+                    purgeable: None,
+                    is_latest: true,
+                    active: false,
+                },
+                TimeMachineBackupEntry {
+                    id: "Mac-Studio/2026-12-25-221005".to_owned(),
+                    kind: "hfs_backupdb".to_owned(),
+                    timestamp_iso: "2026-12-25T22:10:05".to_owned(),
+                    date_group: "2026-12-25".to_owned(),
+                    time_label: "22:10:05".to_owned(),
+                    machine_name: Some("Mac-Studio".to_owned()),
+                    snapshot_name: None,
+                    browse_path: Some(
+                        "/mnt/hfs-tm/Backups.backupdb/Mac-Studio/2026-12-25-221005".to_owned(),
+                    ),
+                    dev: None,
+                    xid: None,
+                    uuid: None,
+                    purgeable: None,
+                    is_latest: true,
+                    active: false,
+                },
+            ],
+        },
+    );
+
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-tm-hfs".to_owned(),
+                display_name: "LegacyTMDrive".to_owned(),
+                target: "/dev/sdc".to_owned(),
+                mount_point: "/mnt/hfs-tm".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-tm-hfs".to_owned()),
+                    name: "Time Machine Backups".to_owned(),
+                    dev: "disk6s2".to_owned(),
+                    fs_type: "hfs".to_owned(),
+                    role: String::new(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 2_000_000_000_000,
+                    free_bytes: 800_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        tm_timelines: tm_map,
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(860.0)));
+    app.wait_for("text:时间机器备份时间线").unwrap();
+    app.wait_for("text:HFS+ 时间机器").unwrap();
+    app.wait_for("role:button[全部设备]").unwrap();
+    app.wait_for("role:button[Mac-Studio]").unwrap();
+    app.wait_for("role:button[MacBook-Pro]").unwrap();
+    app.wait_for("text:14:30:15").unwrap();
+    app.wait_for("text:22:10:05").unwrap();
+
+    // Filter by machine name: Mac-Studio
+    app.press("role:button[Mac-Studio]").unwrap();
+    app.settle();
+    assert!(app.screen().matches("text:22:10:05").unwrap_or(false));
+    assert!(!app.screen().matches("text:14:30:15").unwrap_or(false));
+
+    // Switch back to All Macs and open first backup
+    app.press("role:button[全部设备]").unwrap();
+    app.wait_for("text:14:30:15").unwrap();
+    app.press("text:打开此备份 >> nth=0").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().opened_paths.is_empty() && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.opened_paths,
+        vec!["/mnt/hfs-tm/Backups.backupdb/MacBook-Pro/2026-12-28-143015".to_owned()]
+    );
 }

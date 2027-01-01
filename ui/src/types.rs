@@ -626,6 +626,49 @@ pub struct MountSnapshotResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TimeMachineBackupEntry {
+    pub id: String,
+    pub kind: String,
+    pub timestamp_iso: String,
+    pub date_group: String,
+    pub time_label: String,
+    pub machine_name: Option<String>,
+    pub snapshot_name: Option<String>,
+    pub browse_path: Option<String>,
+    pub dev: Option<String>,
+    pub xid: Option<u64>,
+    pub uuid: Option<String>,
+    pub purgeable: Option<bool>,
+    pub is_latest: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeMachineTimelineResponse {
+    pub ok: bool,
+    pub mount_id: String,
+    pub volume_name: Option<String>,
+    pub is_time_machine_volume: bool,
+    pub format: String,
+    pub active_snapshot: Option<String>,
+    pub machine_names: Vec<String>,
+    pub total_count: usize,
+    pub earliest_iso: Option<String>,
+    pub latest_iso: Option<String>,
+    pub entries: Vec<TimeMachineBackupEntry>,
+}
+
+pub fn is_backup_volume_role(role: &str) -> bool {
+    role.trim().eq_ignore_ascii_case("backup")
+}
+
+pub fn is_tm_snapshot_name(name: &str) -> bool {
+    name.trim().starts_with("com.apple.TimeMachine.")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IdleSettingsResponse {
     pub ok: bool,
     pub idle_timeout_secs: u64,

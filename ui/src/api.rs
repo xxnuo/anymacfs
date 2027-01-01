@@ -10,8 +10,8 @@ use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskHealthResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
     LogsResponse, MountRequest, MountResponse, MountSnapshotResponse, PreferencesResponse,
-    SetVolumeAccessRequest, SetVolumeAccessResponse, UnlockRequest, UnlockResponse,
-    UnmountRequest, UnmountResponse, UpdatePreferencesRequest, WebSessionSnapshot,
+    SetVolumeAccessRequest, SetVolumeAccessResponse, TimeMachineTimelineResponse, UnlockRequest,
+    UnlockResponse, UnmountRequest, UnmountResponse, UpdatePreferencesRequest, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -420,6 +420,26 @@ impl ApiClient {
             "snapshot_name": snapshot_name,
         });
         self.post_json("/api/v1/snapshots/mount", &body).await
+    }
+
+    pub async fn get_timemachine_timeline(
+        &self,
+        mount_id: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<TimeMachineTimelineResponse, ApiError> {
+        let mut params = Vec::new();
+        if let Some(mid) = mount_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("mount_id={}", url_encode_component(mid)));
+        }
+        if let Some(dev) = device.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("device={}", url_encode_component(dev)));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/timemachine/timeline".to_owned()
+        } else {
+            format!("/api/v1/timemachine/timeline?{}", params.join("&"))
+        };
+        self.get_json(&path).await
     }
 
     pub async fn post_idle_settings(

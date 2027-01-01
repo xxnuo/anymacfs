@@ -6,12 +6,13 @@ use crate::{
     state::{
         AppStore, SelectedItem, can_toggle_mounted_volume_ro,
         is_host_partition_format_forced_ro, is_host_partition_non_mountable, is_image_target,
-        is_readonly_image_extension, volume_key,
+        is_readonly_image_extension, tm_timeline_key, volume_key,
     },
     types::{
         ApfsSnapshotInfo, DiskHealthInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry,
-        MountedVolumeStatus, SessionPhase, engine_badge_label, format_bytes,
-        format_disk_size_decimal, is_native_engine, mount_mode_description,
+        MountedVolumeStatus, SessionPhase, TimeMachineBackupEntry, engine_badge_label,
+        format_bytes, format_disk_size_decimal, is_backup_volume_role, is_native_engine,
+        is_tm_snapshot_name, mount_mode_description,
     },
 };
 
@@ -1327,12 +1328,28 @@ fn mount_overview_tab(
                             .child(when(
                                 move || !volumes_memo.with(Vec::is_empty),
                                 move || {
+                                    let tm_candidate_vol = computed(move || {
+                                        entry_memo.with(|m| {
+                                            m.as_ref().and_then(|e| {
+                                                e.volumes
+                                                    .iter()
+                                                    .find(|v| is_backup_volume_role(&v.role))
+                                                    .or_else(|| e.volumes.first())
+                                                    .cloned()
+                                            })
+                                        })
+                                    });
                                     view()
                                         .w_full()
                                         .flex_col()
                                         .gap(px(tokens::SPACE_3))
                                         .child(disk_capacity_summary_card(store, entry_memo))
                                         .child(compact_volume_list_card(store, entry_memo))
+                                        .child(time_machine_timeline_panel(
+                                            store,
+                                            entry_memo,
+                                            tm_candidate_vol,
+                                        ))
                                         .child(disk_info_grid_card(store, entry_memo))
                                         .child(when(
                                             move || {
@@ -2502,11 +2519,1095 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                             ),
                                     ),
                             )
+                            .child(time_machine_timeline_panel(
+                                store,
+                                entry_memo,
+                                computed(move || Some(vol_sig.get())),
+                            ))
                             .child(apfs_snapshots_panel(store, entry_memo, vol_sig, is_ro_memo)),
                     ),
                 )
         }))
         .into_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TmKindFilter {
+    All,
+    ApfsBackup,
+    ApfsLocal,
+}
+
+fn compute_relative_open_subpath(browse_path: &str, mount_point: &str) -> Option<String> {
+    let bp = browse_path.trim().replace('\\', "/");
+    let mp = mount_point.trim().replace('\\', "/");
+    let mp_trimmed = mp.trim_end_matches('/');
+    if bp.is_empty() || mp_trimmed.is_empty() {
+        return None;
+    }
+    let rest = if cfg!(target_os = "windows") {
+        let bp_lower = bp.to_ascii_lowercase();
+        let mp_lower = mp_trimmed.to_ascii_lowercase();
+        if bp_lower == mp_lower {
+            ""
+        } else if bp_lower.starts_with(&mp_lower)
+            && bp.as_bytes().get(mp_trimmed.len()) == Some(&b'/')
+        {
+            &bp[mp_trimmed.len() + 1..]
+        } else {
+            return None;
+        }
+    } else if bp == mp_trimmed {
+        ""
+    } else if let Some(stripped) = bp.strip_prefix(mp_trimmed) {
+        stripped.strip_prefix('/')?
+    } else {
+        return None;
+    };
+    let clean = rest.trim_matches('/');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
+fn group_tm_entries_by_date(
+    entries: &[TimeMachineBackupEntry],
+    kind_filter: TmKindFilter,
+    machine_filter: Option<&str>,
+    query: &str,
+) -> Vec<(String, Vec<TimeMachineBackupEntry>)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut groups: Vec<(String, Vec<TimeMachineBackupEntry>)> = Vec::new();
+    for entry in entries {
+        match kind_filter {
+            TmKindFilter::All => {}
+            TmKindFilter::ApfsBackup if entry.kind != "apfs_backup" => continue,
+            TmKindFilter::ApfsLocal if entry.kind != "apfs_local" => continue,
+            _ => {}
+        }
+        if let Some(m_filter) = machine_filter
+            && entry.machine_name.as_deref() != Some(m_filter)
+        {
+            continue;
+        }
+        if !q.is_empty() {
+            let matches = entry.date_group.to_ascii_lowercase().contains(&q)
+                || entry.time_label.to_ascii_lowercase().contains(&q)
+                || entry.timestamp_iso.to_ascii_lowercase().contains(&q)
+                || entry
+                    .machine_name
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+                || entry
+                    .snapshot_name
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q));
+            if !matches {
+                continue;
+            }
+        }
+        if let Some(last) = groups.last_mut()
+            && last.0 == entry.date_group
+        {
+            last.1.push(entry.clone());
+        } else {
+            groups.push((entry.date_group.clone(), vec![entry.clone()]));
+        }
+    }
+    groups
+}
+
+fn time_machine_timeline_panel(
+    store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
+    vol_memo: Memo<Option<MountedVolumeStatus>>,
+) -> AnyElement {
+    let target_key_memo = computed(move || {
+        let Some(entry) = entry_memo.get() else {
+            return None;
+        };
+        if entry.phase != SessionPhase::Mounted || entry.mount_id.trim().is_empty() {
+            return None;
+        }
+        let dev = vol_memo
+            .with(|opt| opt.as_ref().map(|v| v.dev.trim().to_owned()))
+            .filter(|s| !s.is_empty());
+        Some((entry.mount_id, dev))
+    });
+
+    effect(move || {
+        if let Some((mid, dev)) = target_key_memo.get() {
+            store.fetch_timemachine_timeline(mid, dev, false);
+        }
+    });
+
+    let cache_key_memo = computed(move || {
+        target_key_memo
+            .get()
+            .map(|(mid, dev)| tm_timeline_key(&mid, dev.as_deref().unwrap_or("")))
+            .unwrap_or_default()
+    });
+    let timeline_memo = computed(move || {
+        let key = cache_key_memo.get();
+        if key.is_empty() {
+            return None;
+        }
+        store.tm_timelines.with(|m| m.get(&key).cloned())
+    });
+    let loading_memo = computed(move || {
+        let key = cache_key_memo.get();
+        !key.is_empty() && store.tm_loading.with(|s| s.contains(&key))
+    });
+    let active_snap_memo = computed(move || {
+        entry_memo.with(|m| m.as_ref().and_then(|e| e.active_snapshot.clone()))
+    });
+    let should_show = computed(move || {
+        let vol_is_backup = vol_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|v| is_backup_volume_role(&v.role))
+        });
+        let active_is_tm = active_snap_memo
+            .with(|opt| opt.as_deref().is_some_and(is_tm_snapshot_name));
+        let timeline_is_tm = timeline_memo
+            .with(|opt| opt.as_ref().is_some_and(|t| t.is_time_machine_volume));
+        vol_is_backup || active_is_tm || timeline_is_tm
+    });
+    let show_open = computed(move || {
+        store.is_desktop_native() || store.status.with(|s| s.desktop_gui)
+    });
+
+    let kind_filter = signal(TmKindFilter::All);
+    let machine_filter = signal(Option::<String>::None);
+    let search_query = signal(SharedString::default());
+    let snap_action_busy = signal(false);
+
+    let effective_format_memo = computed(move || {
+        if let Some(fmt) = timeline_memo.with(|opt| opt.as_ref().map(|t| t.format.clone()))
+            && fmt != "none"
+            && !fmt.is_empty()
+        {
+            return fmt;
+        }
+        let is_hfs = vol_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|v| v.fs_type.to_ascii_lowercase().contains("hfs"))
+        });
+        if is_hfs {
+            "hfs_backupdb".to_owned()
+        } else {
+            "apfs_snapshots".to_owned()
+        }
+    });
+
+    let grouped_entries_memo = computed(move || {
+        let entries = timeline_memo
+            .with(|opt| opt.as_ref().map(|t| t.entries.clone()))
+            .unwrap_or_default();
+        let kf = kind_filter.get();
+        let mf = machine_filter.get();
+        let q = search_query.get();
+        group_tm_entries_by_date(&entries, kf, mf.as_deref(), q.as_ref())
+    });
+
+    let switch_to_snapshot = move |dev_opt: Option<String>, snap_name: Option<String>| {
+        let (mid, return_ro) = entry_memo.with_untracked(|m| match m.as_ref() {
+            Some(e) => (e.mount_id.clone(), snapshot_return_is_ro(store, e)),
+            None => (String::new(), true),
+        });
+        if snap_action_busy.get_untracked() || store.is_target_busy(&mid) {
+            return;
+        }
+        if snap_name.is_some()
+            && let Some(e) = entry_memo.get_untracked()
+            && e.active_snapshot.is_none()
+        {
+            store.set_ro_preferred(e.target, e.read_only);
+        }
+        snap_action_busy.set(true);
+        let busy_key = store.begin_target_busy(&mid);
+        if busy_key.is_none() {
+            store.action_busy.set(true);
+        }
+        store.spawn_root(async move {
+            match store
+                .api
+                .post_snapshots_mount(dev_opt.as_deref(), snap_name.as_deref())
+                .await
+            {
+                Ok(resp) => {
+                    let lang = store.lang.get_untracked();
+                    let msg = if let Some(ref sn) = snap_name {
+                        i18n::snapshot_mounted_toast(lang, sn)
+                    } else if !resp.message.trim().is_empty() && resp.message.trim() != "switched" {
+                        i18n::localize_backend_text(lang, &resp.message)
+                    } else if return_ro {
+                        lang.pick(
+                            "正在切回实时只读卷",
+                            "Switching back to live read-only volume",
+                        )
+                        .to_owned()
+                    } else {
+                        lang.pick("正在切回实时可读写卷", "Switching back to live volume")
+                            .to_owned()
+                    };
+                    store.show_success(msg);
+                    store.refresh_all();
+                }
+                Err(err) => {
+                    store.show_error(err.display_localized(store.lang.get_untracked()));
+                }
+            }
+            if busy_key.is_some() {
+                store.end_target_busy(busy_key);
+            } else {
+                store.action_busy.set(false);
+            }
+            if snap_action_busy.try_get().is_some() {
+                snap_action_busy.set(false);
+            }
+        });
+    };
+
+    when(
+        move || should_show.get(),
+        move || {
+            wp::surface()
+                .level(wp::SurfaceLevel::Surface)
+                .bordered(true)
+                .w_full()
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(tokens::SPACE_3))
+                        // Top summary bar
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(tokens::SPACE_2))
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .min_w_0()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(tokens::SPACE_2))
+                                                .child(
+                                                    text(move || {
+                                                        store.lang.get().pick(
+                                                            "时间机器备份时间线",
+                                                            "Time Machine Timeline",
+                                                        )
+                                                    })
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                                )
+                                                .child(
+                                                    wp::badge(move || {
+                                                        i18n::tm_format_badge(
+                                                            store.lang.get(),
+                                                            &effective_format_memo.get(),
+                                                        )
+                                                    })
+                                                    .preserve_case(true)
+                                                    .variant(BadgeVariant::Info),
+                                                )
+                                                .child(when(
+                                                    move || timeline_memo.with(Option::is_some),
+                                                    move || {
+                                                        wp::badge(move || {
+                                                            let total = timeline_memo
+                                                                .with(|opt| {
+                                                                    opt.as_ref()
+                                                                        .map(|t| t.total_count)
+                                                                })
+                                                                .unwrap_or(0);
+                                                            i18n::tm_backup_count_label(
+                                                                store.lang.get(),
+                                                                total,
+                                                            )
+                                                        })
+                                                        .preserve_case(true)
+                                                        .variant(BadgeVariant::Default)
+                                                    },
+                                                )),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                timeline_memo.with(|opt| {
+                                                    opt.as_ref().is_some_and(|t| {
+                                                        t.earliest_iso.is_some()
+                                                            || t.latest_iso.is_some()
+                                                    })
+                                                })
+                                            },
+                                            move || {
+                                                text(move || {
+                                                    let lang = store.lang.get();
+                                                    timeline_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref().map(|t| {
+                                                                i18n::tm_time_span_summary(
+                                                                    lang,
+                                                                    t.earliest_iso.as_deref(),
+                                                                    t.latest_iso.as_deref(),
+                                                                )
+                                                            })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_size(px(tokens::TYPE_CAPTION))
+                                                .font_family(tokens::font_mono())
+                                                .tabular_nums()
+                                                .text_color(move || tokens::subtle())
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_2))
+                                        .child(when(
+                                            move || active_snap_memo.with(Option::is_some),
+                                            move || {
+                                                wp::button(move || {
+                                                    store.lang.get().pick(
+                                                        "返回最新实时卷",
+                                                        "Return to Latest Live Volume",
+                                                    )
+                                                })
+                                                .primary()
+                                                .small()
+                                                .disabled(move || {
+                                                    let target_busy = entry_memo.with(|m| {
+                                                        m.as_ref().is_some_and(|e| {
+                                                            store.is_target_busy(&e.mount_id)
+                                                        })
+                                                    });
+                                                    snap_action_busy.get() || target_busy
+                                                })
+                                                .on_press(move || {
+                                                    let dev = vol_memo
+                                                        .with_untracked(|opt| {
+                                                            opt.as_ref()
+                                                                .map(|v| v.dev.trim().to_owned())
+                                                        })
+                                                        .filter(|s| !s.is_empty());
+                                                    switch_to_snapshot(dev, None);
+                                                })
+                                            },
+                                        ))
+                                        .child(
+                                            wp::button(move || {
+                                                let lang = store.lang.get();
+                                                if loading_memo.get() {
+                                                    lang.pick("刷新中...", "Refreshing...")
+                                                } else {
+                                                    lang.pick("刷新时间线", "Refresh Timeline")
+                                                }
+                                            })
+                                            .secondary()
+                                            .small()
+                                            .disabled(move || loading_memo.get())
+                                            .on_press(move || {
+                                                if let Some((mid, dev)) =
+                                                    target_key_memo.get_untracked()
+                                                {
+                                                    store.fetch_timemachine_timeline(
+                                                        mid, dev, true,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                ),
+                        )
+                        // Filter bar
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(tokens::SPACE_2))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_1))
+                                        .child(when(
+                                            move || {
+                                                effective_format_memo.get() == "apfs_snapshots"
+                                            },
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(tokens::SPACE_1))
+                                                    .child(
+                                                        wp::button(move || {
+                                                            store.lang.get().pick("全部", "All")
+                                                        })
+                                                        .small()
+                                                        .variant(move || {
+                                                            if kind_filter.get()
+                                                                == TmKindFilter::All
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            }
+                                                        })
+                                                        .on_press(move || {
+                                                            kind_filter.set(TmKindFilter::All)
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        wp::button(move || {
+                                                            store.lang.get().pick(
+                                                                "完整备份",
+                                                                "Full Backups",
+                                                            )
+                                                        })
+                                                        .small()
+                                                        .variant(move || {
+                                                            if kind_filter.get()
+                                                                == TmKindFilter::ApfsBackup
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            }
+                                                        })
+                                                        .on_press(move || {
+                                                            kind_filter
+                                                                .set(TmKindFilter::ApfsBackup)
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        wp::button(move || {
+                                                            store.lang.get().pick(
+                                                                "本地快照",
+                                                                "Local Snapshots",
+                                                            )
+                                                        })
+                                                        .small()
+                                                        .variant(move || {
+                                                            if kind_filter.get()
+                                                                == TmKindFilter::ApfsLocal
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            }
+                                                        })
+                                                        .on_press(move || {
+                                                            kind_filter.set(TmKindFilter::ApfsLocal)
+                                                        }),
+                                                    )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                effective_format_memo.get() == "hfs_backupdb"
+                                                    && timeline_memo.with(|opt| {
+                                                        opt.as_ref().is_some_and(|t| {
+                                                            t.machine_names.len() > 1
+                                                        })
+                                                    })
+                                            },
+                                            move || {
+                                                let machines_memo = computed(move || {
+                                                    timeline_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref()
+                                                                .map(|t| t.machine_names.clone())
+                                                        })
+                                                        .unwrap_or_default()
+                                                });
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(tokens::SPACE_1))
+                                                    .child(
+                                                        wp::button(move || {
+                                                            store.lang.get().pick(
+                                                                "全部设备",
+                                                                "All Macs",
+                                                            )
+                                                        })
+                                                        .small()
+                                                        .variant(move || {
+                                                            if machine_filter.with(Option::is_none)
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            }
+                                                        })
+                                                        .on_press(move || {
+                                                            machine_filter.set(None)
+                                                        }),
+                                                    )
+                                                    .child(each(
+                                                        move || machines_memo.get(),
+                                                        |m: &String| m.clone(),
+                                                        move |mac_sig, _| {
+                                                            let m_press = mac_sig.get_untracked();
+                                                            wp::button(move || mac_sig.get())
+                                                                .small()
+                                                                .variant(move || {
+                                                                    if machine_filter.get()
+                                                                        == Some(mac_sig.get())
+                                                                    {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    }
+                                                                })
+                                                                .on_press(move || {
+                                                                    machine_filter
+                                                                        .set(Some(m_press.clone()))
+                                                                })
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                effective_format_memo.get() == "hfs_backupdb"
+                                                    && timeline_memo.with(|opt| {
+                                                        opt.as_ref().is_some_and(|t| {
+                                                            t.machine_names.len() == 1
+                                                        })
+                                                    })
+                                            },
+                                            move || {
+                                                wp::badge(move || {
+                                                    timeline_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref()
+                                                                .and_then(|t| {
+                                                                    t.machine_names.first().cloned()
+                                                                })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .preserve_case(true)
+                                                .variant(BadgeVariant::Default)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_1))
+                                        .min_w(px(210.0))
+                                        .child(
+                                            view().w(px(220.0)).child(
+                                                wp::input()
+                                                    .small()
+                                                    .placeholder(move || {
+                                                        Some(SharedString::from(
+                                                            store.lang.get().pick(
+                                                                "按日期或时间过滤（如 2026-12-28）",
+                                                                "Filter by date/time (e.g. 2026-12-28)",
+                                                            ),
+                                                        ))
+                                                    })
+                                                    .value(move || Some(search_query.get()))
+                                                    .on_change(move |v: &SharedString| {
+                                                        search_query.set(v.clone())
+                                                    }),
+                                            ),
+                                        )
+                                        .child(when(
+                                            move || !search_query.with(|q| q.trim().is_empty()),
+                                            move || {
+                                                wp::button(move || {
+                                                    store.lang.get().pick("清空", "Clear")
+                                                })
+                                                .secondary()
+                                                .small()
+                                                .on_press(move || {
+                                                    search_query.set(SharedString::default())
+                                                })
+                                            },
+                                        )),
+                                ),
+                        )
+                        // Loading state
+                        .child(when(
+                            move || loading_memo.get() && timeline_memo.with(Option::is_none),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(tokens::SPACE_2))
+                                    .child(wp::spinner().active(true).size(16.0))
+                                    .child(wp::caption(move || {
+                                        store.lang.get().pick(
+                                            "正在扫描时间机器备份时间线...",
+                                            "Scanning Time Machine timeline...",
+                                        )
+                                    }))
+                            },
+                        ))
+                        // Empty states
+                        .child(when(
+                            move || {
+                                !loading_memo.get()
+                                    && timeline_memo.with(|opt| {
+                                        opt.as_ref().is_some_and(|t| t.entries.is_empty())
+                                    })
+                            },
+                            move || {
+                                wp::caption(move || {
+                                    store.lang.get().pick(
+                                        "当前时间机器卷未发现可浏览的历史备份时间点。",
+                                        "No browsable Time Machine backup points found on this volume.",
+                                    )
+                                })
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                timeline_memo.with(|opt| {
+                                    opt.as_ref().is_some_and(|t| !t.entries.is_empty())
+                                }) && grouped_entries_memo.with(Vec::is_empty)
+                            },
+                            move || {
+                                wp::caption(move || {
+                                    store.lang.get().pick(
+                                        "没有符合当前筛选条件的备份时间点。",
+                                        "No backup points match the current filter.",
+                                    )
+                                })
+                            },
+                        ))
+                        // Date-grouped timeline list
+                        .child(
+                            view().w_full().flex_col().gap(px(tokens::SPACE_3)).child(each(
+                                move || grouped_entries_memo.get(),
+                                |(date, _): &(String, Vec<TimeMachineBackupEntry>)| date.clone(),
+                                move |group_sig, _| {
+                                    let date_header = computed(move || group_sig.get().0);
+                                    let day_items = computed(move || group_sig.get().1);
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(tokens::SPACE_2))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(tokens::SPACE_2))
+                                                .child(
+                                                    view()
+                                                        .w(px(8.0))
+                                                        .h(px(8.0))
+                                                        .bg(move || tokens::accent()),
+                                                )
+                                                .child(
+                                                    text(move || date_header.get())
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .font_family(tokens::font_mono())
+                                                        .tabular_nums()
+                                                        .text_color(move || tokens::foreground()),
+                                                )
+                                                .child(wp::caption(move || {
+                                                    i18n::tm_day_group_count(
+                                                        store.lang.get(),
+                                                        day_items.with(Vec::len),
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .pl(px(tokens::SPACE_3))
+                                                .border_l_1()
+                                                .border_color(move || tokens::border())
+                                                .flex_col()
+                                                .gap(px(tokens::SPACE_2))
+                                                .child(each(
+                                                    move || day_items.get(),
+                                                    |item: &TimeMachineBackupEntry| item.id.clone(),
+                                                    move |item_sig, _| {
+                                                        let is_hfs = computed(move || {
+                                                            item_sig.get().kind == "hfs_backupdb"
+                                                        });
+                                                        let is_active = computed(move || {
+                                                            let it = item_sig.get();
+                                                            if let Some(ref sn) = it.snapshot_name {
+                                                                active_snap_memo.with(|a| {
+                                                                    a.as_deref() == Some(sn.as_str())
+                                                                })
+                                                            } else {
+                                                                it.active
+                                                            }
+                                                        });
+                                                        let meta_line = computed(move || {
+                                                            let it = item_sig.get();
+                                                            let mut parts = Vec::new();
+                                                            if let Some(ref mac) = it.machine_name
+                                                                && !mac.trim().is_empty()
+                                                            {
+                                                                parts.push(mac.clone());
+                                                            }
+                                                            if let Some(xid) = it.xid {
+                                                                parts.push(format!("XID: {xid}"));
+                                                            }
+                                                            if let Some(ref sn) = it.snapshot_name {
+                                                                parts.push(sn.clone());
+                                                            }
+                                                            parts.join(" · ")
+                                                        });
+                                                        wp::surface()
+                                                            .level(wp::SurfaceLevel::Background)
+                                                            .bordered(true)
+                                                            .w_full()
+                                                            .child(
+                                                                view()
+                                                                    .w_full()
+                                                                    .flex_row()
+                                                                    .flex_wrap()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap(px(tokens::SPACE_2))
+                                                                    .child(
+                                                                        view()
+                                                                            .flex_col()
+                                                                            .gap(px(2.0))
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                view()
+                                                                                    .flex_row()
+                                                                                    .flex_wrap()
+                                                                                    .items_center()
+                                                                                    .gap(px(
+                                                                                        tokens::SPACE_2,
+                                                                                    ))
+                                                                                    .child(
+                                                                                        text(
+                                                                                            move || {
+                                                                                                item_sig
+                                                                                                    .get()
+                                                                                                    .time_label
+                                                                                            },
+                                                                                        )
+                                                                                        .text_size(
+                                                                                            px(13.0),
+                                                                                        )
+                                                                                        .font_weight(
+                                                                                            FontWeight::SEMIBOLD,
+                                                                                        )
+                                                                                        .font_family(
+                                                                                            tokens::font_mono(),
+                                                                                        )
+                                                                                        .tabular_nums(),
+                                                                                    )
+                                                                                    .child(
+                                                                                        wp::badge(
+                                                                                            move || {
+                                                                                                i18n::tm_entry_kind_badge(
+                                                                                                    store.lang.get(),
+                                                                                                    &item_sig.get().kind,
+                                                                                                )
+                                                                                            },
+                                                                                        )
+                                                                                        .preserve_case(
+                                                                                            true,
+                                                                                        )
+                                                                                        .variant(
+                                                                                            move || {
+                                                                                                if item_sig.get().kind
+                                                                                                    == "apfs_local"
+                                                                                                {
+                                                                                                    BadgeVariant::Default
+                                                                                                } else {
+                                                                                                    BadgeVariant::Info
+                                                                                                }
+                                                                                            },
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(when(
+                                                                                        move || {
+                                                                                            item_sig
+                                                                                                .get()
+                                                                                                .is_latest
+                                                                                        },
+                                                                                        move || {
+                                                                                            wp::badge(
+                                                                                                move || {
+                                                                                                    store
+                                                                                                        .lang
+                                                                                                        .get()
+                                                                                                        .pick(
+                                                                                                            "最新",
+                                                                                                            "Latest",
+                                                                                                        )
+                                                                                                },
+                                                                                            )
+                                                                                            .preserve_case(
+                                                                                                true,
+                                                                                            )
+                                                                                            .variant(
+                                                                                                BadgeVariant::Success,
+                                                                                            )
+                                                                                        },
+                                                                                    ))
+                                                                                    .child(when(
+                                                                                        move || {
+                                                                                            is_active
+                                                                                                .get()
+                                                                                        },
+                                                                                        move || {
+                                                                                            wp::badge(
+                                                                                                move || {
+                                                                                                    store
+                                                                                                        .lang
+                                                                                                        .get()
+                                                                                                        .pick(
+                                                                                                            "当前浏览",
+                                                                                                            "Browsing",
+                                                                                                        )
+                                                                                                },
+                                                                                            )
+                                                                                            .preserve_case(
+                                                                                                true,
+                                                                                            )
+                                                                                            .variant(
+                                                                                                BadgeVariant::Warning,
+                                                                                            )
+                                                                                        },
+                                                                                    )),
+                                                                            )
+                                                                            .child(when(
+                                                                                move || {
+                                                                                    !meta_line
+                                                                                        .with(
+                                                                                            String::is_empty,
+                                                                                        )
+                                                                                },
+                                                                                move || {
+                                                                                    text(
+                                                                                        move || {
+                                                                                            meta_line
+                                                                                                .get()
+                                                                                        },
+                                                                                    )
+                                                                                    .text_size(px(
+                                                                                        tokens::TYPE_CAPTION,
+                                                                                    ))
+                                                                                    .font_family(
+                                                                                        tokens::font_mono(),
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        move || {
+                                                                                            tokens::subtle()
+                                                                                        },
+                                                                                    )
+                                                                                    .number_of_lines(
+                                                                                        1,
+                                                                                    )
+                                                                                },
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        view()
+                                                                            .flex_row()
+                                                                            .items_center()
+                                                                            .gap(px(
+                                                                                tokens::SPACE_2,
+                                                                            ))
+                                                                            .child(when(
+                                                                                move || is_hfs.get(),
+                                                                                move || {
+                                                                                    wp::button(
+                                                                                        move || {
+                                                                                            store
+                                                                                                .lang
+                                                                                                .get()
+                                                                                                .pick(
+                                                                                                    "打开此备份",
+                                                                                                    "Open Backup",
+                                                                                                )
+                                                                                        },
+                                                                                    )
+                                                                                    .primary()
+                                                                                    .small()
+                                                                                    .disabled(
+                                                                                        move || {
+                                                                                            item_sig
+                                                                                                .get()
+                                                                                                .browse_path
+                                                                                                .as_deref()
+                                                                                                .is_none_or(
+                                                                                                    |p| p.trim().is_empty(),
+                                                                                                )
+                                                                                        },
+                                                                                    )
+                                                                                    .on_press(
+                                                                                        move || {
+                                                                                            let it = item_sig.get_untracked();
+                                                                                            let Some(bp) = it
+                                                                                                .browse_path
+                                                                                                .filter(|p| !p.trim().is_empty())
+                                                                                            else {
+                                                                                                return;
+                                                                                            };
+                                                                                            let (mid_opt, mp) = entry_memo
+                                                                                                .with_untracked(|m| match m.as_ref() {
+                                                                                                    Some(e) => (
+                                                                                                        (!e.mount_id.trim().is_empty()).then(|| e.mount_id.clone()),
+                                                                                                        e.mount_point.clone(),
+                                                                                                    ),
+                                                                                                    None => (None, String::new()),
+                                                                                                });
+                                                                                            let logical = compute_relative_open_subpath(&bp, &mp);
+                                                                                            store.open_host_folder(logical, mid_opt, Some(bp));
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            ))
+                                                                            .child(when(
+                                                                                move || {
+                                                                                    !is_hfs.get()
+                                                                                        && is_active
+                                                                                            .get()
+                                                                                        && show_open
+                                                                                            .get()
+                                                                                },
+                                                                                move || {
+                                                                                    wp::button(
+                                                                                        move || {
+                                                                                            store
+                                                                                                .lang
+                                                                                                .get()
+                                                                                                .pick(
+                                                                                                    "打开文件夹",
+                                                                                                    "Open Folder",
+                                                                                                )
+                                                                                        },
+                                                                                    )
+                                                                                    .primary()
+                                                                                    .small()
+                                                                                    .on_press(
+                                                                                        move || {
+                                                                                            let it = item_sig.get_untracked();
+                                                                                            let (mid_opt, mp) = entry_memo
+                                                                                                .with_untracked(|m| match m.as_ref() {
+                                                                                                    Some(e) => (
+                                                                                                        (!e.mount_id.trim().is_empty()).then(|| e.mount_id.clone()),
+                                                                                                        e.mount_point.clone(),
+                                                                                                    ),
+                                                                                                    None => (None, String::new()),
+                                                                                                });
+                                                                                            let fallback = it
+                                                                                                .browse_path
+                                                                                                .filter(|p| !p.trim().is_empty())
+                                                                                                .or_else(|| {
+                                                                                                    vol_memo.with_untracked(|opt| {
+                                                                                                        opt.as_ref().map(|v| {
+                                                                                                            resolve_volume_display_path(v, &mp)
+                                                                                                        })
+                                                                                                    })
+                                                                                                })
+                                                                                                .or_else(|| (!mp.trim().is_empty()).then_some(mp.clone()));
+                                                                                            let logical = vol_memo.with_untracked(|opt| {
+                                                                                                opt.as_ref()
+                                                                                                    .and_then(|v| v.finder_path.clone())
+                                                                                                    .filter(|s| !s.trim().is_empty())
+                                                                                            });
+                                                                                            store.open_host_folder(logical, mid_opt, fallback);
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            ))
+                                                                            .child(when(
+                                                                                move || {
+                                                                                    !is_hfs.get()
+                                                                                        && !is_active
+                                                                                            .get()
+                                                                                },
+                                                                                move || {
+                                                                                    wp::button(
+                                                                                        move || {
+                                                                                            store
+                                                                                                .lang
+                                                                                                .get()
+                                                                                                .pick(
+                                                                                                    "浏览此时间点",
+                                                                                                    "Browse",
+                                                                                                )
+                                                                                        },
+                                                                                    )
+                                                                                    .secondary()
+                                                                                    .small()
+                                                                                    .disabled(
+                                                                                        move || {
+                                                                                            let target_busy = entry_memo.with(|m| {
+                                                                                                m.as_ref().is_some_and(|e| {
+                                                                                                    store.is_target_busy(&e.mount_id)
+                                                                                                })
+                                                                                            });
+                                                                                            snap_action_busy.get()
+                                                                                                || target_busy
+                                                                                                || item_sig
+                                                                                                    .get()
+                                                                                                    .snapshot_name
+                                                                                                    .is_none()
+                                                                                        },
+                                                                                    )
+                                                                                    .on_press(
+                                                                                        move || {
+                                                                                            let it = item_sig.get_untracked();
+                                                                                            let Some(sn) = it.snapshot_name else {
+                                                                                                return;
+                                                                                            };
+                                                                                            let dev = it.dev.or_else(|| {
+                                                                                                vol_memo.with_untracked(|opt| {
+                                                                                                    opt.as_ref()
+                                                                                                        .map(|v| v.dev.trim().to_owned())
+                                                                                                        .filter(|s| !s.is_empty())
+                                                                                                })
+                                                                                            });
+                                                                                            switch_to_snapshot(dev, Some(sn));
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                },
+                            )),
+                        ),
+                )
+        },
+    )
+    .into_element()
 }
 
 fn apfs_snapshots_panel(

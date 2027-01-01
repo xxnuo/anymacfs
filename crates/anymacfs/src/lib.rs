@@ -10,6 +10,7 @@ mod fuse;
 mod lifecycle;
 mod net;
 mod qemu;
+pub mod timemachine;
 mod web;
 pub mod winfsp;
 
@@ -4508,7 +4509,7 @@ impl MountController for LiveWebController {
                     .map(|s| anymacfs_proto::control::ApfsSnapshotInfo {
                         name: s.name,
                         uuid: String::new(),
-                        xid: None,
+                        xid: (s.id > 0).then_some(s.id),
                         purgeable: None,
                     })
                     .collect();

@@ -1589,6 +1589,10 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/snapshots/create", post(api::post_snapshots_create))
         .route("/api/v1/snapshots/mount", post(api::post_snapshots_mount))
         .route(
+            "/api/v1/timemachine/timeline",
+            get(api::get_timemachine_timeline),
+        )
+        .route(
             "/api/v1/settings/idle",
             get(api::get_idle_settings).post(api::post_idle_settings),
         )

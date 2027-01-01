@@ -14,8 +14,8 @@ use crate::{
         BusyProcessInfo, DiskHealthInfo, DiskListResult, EngineMode, HostDiskInfo,
         HostMountConflictItem, HostPartitionInfo, HotplugPromptEvent, MountRequest,
         MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
-        SetVolumeAccessRequest, UnmountRequest, UpdatePreferencesRequest, WebSessionSnapshot,
-        is_native_engine,
+        SetVolumeAccessRequest, TimeMachineTimelineResponse, UnmountRequest,
+        UpdatePreferencesRequest, WebSessionSnapshot, is_native_engine,
     },
 };
 
@@ -222,6 +222,10 @@ pub fn volume_access_busy_key(mount_id: &str, vol: &MountedVolumeStatus) -> Stri
     format!("{}:{}", mount_id.trim(), volume_key(vol))
 }
 
+pub fn tm_timeline_key(mount_id: &str, dev: &str) -> String {
+    format!("{}:{}", mount_id.trim(), dev.trim())
+}
+
 #[derive(Clone, Copy)]
 pub struct AppStore {
     pub root_owner: Owner,
@@ -232,6 +236,9 @@ pub struct AppStore {
     pub disk_health_map: Signal<HashMap<String, DiskHealthInfo>>,
     pub disk_health_loading: Signal<HashSet<String>>,
     pub disk_health_attempted: Signal<HashSet<String>>,
+    pub tm_timelines: Signal<HashMap<String, TimeMachineTimelineResponse>>,
+    pub tm_loading: Signal<HashSet<String>>,
+    pub tm_attempted: Signal<HashSet<String>>,
     pub connected: Signal<bool>,
     pub conn_error: Signal<Option<SharedString>>,
     pub auth_unauthorized: Signal<bool>,
@@ -308,6 +315,9 @@ impl AppStore {
             disk_health_map: signal(HashMap::new()),
             disk_health_loading: signal(HashSet::new()),
             disk_health_attempted: signal(HashSet::new()),
+            tm_timelines: signal(HashMap::new()),
+            tm_loading: signal(HashSet::new()),
+            tm_attempted: signal(HashSet::new()),
             connected: signal(false),
             conn_error: signal(None),
             auth_unauthorized: signal(false),
@@ -1513,6 +1523,9 @@ impl AppStore {
         let store = self;
         store.refreshing.set(true);
         store.spawn_root(async move {
+            store.tm_attempted.update(|s| {
+                s.clear();
+            });
             store.poll_once(true).await;
             store.refreshing.set(false);
         });
@@ -1619,6 +1632,70 @@ impl AppStore {
             }
             store.disk_health_loading.update(|s| {
                 s.remove(&dev);
+            });
+        });
+    }
+
+    pub fn fetch_timemachine_timeline(
+        self,
+        mount_id: String,
+        device: Option<String>,
+        refresh: bool,
+    ) {
+        let mid = mount_id.trim().to_owned();
+        if mid.is_empty() {
+            return;
+        }
+        let dev_clean = device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let key = tm_timeline_key(&mid, dev_clean.as_deref().unwrap_or(""));
+        if self.tm_loading.with_untracked(|s| s.contains(&key)) {
+            return;
+        }
+        if !refresh
+            && (self.tm_timelines.with_untracked(|m| m.contains_key(&key))
+                || self.tm_attempted.with_untracked(|s| s.contains(&key)))
+        {
+            return;
+        }
+        let store = self;
+        store.spawn_root(async move {
+            if store.tm_loading.with_untracked(|s| s.contains(&key)) {
+                return;
+            }
+            if !refresh
+                && (store.tm_timelines.with_untracked(|m| m.contains_key(&key))
+                    || store.tm_attempted.with_untracked(|s| s.contains(&key)))
+            {
+                return;
+            }
+            store.tm_loading.update(|s| {
+                s.insert(key.clone());
+            });
+            store.tm_attempted.update(|s| {
+                s.insert(key.clone());
+            });
+            match store
+                .api
+                .get_timemachine_timeline(Some(&mid), dev_clean.as_deref())
+                .await
+            {
+                Ok(resp) => {
+                    store.tm_timelines.update(|m| {
+                        m.insert(key.clone(), resp);
+                    });
+                }
+                Err(err) => {
+                    if refresh {
+                        store.show_error(err.display_localized(store.lang.get_untracked()));
+                    }
+                }
+            }
+            store.tm_loading.update(|s| {
+                s.remove(&key);
             });
         });
     }

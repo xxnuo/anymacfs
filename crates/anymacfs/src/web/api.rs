@@ -1228,6 +1228,314 @@ pub async fn get_snapshots(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct TimeMachineTimelineQuery {
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+}
+
+fn volume_matches_query_device(
+    vol: &crate::lifecycle::MountedVolumeStatus,
+    device: &str,
+) -> bool {
+    let d = device.trim();
+    if d.is_empty() {
+        return false;
+    }
+    vol.dev.eq_ignore_ascii_case(d)
+        || (!vol.uuid.is_empty() && vol.uuid.eq_ignore_ascii_case(d))
+        || (!vol.name.is_empty() && vol.name.eq_ignore_ascii_case(d))
+}
+
+fn resolve_volume_host_mount_root(
+    entry_mount_point: &Path,
+    vol: &crate::lifecycle::MountedVolumeStatus,
+) -> PathBuf {
+    if let Some(ref mp) = vol.mount_point {
+        if !mp.as_os_str().is_empty() {
+            return mp.clone();
+        }
+    }
+    let sub = vol.mount_subpath.trim().trim_start_matches(['/', '\\']);
+    if sub.is_empty() {
+        entry_mount_point.to_path_buf()
+    } else {
+        entry_mount_point.join(sub)
+    }
+}
+
+async fn probe_single_volume_timemachine(
+    state: &WebAppState,
+    mount_id: &str,
+    entry_mount_point: &Path,
+    active_snapshot: Option<String>,
+    vol: &crate::lifecycle::MountedVolumeStatus,
+) -> crate::timemachine::TimeMachineTimelineResponse {
+    let vol_name = (!vol.name.trim().is_empty()).then(|| vol.name.clone());
+    let vol_root = resolve_volume_host_mount_root(entry_mount_point, vol);
+    let is_apfs = vol.fs_type.to_ascii_lowercase().contains("apfs");
+
+    if is_apfs && !vol.dev.trim().is_empty() {
+        match state.controller.list_snapshots(vol.dev.clone()).await {
+            Ok(resp) => {
+                let timeline = crate::timemachine::build_apfs_timeline(
+                    mount_id.to_string(),
+                    vol_name.clone(),
+                    Some(vol.role.as_str()),
+                    &vol.dev,
+                    active_snapshot.clone(),
+                    Some(&vol_root),
+                    &resp.snapshots,
+                );
+                if timeline.is_time_machine_volume {
+                    return timeline;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    mount_id = %mount_id,
+                    dev = %vol.dev,
+                    error = %e,
+                    "查询 APFS Time Machine 快照失败，尝试回退检查"
+                );
+                let active_is_tm = active_snapshot
+                    .as_deref()
+                    .and_then(crate::timemachine::parse_tm_apfs_snapshot_name)
+                    .is_some();
+                if crate::timemachine::is_backup_volume_role(Some(vol.role.as_str()))
+                    || active_is_tm
+                {
+                    return crate::timemachine::build_apfs_timeline(
+                        mount_id.to_string(),
+                        vol_name,
+                        Some(vol.role.as_str()),
+                        &vol.dev,
+                        active_snapshot,
+                        Some(&vol_root),
+                        &[],
+                    );
+                }
+            }
+        }
+    }
+
+    let scan_root = vol_root.clone();
+    let scan_res = tokio::task::spawn_blocking(move || {
+        let has_dir = scan_root.join("Backups.backupdb").is_dir();
+        if !has_dir {
+            return (false, Vec::new(), Vec::new());
+        }
+        let (machines, entries) = crate::timemachine::scan_hfs_backups_backupdb(&scan_root);
+        (true, machines, entries)
+    })
+    .await;
+
+    match scan_res {
+        Ok((has_dir, machines, entries)) if has_dir || !entries.is_empty() => {
+            crate::timemachine::build_hfs_timeline(
+                mount_id.to_string(),
+                vol_name,
+                active_snapshot,
+                has_dir,
+                machines,
+                entries,
+            )
+        }
+        _ => crate::timemachine::empty_non_tm_timeline(
+            mount_id.to_string(),
+            vol_name,
+            active_snapshot,
+        ),
+    }
+}
+
+pub async fn get_timemachine_timeline(
+    State(state): State<WebAppState>,
+    Query(query): Query<TimeMachineTimelineQuery>,
+) -> Response {
+    let mount_id_opt = query
+        .mount_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let device_opt = query
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (mount_id, entry_mp, active_snapshot, volumes) = {
+        let snap = state.snapshot.read().await;
+        if let Some(ref mid) = mount_id_opt {
+            let Some(entry) = snap
+                .mounts
+                .iter()
+                .find(|m| m.mount_id == *mid && m.phase == SessionPhase::Mounted)
+            else {
+                return err_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("未找到对应的已挂载硬盘会话: {mid}"),
+                );
+            };
+            (
+                entry.mount_id.clone(),
+                entry.mount_point.clone(),
+                entry.active_snapshot.clone(),
+                entry.volumes.clone(),
+            )
+        } else if let Some(ref dev) = device_opt {
+            if let Some(entry) = snap
+                .mounts
+                .iter()
+                .find(|m| {
+                    m.phase == SessionPhase::Mounted
+                        && m.volumes
+                            .iter()
+                            .any(|v| volume_matches_query_device(v, dev))
+                })
+                .or_else(|| {
+                    snap.mounts
+                        .iter()
+                        .find(|m| m.phase == SessionPhase::Mounted)
+                })
+            {
+                (
+                    entry.mount_id.clone(),
+                    entry.mount_point.clone(),
+                    entry.active_snapshot.clone(),
+                    entry.volumes.clone(),
+                )
+            } else if snap.phase == SessionPhase::Mounted {
+                (
+                    String::new(),
+                    snap.mount_point.clone(),
+                    snap.active_snapshot.clone(),
+                    snap.volumes.clone(),
+                )
+            } else {
+                return err_response(
+                    StatusCode::CONFLICT,
+                    "not_mounted",
+                    "当前没有已挂载的硬盘",
+                );
+            }
+        } else if let Some(entry) = snap
+            .mounts
+            .iter()
+            .find(|m| m.phase == SessionPhase::Mounted)
+        {
+            (
+                entry.mount_id.clone(),
+                entry.mount_point.clone(),
+                entry.active_snapshot.clone(),
+                entry.volumes.clone(),
+            )
+        } else if snap.phase == SessionPhase::Mounted {
+            (
+                String::new(),
+                snap.mount_point.clone(),
+                snap.active_snapshot.clone(),
+                snap.volumes.clone(),
+            )
+        } else {
+            return err_response(
+                StatusCode::CONFLICT,
+                "not_mounted",
+                "当前没有已挂载的硬盘",
+            );
+        }
+    };
+
+    if let Some(ref dev) = device_opt {
+        if let Some(vol) = volumes
+            .iter()
+            .find(|v| volume_matches_query_device(v, dev))
+        {
+            let timeline = probe_single_volume_timemachine(
+                &state,
+                &mount_id,
+                &entry_mp,
+                active_snapshot,
+                vol,
+            )
+            .await;
+            return Json(timeline).into_response();
+        }
+        return Json(crate::timemachine::empty_non_tm_timeline(
+            mount_id,
+            None,
+            active_snapshot,
+        ))
+        .into_response();
+    }
+
+    if volumes.is_empty() {
+        let scan_root = entry_mp.clone();
+        let scan_res = tokio::task::spawn_blocking(move || {
+            let has_dir = scan_root.join("Backups.backupdb").is_dir();
+            if !has_dir {
+                return (false, Vec::new(), Vec::new());
+            }
+            let (machines, entries) = crate::timemachine::scan_hfs_backups_backupdb(&scan_root);
+            (true, machines, entries)
+        })
+        .await;
+        let timeline = match scan_res {
+            Ok((has_dir, machines, entries)) if has_dir || !entries.is_empty() => {
+                crate::timemachine::build_hfs_timeline(
+                    mount_id,
+                    None,
+                    active_snapshot,
+                    has_dir,
+                    machines,
+                    entries,
+                )
+            }
+            _ => crate::timemachine::empty_non_tm_timeline(mount_id, None, active_snapshot),
+        };
+        return Json(timeline).into_response();
+    }
+
+    // Prioritize any explicit Backup-role volume first; otherwise probe volumes in order
+    // and return the first Time Machine volume found.
+    let mut ordered_indices: Vec<usize> = (0..volumes.len()).collect();
+    ordered_indices.sort_by_key(|&i| {
+        if crate::timemachine::is_backup_volume_role(Some(volumes[i].role.as_str())) {
+            0
+        } else {
+            1
+        }
+    });
+
+    let mut fallback_resp = None;
+    for idx in ordered_indices {
+        let resp = probe_single_volume_timemachine(
+            &state,
+            &mount_id,
+            &entry_mp,
+            active_snapshot.clone(),
+            &volumes[idx],
+        )
+        .await;
+        if resp.is_time_machine_volume {
+            return Json(resp).into_response();
+        }
+        if fallback_resp.is_none() {
+            fallback_resp = Some(resp);
+        }
+    }
+
+    Json(fallback_resp.unwrap_or_else(|| {
+        crate::timemachine::empty_non_tm_timeline(mount_id, None, active_snapshot)
+    }))
+    .into_response()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSnapshotParams {
     #[serde(default, alias = "dev_id")]
@@ -3698,5 +4006,442 @@ mod tests {
         .await;
         assert_eq!(st4, StatusCode::OK, "body4={body4}");
         assert_eq!(body4["cached"], false);
+    }
+
+    struct TimelineTestController {
+        snapshots_by_dev:
+            std::collections::HashMap<String, Vec<anymacfs_proto::control::ApfsSnapshotInfo>>,
+    }
+
+    impl crate::web::MountController for TimelineTestController {
+        fn list_disks(
+            &self,
+        ) -> crate::web::BoxFuture<'_, Result<crate::web::DiskListResult, WebControllerError>> {
+            Box::pin(async { Ok(crate::web::DiskListResult::default()) })
+        }
+
+        fn mount(
+            &self,
+            _params: MountParams,
+        ) -> crate::web::BoxFuture<'_, Result<(), WebControllerError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unlock(
+            &self,
+            _params: UnlockParams,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::UnlockVolumeResponse, WebControllerError>,
+        > {
+            Box::pin(async {
+                Err(WebControllerError::ServiceUnavailable("unused".into()))
+            })
+        }
+
+        fn unmount(
+            &self,
+            _params: UnmountParams,
+        ) -> crate::web::BoxFuture<'_, Result<crate::web::UnmountResult, WebControllerError>> {
+            Box::pin(async { Ok(crate::web::UnmountResult::default()) })
+        }
+
+        fn list_snapshots(
+            &self,
+            dev_id: String,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::ListSnapshotsResponse, WebControllerError>,
+        > {
+            let snaps = self
+                .snapshots_by_dev
+                .get(&dev_id)
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move {
+                Ok(anymacfs_proto::control::ListSnapshotsResponse {
+                    dev_id,
+                    snapshots: snaps,
+                })
+            })
+        }
+
+        fn create_snapshot(
+            &self,
+            _dev_id: String,
+            _snapshot_name: String,
+        ) -> crate::web::BoxFuture<
+            '_,
+            Result<anymacfs_proto::control::CreateSnapshotResponse, WebControllerError>,
+        > {
+            Box::pin(async {
+                Err(WebControllerError::ServiceUnavailable("unused".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn timemachine_timeline_api_covers_apfs_native_vm_hfs_and_plain_volumes() {
+        use clap::Parser as _;
+        let test_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".tmp/scratch")
+            .join(format!("api-tm-timeline-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).expect("create test dir");
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(test_dir.clone());
+        let hfs_root = test_dir.join("hfs-tm");
+        let plain_root = test_dir.join("plain-apfs");
+        let apfs_vm_root = test_dir.join("apfs-vm-tm");
+        let apfs_native_root = test_dir.join("apfs-native-tm");
+        std::fs::create_dir_all(
+            hfs_root.join("Backups.backupdb/MacBook-Pro/2026-12-28-143015"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            hfs_root.join("Backups.backupdb/MacBook-Pro/2026-12-27-091000"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            hfs_root.join("Backups.backupdb/MacBook-Pro/2026-12-29-010203.inProgress"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            hfs_root.join("Backups.backupdb/Mac-Mini/2026-12-26-180000"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "2026-12-28-143015",
+            hfs_root.join("Backups.backupdb/MacBook-Pro/Latest"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&plain_root).unwrap();
+        std::fs::create_dir_all(&apfs_vm_root).unwrap();
+        std::fs::create_dir_all(&apfs_native_root).unwrap();
+
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = test_dir.join("cache");
+        cfg.run_dir = test_dir.join("run");
+        cfg.mount_point = test_dir.join("mnt");
+        cfg.web_no_auth = true;
+
+        let mut snaps_by_dev = std::collections::HashMap::new();
+        snaps_by_dev.insert(
+            "disk3s1".to_string(),
+            vec![
+                anymacfs_proto::control::ApfsSnapshotInfo {
+                    name: "com.apple.TimeMachine.2026-12-28-143015.backup".into(),
+                    uuid: "TM-UUID-1".into(),
+                    xid: Some(501),
+                    purgeable: Some(false),
+                },
+                anymacfs_proto::control::ApfsSnapshotInfo {
+                    name: "com.apple.TimeMachine.2026-12-27-080000.local".into(),
+                    uuid: "TM-UUID-2".into(),
+                    xid: Some(420),
+                    purgeable: Some(true),
+                },
+                anymacfs_proto::control::ApfsSnapshotInfo {
+                    name: "user_manual_snap".into(),
+                    uuid: "USER-1".into(),
+                    xid: Some(300),
+                    purgeable: Some(false),
+                },
+            ],
+        );
+        snaps_by_dev.insert(
+            "disk4s1".to_string(),
+            vec![anymacfs_proto::control::ApfsSnapshotInfo {
+                name: "com.apple.TimeMachine.2026-12-25-101530.backup".into(),
+                uuid: String::new(),
+                xid: Some(77),
+                purgeable: None,
+            }],
+        );
+        snaps_by_dev.insert(
+            "disk5s1".to_string(),
+            vec![anymacfs_proto::control::ApfsSnapshotInfo {
+                name: "manual_only".into(),
+                uuid: "U-MAN".into(),
+                xid: Some(12),
+                purgeable: Some(false),
+            }],
+        );
+
+        let ctrl = std::sync::Arc::new(TimelineTestController {
+            snapshots_by_dev: snaps_by_dev,
+        });
+        let auth = crate::web::WebAuthPolicy {
+            auth_required: false,
+            expected_token: None,
+            auto_generated: false,
+        };
+        let state = WebAppState::with_auth_policy_and_config_path(
+            cfg.clone(),
+            SessionPhase::Idle,
+            true,
+            ctrl,
+            auth,
+            None,
+        );
+
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.mounts = vec![
+                MountedDiskEntry {
+                    mount_id: "m-apfs-vm".into(),
+                    canon_target: "/dev/sdb".into(),
+                    slot_serial: None,
+                    engine: Some("vm".into()),
+                    disk_bus: Some("virtio".into()),
+                    phase: SessionPhase::Mounted,
+                    target: "/dev/sdb".into(),
+                    display_name: "TM-APFS-VM".into(),
+                    mount_point: apfs_vm_root.clone(),
+                    finder_root: "/TM-APFS-VM".into(),
+                    host_usage_hint: None,
+                    read_only: true,
+                    ignore_permissions: false,
+                    active_snapshot: Some(
+                        "com.apple.TimeMachine.2026-12-28-143015.backup".into(),
+                    ),
+                    locked_devices: Vec::new(),
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![crate::lifecycle::MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-apfs-vm".into()),
+                        target: Some("/dev/sdb".into()),
+                        mount_point: Some(apfs_vm_root.clone()),
+                        finder_path: Some("/TM-APFS-VM".into()),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        name: "Backups of MacBook".into(),
+                        uuid: "VOL-VM-TM".into(),
+                        dev: "disk3s1".into(),
+                        fs_type: "apfs".into(),
+                        role: "Backup".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_subpath: "/".into(),
+                        capacity_bytes: 1_000_000,
+                        free_bytes: 400_000,
+                    }],
+                    stats: IoStatsSnapshot::default(),
+                    error: None,
+                },
+                MountedDiskEntry {
+                    mount_id: "m-apfs-native".into(),
+                    canon_target: "/dev/sdc".into(),
+                    slot_serial: None,
+                    engine: Some("native".into()),
+                    disk_bus: Some("native-ro".into()),
+                    phase: SessionPhase::Mounted,
+                    target: "/dev/sdc".into(),
+                    display_name: "TM-APFS-Native".into(),
+                    mount_point: apfs_native_root.clone(),
+                    finder_root: "/TM-APFS-Native".into(),
+                    host_usage_hint: None,
+                    read_only: true,
+                    ignore_permissions: false,
+                    active_snapshot: None,
+                    locked_devices: Vec::new(),
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![crate::lifecycle::MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-apfs-native".into()),
+                        target: Some("/dev/sdc".into()),
+                        mount_point: Some(apfs_native_root.clone()),
+                        finder_path: Some("/TM-APFS-Native".into()),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        name: "Native TM".into(),
+                        uuid: "VOL-NAT-TM".into(),
+                        dev: "disk4s1".into(),
+                        fs_type: "apfs".into(),
+                        role: "Backup".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_subpath: "/".into(),
+                        capacity_bytes: 2_000_000,
+                        free_bytes: 1_000_000,
+                    }],
+                    stats: IoStatsSnapshot::default(),
+                    error: None,
+                },
+                MountedDiskEntry {
+                    mount_id: "m-hfs".into(),
+                    canon_target: "/dev/sdd".into(),
+                    slot_serial: None,
+                    engine: Some("native".into()),
+                    disk_bus: Some("native-ro".into()),
+                    phase: SessionPhase::Mounted,
+                    target: "/dev/sdd".into(),
+                    display_name: "HFS-TM".into(),
+                    mount_point: hfs_root.clone(),
+                    finder_root: "/HFS-TM".into(),
+                    host_usage_hint: None,
+                    read_only: true,
+                    ignore_permissions: false,
+                    active_snapshot: None,
+                    locked_devices: Vec::new(),
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![crate::lifecycle::MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-hfs".into()),
+                        target: Some("/dev/sdd".into()),
+                        mount_point: Some(hfs_root.clone()),
+                        finder_path: Some("/HFS-TM".into()),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        name: "Time Machine Backups".into(),
+                        uuid: "VOL-HFS-TM".into(),
+                        dev: "disk6s2".into(),
+                        fs_type: "hfs".into(),
+                        role: String::new(),
+                        encrypted: false,
+                        locked: false,
+                        mount_subpath: "/".into(),
+                        capacity_bytes: 2_000_000,
+                        free_bytes: 800_000,
+                    }],
+                    stats: IoStatsSnapshot::default(),
+                    error: None,
+                },
+                MountedDiskEntry {
+                    mount_id: "m-plain".into(),
+                    canon_target: "/dev/sde".into(),
+                    slot_serial: None,
+                    engine: Some("native".into()),
+                    disk_bus: Some("native-ro".into()),
+                    phase: SessionPhase::Mounted,
+                    target: "/dev/sde".into(),
+                    display_name: "PlainDisk".into(),
+                    mount_point: plain_root.clone(),
+                    finder_root: "/PlainDisk".into(),
+                    host_usage_hint: None,
+                    read_only: true,
+                    ignore_permissions: false,
+                    active_snapshot: None,
+                    locked_devices: Vec::new(),
+                    stage: None,
+                    stage_detail: None,
+                    stage_pct: None,
+                    volumes: vec![crate::lifecycle::MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-plain".into()),
+                        target: Some("/dev/sde".into()),
+                        mount_point: Some(plain_root.clone()),
+                        finder_path: Some("/PlainDisk".into()),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        name: "Data".into(),
+                        uuid: "VOL-PLAIN".into(),
+                        dev: "disk5s1".into(),
+                        fs_type: "apfs".into(),
+                        role: "Data".into(),
+                        encrypted: false,
+                        locked: false,
+                        mount_subpath: "/".into(),
+                        capacity_bytes: 500_000,
+                        free_bytes: 200_000,
+                    }],
+                    stats: IoStatsSnapshot::default(),
+                    error: None,
+                },
+            ];
+            snap.recompute_aggregate_from_mounts(&cfg);
+        }
+
+        let router = crate::web::build_router(state.clone());
+
+        // 1. APFS VM Time Machine with active snapshot
+        let (st1, body1) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/timemachine/timeline?mount_id=m-apfs-vm&device=disk3s1",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "body1={body1}");
+        assert_eq!(body1["ok"], true);
+        assert_eq!(body1["is_time_machine_volume"], true);
+        assert_eq!(body1["format"], "apfs_snapshots");
+        assert_eq!(body1["total_count"], 2);
+        assert_eq!(body1["entries"][0]["active"], true);
+        assert_eq!(body1["entries"][0]["is_latest"], true);
+        assert!(body1["entries"][0]["browse_path"].as_str().is_some());
+        assert_eq!(body1["entries"][1]["kind"], "apfs_local");
+        assert_eq!(body1["entries"][1]["active"], false);
+
+        // 2. APFS Native RO Time Machine
+        let (st2, body2) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/timemachine/timeline?mount_id=m-apfs-native&device=disk4s1",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "body2={body2}");
+        assert_eq!(body2["ok"], true);
+        assert_eq!(body2["is_time_machine_volume"], true);
+        assert_eq!(body2["format"], "apfs_snapshots");
+        assert_eq!(body2["total_count"], 1);
+        assert_eq!(body2["entries"][0]["xid"], 77);
+        assert_eq!(body2["entries"][0]["dev"], "disk4s1");
+
+        // 3. HFS+ Backups.backupdb multi-machine
+        let (st3, body3) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/timemachine/timeline?mount_id=m-hfs",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "body3={body3}");
+        assert_eq!(body3["ok"], true);
+        assert_eq!(body3["is_time_machine_volume"], true);
+        assert_eq!(body3["format"], "hfs_backupdb");
+        assert_eq!(body3["total_count"], 3);
+        assert_eq!(body3["machine_names"], serde_json::json!(["Mac-Mini", "MacBook-Pro"]));
+        assert_eq!(body3["entries"][0]["id"], "MacBook-Pro/2026-12-28-143015");
+        assert!(body3["entries"][0]["browse_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("2026-12-28-143015"));
+        #[cfg(unix)]
+        assert_eq!(body3["entries"][0]["is_latest"], true);
+
+        // 4. Plain non-TM APFS volume -> ok: true, is_time_machine_volume: false, format: "none"
+        let (st4, body4) = call_router_with_peer(
+            router,
+            "GET",
+            "/api/v1/timemachine/timeline?mount_id=m-plain&device=disk5s1",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK, "body4={body4}");
+        assert_eq!(body4["ok"], true);
+        assert_eq!(body4["is_time_machine_volume"], false);
+        assert_eq!(body4["format"], "none");
+        assert_eq!(body4["total_count"], 0);
+        assert_eq!(body4["entries"], serde_json::json!([]));
     }
 }

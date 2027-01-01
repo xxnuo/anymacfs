@@ -690,6 +690,65 @@ pub fn disk_health_wear_summary(lang: Lang, percentage_used: u8) -> String {
     }
 }
 
+pub fn tm_format_badge(lang: Lang, format: &str) -> &'static str {
+    match format.trim() {
+        "hfs_backupdb" => lang.pick("HFS+ 时间机器", "HFS+ Time Machine"),
+        _ => lang.pick("APFS 时间机器", "APFS Time Machine"),
+    }
+}
+
+pub fn tm_backup_count_label(lang: Lang, count: usize) -> String {
+    if lang.is_zh() {
+        format!("{count} 个备份点")
+    } else if count == 1 {
+        "1 backup".to_owned()
+    } else {
+        format!("{count} backups")
+    }
+}
+
+pub fn tm_day_group_count(lang: Lang, count: usize) -> String {
+    if lang.is_zh() {
+        format!("{count} 个时间点")
+    } else if count == 1 {
+        "1 snapshot".to_owned()
+    } else {
+        format!("{count} snapshots")
+    }
+}
+
+pub fn tm_entry_kind_badge(lang: Lang, kind: &str) -> &'static str {
+    match kind.trim() {
+        "apfs_local" => lang.pick("本地快照", "Local Snapshot"),
+        "hfs_backupdb" => lang.pick("HFS+ 备份", "HFS+ Backup"),
+        _ => lang.pick("备份", "Backup"),
+    }
+}
+
+pub fn tm_time_span_summary(lang: Lang, earliest_iso: Option<&str>, latest_iso: Option<&str>) -> String {
+    let fmt_iso = |iso: &str| iso.replace('T', " ");
+    match (
+        earliest_iso.map(str::trim).filter(|s| !s.is_empty()),
+        latest_iso.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(early), Some(late)) if early != late => {
+            if lang.is_zh() {
+                format!("跨度 {} ~ {}", fmt_iso(early), fmt_iso(late))
+            } else {
+                format!("Span {} ~ {}", fmt_iso(early), fmt_iso(late))
+            }
+        }
+        (Some(only), _) | (_, Some(only)) => {
+            if lang.is_zh() {
+                format!("时间点 {}", fmt_iso(only))
+            } else {
+                format!("At {}", fmt_iso(only))
+            }
+        }
+        (None, None) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1116,30 @@ mod tests {
         assert!(!has_cjk(&format_power_on_hours(Lang::En, 48)));
         assert!(has_cjk(&disk_health_wear_summary(Lang::Zh, 12)));
         assert!(!has_cjk(&disk_health_wear_summary(Lang::En, 12)));
+
+        assert!(has_cjk(tm_format_badge(Lang::Zh, "apfs_snapshots")));
+        assert!(!has_cjk(tm_format_badge(Lang::En, "apfs_snapshots")));
+        assert!(has_cjk(tm_format_badge(Lang::Zh, "hfs_backupdb")));
+        assert!(!has_cjk(tm_format_badge(Lang::En, "hfs_backupdb")));
+        assert!(has_cjk(&tm_backup_count_label(Lang::Zh, 3)));
+        assert!(!has_cjk(&tm_backup_count_label(Lang::En, 3)));
+        assert_eq!(tm_backup_count_label(Lang::En, 1), "1 backup");
+        assert!(has_cjk(&tm_day_group_count(Lang::Zh, 2)));
+        assert!(!has_cjk(&tm_day_group_count(Lang::En, 2)));
+        assert_eq!(tm_day_group_count(Lang::En, 1), "1 snapshot");
+        for kind in ["apfs_backup", "apfs_local", "hfs_backupdb"] {
+            assert!(has_cjk(tm_entry_kind_badge(Lang::Zh, kind)));
+            assert!(!has_cjk(tm_entry_kind_badge(Lang::En, kind)));
+        }
+        assert!(has_cjk(&tm_time_span_summary(
+            Lang::Zh,
+            Some("2026-12-20T09:00:00"),
+            Some("2026-12-28T14:30:15"),
+        )));
+        assert!(!has_cjk(&tm_time_span_summary(
+            Lang::En,
+            Some("2026-12-20T09:00:00"),
+            Some("2026-12-28T14:30:15"),
+        )));
     }
 }
