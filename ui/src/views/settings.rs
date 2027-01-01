@@ -1,7 +1,11 @@
 use nsh_core::prelude::*;
 use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, tokens};
 
-use crate::{backend::BackendMode, i18n::Lang, state::AppStore};
+use crate::{
+    backend::BackendMode,
+    i18n::Lang,
+    state::{AppStore, ThemePreference},
+};
 
 pub const IDLE_PRESETS: [u64; 5] = [60, 300, 900, 1800, 0];
 
@@ -123,8 +127,8 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                         )
                         .child(wp::caption(move || {
                             store.lang.get().pick(
-                                "内存释放策略、热插拔提示与运行日志",
-                                "Memory release policy, hotplug alerts, and runtime logs",
+                                "后台服务、外观与语言、挂载与内存策略及运行日志",
+                                "Background service, appearance & language, mount & memory policy, and runtime logs",
                             )
                         })),
                 )
@@ -147,6 +151,7 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                         .p(px(tokens::SPACE_6))
                         .gap(px(tokens::SPACE_4))
                         .child(service_connection_section(store))
+                        .child(appearance_language_section(store))
                         .child(idle_memory_section(store))
                         .child(engine_section(store))
                         .child(hotplug_section(store))
@@ -400,6 +405,95 @@ fn service_connection_section(store: AppStore) -> AnyElement {
     )
 }
 
+fn appearance_language_section(store: AppStore) -> AnyElement {
+    let theme_group = wp::radio_group()
+        .horizontal()
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                store.lang.get().pick("界面主题", "Theme"),
+            ))
+        })
+        .value(move || Some(SharedString::from(store.theme_pref.get().as_pref_str())))
+        .on_change(move |val: &SharedString| {
+            if let Some(pref) = ThemePreference::from_pref_str(val.as_ref()) {
+                store.set_theme_pref(pref);
+            }
+        })
+        .child(
+            wp::radio()
+                .value(ThemePreference::System.as_pref_str())
+                .label(move || ThemePreference::System.short_label(store.lang.get())),
+        )
+        .child(
+            wp::radio()
+                .value(ThemePreference::Light.as_pref_str())
+                .label(move || ThemePreference::Light.short_label(store.lang.get())),
+        )
+        .child(
+            wp::radio()
+                .value(ThemePreference::Dark.as_pref_str())
+                .label(move || ThemePreference::Dark.short_label(store.lang.get())),
+        );
+
+    let lang_group = wp::radio_group()
+        .horizontal()
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                store.lang.get().pick("界面语言", "Language"),
+            ))
+        })
+        .value(move || Some(SharedString::from(store.lang.get().as_pref_str())))
+        .on_change(move |val: &SharedString| {
+            if let Some(next) = Lang::from_pref_str(val.as_ref()) {
+                store.set_lang(next);
+            }
+        })
+        .child(
+            wp::radio()
+                .value(Lang::Zh.as_pref_str())
+                .label(Lang::Zh.option_label()),
+        )
+        .child(
+            wp::radio()
+                .value(Lang::En.as_pref_str())
+                .label(Lang::En.option_label()),
+        );
+
+    section_card(
+        move || store.lang.get().pick("外观与语言", "Appearance & Language"),
+        move || {
+            store.lang.get().pick(
+                "自定义界面主题与显示语言，修改后立即生效并自动保存。",
+                "Choose the interface theme and display language. Changes apply immediately and are saved automatically.",
+            )
+        },
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(tokens::SPACE_3))
+            .child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(tokens::SPACE_2))
+                    .child(wp::caption(move || {
+                        store.lang.get().pick("界面主题", "Theme")
+                    }))
+                    .child(theme_group),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(tokens::SPACE_2))
+                    .child(wp::caption(move || {
+                        store.lang.get().pick("界面语言", "Language")
+                    }))
+                    .child(lang_group),
+            ),
+    )
+}
+
 fn idle_memory_section(store: AppStore) -> AnyElement {
     let active_timeout = computed(move || {
         store
@@ -536,7 +630,8 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                         .disabled(move || {
                             store.has_any_busy_target()
                                 || store.has_transitional_activity()
-                                || store.mounted_count() == 0
+                                || (store.mounted_count() == 0
+                                    && !store.resources.with(|r| r.vm_running))
                         })
                         .on_press(move || store.request_sleep_now()),
                     ),
@@ -637,8 +732,8 @@ fn logs_section(store: AppStore) -> AnyElement {
         let alive = std::sync::Arc::clone(&alive);
         move || {
             let alive_req = std::sync::Arc::clone(&alive);
-            let _ = loading.try_set(true);
             spawn(async move {
+                let _ = loading.try_set(true);
                 match store.api.get_logs(300).await {
                     Ok(resp) => {
                         let _ = store.cached_logs.try_set(resp.lines.clone());

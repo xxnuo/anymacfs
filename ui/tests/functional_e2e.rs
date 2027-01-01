@@ -130,6 +130,7 @@ struct MockServerState {
     health_requests: Vec<(String, bool)>,
     tm_timelines: std::collections::HashMap<String, TimeMachineTimelineResponse>,
     tm_timeline_requests: Vec<(Option<String>, Option<String>)>,
+    sleep_calls: usize,
 }
 
 struct StatefulFunctionalBackend {
@@ -664,6 +665,17 @@ impl NativeBackend for StatefulFunctionalBackend {
                 st.opened_paths.push(p.to_owned());
             }
             return Ok(json_reply(200, json!({ "ok": true, "message": "opened" })));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/idle/sleep" {
+            st.sleep_calls += 1;
+            st.status.auto_slept = true;
+            st.status.resources.vm_running = false;
+            st.status.resources.memory_rss_bytes = 0;
+            return Ok(json_reply(
+                200,
+                json!({ "ok": true, "message": "slept" }),
+            ));
         }
 
         if method == "POST" && path_and_query == "/api/v1/settings/idle" {
@@ -2215,7 +2227,7 @@ fn e2e_timemachine_apfs_timeline_filter_and_browse_snapshot() {
     app.wait_for("text:14:30:15").unwrap();
 
     // Filter by date keyword and clear
-    app.type_text("text:按日期或时间过滤（如 2026-12-28）", "2026-12-28")
+    app.type_text("text:按日期或时间过滤", "2026-12-28")
         .unwrap();
     app.settle();
     assert!(app.screen().matches("text:14:30:15").unwrap_or(false));
@@ -2243,7 +2255,7 @@ fn e2e_timemachine_apfs_timeline_filter_and_browse_snapshot() {
         );
     }
     app.wait_for("text:当前浏览").unwrap();
-    app.wait_for("text:返回最新实时卷").unwrap();
+    app.wait_for("text:返回实时卷").unwrap();
 }
 
 #[test]
@@ -2595,4 +2607,261 @@ fn e2e_fsck_disabled_states_under_native_ro_and_snapshot_modes() {
     let st2 = state2.lock().unwrap();
     assert_eq!(st2.fsck_requests.len(), 1);
     assert!(!st2.fsck_requests[0].repair);
+}
+
+#[test]
+fn e2e_settings_appearance_and_language_switching() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(760.0)));
+    app.press("text:设置与日志").unwrap();
+    app.wait_for("text:外观与语言").unwrap();
+    app.wait_for("text:界面主题").unwrap();
+    app.wait_for("text:界面语言").unwrap();
+    app.wait_for("text:跟随系统").unwrap();
+    app.wait_for("text:浅色").unwrap();
+    app.wait_for("text:深色").unwrap();
+
+    // Switch theme via Settings radio options -> top toolbar reflects Light/Dark
+    app.press("text:浅色").unwrap();
+    app.wait_for("text:主题: 浅色").unwrap();
+    app.press("text:深色").unwrap();
+    app.wait_for("text:主题: 深色").unwrap();
+
+    // Switch language via Settings radio options -> English UI updates immediately
+    app.press("text:English").unwrap();
+    app.wait_for("text:Appearance & Language").unwrap();
+    app.wait_for("text:Theme: Dark").unwrap();
+    app.wait_for("text:Lang: EN").unwrap();
+
+    // Switch theme back to System and language back to Chinese
+    app.press("text:System").unwrap();
+    app.wait_for("text:Theme: System").unwrap();
+    app.press("text:中文").unwrap();
+    app.wait_for("text:外观与语言").unwrap();
+    app.wait_for("text:主题: 跟随系统").unwrap();
+}
+
+#[test]
+fn e2e_settings_free_memory_enabled_when_vm_running_idle() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            auto_slept: false,
+            mounts: Vec::new(),
+            resources: ResourceUsageSnapshot {
+                vm_running: true,
+                memory_rss_bytes: 512 * 1024 * 1024,
+                memory_total_bytes: 4 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(760.0)));
+    app.press("text:设置与日志").unwrap();
+    app.wait_for("text:运行中（待机）").unwrap();
+    app.wait_for("role:button[立即释放内存]").unwrap();
+
+    // Clicking "立即释放内存" while VM is running idle with 0 mounts triggers POST /api/v1/idle/sleep directly
+    app.press("role:button[立即释放内存]").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().sleep_calls == 0 && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        state.lock().unwrap().sleep_calls,
+        1,
+        "expected Free Memory Now to invoke POST /api/v1/idle/sleep when vm_running=true and mounted_count=0"
+    );
+    app.wait_for("text:已休眠 · 内存已释放").unwrap();
+}
+
+#[test]
+fn e2e_sidebar_mount_and_volume_ro_rw_and_tm_badges() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-multi".to_owned(),
+                display_name: "StudioDrive".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/studio".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: false,
+                engine: Some("vm".to_owned()),
+                volumes: vec![
+                    MountedVolumeStatus {
+                        vol_id: 1,
+                        mount_id: Some("m-multi".to_owned()),
+                        name: "Projects".to_owned(),
+                        dev: "disk4s1".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        role: "Data".to_owned(),
+                        read_only: false,
+                        can_toggle_read_only: true,
+                        capacity_bytes: 500_000_000_000,
+                        free_bytes: 200_000_000_000,
+                        ..Default::default()
+                    },
+                    MountedVolumeStatus {
+                        vol_id: 2,
+                        mount_id: Some("m-multi".to_owned()),
+                        name: "Backups".to_owned(),
+                        dev: "disk4s2".to_owned(),
+                        fs_type: "apfs".to_owned(),
+                        role: "Backup".to_owned(),
+                        read_only: true,
+                        can_toggle_read_only: false,
+                        capacity_bytes: 1_000_000_000_000,
+                        free_bytes: 400_000_000_000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    // Chinese locale: disk shows 读写, backup volume shows 时间机器 & 只读
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(720.0)));
+    app.wait_for("text:StudioDrive").unwrap();
+    app.wait_for("text:Projects").unwrap();
+    app.wait_for("text:Backups").unwrap();
+    assert!(
+        app.screen().texts().iter().any(|t| t.trim() == "读写"),
+        "expected sidebar RW badge '读写', got {:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.screen().texts().iter().any(|t| t.trim() == "只读"),
+        "expected sidebar RO badge '只读', got {:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.screen().texts().iter().any(|t| t.trim() == "时间机器"),
+        "expected sidebar Time Machine badge '时间机器', got {:?}",
+        app.screen().texts()
+    );
+
+    // Switch to English -> RW, RO, TM badges
+    app.press("text:语言: 中文").unwrap();
+    app.wait_for("text:Lang: EN").unwrap();
+    app.settle();
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().any(|t| t.trim() == "RW"),
+        "expected English sidebar RW badge, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.trim() == "RO"),
+        "expected English sidebar RO badge, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.trim() == "TM"),
+        "expected English sidebar TM badge, got {texts:?}"
+    );
+}
+
+#[test]
+fn e2e_fsck_english_copy_log_toast_has_no_chinese_or_double_space() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-fsck-en".to_owned(),
+                display_name: "MacWorkSSD".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/macwork".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: false,
+                engine: Some("vm".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-fsck-en".to_owned()),
+                    name: "Data".to_owned(),
+                    dev: "disk3s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    role: "Data".to_owned(),
+                    read_only: false,
+                    can_toggle_read_only: true,
+                    capacity_bytes: 500_000_000_000,
+                    free_bytes: 250_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "en-US", Viewport::new(px(1100.0), px(900.0)));
+    app.wait_for("text:Filesystem First Aid").unwrap();
+    app.press("role:button[Verify Online (RO)]").unwrap();
+    app.wait_for("text:Healthy").unwrap();
+    app.wait_for("role:button[Copy Log]").unwrap();
+
+    app.press("role:button[Copy Log]").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        app.settle();
+        if app
+            .screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("fsck log"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let texts = app.screen().texts();
+    let toast_match = texts
+        .iter()
+        .find(|t| t.contains("fsck log"))
+        .cloned()
+        .unwrap_or_else(|| panic!("expected English fsck log copy toast, got {texts:?}"));
+    assert!(
+        !toast_match.contains("fsck 日志"),
+        "English copy toast must not contain Chinese: {toast_match}"
+    );
+    assert!(
+        !toast_match.contains("  "),
+        "English copy toast must not contain double spaces: {toast_match}"
+    );
 }

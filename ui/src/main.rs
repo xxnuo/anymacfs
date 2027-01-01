@@ -1100,7 +1100,7 @@ fn main() -> std::process::ExitCode {
             title: "AnyMacFS".to_owned(),
             app_id: "io.anymacfs.ui".to_owned(),
             size: (1060, 680),
-            appearance: nsh_core::platform::Appearance::Dark,
+            appearance: nsh_core::platform::Appearance::System,
             ..Default::default()
         },
     );
@@ -1203,7 +1203,7 @@ fn main() -> std::process::ExitCode {
         platform::AppOptions {
             app_id: "io.anymacfs.desktop".to_owned(),
             title: "AnyMacFS".to_owned(),
-            size: (1060, 720),
+            size: (1060, 680),
             single_instance: false,
             appearance: nsh_core::platform::Appearance::System,
             ..Default::default()

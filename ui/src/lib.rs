@@ -35,26 +35,16 @@ fn init_system_theme() {
 fn install_theme_sync(store: AppStore) {
     effect(move || {
         let pref = store.theme_pref.get();
-        let sys_dark = nsh_core::prelude::dark();
-        let (target_mode, target_appearance) = match pref {
-            ThemePreference::System => (
-                if sys_dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-                nsh_core::platform::Appearance::System,
-            ),
-            ThemePreference::Light => (ThemeMode::Light, nsh_core::platform::Appearance::Light),
-            ThemePreference::Dark => (ThemeMode::Dark, nsh_core::platform::Appearance::Dark),
+        let target_mode = store.theme_mode.get();
+        let target_appearance = match pref {
+            ThemePreference::System => nsh_core::platform::Appearance::System,
+            ThemePreference::Light => nsh_core::platform::Appearance::Light,
+            ThemePreference::Dark => nsh_core::platform::Appearance::Dark,
         };
         if untracked(|| wp::active_theme().mode()) != target_mode {
             wp::set_mode(target_mode);
         }
         nsh_core::prelude::set_color_scheme(target_appearance);
-        if store.theme_mode.get_untracked() != target_mode {
-            store.theme_mode.set(target_mode);
-        }
     });
 }
 
@@ -215,18 +205,26 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(tokens::SPACE_3))
+                .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .child(
                     text("AnyMacFS")
                         .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .number_of_lines(1)
+                        .flex_shrink_0()
                         .text_color(move || tokens::foreground()),
                 )
                 .child(
-                    wp::badge(move || store.status_pill_text())
-                        .preserve_case(true)
-                        .variant(move || status_variant.get()),
+                    view()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            wp::badge(move || store.status_pill_text())
+                                .preserve_case(true)
+                                .variant(move || status_variant.get()),
+                        ),
                 ),
         )
         .child(
@@ -573,6 +571,24 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .label(move || {
+                            let lang = store.lang.get();
+                            let title =
+                                i18n::images_section_title(lang, mounted_imgs.with(Vec::len));
+                            let expanded = store.images_expanded.get()
+                                || !mounted_imgs.with(Vec::is_empty);
+                            if lang.is_zh() {
+                                format!(
+                                    "{title}（{}）",
+                                    if expanded { "已展开" } else { "已折叠" }
+                                )
+                            } else {
+                                format!(
+                                    "{title} ({})",
+                                    if expanded { "expanded" } else { "collapsed" }
+                                )
+                            }
+                        })
                         .on_press(move || store.images_expanded.update(|v| *v = !*v))
                         .child(
                             text(move || {
@@ -651,6 +667,25 @@ fn disk_sidebar(store: AppStore) -> AnyElement {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
+                                    .label(move || {
+                                        let lang = store.lang.get();
+                                        let title = i18n::non_mac_section_title(
+                                            lang,
+                                            sys_disks.with(Vec::len),
+                                        );
+                                        let expanded = store.system_disks_expanded.get();
+                                        if lang.is_zh() {
+                                            format!(
+                                                "{title}（{}）",
+                                                if expanded { "已展开" } else { "已折叠" }
+                                            )
+                                        } else {
+                                            format!(
+                                                "{title} ({})",
+                                                if expanded { "expanded" } else { "collapsed" }
+                                            )
+                                        }
+                                    })
                                     .on_press(move || {
                                         store.system_disks_expanded.update(|v| *v = !*v)
                                     })
@@ -996,6 +1031,23 @@ fn sidebar_mount_tree(
                 .items_center()
                 .justify_between()
                 .gap(px(tokens::SPACE_2))
+                .label(move || {
+                    let lang = store.lang.get();
+                    let e = sig.get();
+                    let status = e.phase.label(lang);
+                    let mode = if e.phase == SessionPhase::Mounted {
+                        if e.active_snapshot.is_some() {
+                            lang.pick(" · 快照 · 只读", " · Snapshot · RO")
+                        } else if e.read_only {
+                            lang.pick(" · 只读", " · RO")
+                        } else {
+                            lang.pick(" · 读写", " · RW")
+                        }
+                    } else {
+                        ""
+                    };
+                    format!("{} ({status}{mode})", e.display_name)
+                })
                 .on_press(move || store.select_mount(mid.clone()))
                 .child(
                     view()
@@ -1022,11 +1074,62 @@ fn sidebar_mount_tree(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .child(
-                                    text(move || sig.get().display_name)
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .number_of_lines(1)
-                                        .text_color(move || tokens::foreground()),
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            text(move || sig.get().display_name)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1)
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_color(move || tokens::foreground()),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                phase.get() == SessionPhase::Mounted
+                                                    && sig.with(|e| e.active_snapshot.is_some())
+                                            },
+                                            move || {
+                                                wp::badge(move || {
+                                                    store.lang.get().pick("快照", "Snap")
+                                                })
+                                                .small()
+                                                .preserve_case(true)
+                                                .variant(BadgeVariant::Info)
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || phase.get() == SessionPhase::Mounted,
+                                            move || {
+                                                wp::badge(move || {
+                                                    let lang = store.lang.get();
+                                                    if sig.with(|e| {
+                                                        e.read_only || e.active_snapshot.is_some()
+                                                    }) {
+                                                        lang.pick("只读", "RO")
+                                                    } else {
+                                                        lang.pick("读写", "RW")
+                                                    }
+                                                })
+                                                .small()
+                                                .preserve_case(true)
+                                                .variant(move || {
+                                                    if sig.with(|e| {
+                                                        e.read_only || e.active_snapshot.is_some()
+                                                    }) {
+                                                        BadgeVariant::Warning
+                                                    } else {
+                                                        BadgeVariant::Success
+                                                    }
+                                                })
+                                            },
+                                        )),
                                 )
                                 .child(
                                     text(move || subtitle.get())
@@ -1114,6 +1217,7 @@ fn sidebar_mount_tree(
                             let vkey = state::volume_key(&vinit);
                             let mid_sel_v = mid_parent.clone();
                             let mid_cmp = mid_parent.clone();
+                            let mid_tm = mid_parent.clone();
                             let vkey_sel = vkey.clone();
                             let vkey_cmp = vkey.clone();
                             let is_vol_selected = computed(move || {
@@ -1123,6 +1227,20 @@ fn sidebar_mount_tree(
                                             mount_id: mid_cmp.clone(),
                                             vol_key: vkey_cmp.clone(),
                                         })
+                            });
+                            let is_tm_vol = computed(move || {
+                                let v = vol_sig.get();
+                                if types::is_backup_volume_role(&v.role) {
+                                    return true;
+                                }
+                                let key = state::tm_timeline_key(&mid_tm, v.dev.trim());
+                                store
+                                    .tm_timelines
+                                    .with(|m| m.get(&key).is_some_and(|t| t.is_time_machine_volume))
+                            });
+                            let is_vol_ro = computed(move || {
+                                vol_sig.with(|v| v.read_only)
+                                    || sig.with(|e| e.read_only || e.active_snapshot.is_some())
                             });
                             view()
                                 .w_full()
@@ -1148,7 +1266,32 @@ fn sidebar_mount_tree(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(tokens::SPACE_2))
+                                .gap(px(tokens::SPACE_1))
+                                .label(move || {
+                                    let lang = store.lang.get();
+                                    let v = vol_sig.get();
+                                    let name = if v.name.trim().is_empty() {
+                                        v.dev.clone()
+                                    } else {
+                                        v.name.clone()
+                                    };
+                                    let fs = views::detail::format_volume_fs_badge(&v.fs_type);
+                                    let mut tags = vec![fs];
+                                    if is_tm_vol.get() {
+                                        tags.push(
+                                            lang.pick("时间机器", "Time Machine").to_owned(),
+                                        );
+                                    }
+                                    if is_vol_ro.get() {
+                                        tags.push(lang.pick("只读", "RO").to_owned());
+                                    } else {
+                                        tags.push(lang.pick("读写", "RW").to_owned());
+                                    }
+                                    if v.encrypted {
+                                        tags.push(lang.pick("已加密", "Encrypted").to_owned());
+                                    }
+                                    format!("{name} ({})", tags.join(" · "))
+                                })
                                 .on_press(move || {
                                     store.select_volume(mid_sel_v.clone(), vkey_sel.clone())
                                 })
@@ -1160,14 +1303,15 @@ fn sidebar_mount_tree(
                                         .min_w_0()
                                         .flex_1()
                                         .overflow_hidden()
-                                        .child(
-                                            wp::wp_icon(if vinit.encrypted {
+                                        .child(dynamic(move || {
+                                            wp::wp_icon(if vol_sig.get().encrypted {
                                                 IconName::Lock
                                             } else {
                                                 IconName::Disk
                                             })
-                                            .size(12.0),
-                                        )
+                                            .size(12.0)
+                                            .into_element()
+                                        }))
                                         .child(
                                             text(move || {
                                                 let v = vol_sig.get();
@@ -1183,14 +1327,43 @@ fn sidebar_mount_tree(
                                         ),
                                 )
                                 .child(
-                                    text(move || {
-                                        views::detail::format_volume_fs_badge(
-                                            &vol_sig.get().fs_type,
-                                        )
-                                    })
-                                    .text_size(px(10.0))
-                                    .text_color(move || tokens::subtle())
-                                    .flex_shrink_0(),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .flex_shrink_0()
+                                        .child(when(
+                                            move || is_tm_vol.get(),
+                                            move || {
+                                                wp::badge(move || {
+                                                    store.lang.get().pick("时间机器", "TM")
+                                                })
+                                                .small()
+                                                .preserve_case(true)
+                                                .variant(BadgeVariant::Info)
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || is_vol_ro.get(),
+                                            move || {
+                                                wp::badge(move || {
+                                                    store.lang.get().pick("只读", "RO")
+                                                })
+                                                .small()
+                                                .preserve_case(true)
+                                                .variant(BadgeVariant::Warning)
+                                            },
+                                        ))
+                                        .child(
+                                            text(move || {
+                                                views::detail::format_volume_fs_badge(
+                                                    &vol_sig.get().fs_type,
+                                                )
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(move || tokens::subtle())
+                                            .flex_shrink_0(),
+                                        ),
                                 )
                         },
                     ))
@@ -1211,6 +1384,14 @@ fn sidebar_host_disk_row(
         !store.show_settings.get()
             && selection.get() == Some(SelectedItem::HostDisk(path_sel.clone()))
     });
+    let has_unsupported = computed(move || {
+        sig.with(|d| {
+            d.unsupported_reason
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    let has_access_denied = computed(move || sig.with(|d| d.access_denied));
 
     view()
         .w_full()
@@ -1235,9 +1416,38 @@ fn sidebar_host_disk_row(
         .flex_row()
         .items_center()
         .gap(px(tokens::SPACE_2))
+        .label(move || {
+            let lang = store.lang.get();
+            let d = sig.get();
+            let title = if d.model.trim().is_empty() {
+                d.path.clone()
+            } else {
+                d.model.clone()
+            };
+            let size = format_disk_size_decimal(d.size_bytes);
+            if let Some(reason) = d
+                .unsupported_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let loc = i18n::localize_backend_text(lang, reason);
+                format!("{title} ({size} · {loc})")
+            } else if d.access_denied {
+                let hint = lang.pick("需后台服务权限", "Background service required");
+                format!("{title} ({size} · {hint})")
+            } else {
+                let fs = views::detail::host_disk_fs_summary_lang(&d, lang);
+                format!("{title} ({size} · {fs})")
+            }
+        })
         .on_press(move || store.select_host_disk(path.clone()))
         .child(view().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(move || {
-            if sig.with(|d| d.has_apple_fs) {
+            if has_unsupported.get() {
+                tokens::danger()
+            } else if has_access_denied.get() {
+                tokens::warning()
+            } else if sig.with(|d| d.has_apple_fs) {
                 tokens::accent_light()
             } else {
                 tokens::dim()
@@ -1275,7 +1485,36 @@ fn sidebar_host_disk_row(
                     .text_size(px(tokens::TYPE_CAPTION))
                     .number_of_lines(1)
                     .text_color(move || tokens::subtle()),
-                ),
+                )
+                .child(when(
+                    move || has_unsupported.get() || has_access_denied.get(),
+                    move || {
+                        text(move || {
+                            let lang = store.lang.get();
+                            let d = sig.get();
+                            if let Some(reason) = d
+                                .unsupported_reason
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                i18n::localize_backend_text(lang, reason)
+                            } else {
+                                lang.pick("需后台服务权限", "Background service required")
+                                    .to_owned()
+                            }
+                        })
+                        .text_size(px(10.0))
+                        .number_of_lines(1)
+                        .text_color(move || {
+                            if has_unsupported.get() {
+                                tokens::danger()
+                            } else {
+                                tokens::warning()
+                            }
+                        })
+                    },
+                )),
         )
         .into_element()
 }
@@ -3996,13 +4235,10 @@ mod tests {
         app.wait_for("text:安全弹出").unwrap();
         app.wait_for("text:驱动方式").unwrap();
 
-        // Volume detail exposes engine badge and hides APFS snapshots panel under native Rust RO driver.
+        // Volume detail exposes engine badge and read-only APFS snapshots panel under native Rust RO driver.
         app.press("text:TestPlain >> nth=0").unwrap();
         app.wait_for("text:开源 Rust 只读驱动 >> nth=0").unwrap();
-        assert!(
-            !app.screen().matches("text:APFS 快照").unwrap_or(false),
-            "APFS snapshots panel must be hidden under native Rust RO driver"
-        );
+        app.wait_for("text:APFS 快照").unwrap();
 
         // VM mount shows 原版 macOS 驱动 badge.
         app.press("text:VmDisk").unwrap();

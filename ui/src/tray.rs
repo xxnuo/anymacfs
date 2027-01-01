@@ -76,8 +76,9 @@ pub fn install_desktop_tray(store: AppStore) {
         let lang = store.lang.get();
         let tooltip = tray_tooltip(store);
         let mounted = store.mounted_count();
+        let vm_running = store.resources.with(|r| r.vm_running);
         let busy = store.has_transitional_activity();
-        let can_sleep = !busy && mounted > 0;
+        let can_sleep = !busy && (mounted > 0 || vm_running);
         let icon = ImageSrc::svg_markup(TRAY_ICON_SVG);
 
         set_tray(
@@ -455,6 +456,7 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                         .gap(px(tokens::SPACE_2))
                         .min_w_0()
                         .flex_1()
+                        .overflow_hidden()
                         .child(view().w(px(7.0)).h(px(7.0)).flex_shrink_0().bg(move || {
                             match phase.get() {
                                 SessionPhase::Mounted => tokens::success(),
@@ -471,113 +473,139 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .number_of_lines(1),
                         )
-                        .child(
-                            wp::badge(move || {
-                                let lang = store.lang.get();
-                                match phase.get() {
-                                    SessionPhase::Mounted => {
-                                        if entry_sig.get().read_only {
-                                            lang.pick("只读", "Read-Only")
-                                        } else {
-                                            lang.pick("可读写", "RW")
-                                        }
-                                    }
-                                    SessionPhase::Locked => lang.pick("已加密", "Encrypted"),
-                                    SessionPhase::Booting => lang.pick("连接中", "Connecting"),
-                                    SessionPhase::Unmounting => lang.pick("弹出中", "Ejecting"),
-                                    SessionPhase::Error => lang.pick("失败", "Failed"),
-                                    _ => lang.pick("待命", "Standby"),
-                                }
-                            })
-                            .preserve_case(true)
-                            .variant(move || match phase.get() {
-                                SessionPhase::Mounted => BadgeVariant::Success,
-                                SessionPhase::Locked
-                                | SessionPhase::Booting
-                                | SessionPhase::Unmounting => BadgeVariant::Warning,
-                                SessionPhase::Error => BadgeVariant::Danger,
-                                _ => BadgeVariant::Default,
-                            }),
-                        )
                         .child(when(
+                            move || !confirm_eject.get(),
                             move || {
-                                let lang = store.lang.get();
-                                crate::types::engine_badge_label(
-                                    entry_sig.get().engine.as_deref(),
-                                    lang,
-                                )
-                                .is_some()
-                            },
-                            move || {
-                                wp::badge(move || {
-                                    let lang = store.lang.get();
-                                    crate::types::engine_badge_label(
-                                        entry_sig.get().engine.as_deref(),
-                                        lang,
-                                    )
-                                    .unwrap_or_default()
-                                })
-                                .preserve_case(true)
-                                .variant(move || {
-                                    if crate::types::is_native_engine(
-                                        entry_sig.get().engine.as_deref(),
-                                    ) {
-                                        BadgeVariant::Info
-                                    } else {
-                                        BadgeVariant::Default
-                                    }
-                                })
-                            },
-                        )),
-                )
-                .child(when(
-                    move || phase.get() == SessionPhase::Mounted,
-                    move || {
-                        dynamic(move || {
-                            if confirm_eject.get() {
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(tokens::SPACE_1))
+                                    .flex_shrink_0()
                                     .child(
-                                        wp::button(move || {
-                                            store.lang.get().pick("确认", "Confirm")
+                                        wp::badge(move || {
+                                            let lang = store.lang.get();
+                                            match phase.get() {
+                                                SessionPhase::Mounted => {
+                                                    if entry_sig.get().read_only {
+                                                        lang.pick("只读", "RO")
+                                                    } else {
+                                                        lang.pick("可读写", "RW")
+                                                    }
+                                                }
+                                                SessionPhase::Locked => {
+                                                    lang.pick("已加密", "Encrypted")
+                                                }
+                                                SessionPhase::Booting => {
+                                                    lang.pick("连接中", "Connecting")
+                                                }
+                                                SessionPhase::Unmounting => {
+                                                    lang.pick("弹出中", "Ejecting")
+                                                }
+                                                SessionPhase::Error => {
+                                                    lang.pick("失败", "Failed")
+                                                }
+                                                _ => lang.pick("待命", "Standby"),
+                                            }
                                         })
+                                        .small()
+                                        .preserve_case(true)
+                                        .variant(move || match phase.get() {
+                                            SessionPhase::Mounted => BadgeVariant::Success,
+                                            SessionPhase::Locked
+                                            | SessionPhase::Booting
+                                            | SessionPhase::Unmounting => BadgeVariant::Warning,
+                                            SessionPhase::Error => BadgeVariant::Danger,
+                                            _ => BadgeVariant::Default,
+                                        }),
+                                    )
+                                    .child(when(
+                                        move || {
+                                            let lang = store.lang.get();
+                                            crate::types::engine_badge_label(
+                                                entry_sig.get().engine.as_deref(),
+                                                lang,
+                                            )
+                                            .is_some()
+                                        },
+                                        move || {
+                                            wp::badge(move || {
+                                                let lang = store.lang.get();
+                                                crate::types::engine_badge_label(
+                                                    entry_sig.get().engine.as_deref(),
+                                                    lang,
+                                                )
+                                                .unwrap_or_default()
+                                            })
+                                            .small()
+                                            .preserve_case(true)
+                                            .variant(move || {
+                                                if crate::types::is_native_engine(
+                                                    entry_sig.get().engine.as_deref(),
+                                                ) {
+                                                    BadgeVariant::Info
+                                                } else {
+                                                    BadgeVariant::Default
+                                                }
+                                            })
+                                        },
+                                    ))
+                            },
+                        )),
+                )
+                .child(
+                    view().flex_shrink_0().child(when(
+                        move || phase.get() == SessionPhase::Mounted,
+                        move || {
+                            dynamic(move || {
+                                if confirm_eject.get() {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_1))
+                                        .child(
+                                            wp::button(move || {
+                                                store.lang.get().pick("确认", "Confirm")
+                                            })
+                                            .small()
+                                            .danger()
+                                            .disabled(move || {
+                                                let mid = entry_sig.get().mount_id;
+                                                store.is_target_busy(&mid)
+                                            })
+                                            .on_press(move || {
+                                                confirm_eject.set(false);
+                                                let e = entry_sig.get_untracked();
+                                                store.unmount_disk(
+                                                    e.mount_id,
+                                                    e.display_name,
+                                                    false,
+                                                );
+                                            }),
+                                        )
+                                        .child(
+                                            wp::button(move || {
+                                                store.lang.get().pick("取消", "Cancel")
+                                            })
+                                            .small()
+                                            .ghost()
+                                            .on_press(move || confirm_eject.set(false)),
+                                        )
+                                        .into_element()
+                                } else {
+                                    wp::button(move || store.lang.get().pick("弹出", "Eject"))
                                         .small()
                                         .danger()
                                         .disabled(move || {
                                             let mid = entry_sig.get().mount_id;
                                             store.is_target_busy(&mid)
                                         })
-                                        .on_press(move || {
-                                            confirm_eject.set(false);
-                                            let e = entry_sig.get_untracked();
-                                            store.unmount_disk(e.mount_id, e.display_name, false);
-                                        }),
-                                    )
-                                    .child(
-                                        wp::button(move || {
-                                            store.lang.get().pick("取消", "Cancel")
-                                        })
-                                        .small()
-                                        .ghost()
-                                        .on_press(move || confirm_eject.set(false)),
-                                    )
-                                    .into_element()
-                            } else {
-                                wp::button(move || store.lang.get().pick("弹出", "Eject"))
-                                    .small()
-                                    .danger()
-                                    .disabled(move || {
-                                        let mid = entry_sig.get().mount_id;
-                                        store.is_target_busy(&mid)
-                                    })
-                                    .on_press(move || confirm_eject.set(true))
-                                    .into_element()
-                            }
-                        })
-                    },
-                )),
+                                        .on_press(move || confirm_eject.set(true))
+                                        .into_element()
+                                }
+                            })
+                        },
+                    )),
+                ),
         )
         .child(dynamic(move || match phase.get() {
             SessionPhase::Mounted => {
@@ -600,7 +628,6 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                     vols_memo,
                                     |v: &MountedVolumeStatus| volume_key(v),
                                     move |vol_sig, _| {
-                                        let is_enc = vol_sig.get_untracked().encrypted;
                                         view()
                                             .w_full()
                                             .flex_row()
@@ -616,14 +643,15 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                                     .min_w_0()
                                                     .flex_1()
                                                     .overflow_hidden()
-                                                    .child(
-                                                        wp::wp_icon(if is_enc {
+                                                    .child(dynamic(move || {
+                                                        wp::wp_icon(if vol_sig.get().encrypted {
                                                             IconName::Lock
                                                         } else {
                                                             IconName::Disk
                                                         })
-                                                        .size(12.0),
-                                                    )
+                                                        .size(12.0)
+                                                        .into_element()
+                                                    }))
                                                     .child(
                                                         view()
                                                             .flex_col()
@@ -732,47 +760,28 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                     .w_full()
                     .flex_col()
                     .gap(px(tokens::SPACE_1))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::SPACE_1))
-                            .child(
-                                view().flex_1().min_w_0().child(
-                                    wp::password_box()
-                                        .small()
-                                        .placeholder(move || {
-                                            Some(SharedString::from(
-                                                store
-                                                    .lang
-                                                    .get()
-                                                    .pick("输入磁盘密码", "Disk password"),
-                                            ))
-                                        })
-                                        .value(move || Some(passphrase.get()))
-                                        .on_change(move |v: &SharedString| {
-                                            passphrase.set(v.clone())
-                                        })
-                                        .on_submit(move |_: &SharedString| {
-                                            if !is_unlocking.get_untracked() {
-                                                submit_unlock();
-                                            }
-                                        }),
-                                ),
-                            )
-                            .child(
-                                wp::button(move || store.lang.get().pick("解锁", "Unlock"))
-                                    .primary()
-                                    .small()
-                                    .disabled(move || is_unlocking.get())
-                                    .on_press(submit_unlock),
-                            )
-                            .child(dynamic(move || {
-                                if confirm_cancel.get() {
+                    .child(dynamic(move || {
+                        if confirm_cancel.get() {
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(tokens::SPACE_2))
+                                .child(
+                                    view().flex_1().min_w_0().child(wp::caption(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("确认取消连接此硬盘？", "Cancel connecting?")
+                                    })),
+                                )
+                                .child(
                                     view()
                                         .flex_row()
+                                        .items_center()
                                         .gap(px(tokens::SPACE_1))
+                                        .flex_shrink_0()
                                         .child(
                                             wp::button(move || {
                                                 store.lang.get().pick("确认", "Confirm")
@@ -796,9 +805,46 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                             .ghost()
                                             .small()
                                             .on_press(move || confirm_cancel.set(false)),
-                                        )
-                                        .into_element()
-                                } else {
+                                        ),
+                                )
+                                .into_element()
+                        } else {
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(tokens::SPACE_1))
+                                .child(
+                                    view().flex_1().min_w_0().child(
+                                        wp::password_box()
+                                            .small()
+                                            .placeholder(move || {
+                                                Some(SharedString::from(
+                                                    store
+                                                        .lang
+                                                        .get()
+                                                        .pick("输入磁盘密码", "Disk password"),
+                                                ))
+                                            })
+                                            .value(move || Some(passphrase.get()))
+                                            .on_change(move |v: &SharedString| {
+                                                passphrase.set(v.clone())
+                                            })
+                                            .on_submit(move |_: &SharedString| {
+                                                if !is_unlocking.get_untracked() {
+                                                    submit_unlock();
+                                                }
+                                            }),
+                                    ),
+                                )
+                                .child(
+                                    wp::button(move || store.lang.get().pick("解锁", "Unlock"))
+                                        .primary()
+                                        .small()
+                                        .disabled(move || is_unlocking.get())
+                                        .on_press(submit_unlock),
+                                )
+                                .child(
                                     wp::button(move || store.lang.get().pick("取消", "Cancel"))
                                         .secondary()
                                         .small()
@@ -806,11 +852,11 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                                             let mid = entry_sig.get().mount_id;
                                             store.is_target_busy(&mid)
                                         })
-                                        .on_press(move || confirm_cancel.set(true))
-                                        .into_element()
-                                }
-                            })),
-                    )
+                                        .on_press(move || confirm_cancel.set(true)),
+                                )
+                                .into_element()
+                        }
+                    }))
                     .child(when(
                         move || has_unlocked.get(),
                         move || {
@@ -849,73 +895,93 @@ fn tray_mount_row(store: AppStore, entry_sig: ReadSignal<MountedDiskEntry>) -> A
                     ))
                     .into_element()
             }
-            SessionPhase::Booting => view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(tokens::SPACE_2))
-                .child(
+            SessionPhase::Booting => dynamic(move || {
+                if confirm_cancel.get() {
                     view()
+                        .w_full()
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap(px(tokens::SPACE_2))
-                        .min_w_0()
-                        .flex_1()
-                        .child(wp::spinner().active(true))
-                        .child(wp::caption(move || {
-                            let lang = store.lang.get();
-                            let e = entry_sig.get();
-                            let pct = e.stage_pct.unwrap_or(20);
-                            let detail = e
-                                .stage_detail
-                                .as_deref()
-                                .map(|s| i18n::localize_backend_text(lang, s))
-                                .unwrap_or_else(|| {
-                                    lang.pick("正在连接...", "Connecting...").to_owned()
-                                });
-                            format!("{detail} ({pct}%)")
-                        })),
-                )
-                .child(dynamic(move || {
-                    if confirm_cancel.get() {
-                        view()
-                            .flex_row()
-                            .gap(px(tokens::SPACE_1))
-                            .child(
-                                wp::button(move || store.lang.get().pick("确认", "Confirm"))
-                                    .danger()
-                                    .small()
-                                    .disabled(move || {
-                                        let mid = entry_sig.get().mount_id;
-                                        store.is_target_busy(&mid)
-                                    })
-                                    .on_press(move || {
-                                        confirm_cancel.set(false);
-                                        let e = entry_sig.get_untracked();
-                                        store.cancel_mount(e.mount_id, e.display_name);
-                                    }),
-                            )
-                            .child(
-                                wp::button(move || store.lang.get().pick("返回", "Back"))
-                                    .ghost()
-                                    .small()
-                                    .on_press(move || confirm_cancel.set(false)),
-                            )
-                            .into_element()
-                    } else {
-                        wp::button(move || store.lang.get().pick("取消", "Cancel"))
-                            .secondary()
-                            .small()
-                            .disabled(move || {
-                                let mid = entry_sig.get().mount_id;
-                                store.is_target_busy(&mid)
-                            })
-                            .on_press(move || confirm_cancel.set(true))
-                            .into_element()
-                    }
-                }))
-                .into_element(),
+                        .child(
+                            view().flex_1().min_w_0().child(wp::caption(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("确认取消连接此硬盘？", "Cancel connecting?")
+                            })),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(tokens::SPACE_1))
+                                .flex_shrink_0()
+                                .child(
+                                    wp::button(move || store.lang.get().pick("确认", "Confirm"))
+                                        .danger()
+                                        .small()
+                                        .disabled(move || {
+                                            let mid = entry_sig.get().mount_id;
+                                            store.is_target_busy(&mid)
+                                        })
+                                        .on_press(move || {
+                                            confirm_cancel.set(false);
+                                            let e = entry_sig.get_untracked();
+                                            store.cancel_mount(e.mount_id, e.display_name);
+                                        }),
+                                )
+                                .child(
+                                    wp::button(move || store.lang.get().pick("返回", "Back"))
+                                        .ghost()
+                                        .small()
+                                        .on_press(move || confirm_cancel.set(false)),
+                                ),
+                        )
+                        .into_element()
+                } else {
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(tokens::SPACE_2))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(tokens::SPACE_2))
+                                .min_w_0()
+                                .flex_1()
+                                .child(wp::spinner().active(true))
+                                .child(wp::caption(move || {
+                                    let lang = store.lang.get();
+                                    let e = entry_sig.get();
+                                    let pct = e.stage_pct.unwrap_or(20);
+                                    let detail = e
+                                        .stage_detail
+                                        .as_deref()
+                                        .map(|s| i18n::localize_backend_text(lang, s))
+                                        .unwrap_or_else(|| {
+                                            lang.pick("正在连接...", "Connecting...").to_owned()
+                                        });
+                                    format!("{detail} ({pct}%)")
+                                })),
+                        )
+                        .child(
+                            wp::button(move || store.lang.get().pick("取消", "Cancel"))
+                                .secondary()
+                                .small()
+                                .disabled(move || {
+                                    let mid = entry_sig.get().mount_id;
+                                    store.is_target_busy(&mid)
+                                })
+                                .on_press(move || confirm_cancel.set(true)),
+                        )
+                        .into_element()
+                }
+            })
+            .into_element(),
             SessionPhase::Unmounting => view()
                 .flex_row()
                 .items_center()
@@ -1112,43 +1178,44 @@ fn tray_footer(
         .bg(move || tokens::chrome())
         .border_t_1()
         .border_color(move || tokens::border())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(tokens::SPACE_1))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(tokens::SPACE_1))
-                .child(
-                    wp::button(move || store.lang.get().pick("+ 镜像", "+ Image"))
-                        .secondary()
-                        .small()
-                        .on_press(move || {
-                            store.tray_popup_open.set(false);
-                            store.main_window_open.set(true);
-                            store.show_image_modal.set(true);
-                        }),
-                )
-                .child(dynamic(move || {
-                    if auto_slept.get() {
-                        wp::button(move || store.lang.get().pick("唤醒", "Wake"))
-                            .small()
-                            .primary()
-                            .disabled(move || store.has_any_busy_target())
-                            .on_press(move || store.wake_from_sleep())
-                            .into_element()
-                    } else if confirm_sleep.get() {
+        .child(dynamic(move || {
+            let can_sleep_now = mounted_count.get() > 0 || store.resources.with(|r| r.vm_running);
+            if confirm_sleep.get() && !auto_slept.get() && can_sleep_now {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::SPACE_2))
+                    .child(
+                        view().flex_1().min_w_0().child(
+                            text(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("确认休眠并释放内存？", "Free VM memory now?")
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || tokens::foreground())
+                            .number_of_lines(1),
+                        ),
+                    )
+                    .child(
                         view()
                             .flex_row()
+                            .items_center()
                             .gap(px(tokens::SPACE_1))
+                            .flex_shrink_0()
                             .child(
                                 wp::button(move || {
                                     store.lang.get().pick("确认释放", "Free Now")
                                 })
                                 .primary()
                                 .small()
+                                .disabled(move || {
+                                    store.has_any_busy_target()
+                                        || store.has_transitional_activity()
+                                })
                                 .on_press(move || {
                                     confirm_sleep.set(false);
                                     store.sleep_now();
@@ -1159,54 +1226,112 @@ fn tray_footer(
                                     .ghost()
                                     .small()
                                     .on_press(move || confirm_sleep.set(false)),
+                            ),
+                    )
+                    .into_element()
+            } else if confirm_eject_all.get() && mounted_count.get() >= 1 {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::SPACE_2))
+                    .child(
+                        view().flex_1().min_w_0().child(
+                            text(move || {
+                                store
+                                    .lang
+                                    .get()
+                                    .pick("确认弹出全部硬盘？", "Eject all drives?")
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || tokens::foreground())
+                            .number_of_lines(1),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::SPACE_1))
+                            .flex_shrink_0()
+                            .child(
+                                wp::button(move || {
+                                    store.lang.get().pick("确认全弹出", "Eject All")
+                                })
+                                .danger()
+                                .small()
+                                .disabled(move || store.has_any_busy_target())
+                                .on_press(move || {
+                                    confirm_eject_all.set(false);
+                                    store.unmount_all(false);
+                                }),
                             )
-                            .into_element()
-                    } else {
-                        wp::button(move || store.lang.get().pick("释放内存", "Free RAM"))
-                            .secondary()
-                            .small()
-                            .disabled(move || {
-                                store.has_any_busy_target()
-                                    || store.has_transitional_activity()
-                                    || mounted_count.get() == 0
-                            })
-                            .on_press(move || {
-                                confirm_eject_all.set(false);
-                                confirm_sleep.set(true);
-                            })
-                            .into_element()
-                    }
-                }))
-                .child(when(
-                    move || mounted_count.get() >= 1,
-                    move || {
-                        dynamic(move || {
-                            if confirm_eject_all.get() {
-                                view()
-                                    .flex_row()
-                                    .gap(px(tokens::SPACE_1))
-                                    .child(
-                                        wp::button(move || {
-                                            store.lang.get().pick("确认全弹出", "Eject All")
-                                        })
-                                        .danger()
+                            .child(
+                                wp::button(move || store.lang.get().pick("取消", "Cancel"))
+                                    .ghost()
+                                    .small()
+                                    .on_press(move || confirm_eject_all.set(false)),
+                            ),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::SPACE_1))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(tokens::SPACE_1))
+                            .child(
+                                wp::button(move || store.lang.get().pick("+ 镜像", "+ Image"))
+                                    .secondary()
+                                    .small()
+                                    .on_press(move || {
+                                        store.tray_popup_open.set(false);
+                                        store.main_window_open.set(true);
+                                        store.show_image_modal.set(true);
+                                    }),
+                            )
+                            .child(dynamic(move || {
+                                if auto_slept.get() {
+                                    wp::button(move || store.lang.get().pick("唤醒", "Wake"))
                                         .small()
-                                        .on_press(move || {
-                                            confirm_eject_all.set(false);
-                                            store.unmount_all(false);
-                                        }),
-                                    )
-                                    .child(
-                                        wp::button(move || {
-                                            store.lang.get().pick("取消", "Cancel")
-                                        })
-                                        .ghost()
-                                        .small()
-                                        .on_press(move || confirm_eject_all.set(false)),
-                                    )
+                                        .primary()
+                                        .disabled(move || store.has_any_busy_target())
+                                        .on_press(move || store.wake_from_sleep())
+                                        .into_element()
+                                } else {
+                                    wp::button(move || {
+                                        store.lang.get().pick("释放内存", "Free RAM")
+                                    })
+                                    .secondary()
+                                    .small()
+                                    .disabled(move || {
+                                        store.has_any_busy_target()
+                                            || store.has_transitional_activity()
+                                            || (mounted_count.get() == 0
+                                                && !store.resources.with(|r| r.vm_running))
+                                    })
+                                    .on_press(move || {
+                                        confirm_eject_all.set(false);
+                                        confirm_sleep.set(true);
+                                    })
                                     .into_element()
-                            } else {
-                                wp::button(move || store.lang.get().pick("全部弹出", "Eject All"))
+                                }
+                            }))
+                            .child(when(
+                                move || mounted_count.get() >= 1,
+                                move || {
+                                    wp::button(move || {
+                                        store.lang.get().pick("全部弹出", "Eject All")
+                                    })
                                     .small()
                                     .danger()
                                     .disabled(move || store.has_any_busy_target())
@@ -1214,21 +1339,21 @@ fn tray_footer(
                                         confirm_sleep.set(false);
                                         confirm_eject_all.set(true);
                                     })
-                                    .into_element()
-                            }
-                        })
-                    },
-                )),
-        )
-        .child(
-            wp::button(move || store.lang.get().pick("退出", "Quit"))
-                .ghost()
-                .small()
-                .disabled(move || store.quitting.get())
-                .on_press(move || {
-                    store.request_safe_quit();
-                }),
-        )
+                                },
+                            )),
+                    )
+                    .child(
+                        wp::button(move || store.lang.get().pick("退出", "Quit"))
+                            .ghost()
+                            .small()
+                            .disabled(move || store.quitting.get())
+                            .on_press(move || {
+                                store.request_safe_quit();
+                            }),
+                    )
+                    .into_element()
+            }
+        }))
         .into_element()
 }
 

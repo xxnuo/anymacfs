@@ -134,6 +134,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "flate2",
  "futures-util",
  "hex",
  "libc",

@@ -38,6 +38,21 @@ impl Lang {
         }
     }
 
+    pub fn from_pref_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "zh_cn" | "zh-hans" => Some(Self::Zh),
+            "en" | "en-us" | "en_us" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    pub const fn option_label(self) -> &'static str {
+        match self {
+            Self::Zh => "中文",
+            Self::En => "English",
+        }
+    }
+
     pub const fn toggle(self) -> Self {
         match self {
             Self::Zh => Self::En,

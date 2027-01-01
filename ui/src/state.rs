@@ -38,6 +38,26 @@ impl ThemePreference {
         }
     }
 
+    pub const fn short_label(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::Zh, Self::System) => "跟随系统",
+            (Lang::Zh, Self::Light) => "浅色",
+            (Lang::Zh, Self::Dark) => "深色",
+            (Lang::En, Self::System) => "System",
+            (Lang::En, Self::Light) => "Light",
+            (Lang::En, Self::Dark) => "Dark",
+        }
+    }
+
+    pub fn from_pref_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
     pub fn label_zh(self) -> &'static str {
         self.label(Lang::Zh)
     }
@@ -264,7 +284,7 @@ pub struct AppStore {
     pub dismissed_hotplug_seq: Signal<u64>,
     pub last_notified_hotplug_seq: Signal<u64>,
     pub theme_pref: Signal<ThemePreference>,
-    pub theme_mode: Signal<ThemeMode>,
+    pub theme_mode: Memo<ThemeMode>,
     pub lang: Signal<Lang>,
     pub confirm_modal: Signal<Option<ConfirmModalState>>,
     pub busy_modal: Signal<Option<BusyModalState>>,
@@ -318,6 +338,18 @@ impl AppStore {
                 EngineMode::Vm
             }
         });
+        let theme_pref = signal(initial_theme);
+        let theme_mode = computed(move || match theme_pref.get() {
+            ThemePreference::System => {
+                if dark() {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+            ThemePreference::Light => ThemeMode::Light,
+            ThemePreference::Dark => ThemeMode::Dark,
+        });
         Self {
             root_owner: Owner::current(),
             api,
@@ -344,12 +376,8 @@ impl AppStore {
             hotplug_prompt_enabled: signal(initial_hotplug),
             dismissed_hotplug_seq: signal(0),
             last_notified_hotplug_seq: signal(0),
-            theme_pref: signal(initial_theme),
-            theme_mode: signal(if untracked(dark) {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            }),
+            theme_pref,
+            theme_mode,
             lang: signal(initial_lang),
             confirm_modal: signal(None),
             busy_modal: signal(None),
@@ -636,10 +664,16 @@ impl AppStore {
             .to_owned()
     }
 
+    pub fn set_lang(self, lang: Lang) {
+        if self.lang.get_untracked() != lang {
+            self.lang.set(lang);
+            self.persist_ui_prefs();
+        }
+    }
+
     pub fn toggle_lang(self) {
         let next = self.lang.get_untracked().toggle();
-        self.lang.set(next);
-        self.persist_ui_prefs();
+        self.set_lang(next);
     }
 
     fn push_notice(
@@ -729,10 +763,16 @@ impl AppStore {
         self.tray_notice.set(None);
     }
 
+    pub fn set_theme_pref(self, pref: ThemePreference) {
+        if self.theme_pref.get_untracked() != pref {
+            self.theme_pref.set(pref);
+            self.persist_ui_prefs();
+        }
+    }
+
     pub fn toggle_theme(self) {
         let next = self.theme_pref.get_untracked().next();
-        self.theme_pref.set(next);
-        self.persist_ui_prefs();
+        self.set_theme_pref(next);
     }
 
     pub fn build_diagnostics_report(&self) -> String {

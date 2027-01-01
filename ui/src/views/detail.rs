@@ -2698,10 +2698,37 @@ fn time_machine_timeline_panel(
         store.is_desktop_native() || store.status.with(|s| s.desktop_gui)
     });
 
-    let kind_filter = signal(TmKindFilter::All);
-    let machine_filter = signal(Option::<String>::None);
-    let search_query = signal(SharedString::default());
+    let kind_filter_state = signal((String::new(), TmKindFilter::All));
+    let machine_filter_state = signal((String::new(), Option::<String>::None));
+    let search_query_state = signal((String::new(), SharedString::default()));
     let snap_action_busy = signal(false);
+
+    let kind_filter = computed(move || {
+        let cur = cache_key_memo.get();
+        kind_filter_state.with(|(k, v)| if *k == cur { *v } else { TmKindFilter::All })
+    });
+    let machine_filter = computed(move || {
+        let cur = cache_key_memo.get();
+        let raw = machine_filter_state.with(|(k, v)| if *k == cur { v.clone() } else { None });
+        let Some(mac) = raw else {
+            return None;
+        };
+        let valid = timeline_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|t| t.machine_names.iter().any(|m| m == &mac))
+        });
+        if valid { Some(mac) } else { None }
+    });
+    let search_query = computed(move || {
+        let cur = cache_key_memo.get();
+        search_query_state.with(|(k, v)| {
+            if *k == cur {
+                v.clone()
+            } else {
+                SharedString::default()
+            }
+        })
+    });
 
     let effective_format_memo = computed(move || {
         if let Some(fmt) = timeline_memo.with(|opt| opt.as_ref().map(|t| t.format.clone()))
@@ -2904,8 +2931,8 @@ fn time_machine_timeline_panel(
                                             move || {
                                                 wp::button(move || {
                                                     store.lang.get().pick(
-                                                        "返回最新实时卷",
-                                                        "Return to Latest Live Volume",
+                                                        "返回实时卷",
+                                                        "Return to Live",
                                                     )
                                                 })
                                                 .primary()
@@ -2993,7 +3020,10 @@ fn time_machine_timeline_panel(
                                                             }
                                                         })
                                                         .on_press(move || {
-                                                            kind_filter.set(TmKindFilter::All)
+                                                            kind_filter_state.set((
+                                                                cache_key_memo.get_untracked(),
+                                                                TmKindFilter::All,
+                                                            ))
                                                         }),
                                                     )
                                                     .child(
@@ -3014,8 +3044,10 @@ fn time_machine_timeline_panel(
                                                             }
                                                         })
                                                         .on_press(move || {
-                                                            kind_filter
-                                                                .set(TmKindFilter::ApfsBackup)
+                                                            kind_filter_state.set((
+                                                                cache_key_memo.get_untracked(),
+                                                                TmKindFilter::ApfsBackup,
+                                                            ))
                                                         }),
                                                     )
                                                     .child(
@@ -3036,7 +3068,10 @@ fn time_machine_timeline_panel(
                                                             }
                                                         })
                                                         .on_press(move || {
-                                                            kind_filter.set(TmKindFilter::ApfsLocal)
+                                                            kind_filter_state.set((
+                                                                cache_key_memo.get_untracked(),
+                                                                TmKindFilter::ApfsLocal,
+                                                            ))
                                                         }),
                                                     )
                                             },
@@ -3081,7 +3116,10 @@ fn time_machine_timeline_panel(
                                                             }
                                                         })
                                                         .on_press(move || {
-                                                            machine_filter.set(None)
+                                                            machine_filter_state.set((
+                                                                cache_key_memo.get_untracked(),
+                                                                None,
+                                                            ))
                                                         }),
                                                     )
                                                     .child(each(
@@ -3101,8 +3139,11 @@ fn time_machine_timeline_panel(
                                                                     }
                                                                 })
                                                                 .on_press(move || {
-                                                                    machine_filter
-                                                                        .set(Some(m_press.clone()))
+                                                                    machine_filter_state.set((
+                                                                        cache_key_memo
+                                                                            .get_untracked(),
+                                                                        Some(m_press.clone()),
+                                                                    ))
                                                                 })
                                                         },
                                                     ))
@@ -3138,22 +3179,34 @@ fn time_machine_timeline_panel(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(tokens::SPACE_1))
-                                        .min_w(px(210.0))
+                                        .flex_1()
+                                        .min_w(px(260.0))
                                         .child(
-                                            view().w(px(220.0)).child(
+                                            view().flex_1().min_w(px(200.0)).child(
                                                 wp::input()
                                                     .small()
+                                                    .accessibility_label(move || {
+                                                        Some(SharedString::from(
+                                                            store.lang.get().pick(
+                                                                "按日期或时间过滤时间机器备份",
+                                                                "Filter Time Machine backups by date or time",
+                                                            ),
+                                                        ))
+                                                    })
                                                     .placeholder(move || {
                                                         Some(SharedString::from(
                                                             store.lang.get().pick(
-                                                                "按日期或时间过滤（如 2026-12-28）",
-                                                                "Filter by date/time (e.g. 2026-12-28)",
+                                                                "按日期或时间过滤",
+                                                                "Filter by date or time",
                                                             ),
                                                         ))
                                                     })
                                                     .value(move || Some(search_query.get()))
                                                     .on_change(move |v: &SharedString| {
-                                                        search_query.set(v.clone())
+                                                        search_query_state.set((
+                                                            cache_key_memo.get_untracked(),
+                                                            v.clone(),
+                                                        ))
                                                     }),
                                             ),
                                         )
@@ -3166,7 +3219,10 @@ fn time_machine_timeline_panel(
                                                 .secondary()
                                                 .small()
                                                 .on_press(move || {
-                                                    search_query.set(SharedString::default())
+                                                    search_query_state.set((
+                                                        cache_key_memo.get_untracked(),
+                                                        SharedString::default(),
+                                                    ))
                                                 })
                                             },
                                         )),
@@ -4584,7 +4640,7 @@ fn fsck_first_aid_card(
     });
 
     when(show_card, move || {
-        let log_expanded = signal(false);
+        let log_expanded_key = signal(Option::<String>::None);
 
         let key_memo = computed(move || {
             let mid = entry_memo
@@ -4596,6 +4652,11 @@ fn fsck_first_aid_card(
             crate::state::fsck_volume_key(&mid, &dev)
         });
 
+        let log_expanded = computed(move || {
+            let cur = key_memo.get();
+            log_expanded_key.with(|k| k.as_deref() == Some(cur.as_str()))
+        });
+
         let busy_memo = computed(move || {
             let k = key_memo.get();
             store.fsck_busy.with(|s| s.contains(&k))
@@ -4604,6 +4665,10 @@ fn fsck_first_aid_card(
         let result_memo = computed(move || {
             let k = key_memo.get();
             store.fsck_results.with(|m| m.get(&k).cloned())
+        });
+
+        let has_output_memo = computed(move || {
+            result_memo.with(|opt| opt.as_ref().is_some_and(|r| !r.output.trim().is_empty()))
         });
 
         let is_native_memo = computed(move || {
@@ -4885,39 +4950,81 @@ fn fsck_first_aid_card(
                                                         .unwrap_or_default()
                                                 })),
                                         )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(tokens::SPACE_2))
-                                                .child(
-                                                    wp::button(move || {
-                                                        let lang = store.lang.get();
-                                                        if log_expanded.get() {
-                                                            lang.pick("收起日志", "Hide Log")
-                                                        } else {
-                                                            lang.pick("展开日志", "Show Log")
-                                                        }
-                                                    })
-                                                    .secondary()
-                                                    .small()
-                                                    .on_press(move || {
-                                                        log_expanded.update(|v| *v = !*v);
-                                                    }),
-                                                )
-                                                .child(
-                                                    wp::button(move || {
-                                                        store.lang.get().pick("复制日志", "Copy Log")
-                                                    })
-                                                    .secondary()
-                                                    .small()
-                                                    .on_press(move || {
-                                                        if let Some(res) = result_memo.get_untracked() {
-                                                            store.copy_text(res.output, " fsck 日志");
-                                                        }
-                                                    }),
-                                                ),
-                                        ),
+                                        .child(when(
+                                            move || has_output_memo.get(),
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(tokens::SPACE_2))
+                                                    .child(
+                                                        wp::button(move || {
+                                                            let lang = store.lang.get();
+                                                            if log_expanded.get() {
+                                                                lang.pick("收起日志", "Hide Log")
+                                                            } else {
+                                                                lang.pick("展开日志", "Show Log")
+                                                            }
+                                                        })
+                                                        .accessibility_label(move || {
+                                                            let lang = store.lang.get();
+                                                            Some(SharedString::from(
+                                                                if log_expanded.get() {
+                                                                    lang.pick(
+                                                                        "收起日志",
+                                                                        "Hide Log",
+                                                                    )
+                                                                } else {
+                                                                    lang.pick(
+                                                                        "展开日志",
+                                                                        "Show Log",
+                                                                    )
+                                                                },
+                                                            ))
+                                                        })
+                                                        .secondary()
+                                                        .small()
+                                                        .on_press(move || {
+                                                            if log_expanded.get_untracked() {
+                                                                log_expanded_key.set(None);
+                                                            } else {
+                                                                log_expanded_key.set(Some(
+                                                                    key_memo.get_untracked(),
+                                                                ));
+                                                            }
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        wp::button(move || {
+                                                            store
+                                                                .lang
+                                                                .get()
+                                                                .pick("复制日志", "Copy Log")
+                                                        })
+                                                        .accessibility_label(move || {
+                                                            Some(SharedString::from(
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("复制日志", "Copy Log"),
+                                                            ))
+                                                        })
+                                                        .secondary()
+                                                        .small()
+                                                        .on_press(move || {
+                                                            if let Some(res) =
+                                                                result_memo.get_untracked()
+                                                            {
+                                                                let label = store
+                                                                    .lang
+                                                                    .get_untracked()
+                                                                    .pick("fsck 日志", "fsck log");
+                                                                store.copy_text(res.output, label);
+                                                            }
+                                                        }),
+                                                    )
+                                            },
+                                        )),
                                 )
                                 .child(when(
                                     move || {
@@ -4943,35 +5050,29 @@ fn fsck_first_aid_card(
                                     },
                                 ))
                                 .child(when(
-                                    move || log_expanded.get(),
+                                    move || log_expanded.get() && has_output_memo.get(),
                                     move || {
-                                        wp::surface()
-                                            .level(wp::SurfaceLevel::Inset)
-                                            .bordered(true)
+                                        scroll()
                                             .w_full()
+                                            .h(px(260.0))
+                                            .scrollbar(true)
+                                            .bg(move || tokens::background())
+                                            .border_1()
+                                            .border_color(move || tokens::border())
+                                            .py(px(8.0))
+                                            .px(px(tokens::SPACE_3))
                                             .child(
                                                 text(move || {
                                                     result_memo
                                                         .with(|opt| {
-                                                            opt.as_ref().map(|r| {
-                                                                if r.output.trim().is_empty() {
-                                                                    store
-                                                                        .lang
-                                                                        .get()
-                                                                        .pick(
-                                                                            "(无详细输出)",
-                                                                            "(no output)",
-                                                                        )
-                                                                        .to_owned()
-                                                                } else {
-                                                                    r.output.clone()
-                                                                }
-                                                            })
+                                                            opt.as_ref().map(|r| r.output.clone())
                                                         })
                                                         .unwrap_or_default()
                                                 })
                                                 .font_family(tokens::font_mono())
-                                                .text_size(px(12.0)),
+                                                .text_size(px(12.0))
+                                                .line_height(px(18.0))
+                                                .text_color(move || tokens::foreground()),
                                             )
                                     },
                                 ))
