@@ -151,7 +151,7 @@ pub struct SnapshotExpectation {
 
 /// Bump whenever any guest-visible QEMU device parameter, baked-in agent binary, or pre-snapshot
 /// guest warmup state changes. Old snapshots then fail validation and are rebuilt by a cold boot.
-pub const DEVICE_LAYOUT_REV: u32 = 12;
+pub const DEVICE_LAYOUT_REV: u32 = 13;
 
 fn is_unified_virtio_blk_swap_layout(device_layout: Option<&str>) -> bool {
     device_layout.is_some_and(|layout| {
@@ -1743,7 +1743,7 @@ mod tests {
 
     #[test]
     fn virtio_blk_swap_unifies_512_and_4kn_into_single_snapshot_template() {
-        assert_eq!(DEVICE_LAYOUT_REV, 12);
+        assert_eq!(DEVICE_LAYOUT_REV, 13);
         let cache = Path::new("/cache");
         assert_eq!(
             normalize_snapshot_sector_size("virtio-blk-swap", 512),
