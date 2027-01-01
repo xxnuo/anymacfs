@@ -17,6 +17,7 @@ import csv
 import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import io
 import json
@@ -1048,8 +1049,178 @@ def run_module_cli(cfg: E2EConfig, runner: TestRunner) -> None:
                 terminate_process_tree(mount_proc, timeout=8.0)
             log_fp.close()
 
+    def case_health_physical_and_image() -> str:
+        _check_cli_exists()
+        valid_statuses = {
+            "healthy",
+            "warning",
+            "critical",
+            "standby",
+            "unsupported",
+            "permission_denied",
+        }
+        phys_dev = r"\\.\PhysicalDrive0"
+        res_phys = run_cmd([str(cfg.cli_path), "health", phys_dev, "--json"], timeout=30.0)
+        if res_phys.returncode != 0:
+            raise AssertionError(
+                f"health {phys_dev} --json failed (rc={res_phys.returncode}): {res_phys.stderr}"
+            )
+        phys_data = json.loads(res_phys.stdout)
+        if not isinstance(phys_data, dict):
+            raise AssertionError(f"Expected JSON object from health --json, got {type(phys_data)}")
+        if phys_data.get("device") != phys_dev:
+            raise AssertionError(f"health device mismatch: expected {phys_dev!r}, got {phys_data!r}")
+        phys_status = str(phys_data.get("status") or "")
+        if phys_status not in valid_statuses:
+            raise AssertionError(f"Invalid health status {phys_status!r}: {phys_data}")
+
+        plain_img = cfg.images_dir / "apfs_plain.img"
+        img_target = plain_img if plain_img.is_file() else (cfg.work_dir / "apfs_plain.img")
+        res_img = run_cmd([str(cfg.cli_path), "health", str(img_target), "--json"], timeout=30.0)
+        if res_img.returncode != 0:
+            raise AssertionError(
+                f"health {img_target} --json failed (rc={res_img.returncode}): {res_img.stderr}"
+            )
+        img_data = json.loads(res_img.stdout)
+        if img_data.get("status") != "unsupported" or img_data.get("interface_type") != "Image":
+            raise AssertionError(
+                f"Expected image graceful fallback (status=unsupported, interface_type=Image), "
+                f"got {img_data}"
+            )
+        return (
+            f"PhysicalDrive0(status={phys_status}, source={phys_data.get('source')}), "
+            f"image(status=unsupported, interface_type=Image)"
+        )
+
+    def case_web_token_auth() -> str:
+        _check_cli_exists()
+        token = "e2e-win-secret"
+        port = find_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        auth_dir = cfg.work_dir / "cli-web-auth"
+        run_dir = auth_dir / "run"
+        mount_dir = auth_dir / "mounts"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        mount_dir.mkdir(parents=True, exist_ok=True)
+        log_path = auth_dir / "web-auth.log"
+
+        def _raw_http(
+            path: str,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float = 10.0,
+        ) -> tuple[int, dict[str, str], bytes]:
+            req = urllib.request.Request(
+                f"{base_url}{path}",
+                headers=headers or {},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return int(resp.status), hdrs, resp.read()
+            except urllib.error.HTTPError as exc:
+                hdrs = {k.lower(): v for k, v in exc.headers.items()}
+                return int(exc.code), hdrs, exc.read()
+
+        env = os.environ.copy()
+        env.pop("WEB_NO_AUTH", None)
+        env["WEB_TOKEN"] = token
+        env["WEB_NO_OPEN"] = "true"
+        env["RUN_DIR"] = str(run_dir)
+        env["MOUNT_POINT"] = str(mount_dir)
+        env["ANYMACFS_CONFIG_PATH"] = str(auth_dir / "config.json")
+        dist_web = REPO_ROOT / "ui" / "dist-web"
+        if (dist_web / "index.html").is_file():
+            env["ANYMACFS_WEB_DIR"] = str(dist_web)
+
+        log_fp = open(log_path, "w", encoding="utf-8", errors="replace")
+        proc: subprocess.Popen[Any] | None = None
+        try:
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if is_windows() else 0
+            proc = subprocess.Popen(
+                [
+                    str(cfg.cli_path),
+                    "web",
+                    "--no-open",
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=creationflags,
+            )
+
+            deadline = time.monotonic() + 20.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    log_fp.flush()
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise AssertionError(f"auth web server exited early (rc={proc.returncode}):\n{tail}")
+                try:
+                    hc, _, hb = _raw_http("/api/v1/health", timeout=1.5)
+                    if hc == 200 and json.loads(hb.decode("utf-8")).get("ok") is True:
+                        ready = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            if not ready:
+                raise TimeoutError(f"Timed out waiting for auth web server at {base_url}")
+
+            # 1. /api/v1/status without token -> 401
+            c_no, _, _ = _raw_http("/api/v1/status")
+            if c_no != 401:
+                raise AssertionError(f"Expected 401 without token, got {c_no}")
+
+            # 2. /api/v1/status with wrong token -> 401
+            c_bad, _, _ = _raw_http("/api/v1/status", headers={"Authorization": "Bearer wrong"})
+            if c_bad != 401:
+                raise AssertionError(f"Expected 401 with wrong token, got {c_bad}")
+
+            # 3. /api/v1/status with valid Bearer token -> 200
+            c_ok, _, b_ok = _raw_http("/api/v1/status", headers={"Authorization": f"Bearer {token}"})
+            if c_ok != 200 or not isinstance(json.loads(b_ok.decode("utf-8")), dict):
+                raise AssertionError(f"Expected 200 JSON with valid Bearer token, got {c_ok}")
+
+            # 4. /api/v1/health public -> 200
+            c_health, _, b_health = _raw_http("/api/v1/health")
+            if c_health != 200 or json.loads(b_health.decode("utf-8")).get("ok") is not True:
+                raise AssertionError(f"Expected public /api/v1/health 200, got {c_health}")
+
+            # 5. Static / with Accept-Encoding: gzip -> ETag + If-None-Match -> 304
+            c_root, h_root, b_root = _raw_http("/", headers={"Accept-Encoding": "gzip"})
+            if c_root != 200:
+                raise AssertionError(f"Expected public GET / 200, got {c_root}")
+            etag = h_root.get("etag", "")
+            if not etag:
+                raise AssertionError(f"GET / missing ETag header: {h_root}")
+            if h_root.get("content-encoding", "").lower() == "gzip":
+                _ = gzip.decompress(b_root)
+
+            c_304, _, b_304 = _raw_http(
+                "/",
+                headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
+            )
+            if c_304 != 304 or b_304 != b"":
+                raise AssertionError(
+                    f"Expected 304 empty body for If-None-Match={etag}, got {c_304} ({len(b_304)}B)"
+                )
+
+            return f"auth(401/401/200), health=200, /(etag={etag}, 304=ok)"
+        finally:
+            if proc is not None and proc.poll() is None:
+                terminate_process_tree(proc, timeout=8.0)
+            log_fp.close()
+
     runner.run_case("cli", "list_json", case_list_json)
     runner.run_case("cli", "cache_status", case_cache_status)
+    runner.run_case("cli", "health_physical_and_image", case_health_physical_and_image)
+    runner.run_case("cli", "web_token_auth", case_web_token_auth)
     runner.run_case("cli", "mount_status_unmount", case_mount_status_unmount)
 
 
@@ -2252,10 +2423,163 @@ def run_module_vm_advanced(cfg: E2EConfig, runner: TestRunner, vm_ctx: SharedVmC
                 except Exception:
                     pass
 
+    # 6. Online fsck verify + repair confirm guard + offline repair + remount data integrity
+    def case_fsck_verify_and_repair() -> str:
+        rw_mid, entry, vol_dir = vm_ctx.ensure_rw_mounted()
+        dev = pick_apfs_device_from_entry(entry)
+
+        sentinel_name = "__e2e_fsck_sentinel.bin"
+        sentinel_data = b"anymacfs-fsck-sentinel-" + os.urandom(65536)
+        sentinel_path = vol_dir / sentinel_name
+        with open(sentinel_path, "wb") as f:
+            f.write(sentinel_data)
+            f.flush()
+            os.fsync(f.fileno())
+
+        # 1. Online read-only verify (repair=false)
+        v_code, v_body = api.post(
+            "/api/v1/fsck",
+            {"mount_id": rw_mid, "device": dev, "repair": False},
+            timeout=240.0,
+        )
+        if v_code != 200 or not v_body.get("ok"):
+            raise AssertionError(f"POST /api/v1/fsck verify failed ({v_code}): {v_body}")
+        if v_body.get("mode") != "verify" or v_body.get("clean") is not True:
+            raise AssertionError(f"Expected mode=verify & clean=True, got {v_body}")
+
+        # 2. Offline repair without confirm=true MUST be rejected with 400
+        nc_code, nc_body = api.post(
+            "/api/v1/fsck",
+            {"mount_id": rw_mid, "device": dev, "repair": True, "confirm": False},
+            timeout=60.0,
+        )
+        if nc_code != 400:
+            raise AssertionError(
+                f"Expected 400 when repair=true & confirm=false, got {nc_code}: {nc_body}"
+            )
+
+        # 3. Offline safe repair (repair=true, confirm=true): unmount -> repair -> auto-remount
+        r_code, r_body = api.post(
+            "/api/v1/fsck",
+            {"mount_id": rw_mid, "device": dev, "repair": True, "confirm": True},
+            timeout=360.0,
+        )
+        if r_code != 200 or not r_body.get("ok"):
+            raise AssertionError(f"POST /api/v1/fsck repair failed ({r_code}): {r_body}")
+        if r_body.get("mode") != "repair" or r_body.get("remounted") is not True:
+            raise AssertionError(f"Expected mode=repair & remounted=True, got {r_body}")
+
+        # Wait for remounted session to reach mounted phase and verify sentinel byte-for-byte
+        remounted_entry = api.wait_mount_phase(rw_mid, {"mounted"}, timeout=VM_MOUNT_TIMEOUT_SECS)
+        vm_ctx.rw_mount_id = rw_mid
+        vm_ctx.rw_entry = remounted_entry
+        new_vol_dir = pick_primary_volume_dir(remounted_entry)
+        got_bytes = (new_vol_dir / sentinel_name).read_bytes()
+        if got_bytes != sentinel_data:
+            raise AssertionError(
+                f"Sentinel bytes mismatch after fsck repair+remount: "
+                f"len {len(got_bytes)} vs {len(sentinel_data)}"
+            )
+        (new_vol_dir / sentinel_name).unlink(missing_ok=True)
+        return (
+            f"verify(clean=True) -> confirm=false(400) -> "
+            f"repair(remounted=True, sentinel={len(sentinel_data)}B intact)"
+        )
+
+    # 7. Time Machine APFS snapshot timeline parsing + read-only time-point mount
+    def case_timemachine_timeline() -> str:
+        rw_mid, entry, vol_dir = vm_ctx.ensure_rw_mounted()
+        dev = pick_apfs_device_from_entry(entry)
+
+        tm_sentinel_name = "__e2e_tm_sentinel.txt"
+        tm_sentinel_text = "anymacfs-timemachine-timeline-sentinel-2026-12-28"
+        tm_sentinel_path = vol_dir / tm_sentinel_name
+        with open(tm_sentinel_path, "wb") as f:
+            f.write(tm_sentinel_text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+
+        tm_snap = "com.apple.TimeMachine.2026-12-28-143015.backup"
+        c_code, c_body = api.post(
+            "/api/v1/snapshots/create",
+            {"device": dev, "snapshot_name": tm_snap},
+            timeout=60.0,
+        )
+        if c_code != 200 or not c_body.get("created"):
+            raise AssertionError(f"POST /api/v1/snapshots/create({tm_snap}) failed ({c_code}): {c_body}")
+
+        q_mid = urllib.parse.quote(rw_mid, safe="")
+        q_dev = urllib.parse.quote(dev, safe="")
+        t_code, t_body = api.get(
+            f"/api/v1/timemachine/timeline?mount_id={q_mid}&device={q_dev}",
+            timeout=30.0,
+        )
+        if t_code != 200 or not t_body.get("ok"):
+            raise AssertionError(f"GET /api/v1/timemachine/timeline failed ({t_code}): {t_body}")
+        if t_body.get("is_time_machine_volume") is not True:
+            raise AssertionError(f"Expected is_time_machine_volume=True: {t_body}")
+        if t_body.get("format") != "apfs_snapshots":
+            raise AssertionError(f"Expected format='apfs_snapshots': {t_body}")
+
+        entries = t_body.get("entries") or []
+        matched = next((e for e in entries if e.get("snapshot_name") == tm_snap), None)
+        if matched is None:
+            raise AssertionError(f"Time Machine snapshot {tm_snap!r} missing from timeline: {entries}")
+        if (
+            matched.get("date_group") != "2026-12-28"
+            or matched.get("time_label") != "14:30:15"
+            or matched.get("kind") != "apfs_backup"
+        ):
+            raise AssertionError(f"Unexpected Time Machine entry metadata: {matched}")
+
+        snap_mid: str | None = None
+        try:
+            m_code, m_body = api.post(
+                "/api/v1/snapshots/mount",
+                {"device": dev, "snapshot_name": tm_snap},
+                timeout=60.0,
+            )
+            if m_code not in (200, 202):
+                raise AssertionError(
+                    f"POST /api/v1/snapshots/mount({tm_snap}) failed ({m_code}): {m_body}"
+                )
+            snap_mid = str(m_body.get("mount_id") or "")
+            snap_entry = api.wait_mount_phase(
+                snap_mid, {"mounted"}, timeout=SNAPSHOT_SWITCH_TIMEOUT_SECS
+            )
+            vm_ctx.rw_mount_id = snap_mid
+            vm_ctx.rw_entry = snap_entry
+
+            if snap_entry.get("read_only") is not True:
+                raise AssertionError(f"Time Machine snapshot mount must be RO: {snap_entry}")
+            snap_vol_dir = pick_primary_volume_dir(snap_entry)
+            got_text = (snap_vol_dir / tm_sentinel_name).read_text(encoding="utf-8")
+            if got_text != tm_sentinel_text:
+                raise AssertionError(
+                    f"Time Machine sentinel mismatch: expected {tm_sentinel_text!r}, got {got_text!r}"
+                )
+            assert_write_rejected(snap_vol_dir)
+
+            api.unmount_one(snap_mid, stop_vm=False)
+            snap_mid = None
+            vm_ctx.rw_mount_id = None
+            vm_ctx.rw_entry = None
+            return f"format=apfs_snapshots, entry=2026-12-28 14:30:15(apfs_backup), RO sentinel ok"
+        finally:
+            if snap_mid:
+                try:
+                    api.unmount_one(snap_mid, stop_vm=False, force=True)
+                except Exception:
+                    pass
+                vm_ctx.rw_mount_id = None
+                vm_ctx.rw_entry = None
+
     runner.run_case("vm_advanced", "filevault_hotplug", case_vm_filevault_hotplug)
     runner.run_case("vm_advanced", "multidisk_and_observability", case_multidisk_and_observability)
     runner.run_case("vm_advanced", "per_volume_access_toggle", case_per_volume_access_toggle)
     runner.run_case("vm_advanced", "mount_busy_detection", case_mount_busy_detection)
+    runner.run_case("vm_advanced", "fsck_verify_and_repair", case_fsck_verify_and_repair)
+    runner.run_case("vm_advanced", "timemachine_timeline", case_timemachine_timeline)
     runner.run_case(
         "vm_advanced", "idle_sleep_and_concurrent_wake", case_idle_sleep_and_concurrent_wake
     )

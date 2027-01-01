@@ -16,7 +16,7 @@ English | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
 ## Screenshots
 
-A single pure-Rust `NSH + nsh-wpui` Metro interface powers the **Linux GTK4 desktop app**, **Windows Win32 desktop app**, and **browser WebAssembly console**, with live **Light / Dark / System** themes, **English / Chinese** switching, and system tray integration.
+A single pure-Rust `NSH 0.12.0 + nsh-wpui` Metro interface powers the **Linux GTK4 desktop app**, **Windows Win32 desktop app**, and **browser WebAssembly console**, with live **Light / Dark / System** themes, **English / Chinese** switching, and system tray integration.
 
 | APFS Volume & Local Snapshots (Dark) | Settings, Dual-Engine Policy & Idle RAM Release (Dark) |
 |---|---|
@@ -32,7 +32,15 @@ A single pure-Rust `NSH + nsh-wpui` Metro interface powers the **Linux GTK4 desk
   - **VM-less Pure-Rust Read-Only Engine (`--engine native`)**: Zero-VM, instant, low-memory read-only mounting (requires no KVM/WHPX) for APFS (plain, multi-volume, FileVault software decryption, local snapshots), HFS+/HFSX (journal replay + `decmpfs`), CoreStorage, and UDIF `.dmg` (`raw`/`zero`/`ADC`/`zlib`/`bzip2`/`LZFSE`/`LZMA`).
 - **1–2s Snapshot Boot, Hardware Acceleration & Idle RAM Release**: `FAST_BOOT` shared-memory snapshots warm-mount in **~1.2–2.0 s** (**~1.9–2.5 s** for FileVault) with `AES-NI` passthrough and `O_DIRECT` I/O. Configurable idle timeout (default **5 min**) automatically stops the VM to free RAM and wakes on demand.
 - **Unlimited Multi-Disk on One Shared VM**: 16 pre-allocated multi-queue `virtio-blk-pci` hot-swap slots (12×512B + 4×4Kn) with seamless overflow onto cascaded `XHCI / USB Hub` (`usb-storage`). Each drive has an isolated mount point, async FileVault unlock, busy-process guard, and safe eject.
-- **Desktop GUI, Web UI, CLI & REST API**: Unified desktop and WASM Web UI (`ui/`), Docker Compose deployment, scriptable CLI with `--json` output, and an authenticated local HTTP REST API (`/api/v1/*`).
+- **Privileged Background Daemon + Unprivileged Desktop UI**: The desktop GUI (`anymacfs`) always runs as a normal unprivileged user and communicates over zero-TCP local IPC with the privileged background daemon (`anymacfs-cli daemon`):
+  - **Linux**: Unix Domain Socket (`/run/anymacfs/daemon.sock`) authenticated via kernel `SO_PEERCRED` peer credentials.
+  - **Windows**: Protected Named Pipe (`\\.\pipe\io.anymacfs.daemon`) + Windows SCM Service (`--windows-service`) with strict **Session 0 / Session 1 isolation** (desktop folder opening runs in the user's interactive session, and default `MacDrives` directories inherit the client user's SID).
+- **Per-Partition / Per-Volume Independent RO/RW Controls**: Even when mounting a drive in full read-write mode, individual GPT partitions or APFS/HFS+ volumes can be protected read-only before mount (`--read-only-partition`, `--read-only-volume`, or UI checkboxes) and live-toggled between RO and RW at runtime (`POST /api/v1/volumes/access` / `anymacfs volume-access`) with multi-layer flush + write protection across FUSE3/WinFsp and `anymacfs-agent`.
+- **Disk Health / SMART Monitoring, Time Machine Timeline & Online/Offline `fsck`**:
+  - **Cross-Platform Disk Health / SMART**: Inspect drive temperature, wear percentage, spare capacity, power-on hours, and media errors via `anymacfs health <DEVICE>` or `GET /api/v1/disks/health` (NVMe/SATA/USB via `smartctl`, sysfs, and Windows NVMe/Storage IOCTLs, with graceful degradation for disk images).
+  - **Time Machine Backup Timeline**: Automatically detects APFS Time Machine snapshots (`com.apple.TimeMachine.*`) and legacy HFS+ `Backups.backupdb` backups (`GET /api/v1/timemachine/timeline`), grouped by date and time for one-click read-only browsing.
+  - **Online Verify & Safe Offline `fsck` Repair**: Run non-disruptive online `fsck_apfs` / `fsck_hfs` verification or guarded offline repair (`anymacfs fsck --repair --yes` / `POST /api/v1/fsck`) that checks busy handles, flushes buffers, unmounts, repairs, and automatically remounts the volume.
+- **Desktop GUI, Fast Web UI, Atomic Config, CLI & REST API**: Unified `NSH 0.12.0 + nsh-wpui` desktop and WASM Web UI (`ui/`) served with `gzip` content negotiation, `ETag`/`304 Not Modified`, and immutable fingerprinted asset caching; atomic `config.json` persistence (`GET/POST /api/v1/settings/preferences`); Docker Compose deployment; scriptable CLI with `--json` output; and an authenticated local HTTP REST API (`/api/v1/*`).
 
 ## Comparison: anymacfs vs. Alternatives
 
@@ -106,8 +114,14 @@ docker compose -f docker/docker-compose.yml up
 anymacfs list --json
 anymacfs list --json ./backup.dmg ./disk.img
 
+# Query physical drive SMART / health telemetry (JSON or human-readable)
+anymacfs health /dev/nvme0n1 --json
+
 # Mount an APFS / HFS+ drive with full read/write via microVM
 sudo anymacfs mount /dev/sdb /mnt/apfs
+
+# Mount read-write while keeping specific partitions or volumes read-only
+sudo anymacfs mount /dev/sdb /mnt/apfs --read-only-partition 3 --read-only-volume SharedData
 
 # Mount strictly read-only without booting a VM (pure-Rust native engine)
 anymacfs mount --engine native --read-only ./mac-backup.dmg /mnt/apfs
@@ -118,12 +132,24 @@ sudo anymacfs mount /dev/sdb /mnt/apfs --key-file /path/to/passphrase.txt
 # Mount a specific APFS local snapshot (read-only)
 anymacfs mount /dev/sdb /mnt/apfs --snapshot com.apple.TimeMachine.2026-12-27-180000.local
 
+# Live-toggle a mounted volume between read-only and read-write (via daemon IPC or --api-url)
+anymacfs volume-access --volume MacData --read-only
+anymacfs volume-access --volume MacData --read-write
+
+# Online fsck verify or guarded offline repair (unmount -> repair -> auto-remount)
+anymacfs fsck --device disk3s1
+anymacfs fsck --device disk3s1 --repair --yes
+
+# Run the privileged local IPC background daemon (systemd / Windows SCM Service)
+sudo anymacfs daemon
+# Windows Service mode: anymacfs-cli.exe daemon --windows-service
+
 # Check status (JSON), inspect/clear cached Recovery & snapshots, and safely eject
 anymacfs status --json
 anymacfs cache status
 anymacfs unmount /mnt/apfs
 
-# Start headless Web UI and REST API server
+# Start headless Web UI and REST API server (set WEB_TOKEN env var to require auth on loopback)
 anymacfs web --bind 127.0.0.1 --port 8080
 ```
 
@@ -131,11 +157,11 @@ anymacfs web --bind 127.0.0.1 --port 8080
 
 When running `anymacfs web` (or Docker), the local HTTP API exposes (`/api/v1/health` is public; all other endpoints enforce Bearer/query token auth unless `--no-auth` / `WEB_NO_AUTH=true`):
 
-- **Health & Discovery**: `GET /api/v1/health`, `GET /api/v1/status`, `GET /api/v1/disks`
-- **Mount, Unlock & Eject**: `POST /api/v1/mount`, `POST /api/v1/unlock`, `POST /api/v1/unmount` (alias `POST /api/v1/eject`), `GET /api/v1/mount/busy`
-- **APFS Snapshots**: `GET /api/v1/snapshots`, `POST /api/v1/snapshots/create`, `POST /api/v1/snapshots/mount`
-- **Idle Memory & Power**: `GET /api/v1/settings/idle`, `POST /api/v1/settings/idle`, `POST /api/v1/idle/sleep`, `POST /api/v1/wake`
-- **Telemetry, Logs & Desktop Helpers**: `GET /api/v1/usage`, `GET /api/v1/logs`, `POST /api/v1/system/open-folder`, `POST /api/v1/system/elevate`
+- **Health, Discovery & Disk SMART**: `GET /api/v1/health`, `GET /api/v1/status`, `GET /api/v1/disks`, `GET /api/v1/disks/health`
+- **Mount, Unlock, Access Control & Eject**: `POST /api/v1/mount`, `POST /api/v1/unlock`, `POST /api/v1/volumes/access`, `POST /api/v1/unmount` (alias `POST /api/v1/eject`), `GET /api/v1/mount/busy`
+- **APFS Snapshots, Time Machine & `fsck`**: `GET /api/v1/snapshots`, `POST /api/v1/snapshots/create`, `POST /api/v1/snapshots/mount`, `GET /api/v1/timemachine/timeline`, `POST /api/v1/fsck`
+- **Preferences, Idle Memory & Power**: `GET /api/v1/settings/preferences`, `POST /api/v1/settings/preferences`, `GET /api/v1/settings/idle`, `POST /api/v1/settings/idle`, `POST /api/v1/idle/sleep`, `POST /api/v1/wake`
+- **Telemetry, Logs & Desktop Helpers**: `GET /api/v1/usage`, `GET /api/v1/logs`, `POST /api/v1/system/open-folder`
 
 ## Supported Formats & Filesystems
 
@@ -201,7 +227,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 powershell -ExecutionPolicy Bypass -File scripts\release-windows.ps1
 ```
 
-The Web console, Linux GTK4 app, and Windows Win32 app share one pure-Rust `NSH + nsh-wpui` codebase in `ui/`. `./scripts/build-ui.sh` outputs `ui/dist-web/` (embedded into both desktop and server binaries) and `dist/anymacfs`. Patch-based custom QEMU 11.2.0 build scripts live in [qemu/README.md](qemu/README.md).
+The Web console, Linux GTK4 app, and Windows Win32 app share one pure-Rust `NSH 0.12.0 + nsh-wpui` codebase in `ui/`. `./scripts/build-ui.sh` outputs `ui/dist-web/` (embedded into both desktop and server binaries) and `dist/anymacfs`. Patch-based custom QEMU 11.2.0 build scripts live in [qemu/README.md](qemu/README.md).
 
 ## Frequently Asked Questions (FAQ)
 

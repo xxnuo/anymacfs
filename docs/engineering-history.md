@@ -1,10 +1,12 @@
-# anymacfs 工程演进与性能基准记录（Baseline B0 -> Round 6）
+# anymacfs 工程演进与性能基准记录（Baseline B0 -> 现行基线）
 
-- **当前验证基线提交**：`aaba56e03ad2ee9e3a5366e3a733198703ec140b`（`DEVICE_LAYOUT_REV = 10`）
+- **当前快照布局版本**：`DEVICE_LAYOUT_REV = 13`（历史 Round 6 Linux 性能基准基线提交：`aaba56e03ad2ee9e3a5366e3a733198703ec140b`）
 - **交付产物**：
-  - 单文件静态程序：`dist/anymacfs`（`17.3 MiB`，`x86_64` `musl` `static-pie`，`0 NEEDED`）
+  - Linux 桌面端：`dist/anymacfs`（纯 Rust `NSH 0.12.0 + nsh-wpui` 原生 GTK4 桌面应用，内嵌裁剪 QEMU 11.2.0 运行时与 WebUI 资源）
+  - Linux 静态无头服务端：`dist/anymacfs-server`（`x86_64` `musl` `static-pie`，`0 NEEDED`）
+  - Windows 桌面端与 CLI：`dist/windows-x64/anymacfs.exe` + `anymacfs-cli.exe`（便携 ZIP 与内置静默 WinFsp MSI + Windows SCM 守护服务的 Inno Setup 安装包）
   - 最小权限容器镜像：`anymacfs:latest`（`~96 MB`）
-- **核心目标**：在 Linux（Docker / 本地非 root / 本地 root）上基于 Apple 原版 macOS Recovery 驱动实现免内核模块、安全可靠、接近原生硬件上限的 APFS / FileVault / HFS+ 完整读写挂载。
+- **核心目标**：在 Linux 与 Windows 10/11 上基于 Apple 原版 macOS Recovery 驱动（完整读写）与纯 Rust 零虚拟机只读引擎，实现免内核模块、安全可靠、接近原生硬件上限的 APFS / FileVault / HFS+ / CoreStorage / DMG 挂载与运维管理。
 
 ---
 
@@ -160,3 +162,15 @@
 - **CLI `volume-access` 对齐与打包/停服加固**：新增 `anymacfs-cli volume-access` 子命令（支持 `--mount-id` / `--volume` / `--vol-id` / `--read-only` / `--read-write` / `--json`），默认走守护服务本地 IPC 并支持 `--api-url` HTTP 回退；完善 systemd / Windows 服务安全停服与卸载超时保护。
 - **原子持久化配置与设置页诊断能力**：新增 `config_store` 原子写盘（同目录临时文件 + `sync_all` + POSIX `rename` / Windows `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`）及 `GET/POST /api/v1/settings/preferences`，统一持久化空闲休眠时长、默认只读偏好与按目标盘记忆的分区只读列表；设置页补充守护服务运行状态卡片与诊断信息脱敏导出。
 - **Windows 宿主机卷热变更感知**：补齐 Windows 侧后台拓扑监控，通过 Win32 `GetLogicalDrives()` 盘符位掩码替代无效的 `/proc/self/mountinfo` 读取，使 Windows 宿主机盘符/卷增删能够实时递增 `disk_topology_seq` 并触发界面刷新。
+
+---
+
+## 7. 存储健康诊断、Time Machine 时间线、`fsck` 安全修复与发布级打磨
+
+- **跨平台磁盘健康 / SMART 遥测**：新增 `GET /api/v1/disks/health`（带 30 秒缓存与 `refresh=true` 强制刷新）与 `anymacfs health <DEVICE> [--refresh] [--json]`，综合 Linux `smartctl`/sysfs 与 Windows NVMe/Storage IOCTL/Reliability Counter 采集温度、健康状态、磨损度（`percentage_used`）、可用备用空间（`available_spare`）、通电时长与介质错误；对磁盘镜像与虚拟盘自动优雅降级为 `status="unsupported"`、`interface_type="Image"|"Virtual"`。
+- **Time Machine 备份时间线浏览器**：新增 `GET /api/v1/timemachine/timeline`，同时支持解析 APFS Time Machine 快照（`com.apple.TimeMachine.YYYY-MM-DD-HHMMSS.{backup|local}`）与传统 HFS+ `Backups.backupdb` 目录树，按日期分组与时间点排序展示，支持在 UI 中一键只读挂载任意历史时间点并浏览恢复。
+- **在线 `fsck_apfs` / `fsck_hfs` 体检与安全离线修复（`DEVICE_LAYOUT_REV = 13`）**：
+  - 协议与 Guest 代理（`anymacfs-proto` / `anymacfs-agent`）新增 `OP_FSCK_CHECK`，支持在线只读体检（`live=true, repair=false`）与离线修复（`live=false, repair=true`），并同步将 `DEVICE_LAYOUT_REV` 递增至 `13` 以自动失效旧版内存 Agent 固化的 `FAST_BOOT` 快照。
+  - 宿主机 `POST /api/v1/fsck` 与 CLI `anymacfs fsck [--repair --yes]` 对离线修复执行严格安全门禁：强制要求显式确认（`confirm=true` / `--yes`）、拒绝只读或快照会话、先检测宿主机占用进程（占用则 `409` 阻止），随后按“刷盘 -> 卸载宿主机 FUSE/WinFsp -> 卸载 macOS 卷（保留 QEMU 槽位）-> 执行修复 -> 清理旧会话并自动重挂”闭环执行。
+- **WebUI 静态资源 `gzip` 与 `ETag` 缓存加速**：`web/assets` 为 `>= 512 B` 可压缩静态资源（含 ~16 MiB `nsh.*.wasm` 与入口 `index.html`）提供带 LRU 内存缓存的按需 `gzip` 内容协商、`Vary: Accept-Encoding`、弱/强 `ETag` 与 `If-None-Match` -> `304 Not Modified` 零正文响应；入口 HTML/manifest 设为 `no-cache`，内容指纹资产（`nsh.*.wasm`、`assets/*`、`browser.<hex>/*`）设为 `public, max-age=31536000, immutable`。
+- **界面框架升级与 Windows 安装包收口**：统一前端升级对齐 `nsh 0.12.0` 与最新 `nsh-wpui`，彻底移除早期已废弃的客户端在线提权接口（统一由后台特权守护服务承接）；Windows Inno Setup 安装包与守护服务脚本对齐注册/启停 Windows SCM 特权服务、静默 WinFsp MSI 及桌面快捷方式，实现普通用户开箱即用。

@@ -1,5 +1,7 @@
 # anymacfs 工程落地方案
 
+> **历史归档提示**：本文档为项目早期 M1–M4 初版架构设计与落地方案归档，仅作历史背景参考。现行跨平台架构（Linux FUSE3 + Windows WinFsp、特权守护服务 + 非特权 UI、双引擎与最新能力）及工程基准请参见 [README.md](../README.md) 与 [docs/engineering-history.md](engineering-history.md)。
+
 ## 1. 项目定位与核心目标
 
 `anymacfs` 是一个面向 Linux x86_64 宿主机的开源容器化 APFS（及 HFS+）读写挂载工具，核心目标如下：

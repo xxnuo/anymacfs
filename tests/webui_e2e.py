@@ -18,6 +18,7 @@ Verifies:
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -110,6 +111,223 @@ def find_anymacfs_bin() -> Path:
 def http_get_json(url: str, timeout: float = 3.0) -> object:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def http_raw_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return int(resp.status), hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()}
+        return int(exc.code), hdrs, exc.read()
+
+
+def verify_static_gzip_and_etag(base_url: str, dist_web: Path) -> None:
+    """Verify gzip content negotiation, ETag/304 Not Modified, and Cache-Control headers."""
+    # 1. Root index.html: gzip + ETag + 304 + no-cache
+    code, hdrs, body = http_raw_request(
+        f"{base_url}/",
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert code == 200, f"GET / expected 200, got {code}"
+    assert hdrs.get("content-encoding", "").lower() == "gzip", f"GET / missing gzip: {hdrs}"
+    assert "accept-encoding" in hdrs.get("vary", "").lower(), f"GET / missing Vary: {hdrs}"
+    index_etag = hdrs.get("etag", "")
+    assert index_etag, f"GET / missing ETag: {hdrs}"
+    assert "no-cache" in hdrs.get("cache-control", "").lower(), (
+        f"GET / expected no-cache Cache-Control, got {hdrs.get('cache-control')!r}"
+    )
+    html_text = gzip.decompress(body).decode("utf-8", errors="replace").lower()
+    assert "<html" in html_text or "<!doctype" in html_text, "GET / decompressed body is not HTML"
+
+    code_304, hdrs_304, body_304 = http_raw_request(
+        f"{base_url}/",
+        headers={"Accept-Encoding": "gzip", "If-None-Match": index_etag},
+    )
+    assert code_304 == 304, f"GET / If-None-Match expected 304, got {code_304} ({hdrs_304})"
+    assert body_304 == b"", f"GET / 304 response must have empty body, got {len(body_304)}B"
+
+    # 2. Content-hashed nsh.*.wasm: gzip compression ratio + ETag + 304 + immutable
+    wasm_files = sorted(dist_web.glob("nsh.*.wasm"))
+    assert wasm_files, f"No nsh.*.wasm found under {dist_web}"
+    wasm_file = wasm_files[0]
+    raw_wasm_size = wasm_file.stat().st_size
+
+    w_code, w_hdrs, w_body = http_raw_request(
+        f"{base_url}/{wasm_file.name}",
+        headers={"Accept-Encoding": "gzip"},
+        timeout=20.0,
+    )
+    assert w_code == 200, f"GET /{wasm_file.name} expected 200, got {w_code}"
+    assert w_hdrs.get("content-encoding", "").lower() == "gzip", (
+        f"GET /{wasm_file.name} missing gzip: {w_hdrs}"
+    )
+    assert "accept-encoding" in w_hdrs.get("vary", "").lower(), (
+        f"GET /{wasm_file.name} missing Vary: {w_hdrs}"
+    )
+    wasm_etag = w_hdrs.get("etag", "")
+    assert wasm_etag, f"GET /{wasm_file.name} missing ETag: {w_hdrs}"
+    assert "immutable" in w_hdrs.get("cache-control", "").lower(), (
+        f"GET /{wasm_file.name} expected immutable Cache-Control, got {w_hdrs.get('cache-control')!r}"
+    )
+    assert len(w_body) < int(raw_wasm_size * 0.7), (
+        f"WASM gzip size ({len(w_body)}B) not significantly smaller than raw ({raw_wasm_size}B)"
+    )
+    assert len(gzip.decompress(w_body)) == raw_wasm_size, "Decompressed WASM size mismatch"
+
+    w_code_304, w_hdrs_304, w_body_304 = http_raw_request(
+        f"{base_url}/{wasm_file.name}",
+        headers={"Accept-Encoding": "gzip", "If-None-Match": wasm_etag},
+    )
+    assert w_code_304 == 304, (
+        f"GET /{wasm_file.name} If-None-Match expected 304, got {w_code_304} ({w_hdrs_304})"
+    )
+    assert w_body_304 == b"", f"WASM 304 response must have empty body, got {len(w_body_304)}B"
+    print(
+        f"[webui-e2e] Static gzip+ETag+304 PASS: / (no-cache), {wasm_file.name} "
+        f"({raw_wasm_size // 1024}KiB -> {len(w_body) // 1024}KiB gzip, immutable)",
+        flush=True,
+    )
+
+
+def verify_live_new_api_endpoints(base_url: str) -> None:
+    """Verify new REST API endpoints on the live backend."""
+    # 1. GET /api/v1/disks/health on an image path -> graceful 200 unsupported + Image
+    q_dev = urllib.parse.quote("/tmp/nonexistent.img", safe="")
+    h_code, _, h_body = http_raw_request(f"{base_url}/api/v1/disks/health?device={q_dev}")
+    assert h_code == 200, f"GET /api/v1/disks/health expected 200, got {h_code}: {h_body!r}"
+    h_json = json.loads(h_body.decode("utf-8"))
+    assert h_json.get("ok") is True, h_json
+    health = h_json.get("health") or {}
+    assert health.get("status") == "unsupported", f"Expected unsupported status: {h_json}"
+    assert health.get("interface_type") == "Image", f"Expected interface_type=Image: {h_json}"
+
+    # 2. POST /api/v1/fsck when idle -> business 4xx error, never 500
+    f_code, _, f_body = http_raw_request(
+        f"{base_url}/api/v1/fsck",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert 400 <= f_code < 500, f"POST /api/v1/fsck (idle) expected 4xx, got {f_code}: {f_body!r}"
+    f_json = json.loads(f_body.decode("utf-8"))
+    assert f_json.get("ok") is False, f_json
+
+    # 3. GET /api/v1/settings/preferences -> 200 + ok == True
+    p_code, _, p_body = http_raw_request(f"{base_url}/api/v1/settings/preferences")
+    assert p_code == 200, f"GET /api/v1/settings/preferences expected 200, got {p_code}: {p_body!r}"
+    p_json = json.loads(p_body.decode("utf-8"))
+    assert p_json.get("ok") is True, p_json
+    print("[webui-e2e] Live new API endpoints PASS: disks/health, fsck(idle 4xx), preferences", flush=True)
+
+
+def run_web_auth_e2e(anymacfs_bin: Path, dist_web: Path, parent_work_dir: Path) -> None:
+    """Verify WEB_TOKEN Bearer/query auth enforcement while keeping /api/v1/health and / public."""
+    token = "test-secret-tok"
+    auth_port = find_free_port()
+    auth_dir = parent_work_dir / "auth-e2e"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    auth_log = open(auth_dir / "server-auth.log", "wb")
+
+    env = os.environ.copy()
+    env.pop("WEB_NO_AUTH", None)
+    env.update(
+        {
+            "WEB_TOKEN": token,
+            "ANYMACFS_WEB_DIR": str(dist_web),
+            "ANYMACFS_WEB_DIST": str(dist_web),
+            "ANYMACFS_CONFIG_PATH": str(auth_dir / "config.json"),
+            "CACHE_DIR": str(auth_dir / "cache"),
+            "RUN_DIR": str(auth_dir / "run"),
+            "MOUNT_POINT": str(auth_dir / "mnt"),
+            "RUST_LOG": "info",
+        }
+    )
+
+    proc: subprocess.Popen | None = None
+    try:
+        proc = subprocess.Popen(
+            [
+                str(anymacfs_bin),
+                "web",
+                "--no-open",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                str(auth_port),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=auth_log,
+            stderr=subprocess.STDOUT,
+        )
+        base_url = f"http://127.0.0.1:{auth_port}"
+
+        # Public /api/v1/health must return 200 without token
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"auth web server exited early with code {proc.returncode}")
+            try:
+                h_code, _, h_body = http_raw_request(f"{base_url}/api/v1/health", timeout=1.0)
+                if h_code == 200 and json.loads(h_body.decode("utf-8")).get("ok") is True:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.15)
+        if not ready:
+            raise RuntimeError("timed out waiting for auth web server /api/v1/health")
+
+        # Public static / must return 200 without token
+        root_code, _, _ = http_raw_request(f"{base_url}/")
+        assert root_code == 200, f"Public GET / expected 200 without token, got {root_code}"
+
+        # Protected /api/v1/status without token -> 401
+        no_tok_code, _, _ = http_raw_request(f"{base_url}/api/v1/status")
+        assert no_tok_code == 401, f"GET /api/v1/status without token expected 401, got {no_tok_code}"
+
+        # Protected /api/v1/status with wrong Bearer token -> 401
+        bad_tok_code, _, _ = http_raw_request(
+            f"{base_url}/api/v1/status",
+            headers={"Authorization": "Bearer wrong"},
+        )
+        assert bad_tok_code == 401, f"GET /api/v1/status with wrong token expected 401, got {bad_tok_code}"
+
+        # Protected /api/v1/status with valid Bearer token -> 200
+        ok_hdr_code, _, ok_hdr_body = http_raw_request(
+            f"{base_url}/api/v1/status",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert ok_hdr_code == 200, f"GET /api/v1/status with valid Bearer expected 200, got {ok_hdr_code}"
+        assert isinstance(json.loads(ok_hdr_body.decode("utf-8")), dict)
+
+        # Protected /api/v1/status with valid ?token= query param -> 200
+        ok_qry_code, _, ok_qry_body = http_raw_request(
+            f"{base_url}/api/v1/status?token={urllib.parse.quote(token, safe='')}"
+        )
+        assert ok_qry_code == 200, f"GET /api/v1/status?token= expected 200, got {ok_qry_code}"
+        assert isinstance(json.loads(ok_qry_body.decode("utf-8")), dict)
+
+        print("[webui-e2e] WEB_TOKEN auth E2E PASS: 401(missing/wrong), 200(Bearer/query/health/root)", flush=True)
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        auth_log.close()
 
 
 class MockWebServer:
@@ -218,6 +436,66 @@ class MockWebServer:
                 if path == "/api/v1/disks":
                     with owner.lock:
                         self._send_json(200, owner.disks)
+                    return
+                if path == "/api/v1/disks/health":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    dev = (qs.get("device") or ["/dev/sdb"])[0]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "cached": False,
+                            "health": {
+                                "device": dev,
+                                "status": "healthy",
+                                "source": "smartctl",
+                                "interface_type": "NVMe",
+                                "media_type": "SSD",
+                                "model": "MockMultiSSD",
+                                "smart_passed": True,
+                                "temperature_c": 37,
+                                "power_on_hours": 120,
+                                "percentage_used": 3,
+                                "available_spare": 100,
+                                "collected_at_unix": int(time.time()),
+                            },
+                        },
+                    )
+                    return
+                if path == "/api/v1/timemachine/timeline":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    mid = (qs.get("mount_id") or ["m-rw"])[0]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "mount_id": mid,
+                            "volume_name": "MacData",
+                            "is_time_machine_volume": False,
+                            "format": "none",
+                            "active_snapshot": None,
+                            "machine_names": [],
+                            "total_count": 0,
+                            "earliest_iso": None,
+                            "latest_iso": None,
+                            "entries": [],
+                        },
+                    )
+                    return
+                if path == "/api/v1/snapshots":
+                    self._send_json(200, {"snapshots": []})
+                    return
+                if path == "/api/v1/settings/preferences":
+                    with owner.lock:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "idle_timeout_secs": owner.status.get("idle_timeout_secs", 300),
+                                "default_read_only": None,
+                                "read_only_volumes_by_target": {},
+                            },
+                        )
                     return
                 if path == "/api/v1/usage":
                     self._send_json(200, {"mount_point": "/mnt/mock", "commands": []})
@@ -404,6 +682,54 @@ class MockWebServer:
                     )
                     return
 
+                if path == "/api/v1/fsck":
+                    is_repair = bool(body.get("repair"))
+                    if is_repair and not bool(body.get("confirm")):
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "bad_request",
+                                "message": "离线修复需显式确认 confirm=true",
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "mount_id": str(body.get("mount_id") or "m-rw"),
+                            "device": str(body.get("device") or "disk4s1"),
+                            "volume_name": "MacData",
+                            "fs_type": "apfs",
+                            "mode": "repair" if is_repair else "verify",
+                            "clean": True,
+                            "repaired": is_repair,
+                            "remounted": is_repair,
+                            "exit_code": 0,
+                            "duration_ms": 80,
+                            "summary": "Mock fsck clean",
+                            "output": "The volume appears to be OK.\n",
+                            "warning": None,
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/settings/preferences":
+                    with owner.lock:
+                        if isinstance(body.get("idle_timeout_secs"), int):
+                            owner.status["idle_timeout_secs"] = body["idle_timeout_secs"]
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "idle_timeout_secs": owner.status.get("idle_timeout_secs", 300),
+                                "default_read_only": body.get("default_read_only"),
+                                "read_only_volumes_by_target": body.get("read_only_volumes_by_target") or {},
+                            },
+                        )
+                    return
+
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -588,6 +914,7 @@ def main() -> int:
     env = os.environ.copy()
     env.update(
         {
+            "ANYMACFS_WEB_DIR": str(dist_web),
             "ANYMACFS_WEB_DIST": str(dist_web),
             "ANYMACFS_CONFIG_PATH": str(work_dir / "config.json"),
             "CACHE_DIR": str(work_dir / "cache"),
@@ -638,6 +965,10 @@ def main() -> int:
                 time.sleep(0.15)
         if not healthy:
             raise RuntimeError("timed out waiting for anymacfs web /api/v1/health")
+
+        # Verify static asset gzip negotiation, ETag/304, Cache-Control, and new API endpoints on live backend.
+        verify_static_gzip_and_etag(base_url, dist_web)
+        verify_live_new_api_endpoints(base_url)
 
         print(f"[webui-e2e] Starting headless Chrome ({chrome_bin}) on CDP port {cdp_port}...", flush=True)
         chrome_proc = subprocess.Popen(
@@ -1044,6 +1375,9 @@ def main() -> int:
             for e in errors:
                 print(f"[webui-e2e] FAIL: {e}", file=sys.stderr)
             return 1
+
+        # Verify WEB_TOKEN authentication on an isolated auth-enabled web instance.
+        run_web_auth_e2e(anymacfs_bin, dist_web, work_dir)
 
         print(
             f"[webui-e2e] PASS: wasm=200, api/status=200, api/disks=200, "

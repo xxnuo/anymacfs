@@ -16,7 +16,7 @@
 
 ## 界面预览
 
-同一套纯 Rust `NSH + nsh-wpui` Metro 界面同时驱动 **Linux GTK4 桌面端**、**Windows Win32 桌面端**与**浏览器 WebAssembly 控制台**，支持 **浅色 / 深色 / 跟随系统** 实时切换、**中文 / English** 双语以及系统托盘驻留。
+同一套纯 Rust `NSH 0.12.0 + nsh-wpui` Metro 界面同时驱动 **Linux GTK4 桌面端**、**Windows Win32 桌面端**与**浏览器 WebAssembly 控制台**，支持 **浅色 / 深色 / 跟随系统** 实时切换、**中文 / English** 双语以及系统托盘驻留。
 
 | APFS 卷详情与本地快照（深色模式） | 设置、双引擎策略与闲置内存释放（深色模式） |
 |---|---|
@@ -32,7 +32,15 @@
   - **纯 Rust 零虚拟机只读引擎（`--engine native`）**：无需 KVM 或 WHPX，毫秒级低内存只读挂载 APFS（普通卷、多卷、FileVault 软件解密、APFS 本地快照）、HFS+/HFSX（日志回放 + `decmpfs`）、CoreStorage 与 UDIF `.dmg`（支持 `raw`/`zero`/`ADC`/`zlib`/`bzip2`/`LZFSE`/`LZMA`）。
 - **1~2 秒快照秒启、硬件加速与闲置内存自动释放**：无头 Recovery 仅保留苹果原版磁盘驱动并透传 `AES-NI`，配合 `FAST_BOOT` 共享内存快照约 **1.2 ~ 2.0 秒**热挂载（FileVault 加密盘约 **1.9 ~ 2.5 秒**），底层 `O_DIRECT` 直通硬盘不占双倍缓存。支持可配置闲置超时（默认 **5 分钟**）自动停机释放内存，下次访问自动热唤醒。
 - **单共享 VM 无限多盘挂载**：单一共享虚拟机预置 16 个多队列 `virtio-blk-pci` 热切槽位（12×512B + 4×4Kn，共用统一快照），超出或异构扇区自动溢出至级联 `XHCI / USB Hub`（`usb-storage`）。每块盘拥有独立挂载目录、独立异步 FileVault 解锁、占用进程检测与安全弹出。
-- **桌面 GUI、Web 控制台、CLI 与 REST API 全覆盖**：统一桌面端与 WASM 网页控制台（`ui/`）、Docker Compose 一键部署、支持 `--json` 机器可读输出的 CLI，以及带鉴权的本地 REST API（`/api/v1/*`）。
+- **特权后台守护服务 + 非特权桌面 UI**：桌面端（`anymacfs`）始终以普通登录用户身份运行，通过零 TCP 本机 IPC 与特权后台守护服务（`anymacfs-cli daemon`）通信：
+  - **Linux**：Unix Domain Socket（`/run/anymacfs/daemon.sock`），基于内核 `SO_PEERCRED` 校验本地调用方身份；
+  - **Windows**：受保护命名管道（`\\.\pipe\io.anymacfs.daemon`）+ Windows SCM 服务（`--windows-service`），严格遵守 **Session 0 / Session 1 隔离**（打开文件夹在用户交互桌面执行，默认 `MacDrives` 目录属主自动校准为客户端用户 SID）。
+- **读写模式下的分区级独立只读 / 读写开关**：在读写模式下可为单个 GPT 分区或 APFS/HFS+ 卷独立开启只读保护，支持挂载前预设（`--read-only-partition` / `--read-only-volume` 或 UI 勾选）以及运行期免重启热切换（`POST /api/v1/volumes/access` / `anymacfs volume-access`），在 FUSE3/WinFsp 与 `anymacfs-agent` 同步生效。
+- **跨平台磁盘健康 / SMART 监控、Time Machine 时间线与在线/离线 `fsck`**：
+  - **磁盘健康 / SMART 遥测**：通过 `anymacfs health <DEVICE>` 或 `GET /api/v1/disks/health` 查看物理盘温度、健康度、磨损度、通电时长与介质错误（覆盖 Linux `smartctl`/sysfs 与 Windows NVMe/Storage IOCTL，磁盘镜像优雅降级）。
+  - **Time Machine 备份时间线浏览器**：自动识别 APFS Time Machine 快照（`com.apple.TimeMachine.*`）与传统 HFS+ `Backups.backupdb` 备份（`GET /api/v1/timemachine/timeline`），按日期与时间点分组并支持一键只读浏览。
+  - **在线体检与安全离线 `fsck` 修复**：支持在线只读执行 `fsck_apfs` / `fsck_hfs` 体检，以及带显式确认与占用检测的安全离线修复（`anymacfs fsck --repair --yes` / `POST /api/v1/fsck`：自动刷盘、卸载、修复并重新挂载）。
+- **桌面 GUI、加速 Web 控制台、原子配置、CLI 与 REST API 全覆盖**：统一 `NSH 0.12.0 + nsh-wpui` 桌面端与 WASM 网页控制台（`ui/`），静态资源内置 `gzip` 协商、`ETag`/`304 Not Modified` 与指纹资源 `immutable` 缓存；支持原子落盘配置持久化（`GET/POST /api/v1/settings/preferences`）、Docker Compose 一键部署、`--json` CLI 与带鉴权的本地 REST API（`/api/v1/*`）。
 
 ## 对比其他方案
 
@@ -106,8 +114,14 @@ docker compose -f docker/docker-compose.yml up
 anymacfs list --json
 anymacfs list --json ./backup.dmg ./disk.img
 
+# 查询物理硬盘健康状态 / SMART 遥测（支持 --json 与 --refresh）
+anymacfs health /dev/nvme0n1 --json
+
 # 完整读写挂载 APFS / HFS+ 硬盘（microVM 原版驱动）
 sudo anymacfs mount /dev/sdb /mnt/apfs
+
+# 读写挂载同时将指定分区或卷锁定为只读保护
+sudo anymacfs mount /dev/sdb /mnt/apfs --read-only-partition 3 --read-only-volume SharedData
 
 # 零虚拟机纯 Rust 只读挂载 APFS / DMG（无需 KVM）
 anymacfs mount --engine native --read-only ./mac-backup.dmg /mnt/apfs
@@ -118,12 +132,24 @@ sudo anymacfs mount /dev/sdb /mnt/apfs --key-file /path/to/passphrase.txt
 # 只读挂载指定 APFS 本地快照
 anymacfs mount /dev/sdb /mnt/apfs --snapshot com.apple.TimeMachine.2026-12-27-180000.local
 
+# 运行期免重启热切换已挂载卷的只读 / 读写状态（默认走守护服务 IPC，也支持 --api-url）
+anymacfs volume-access --volume MacData --read-only
+anymacfs volume-access --volume MacData --read-write
+
+# 在线只读 fsck 体检，或安全离线修复（自动卸载 -> 修复 -> 重新挂载）
+anymacfs fsck --device disk3s1
+anymacfs fsck --device disk3s1 --repair --yes
+
+# 启动特权后台本地 IPC 守护服务（Linux systemd / Windows SCM 服务）
+sudo anymacfs daemon
+# Windows 服务模式：anymacfs-cli.exe daemon --windows-service
+
 # 查看运行状态（JSON）、管理本地 Recovery 与快照缓存、并安全卸载弹出
 anymacfs status --json
 anymacfs cache status
 anymacfs unmount /mnt/apfs
 
-# 启动无头 Web 控制台与 REST API 服务
+# 启动无头 Web 控制台与 REST API 服务（回环地址可通过设置 WEB_TOKEN 环境变量启用鉴权）
 anymacfs web --bind 127.0.0.1 --port 8080
 ```
 
@@ -131,11 +157,11 @@ anymacfs web --bind 127.0.0.1 --port 8080
 
 运行 `anymacfs web` 或 Docker 时提供以下本地 HTTP API（`/api/v1/health` 公开访问，其余端点默认要求 Bearer / Query Token 鉴权，可通过 `--no-auth` 或 `WEB_NO_AUTH=true` 关闭）：
 
-- **健康检查与发现**：`GET /api/v1/health`、`GET /api/v1/status`、`GET /api/v1/disks`
-- **挂载、解锁与弹出**：`POST /api/v1/mount`、`POST /api/v1/unlock`、`POST /api/v1/unmount`（别名 `POST /api/v1/eject`）、`GET /api/v1/mount/busy`
-- **APFS 快照管理**：`GET /api/v1/snapshots`、`POST /api/v1/snapshots/create`、`POST /api/v1/snapshots/mount`
-- **闲置内存释放与唤醒**：`GET /api/v1/settings/idle`、`POST /api/v1/settings/idle`、`POST /api/v1/idle/sleep`、`POST /api/v1/wake`
-- **指南、日志与桌面辅助**：`GET /api/v1/usage`、`GET /api/v1/logs`、`POST /api/v1/system/open-folder`、`POST /api/v1/system/elevate`
+- **健康检查、发现与磁盘 SMART**：`GET /api/v1/health`、`GET /api/v1/status`、`GET /api/v1/disks`、`GET /api/v1/disks/health`
+- **挂载、解锁、访问控制与弹出**：`POST /api/v1/mount`、`POST /api/v1/unlock`、`POST /api/v1/volumes/access`、`POST /api/v1/unmount`（别名 `POST /api/v1/eject`）、`GET /api/v1/mount/busy`
+- **APFS 快照、Time Machine 与 `fsck`**：`GET /api/v1/snapshots`、`POST /api/v1/snapshots/create`、`POST /api/v1/snapshots/mount`、`GET /api/v1/timemachine/timeline`、`POST /api/v1/fsck`
+- **偏好配置、闲置内存释放与唤醒**：`GET /api/v1/settings/preferences`、`POST /api/v1/settings/preferences`、`GET /api/v1/settings/idle`、`POST /api/v1/settings/idle`、`POST /api/v1/idle/sleep`、`POST /api/v1/wake`
+- **指南、日志与桌面辅助**：`GET /api/v1/usage`、`GET /api/v1/logs`、`POST /api/v1/system/open-folder`
 
 ## 支持格式与文件系统
 
@@ -200,7 +226,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 powershell -ExecutionPolicy Bypass -File scripts\release-windows.ps1
 ```
 
-Web 控制台、Linux GTK4 桌面端与 Windows Win32 桌面端共用 `ui/` 中的纯 Rust `NSH + nsh-wpui` 代码。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（同时嵌入桌面版与服务端）以及 `dist/anymacfs`。自定义补丁裁剪 QEMU 11.2.0 构建说明见 [qemu/README.md](qemu/README.md)。
+Web 控制台、Linux GTK4 桌面端与 Windows Win32 桌面端共用 `ui/` 中的纯 Rust `NSH 0.12.0 + nsh-wpui` 代码。`./scripts/build-ui.sh` 产出 `ui/dist-web/`（同时嵌入桌面版与服务端）以及 `dist/anymacfs`。自定义补丁裁剪 QEMU 11.2.0 构建说明见 [qemu/README.md](qemu/README.md)。
 
 ## 常见问题（FAQ）
 
