@@ -9,9 +9,9 @@ use crate::{
         is_readonly_image_extension, volume_key,
     },
     types::{
-        ApfsSnapshotInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry, MountedVolumeStatus,
-        SessionPhase, engine_badge_label, format_bytes, format_disk_size_decimal, is_native_engine,
-        mount_mode_description,
+        ApfsSnapshotInfo, DiskHealthInfo, HostDiskInfo, HostPartitionInfo, MountedDiskEntry,
+        MountedVolumeStatus, SessionPhase, engine_badge_label, format_bytes,
+        format_disk_size_decimal, is_native_engine, mount_mode_description,
     },
 };
 
@@ -1334,6 +1334,27 @@ fn mount_overview_tab(
                                         .child(disk_capacity_summary_card(store, entry_memo))
                                         .child(compact_volume_list_card(store, entry_memo))
                                         .child(disk_info_grid_card(store, entry_memo))
+                                        .child(when(
+                                            move || {
+                                                entry_memo.with(|m| {
+                                                    m.as_ref().is_some_and(|e| {
+                                                        !e.target.trim().is_empty()
+                                                            && !is_image_target(&e.target)
+                                                    })
+                                                })
+                                            },
+                                            move || {
+                                                let target_memo = computed(move || {
+                                                    entry_memo
+                                                        .with(|m| {
+                                                            m.as_ref()
+                                                                .map(|e| e.target.trim().to_owned())
+                                                        })
+                                                        .unwrap_or_default()
+                                                });
+                                                disk_health_card(store, target_memo)
+                                            },
+                                        ))
                                 },
                             ))
                             .child(when(
@@ -3380,7 +3401,518 @@ fn host_disk_overview_tab(
                                     },
                                 )),
                         ),
-                ),
+                )
+                .child(when(
+                    move || {
+                        disk_memo.with(|d| d.as_ref().is_some_and(is_physical_host_disk))
+                    },
+                    move || {
+                        let target_memo = computed(move || {
+                            disk_memo
+                                .with(|d| d.as_ref().map(|x| x.path.trim().to_owned()))
+                                .unwrap_or_default()
+                        });
+                        disk_health_card(store, target_memo)
+                    },
+                )),
+        )
+        .into_element()
+}
+
+fn is_physical_host_disk(disk: &HostDiskInfo) -> bool {
+    let k = disk.kind.trim().to_ascii_lowercase();
+    if k == "block_device" || k == "block" {
+        return !is_image_target(&disk.path);
+    }
+    if k.contains("image") {
+        return false;
+    }
+    !disk.path.trim().is_empty() && !is_image_target(&disk.path)
+}
+
+fn disk_health_badge_variant(status: &str) -> BadgeVariant {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "healthy" => BadgeVariant::Success,
+        "warning" | "standby" | "permission_denied" => BadgeVariant::Warning,
+        "critical" => BadgeVariant::Danger,
+        _ => BadgeVariant::Default,
+    }
+}
+
+fn disk_health_has_any_metric(h: &DiskHealthInfo) -> bool {
+    h.temperature_c.is_some()
+        || h.percentage_used.is_some()
+        || h.available_spare.is_some()
+        || h.power_on_hours.is_some()
+        || h.power_cycle_count.is_some()
+        || h.data_read_bytes.is_some()
+        || h.data_written_bytes.is_some()
+        || h.media_errors.is_some()
+        || h.reallocated_sectors.is_some()
+        || h.pending_sectors.is_some()
+        || h.interface_type.is_some()
+        || h.media_type.is_some()
+        || h.serial.is_some()
+        || h.firmware.is_some()
+}
+
+fn disk_health_card(store: AppStore, device_memo: Memo<String>) -> AnyElement {
+    effect(move || {
+        let dev = device_memo.get();
+        if !dev.trim().is_empty() && !is_image_target(&dev) {
+            store.fetch_disk_health(dev, false);
+        }
+    });
+
+    let health_memo = computed(move || {
+        let dev = device_memo.get();
+        store.disk_health_map.with(|m| m.get(&dev).cloned())
+    });
+    let loading_memo = computed(move || {
+        let dev = device_memo.get();
+        store.disk_health_loading.with(|s| s.contains(&dev))
+    });
+    let show_metrics_memo = computed(move || {
+        health_memo.with(|opt| {
+            opt.as_ref().is_some_and(|h| {
+                matches!(h.status.as_str(), "healthy" | "warning" | "critical")
+                    || disk_health_has_any_metric(h)
+            })
+        })
+    });
+
+    wp::surface()
+        .level(wp::SurfaceLevel::Surface)
+        .bordered(true)
+        .w_full()
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(tokens::SPACE_3))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(tokens::SPACE_2))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(tokens::SPACE_2))
+                                .child(
+                                    text(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("磁盘健康 / SMART", "Disk Health / SMART")
+                                    })
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(when(
+                                    move || health_memo.with(Option::is_some),
+                                    move || {
+                                        wp::badge(move || {
+                                            let lang = store.lang.get();
+                                            health_memo
+                                                .with(|opt| {
+                                                    opt.as_ref().map(|h| {
+                                                        i18n::disk_health_status_label(
+                                                            lang, &h.status,
+                                                        )
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .preserve_case(true)
+                                        .variant(move || {
+                                            health_memo
+                                                .with(|opt| {
+                                                    opt.as_ref().map(|h| {
+                                                        disk_health_badge_variant(&h.status)
+                                                    })
+                                                })
+                                                .unwrap_or(BadgeVariant::Default)
+                                        })
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        let lang = store.lang.get();
+                                        health_memo.with(|opt| {
+                                            opt.as_ref()
+                                                .and_then(|h| {
+                                                    i18n::disk_health_source_label(lang, &h.source)
+                                                })
+                                                .is_some()
+                                        })
+                                    },
+                                    move || {
+                                        wp::badge(move || {
+                                            let lang = store.lang.get();
+                                            health_memo
+                                                .with(|opt| {
+                                                    opt.as_ref().and_then(|h| {
+                                                        i18n::disk_health_source_label(
+                                                            lang, &h.source,
+                                                        )
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .preserve_case(true)
+                                        .variant(BadgeVariant::Default)
+                                    },
+                                )),
+                        )
+                        .child(
+                            wp::button(move || {
+                                let lang = store.lang.get();
+                                if loading_memo.get() {
+                                    lang.pick("检测中...", "Checking...")
+                                } else {
+                                    lang.pick("刷新", "Refresh")
+                                }
+                            })
+                            .accessibility_label(move || {
+                                Some(SharedString::from(
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("刷新磁盘健康状态", "Refresh disk health"),
+                                ))
+                            })
+                            .secondary()
+                            .small()
+                            .disabled(move || loading_memo.get())
+                            .on_press(move || {
+                                let dev = device_memo.get_untracked();
+                                if !dev.trim().is_empty() {
+                                    store.fetch_disk_health(dev, true);
+                                }
+                            }),
+                        ),
+                )
+                .child(when(
+                    move || loading_memo.get() && health_memo.with(Option::is_none),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::SPACE_2))
+                            .child(wp::spinner().active(true).size(16.0))
+                            .child(wp::caption(move || {
+                                store.lang.get().pick(
+                                    "正在读取磁盘 SMART 健康信息...",
+                                    "Reading disk SMART health telemetry...",
+                                )
+                            }))
+                    },
+                ))
+                .child(when(
+                    move || {
+                        health_memo.with(|opt| {
+                            opt.as_ref().is_some_and(|h| {
+                                h.message
+                                    .as_deref()
+                                    .is_some_and(|m| !m.trim().is_empty())
+                                    || matches!(
+                                        h.status.as_str(),
+                                        "unsupported" | "permission_denied" | "standby"
+                                    )
+                            })
+                        })
+                    },
+                    move || {
+                        wp::caption(move || {
+                            let lang = store.lang.get();
+                            health_memo
+                                .with(|opt| {
+                                    opt.as_ref().map(|h| {
+                                        if let Some(ref msg) = h.message {
+                                            if !msg.trim().is_empty() {
+                                                return i18n::localize_backend_text(lang, msg);
+                                            }
+                                        }
+                                        match h.status.as_str() {
+                                            "permission_denied" => lang
+                                                .pick(
+                                                    "读取 SMART 健康信息需要特权后台服务或管理员权限。",
+                                                    "Background service or administrator privileges are required to read SMART health.",
+                                                )
+                                                .to_owned(),
+                                            "standby" => lang
+                                                .pick(
+                                                    "磁盘当前处于休眠/待机状态，已跳过唤醒以保护磁盘。",
+                                                    "Drive is in standby mode; wake skipped to protect the drive.",
+                                                )
+                                                .to_owned(),
+                                            _ => lang
+                                                .pick(
+                                                    "当前设备暂不支持 SMART 健康信息查询。",
+                                                    "SMART health telemetry is not supported on this device.",
+                                                )
+                                                .to_owned(),
+                                        }
+                                    })
+                                })
+                                .unwrap_or_default()
+                        })
+                    },
+                ))
+                .child(when(
+                    move || show_metrics_memo.get(),
+                    move || {
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(tokens::SPACE_3))
+                            .child(info_grid_row(
+                                info_grid_cell(
+                                    move || store.lang.get().pick("当前温度", "Temperature"),
+                                    move || {
+                                        health_memo
+                                            .with(|opt| {
+                                                opt.as_ref()
+                                                    .and_then(|h| h.temperature_c)
+                                                    .map(|t| format!("{t} °C"))
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                ),
+                                Some(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(160.0))
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(wp::caption(move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("剩余寿命 / 磨损", "Life Remaining / Wear")
+                                        }))
+                                        .child(
+                                            text(move || {
+                                                let lang = store.lang.get();
+                                                health_memo
+                                                    .with(|opt| {
+                                                        opt.as_ref()
+                                                            .and_then(|h| h.percentage_used)
+                                                            .map(|used| {
+                                                                i18n::disk_health_wear_summary(
+                                                                    lang, used,
+                                                                )
+                                                            })
+                                                    })
+                                                    .unwrap_or_else(|| "-".to_owned())
+                                            })
+                                            .text_size(px(tokens::TYPE_CAPTION))
+                                            .font_family(tokens::font_mono())
+                                            .text_color(move || tokens::foreground())
+                                            .number_of_lines(1),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                health_memo.with(|opt| {
+                                                    opt.as_ref()
+                                                        .and_then(|h| h.percentage_used)
+                                                        .is_some()
+                                                })
+                                            },
+                                            move || {
+                                                let remain_pct = computed(move || {
+                                                    health_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref()
+                                                                .and_then(|h| h.percentage_used)
+                                                                .map(|used| {
+                                                                    100u8.saturating_sub(
+                                                                        used.min(100),
+                                                                    )
+                                                                        as f32
+                                                                })
+                                                        })
+                                                        .unwrap_or(0.0)
+                                                });
+                                                wp::progress(0.0).value(move || remain_pct.get())
+                                            },
+                                        ))
+                                        .into_element(),
+                                ),
+                            ))
+                            .child(info_grid_row(
+                                info_grid_cell(
+                                    move || store.lang.get().pick("通电时长", "Power-On Hours"),
+                                    move || {
+                                        let lang = store.lang.get();
+                                        health_memo
+                                            .with(|opt| {
+                                                opt.as_ref()
+                                                    .and_then(|h| h.power_on_hours)
+                                                    .map(|hrs| {
+                                                        i18n::format_power_on_hours(lang, hrs)
+                                                    })
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                ),
+                                Some(info_grid_cell(
+                                    move || store.lang.get().pick("通电次数", "Power Cycles"),
+                                    move || {
+                                        let lang = store.lang.get();
+                                        health_memo
+                                            .with(|opt| {
+                                                opt.as_ref()
+                                                    .and_then(|h| h.power_cycle_count)
+                                                    .map(|c| i18n::format_power_cycles(lang, c))
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                )),
+                            ))
+                            .child(info_grid_row(
+                                info_grid_cell(
+                                    move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("累计读取 / 写入", "Total Read / Written")
+                                    },
+                                    move || {
+                                        health_memo
+                                            .with(|opt| {
+                                                let h = opt.as_ref()?;
+                                                if h.data_read_bytes.is_none()
+                                                    && h.data_written_bytes.is_none()
+                                                {
+                                                    return None;
+                                                }
+                                                let r = h
+                                                    .data_read_bytes
+                                                    .map(format_bytes)
+                                                    .unwrap_or_else(|| "-".to_owned());
+                                                let w = h
+                                                    .data_written_bytes
+                                                    .map(format_bytes)
+                                                    .unwrap_or_else(|| "-".to_owned());
+                                                Some(format!("{r} / {w}"))
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                ),
+                                Some(info_grid_cell(
+                                    move || {
+                                        store.lang.get().pick(
+                                            "媒体错误 / 重映射扇区",
+                                            "Media Errors / Reallocated",
+                                        )
+                                    },
+                                    move || {
+                                        let lang = store.lang.get();
+                                        health_memo
+                                            .with(|opt| {
+                                                let h = opt.as_ref()?;
+                                                let mut parts = Vec::new();
+                                                if let Some(m) = h.media_errors {
+                                                    parts.push(if lang.is_zh() {
+                                                        format!("错误 {m}")
+                                                    } else {
+                                                        format!("Errors {m}")
+                                                    });
+                                                }
+                                                if let Some(r) = h.reallocated_sectors {
+                                                    parts.push(if lang.is_zh() {
+                                                        format!("重映射 {r}")
+                                                    } else {
+                                                        format!("Realloc {r}")
+                                                    });
+                                                }
+                                                if let Some(p) = h.pending_sectors {
+                                                    parts.push(if lang.is_zh() {
+                                                        format!("待重映射 {p}")
+                                                    } else {
+                                                        format!("Pending {p}")
+                                                    });
+                                                }
+                                                if let Some(s) = h.available_spare {
+                                                    parts.push(if lang.is_zh() {
+                                                        format!("备用 {s}%")
+                                                    } else {
+                                                        format!("Spare {s}%")
+                                                    });
+                                                }
+                                                if parts.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(parts.join(" · "))
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                )),
+                            ))
+                            .child(info_grid_row(
+                                info_grid_cell(
+                                    move || store.lang.get().pick("接口 & 介质", "Interface & Media"),
+                                    move || {
+                                        health_memo
+                                            .with(|opt| {
+                                                let h = opt.as_ref()?;
+                                                let mut parts = Vec::new();
+                                                if let Some(ref i) = h.interface_type {
+                                                    if !i.trim().is_empty() {
+                                                        parts.push(i.trim().to_owned());
+                                                    }
+                                                }
+                                                if let Some(ref m) = h.media_type {
+                                                    if !m.trim().is_empty() {
+                                                        parts.push(m.trim().to_owned());
+                                                    }
+                                                }
+                                                if parts.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(parts.join(" "))
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                ),
+                                Some(info_grid_cell(
+                                    move || store.lang.get().pick("序列号 & 固件", "Serial & Firmware"),
+                                    move || {
+                                        health_memo
+                                            .with(|opt| {
+                                                let h = opt.as_ref()?;
+                                                let mut parts = Vec::new();
+                                                if let Some(ref s) = h.serial {
+                                                    if !s.trim().is_empty() {
+                                                        parts.push(s.trim().to_owned());
+                                                    }
+                                                }
+                                                if let Some(ref f) = h.firmware {
+                                                    if !f.trim().is_empty() {
+                                                        parts.push(f.trim().to_owned());
+                                                    }
+                                                }
+                                                if parts.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(parts.join(" · "))
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "-".to_owned())
+                                    },
+                                )),
+                            ))
+                    },
+                )),
         )
         .into_element()
 }

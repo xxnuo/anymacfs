@@ -170,6 +170,88 @@ pub async fn get_disks(
     }
 }
 
+const DISK_HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DiskHealthQuery {
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+pub async fn get_disk_health(
+    State(state): State<WebAppState>,
+    Query(query): Query<DiskHealthQuery>,
+) -> Response {
+    let device = query.device.trim().to_string();
+    if device.is_empty() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "请求参数 device 不能为空",
+        );
+    }
+
+    if !query.refresh {
+        let cached_opt = {
+            let guard = state.disk_health_cache.read().await;
+            guard.get(&device).and_then(|(ts, info)| {
+                if ts.elapsed() < DISK_HEALTH_CACHE_TTL {
+                    Some(info.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(health) = cached_opt {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "cached": true,
+                    "health": health,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let device_bg = device.clone();
+    let health = match tokio::task::spawn_blocking(move || {
+        crate::disk::query_disk_health(&device_bg)
+    })
+    .await
+    {
+        Ok(info) => info,
+        Err(e) => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "health_query_failed",
+                format!("磁盘健康检测任务异常: {e}"),
+            );
+        }
+    };
+
+    {
+        let mut guard = state.disk_health_cache.write().await;
+        if guard.len() >= 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < DISK_HEALTH_CACHE_TTL);
+        }
+        guard.insert(device, (std::time::Instant::now(), health.clone()));
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "cached": false,
+            "health": health,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn post_mount(
     State(state): State<WebAppState>,
     peer_ext: Option<axum::extract::Extension<crate::daemon::DaemonPeerContext>>,
@@ -3519,5 +3601,102 @@ mod tests {
         assert!(on_disk3.read_only_volumes_by_target.is_empty());
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn disk_health_api_validates_device_caches_30s_and_honors_refresh() {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = PathBuf::from(".tmp/api-health-test-cache");
+        cfg.run_dir = PathBuf::from(".tmp/api-health-test-run");
+        cfg.mount_point = PathBuf::from(".tmp/api-health-test-mnt");
+        cfg.web_no_auth = true;
+
+        let ctrl = std::sync::Arc::new(crate::web::NoopMountController);
+        let auth = crate::web::WebAuthPolicy {
+            auth_required: false,
+            expected_token: None,
+            auto_generated: false,
+        };
+        let state = WebAppState::with_auth_policy_and_config_path(
+            cfg,
+            SessionPhase::Idle,
+            true,
+            ctrl,
+            auth,
+            None,
+        );
+        let router = crate::web::build_router(state.clone());
+
+        // 1. Missing / blank device -> 400 bad_request.
+        let (st_empty, body_empty) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/disks/health?device=%20%20",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+        assert_eq!(body_empty["error"], "bad_request");
+
+        // 2. First call for an image path -> cached: false, status: unsupported, interface_type: Image.
+        let (st1, body1) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/disks/health?device=%2Fdata%2Ftest.dmg",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "body1={body1}");
+        assert_eq!(body1["ok"], true);
+        assert_eq!(body1["cached"], false);
+        assert_eq!(body1["health"]["status"], "unsupported");
+        assert_eq!(body1["health"]["interface_type"], "Image");
+
+        // 3. Second call within 30s -> cached: true.
+        let (st2, body2) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/disks/health?device=%2Fdata%2Ftest.dmg&refresh=false",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "body2={body2}");
+        assert_eq!(body2["cached"], true);
+        assert_eq!(body2["health"]["device"], "/data/test.dmg");
+
+        // 4. Refresh=true bypasses 30s cache -> cached: false.
+        let (st3, body3) = call_router_with_peer(
+            router.clone(),
+            "GET",
+            "/api/v1/disks/health?device=%2Fdata%2Ftest.dmg&refresh=true",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "body3={body3}");
+        assert_eq!(body3["cached"], false);
+
+        // 5. Expired cache entry (> 30s) triggers fresh collection.
+        {
+            let mut cache = state.disk_health_cache.write().await;
+            if let Some((ts, _)) = cache.get_mut("/data/test.dmg") {
+                *ts = std::time::Instant::now() - std::time::Duration::from_secs(31);
+            }
+        }
+        let (st4, body4) = call_router_with_peer(
+            router,
+            "GET",
+            "/api/v1/disks/health?device=%2Fdata%2Ftest.dmg",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK, "body4={body4}");
+        assert_eq!(body4["cached"], false);
     }
 }

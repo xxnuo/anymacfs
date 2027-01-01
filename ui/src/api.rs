@@ -7,7 +7,7 @@ use nsh_core::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{
-    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult,
+    ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskHealthResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
     LogsResponse, MountRequest, MountResponse, MountSnapshotResponse, PreferencesResponse,
     SetVolumeAccessRequest, SetVolumeAccessResponse, UnlockRequest, UnlockResponse,
@@ -353,6 +353,19 @@ impl ApiClient {
 
     pub async fn get_disks(&self) -> Result<DiskListResult, ApiError> {
         self.get_json("/api/v1/disks").await
+    }
+
+    pub async fn get_disk_health(
+        &self,
+        device: &str,
+        refresh: bool,
+    ) -> Result<DiskHealthResponse, ApiError> {
+        let path = format!(
+            "/api/v1/disks/health?device={}&refresh={}",
+            url_encode_component(device.trim()),
+            if refresh { "true" } else { "false" }
+        );
+        self.get_json(&path).await
     }
 
     pub async fn post_mount(&self, req: &MountRequest) -> Result<MountResponse, ApiError> {

@@ -20,8 +20,10 @@ pub use daemon::{
     DAEMON_ENDPOINT_ENV, DEFAULT_DAEMON_ENDPOINT,
 };
 pub use disk::{
-    check_host_mount_conflicts, inspect_host_mount_conflicts, resolve_host_mount_conflicts,
-    AutoUnmountedHostMount, DiskSafetyError, HostMountConflictItem, HostMountConflictReport,
+    check_host_mount_conflicts, evaluate_health_status, inspect_host_mount_conflicts,
+    parse_nvme_health_log_page_512, parse_smartctl_json, query_disk_health,
+    resolve_host_mount_conflicts, AutoUnmountedHostMount, DiskHealthInfo, DiskSafetyError,
+    HostMountConflictItem, HostMountConflictReport, NvmeHealthParsed,
 };
 pub use lifecycle::{IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase};
 pub use web::{
@@ -100,8 +102,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    probe_kvm_rw, CacheAction, Cli, Command, DiskBus, InternalZstdArgs, MountEngine, RuntimeConfig,
-    SecretString, StatusArgs, UnmountArgs, VolumeAccessArgs, WebArgs,
+    probe_kvm_rw, CacheAction, Cli, Command, DiskBus, HealthArgs, InternalZstdArgs, MountEngine,
+    RuntimeConfig, SecretString, StatusArgs, UnmountArgs, VolumeAccessArgs, WebArgs,
 };
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, mount_and_serve_ro, FuseMountConfig, FuseSessionHandle};
@@ -926,6 +928,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Some(Command::List(args)) => handle_list(&args),
+        Some(Command::Health(args)) => handle_health(&args).await,
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
         Some(Command::VolumeAccess(args)) => handle_volume_access(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
@@ -1043,6 +1046,166 @@ fn query_raw_disks_via_daemon() -> Option<Result<Vec<DiscoveredDisk>>> {
     }
     let parsed: Vec<DiscoveredDisk> = serde_json::from_slice(&reply.body).ok()?;
     Some(Ok(parsed))
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonDiskHealthReply {
+    health: DiskHealthInfo,
+}
+
+fn query_disk_health_via_daemon(device: &str, refresh: bool) -> Option<DiskHealthInfo> {
+    let client = DaemonIpcClient::connect_default()?;
+    let path_and_query = format!(
+        "/api/v1/disks/health?device={}&refresh={}",
+        percent_encode_query_value(device.trim()),
+        if refresh { "true" } else { "false" }
+    );
+    let reply = client
+        .call_sync(InProcessRequest {
+            method: "GET".to_string(),
+            path_and_query,
+            body: Vec::new(),
+        })
+        .ok()?;
+    if reply.status != 200 {
+        return None;
+    }
+    let parsed: DaemonDiskHealthReply = serde_json::from_slice(&reply.body).ok()?;
+    Some(parsed.health)
+}
+
+fn format_cli_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.2} TiB", b / TIB)
+    } else if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+async fn handle_health(args: &HealthArgs) -> Result<()> {
+    let device = args.device.trim().to_string();
+    if device.is_empty() {
+        bail!("设备路径不能为空");
+    }
+    let refresh = args.refresh;
+    let health = tokio::task::spawn_blocking(move || {
+        query_disk_health_via_daemon(&device, refresh)
+            .unwrap_or_else(|| disk::query_disk_health(&device))
+    })
+    .await
+    .context("查询磁盘健康状态任务异常")?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&health)?);
+        return Ok(());
+    }
+
+    let status_zh = match health.status.as_str() {
+        "healthy" => "健康 (healthy)",
+        "warning" => "警告 (warning)",
+        "critical" => "严重警告 (critical)",
+        "standby" => "休眠 (standby)",
+        "permission_denied" => "需要特权后台服务或管理员权限 (permission_denied)",
+        _ => "不支持 (unsupported)",
+    };
+
+    println!("磁盘健康 / SMART 报告: {}", health.device);
+    println!("  健康状态: {status_zh}");
+    println!("  数据来源: {}", health.source);
+    if let Some(ref model) = health.model {
+        println!("  磁盘型号: {model}");
+    }
+    let iface = health.interface_type.as_deref().unwrap_or("-");
+    let media = health.media_type.as_deref().unwrap_or("-");
+    if iface != "-" || media != "-" {
+        println!("  接口介质: {iface} / {media}");
+    }
+    if let Some(ref serial) = health.serial {
+        println!("  序列号:   {serial}");
+    }
+    if let Some(ref fw) = health.firmware {
+        println!("  固件版本: {fw}");
+    }
+    if let Some(temp) = health.temperature_c {
+        println!("  当前温度: {temp} °C");
+    }
+    if let Some(used) = health.percentage_used {
+        let remain = 100u8.saturating_sub(used);
+        println!("  剩余寿命: {remain}%（已磨损 {used}%）");
+    }
+    if let Some(spare) = health.available_spare {
+        println!("  备用空间: {spare}%");
+    }
+    if let Some(hours) = health.power_on_hours {
+        let days = hours / 24;
+        if days > 0 {
+            println!("  通电时长: {hours} 小时（约 {days} 天）");
+        } else {
+            println!("  通电时长: {hours} 小时");
+        }
+    }
+    if let Some(cycles) = health.power_cycle_count {
+        println!("  通电次数: {cycles} 次");
+    }
+    if health.data_read_bytes.is_some() || health.data_written_bytes.is_some() {
+        let r = health
+            .data_read_bytes
+            .map(format_cli_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        let w = health
+            .data_written_bytes
+            .map(format_cli_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        println!("  累计读写: 读 {r} / 写 {w}");
+    }
+    if health.media_errors.is_some()
+        || health.reallocated_sectors.is_some()
+        || health.pending_sectors.is_some()
+    {
+        println!(
+            "  错误统计: 媒体错误 {} / 重映射扇区 {} / 待重映射扇区 {}",
+            health
+                .media_errors
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            health
+                .reallocated_sectors
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            health
+                .pending_sectors
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+        );
+    }
+    if let Some(ref msg) = health.message {
+        println!("  提示信息: {msg}");
+    }
+    Ok(())
 }
 
 // ============================================================================

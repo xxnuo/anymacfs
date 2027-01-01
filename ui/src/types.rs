@@ -412,6 +412,41 @@ pub struct DiskListResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DiskHealthInfo {
+    pub device: String,
+    pub status: String,
+    pub source: String,
+    pub interface_type: Option<String>,
+    pub media_type: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub firmware: Option<String>,
+    pub smart_passed: Option<bool>,
+    pub temperature_c: Option<i32>,
+    pub power_on_hours: Option<u64>,
+    pub power_cycle_count: Option<u64>,
+    pub percentage_used: Option<u8>,
+    pub available_spare: Option<u8>,
+    pub data_read_bytes: Option<u64>,
+    pub data_written_bytes: Option<u64>,
+    pub media_errors: Option<u64>,
+    pub reallocated_sectors: Option<u64>,
+    pub pending_sectors: Option<u64>,
+    pub critical_warning: Option<u8>,
+    pub message: Option<String>,
+    pub collected_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskHealthResponse {
+    pub ok: bool,
+    pub cached: bool,
+    pub health: DiskHealthInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostMountConflictItem {
     pub source: String,
     pub mount_point: String,
@@ -958,6 +993,38 @@ mod tests {
         let access_json = serde_json::to_string(&access_resp).unwrap();
         let access_back: SetVolumeAccessResponse = serde_json::from_str(&access_json).unwrap();
         assert_eq!(access_back, access_resp);
+
+        let health_resp = DiskHealthResponse {
+            ok: true,
+            cached: true,
+            health: DiskHealthInfo {
+                device: "/dev/nvme0n1".into(),
+                status: "healthy".into(),
+                source: "smartctl".into(),
+                interface_type: Some("NVMe".into()),
+                media_type: Some("SSD".into()),
+                model: Some("Samsung SSD 990 PRO".into()),
+                serial: Some("SN123456".into()),
+                firmware: Some("4B2QJXD7".into()),
+                smart_passed: Some(true),
+                temperature_c: Some(42),
+                power_on_hours: Some(1200),
+                power_cycle_count: Some(85),
+                percentage_used: Some(4),
+                available_spare: Some(100),
+                data_read_bytes: Some(10 * 1024 * 1024 * 1024),
+                data_written_bytes: Some(20 * 1024 * 1024 * 1024),
+                media_errors: Some(0),
+                reallocated_sectors: None,
+                pending_sectors: None,
+                critical_warning: Some(0),
+                message: None,
+                collected_at_unix: 1_700_000_000,
+            },
+        };
+        let health_json = serde_json::to_string(&health_resp).unwrap();
+        let health_back: DiskHealthResponse = serde_json::from_str(&health_json).unwrap();
+        assert_eq!(health_back, health_resp);
     }
 
     #[test]

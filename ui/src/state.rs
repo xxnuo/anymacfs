@@ -11,10 +11,11 @@ use crate::{
     i18n::{self, Lang},
     prefs::UiPreferences,
     types::{
-        BusyProcessInfo, DiskListResult, EngineMode, HostDiskInfo, HostMountConflictItem,
-        HostPartitionInfo, HotplugPromptEvent, MountRequest, MountedDiskEntry,
-        MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase, SetVolumeAccessRequest,
-        UnmountRequest, UpdatePreferencesRequest, WebSessionSnapshot, is_native_engine,
+        BusyProcessInfo, DiskHealthInfo, DiskListResult, EngineMode, HostDiskInfo,
+        HostMountConflictItem, HostPartitionInfo, HotplugPromptEvent, MountRequest,
+        MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
+        SetVolumeAccessRequest, UnmountRequest, UpdatePreferencesRequest, WebSessionSnapshot,
+        is_native_engine,
     },
 };
 
@@ -228,6 +229,9 @@ pub struct AppStore {
     pub status: Signal<WebSessionSnapshot>,
     pub resources: Signal<ResourceUsageSnapshot>,
     pub disks: Signal<DiskListResult>,
+    pub disk_health_map: Signal<HashMap<String, DiskHealthInfo>>,
+    pub disk_health_loading: Signal<HashSet<String>>,
+    pub disk_health_attempted: Signal<HashSet<String>>,
     pub connected: Signal<bool>,
     pub conn_error: Signal<Option<SharedString>>,
     pub auth_unauthorized: Signal<bool>,
@@ -301,6 +305,9 @@ impl AppStore {
             status: signal(WebSessionSnapshot::default()),
             resources: signal(ResourceUsageSnapshot::default()),
             disks: signal(DiskListResult::default()),
+            disk_health_map: signal(HashMap::new()),
+            disk_health_loading: signal(HashSet::new()),
+            disk_health_attempted: signal(HashSet::new()),
             connected: signal(false),
             conn_error: signal(None),
             auth_unauthorized: signal(false),
@@ -1561,6 +1568,59 @@ impl AppStore {
         if let Ok(list) = self.api.get_disks().await {
             self.disks.set(list);
         }
+    }
+
+    pub fn fetch_disk_health(self, device: String, refresh: bool) {
+        let dev = device.trim().to_owned();
+        if dev.is_empty() || is_image_target(&dev) {
+            return;
+        }
+        if self.disk_health_loading.with_untracked(|s| s.contains(&dev)) {
+            return;
+        }
+        if !refresh
+            && (self.disk_health_map.with_untracked(|m| m.contains_key(&dev))
+                || self
+                    .disk_health_attempted
+                    .with_untracked(|s| s.contains(&dev)))
+        {
+            return;
+        }
+        let store = self;
+        store.spawn_root(async move {
+            if store.disk_health_loading.with_untracked(|s| s.contains(&dev)) {
+                return;
+            }
+            if !refresh
+                && (store.disk_health_map.with_untracked(|m| m.contains_key(&dev))
+                    || store
+                        .disk_health_attempted
+                        .with_untracked(|s| s.contains(&dev)))
+            {
+                return;
+            }
+            store.disk_health_loading.update(|s| {
+                s.insert(dev.clone());
+            });
+            store.disk_health_attempted.update(|s| {
+                s.insert(dev.clone());
+            });
+            match store.api.get_disk_health(&dev, refresh).await {
+                Ok(resp) => {
+                    store.disk_health_map.update(|m| {
+                        m.insert(dev.clone(), resp.health);
+                    });
+                }
+                Err(err) => {
+                    if refresh {
+                        store.show_error(err.display_localized(store.lang.get_untracked()));
+                    }
+                }
+            }
+            store.disk_health_loading.update(|s| {
+                s.remove(&dev);
+            });
+        });
     }
 
     async fn fetch_preferences_only(self) {

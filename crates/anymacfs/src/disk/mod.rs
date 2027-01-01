@@ -2,6 +2,7 @@ use std::path::Path;
 
 #[allow(dead_code)]
 pub mod format;
+pub mod health;
 #[allow(dead_code)]
 pub mod lock;
 #[allow(dead_code)]
@@ -10,6 +11,11 @@ pub mod scan;
 #[allow(unused_imports)]
 pub use format::{
     probe_image_format, probe_image_format_from_file, DetectedImageFormat, ImageFormat,
+};
+#[allow(unused_imports)]
+pub use health::{
+    evaluate_health_status, parse_nvme_health_log_page_512, parse_smartctl_json,
+    query_disk_health, DiskHealthInfo, NvmeHealthParsed,
 };
 
 #[allow(unused_imports)]

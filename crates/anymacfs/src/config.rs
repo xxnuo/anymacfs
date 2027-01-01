@@ -236,6 +236,9 @@ pub enum Command {
     /// Scan host block devices and image files for APFS/HFS+/CoreStorage partitions (no VM boot)
     List(ListArgs),
 
+    /// Query disk health / SMART telemetry for a physical drive
+    Health(HealthArgs),
+
     /// Mount an APFS/HFS+ block device or image onto a Linux FUSE3 mountpoint
     Mount(MountArgs),
 
@@ -282,6 +285,20 @@ pub struct ListArgs {
 
     /// Optional disk image paths (.img, .raw, .qcow2, .dmg, .vmdk, .vhdx, .vhd, .iso, .cdr) to inspect alongside /sys/block
     pub paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct HealthArgs {
+    /// Target block device path (e.g. /dev/nvme0n1, /dev/sda, \\.\PhysicalDrive0)
+    pub device: String,
+
+    /// Bypass 30s daemon cache and query hardware directly
+    #[arg(long)]
+    pub refresh: bool,
+
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -2091,5 +2108,34 @@ mod tests {
             "disk3s2",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn health_subcommand_parses_device_refresh_and_json() {
+        let cli = Cli::try_parse_from(["anymacfs", "health", "/dev/nvme0n1"]).unwrap();
+        let Some(Command::Health(ref args)) = cli.command else {
+            panic!("expected health subcommand");
+        };
+        assert_eq!(args.device, "/dev/nvme0n1");
+        assert!(!args.refresh);
+        assert!(!args.json);
+
+        let cli_full = Cli::try_parse_from([
+            "anymacfs",
+            "health",
+            r"\\.\PhysicalDrive0",
+            "--refresh",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Command::Health(ref args_full)) = cli_full.command else {
+            panic!("expected health subcommand");
+        };
+        assert_eq!(args_full.device, r"\\.\PhysicalDrive0");
+        assert!(args_full.refresh);
+        assert!(args_full.json);
+
+        // Missing required positional device must fail.
+        assert!(Cli::try_parse_from(["anymacfs", "health"]).is_err());
     }
 }

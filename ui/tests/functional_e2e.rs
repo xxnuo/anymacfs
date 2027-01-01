@@ -14,9 +14,9 @@ use anymacfs_ui::backend::{
     BackendMode, BackendReply, NativeBackend, clear_native_backend, register_native_backend,
 };
 use anymacfs_ui::types::{
-    ApfsSnapshotInfo, DiskListResult, HostDiskInfo, HostPartitionInfo, HotplugPromptEvent,
-    MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
-    SetVolumeAccessRequest, UnmountRequest, WebSessionSnapshot,
+    ApfsSnapshotInfo, DiskHealthInfo, DiskListResult, HostDiskInfo, HostPartitionInfo,
+    HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot,
+    SessionPhase, SetVolumeAccessRequest, UnmountRequest, WebSessionSnapshot,
 };
 use anymacfs_ui::AnymacfsApp;
 use nsh_core::{Size as Viewport, platform::Os, prelude::*};
@@ -124,6 +124,8 @@ struct MockServerState {
     logs: Vec<String>,
     pref_default_read_only: Option<bool>,
     pref_ro_volumes_by_target: std::collections::BTreeMap<String, Vec<String>>,
+    disk_health_by_device: std::collections::HashMap<String, DiskHealthInfo>,
+    health_requests: Vec<(String, bool)>,
 }
 
 struct StatefulFunctionalBackend {
@@ -160,6 +162,45 @@ impl NativeBackend for StatefulFunctionalBackend {
 
         if method == "GET" && path_and_query == "/api/v1/disks" {
             return Ok(json_reply(200, serde_json::to_value(&st.disks).unwrap()));
+        }
+
+        if method == "GET" && path_and_query.starts_with("/api/v1/disks/health") {
+            let query = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut device = String::new();
+            let mut refresh = false;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "device" {
+                        device = v
+                            .replace("%2F", "/")
+                            .replace("%2f", "/")
+                            .replace("%5C", "\\")
+                            .replace("%5c", "\\");
+                    } else if k == "refresh" {
+                        refresh = v == "true";
+                    }
+                }
+            }
+            st.health_requests.push((device.clone(), refresh));
+            let health = st
+                .disk_health_by_device
+                .get(&device)
+                .cloned()
+                .unwrap_or_else(|| DiskHealthInfo {
+                    device: device.clone(),
+                    status: "unsupported".to_owned(),
+                    source: "none".to_owned(),
+                    message: Some("当前设备不支持 SMART 健康信息查询".to_owned()),
+                    ..Default::default()
+                });
+            return Ok(json_reply(
+                200,
+                json!({
+                    "ok": true,
+                    "cached": !refresh,
+                    "health": health,
+                }),
+            ));
         }
 
         if method == "GET" && path_and_query == "/api/v1/usage" {
@@ -1794,4 +1835,144 @@ fn e2e_settings_service_status_card_log_filters_and_diagnostics_copy() {
 
     // 4. Copy Diagnostics button exists in settings logs bar.
     app.wait_for("text:复制诊断报告").unwrap();
+}
+
+#[test]
+fn e2e_physical_disk_smart_health_card_refresh_and_image_exclusion() {
+    let _guard = BackendGuard::acquire();
+    let mut health_map = std::collections::HashMap::new();
+    health_map.insert(
+        "/dev/nvme0n1".to_owned(),
+        DiskHealthInfo {
+            device: "/dev/nvme0n1".to_owned(),
+            status: "healthy".to_owned(),
+            source: "smartctl".to_owned(),
+            interface_type: Some("NVMe".to_owned()),
+            media_type: Some("SSD".to_owned()),
+            model: Some("Samsung SSD 990 PRO 2TB".to_owned()),
+            serial: Some("S73WNJ0W999".to_owned()),
+            firmware: Some("4B2QJXD7".to_owned()),
+            smart_passed: Some(true),
+            temperature_c: Some(41),
+            power_on_hours: Some(720),
+            power_cycle_count: Some(42),
+            percentage_used: Some(5),
+            available_spare: Some(100),
+            data_read_bytes: Some(10 * 1024 * 1024 * 1024),
+            data_written_bytes: Some(20 * 1024 * 1024 * 1024),
+            media_errors: Some(0),
+            critical_warning: Some(0),
+            ..Default::default()
+        },
+    );
+
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-img".to_owned(),
+                display_name: "ArchiveImage".to_owned(),
+                target: "/data/archive.dmg".to_owned(),
+                mount_point: "/mnt/archive".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-img".to_owned()),
+                    name: "ArchiveVol".to_owned(),
+                    dev: "disk7s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    capacity_bytes: 50_000_000_000,
+                    free_bytes: 20_000_000_000,
+                    read_only: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        disks: DiskListResult {
+            disks: vec![HostDiskInfo {
+                path: "/dev/nvme0n1".to_owned(),
+                kind: "block_device".to_owned(),
+                model: "Samsung SSD 990 PRO 2TB".to_owned(),
+                size_bytes: 2_000_000_000_000,
+                has_apple_fs: true,
+                partitions: vec![HostPartitionInfo {
+                    index: 1,
+                    name: "MacNVMe".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    size_bytes: 1_900_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            guest_disks: None,
+        },
+        disk_health_by_device: health_map,
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(820.0)));
+
+    // 1. Mounted disk image (/data/archive.dmg) is selected first and must NOT render SMART card.
+    app.wait_for("text:ArchiveVol").unwrap();
+    assert!(
+        !app.screen()
+            .matches("text:磁盘健康 / SMART")
+            .unwrap_or(false),
+        "SMART health card must not render for disk images"
+    );
+
+    // 2. Select physical host disk -> SMART health card auto-loads and renders all metrics.
+    app.wait_for("text:Samsung SSD 990 PRO 2TB").unwrap();
+    app.press("text:Samsung SSD 990 PRO 2TB").unwrap();
+    app.wait_for("text:磁盘健康 / SMART").unwrap();
+    app.wait_for("text:健康").unwrap();
+    app.wait_for("text:smartctl").unwrap();
+    app.wait_for("text:41 °C").unwrap();
+    app.wait_for("text:剩余 95%（已磨损 5%）").unwrap();
+    app.wait_for("text:720 小时（约 30 天）").unwrap();
+    app.wait_for("text:42 次").unwrap();
+    app.wait_for("text:10.00 GiB / 20.00 GiB").unwrap();
+    app.wait_for("text:NVMe SSD").unwrap();
+    app.wait_for("text:S73WNJ0W999 · 4B2QJXD7").unwrap();
+
+    // Verify initial fetch used refresh=false.
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.health_requests
+                .iter()
+                .any(|(d, r)| d == "/dev/nvme0n1" && !*r),
+            "expected initial auto-fetch with refresh=false, got {:?}",
+            st.health_requests
+        );
+    }
+
+    // 3. Mutate backend temperature to 74 C (warning) and press Refresh -> triggers refresh=true and updates UI.
+    {
+        let mut st = state.lock().unwrap();
+        let entry = st.disk_health_by_device.get_mut("/dev/nvme0n1").unwrap();
+        entry.status = "warning".to_owned();
+        entry.temperature_c = Some(74);
+    }
+    app.press("role:button[刷新磁盘健康状态]").unwrap();
+    app.wait_for("text:74 °C").unwrap();
+    app.wait_for("text:警告").unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.health_requests
+                .iter()
+                .any(|(d, r)| d == "/dev/nvme0n1" && *r),
+            "expected manual refresh with refresh=true, got {:?}",
+            st.health_requests
+        );
+    }
 }

@@ -957,6 +957,7 @@ pub struct WebAppState {
     pub next_mount_seq: Arc<AtomicU64>,
     pub wake_in_progress: Arc<AtomicBool>,
     pub resource_sampler: Arc<std::sync::Mutex<ResourceSampler>>,
+    pub disk_health_cache: Arc<RwLock<HashMap<String, (Instant, crate::disk::DiskHealthInfo)>>>,
     pub persisted_config: Arc<tokio::sync::Mutex<PersistedConfig>>,
     pub config_path: Option<PathBuf>,
 }
@@ -1132,6 +1133,7 @@ impl WebAppState {
             next_mount_seq: Arc::new(AtomicU64::new(1)),
             wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
+            disk_health_cache: Arc::new(RwLock::new(HashMap::new())),
             persisted_config: Arc::new(tokio::sync::Mutex::new(persisted)),
             config_path,
         }
@@ -1576,6 +1578,7 @@ pub fn build_router(state: WebAppState) -> Router {
     let protected_api = Router::new()
         .route("/api/v1/status", get(api::get_status))
         .route("/api/v1/disks", get(api::get_disks))
+        .route("/api/v1/disks/health", get(api::get_disk_health))
         .route("/api/v1/mount", post(api::post_mount))
         .route("/api/v1/unlock", post(api::post_unlock))
         .route("/api/v1/unmount", post(api::post_unmount))
@@ -2587,6 +2590,7 @@ mod tests {
             next_mount_seq: Arc::new(AtomicU64::new(1)),
             wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
+            disk_health_cache: Arc::new(RwLock::new(HashMap::new())),
             persisted_config: Arc::new(tokio::sync::Mutex::new(PersistedConfig::default())),
             config_path: None,
         };

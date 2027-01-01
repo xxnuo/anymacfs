@@ -230,6 +230,48 @@ pub fn localize_backend_text(lang: Lang, raw: &str) -> String {
         }
         "未注入挂载控制器" => return "Mount controller is not initialized".to_owned(),
         "未识别文件系统" => return "Unrecognized filesystem".to_owned(),
+        "磁盘镜像不支持 SMART 健康检测" => {
+            return "SMART health monitoring is not supported for disk images".to_owned();
+        }
+        "虚拟磁盘不支持 SMART 健康检测" => {
+            return "SMART health monitoring is not supported for virtual disks".to_owned();
+        }
+        "读取 SMART 健康信息需要特权后台服务或管理员权限" => {
+            return "Background service or administrator privileges are required to read SMART health"
+                .to_owned();
+        }
+        "读取完整 SMART 健康信息需要特权后台服务或管理员权限"
+        | "读取完整 SMART 健康信息需要管理员或后台服务权限" => {
+            return "Background service or administrator privileges are required for full SMART health"
+                .to_owned();
+        }
+        "磁盘当前处于休眠/待机状态，已跳过唤醒以保护磁盘" => {
+            return "Drive is in standby/sleep mode; wake skipped to protect the drive".to_owned();
+        }
+        "当前设备不支持 SMART 健康信息查询" => {
+            return "SMART health telemetry is not supported on this device".to_owned();
+        }
+        "当前设备或 USB 桥接芯片不支持 SMART 健康信息查询" => {
+            return "SMART health telemetry is not supported on this device or USB bridge"
+                .to_owned();
+        }
+        "未安装 smartctl（smartmontools），无法读取完整 SMART 数据" => {
+            return "smartctl (smartmontools) is not installed; full SMART data unavailable"
+                .to_owned();
+        }
+        "未安装 smartctl（smartmontools），仅展示系统传感器基础信息" => {
+            return "smartctl is not installed; showing basic system sensor metrics only".to_owned();
+        }
+        "smartctl 查询超时，已回退展示系统基础信息" => {
+            return "smartctl query timed out; showing basic system info".to_owned();
+        }
+        "未找到对应的物理块设备或无法读取 SMART 信息" => {
+            return "Physical block device not found or SMART telemetry unavailable".to_owned();
+        }
+        "仅获取到系统传感器基础信息" => {
+            return "Showing basic system sensor metrics only".to_owned();
+        }
+        "请求参数 device 不能为空" => return "Device parameter cannot be empty".to_owned(),
         _ => {}
     }
     if let Some(rest) = trimmed.strip_prefix("挂载目录不存在或不可访问: ") {
@@ -593,6 +635,61 @@ pub fn non_mac_section_title(lang: Lang, count: usize) -> String {
     }
 }
 
+pub fn disk_health_status_label(lang: Lang, status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "healthy" => lang.pick("健康", "Healthy"),
+        "warning" => lang.pick("警告", "Warning"),
+        "critical" => lang.pick("严重", "Critical"),
+        "standby" => lang.pick("休眠", "Standby"),
+        "permission_denied" => lang.pick("需后台服务权限", "Permission Required"),
+        _ => lang.pick("不支持", "Unsupported"),
+    }
+}
+
+pub fn disk_health_source_label(lang: Lang, source: &str) -> Option<&'static str> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "smartctl" => Some("smartctl"),
+        "win_nvme_ioctl" => Some(lang.pick("NVMe 原生", "NVMe IOCTL")),
+        "win_storage_ioctl" => Some(lang.pick("系统存储接口", "Storage IOCTL")),
+        "win_reliability_counter" => Some(lang.pick("Windows 可靠性计数器", "Reliability Counter")),
+        "linux_sysfs" => Some(lang.pick("系统传感器", "Linux sysfs")),
+        _ => None,
+    }
+}
+
+pub fn format_power_on_hours(lang: Lang, hours: u64) -> String {
+    let days = hours / 24;
+    if lang.is_zh() {
+        if days > 0 {
+            format!("{hours} 小时（约 {days} 天）")
+        } else {
+            format!("{hours} 小时")
+        }
+    } else if days > 0 {
+        format!("{hours} hrs ({days} days)")
+    } else {
+        format!("{hours} hrs")
+    }
+}
+
+pub fn format_power_cycles(lang: Lang, cycles: u64) -> String {
+    if lang.is_zh() {
+        format!("{cycles} 次")
+    } else {
+        format!("{cycles}")
+    }
+}
+
+pub fn disk_health_wear_summary(lang: Lang, percentage_used: u8) -> String {
+    let used = percentage_used.min(100);
+    let remaining = 100u8.saturating_sub(used);
+    if lang.is_zh() {
+        format!("剩余 {remaining}%（已磨损 {used}%）")
+    } else {
+        format!("{remaining}% left ({used}% used)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,6 +1017,22 @@ mod tests {
                 "存在正在启动、解锁或弹出中的硬盘",
                 "A drive is currently starting, unlocking, or ejecting; please wait before sleeping",
             ),
+            (
+                "磁盘镜像不支持 SMART 健康检测",
+                "SMART health monitoring is not supported for disk images",
+            ),
+            (
+                "虚拟磁盘不支持 SMART 健康检测",
+                "SMART health monitoring is not supported for virtual disks",
+            ),
+            (
+                "读取 SMART 健康信息需要特权后台服务或管理员权限",
+                "Background service or administrator privileges are required to read SMART health",
+            ),
+            (
+                "磁盘当前处于休眠/待机状态，已跳过唤醒以保护磁盘",
+                "Drive is in standby/sleep mode; wake skipped to protect the drive",
+            ),
         ];
 
         for (raw, expected_en) in cases {
@@ -928,5 +1041,21 @@ mod tests {
             assert_eq!(en, expected_en, "raw={raw}");
             assert!(!has_cjk(&en), "CJK leaked into English for `{raw}`: `{en}`");
         }
+
+        for st in [
+            "healthy",
+            "warning",
+            "critical",
+            "standby",
+            "permission_denied",
+            "unsupported",
+        ] {
+            assert!(has_cjk(disk_health_status_label(Lang::Zh, st)));
+            assert!(!has_cjk(disk_health_status_label(Lang::En, st)));
+        }
+        assert!(has_cjk(&format_power_on_hours(Lang::Zh, 48)));
+        assert!(!has_cjk(&format_power_on_hours(Lang::En, 48)));
+        assert!(has_cjk(&disk_health_wear_summary(Lang::Zh, 12)));
+        assert!(!has_cjk(&disk_health_wear_summary(Lang::En, 12)));
     }
 }
