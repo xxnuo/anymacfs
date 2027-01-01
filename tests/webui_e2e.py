@@ -589,6 +589,7 @@ def main() -> int:
     env.update(
         {
             "ANYMACFS_WEB_DIST": str(dist_web),
+            "ANYMACFS_CONFIG_PATH": str(work_dir / "config.json"),
             "CACHE_DIR": str(work_dir / "cache"),
             "RUN_DIR": str(work_dir / "run"),
             "MOUNT_POINT": str(work_dir / "mnt"),

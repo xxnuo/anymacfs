@@ -352,6 +352,7 @@ impl NativeEngineHandle {
         if let Some(cache_dir) = opts.cache_dir {
             cfg.cache_dir = cache_dir;
         }
+        let custom_run_dir = opts.run_dir.is_some();
         if let Some(run_dir) = opts.run_dir {
             cfg.run_dir = run_dir;
         }
@@ -382,12 +383,20 @@ impl NativeEngineHandle {
             expected_token: None,
             auto_generated: false,
         };
-        let state = WebAppState::with_auth_policy(
+        let has_env_config_path = std::env::var_os("ANYMACFS_CONFIG_PATH")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        let config_path = if has_env_config_path || !custom_run_dir {
+            crate::config_store::resolve_active_config_path()
+        } else {
+            Some(cfg.run_dir.join("config.json"))
+        };
+        let state = WebAppState::with_auth_policy_and_config_path(
             cfg.clone(),
             SessionPhase::Idle,
             true,
             Arc::clone(&controller) as Arc<dyn MountController>,
             auth,
+            config_path,
         );
         controller.bind_web_state(state.clone());
 

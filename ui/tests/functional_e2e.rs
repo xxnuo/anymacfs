@@ -7,7 +7,6 @@
 //! embedded `anymacfs::NativeEngineHandle` engine.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +70,7 @@ fn start_ui(os: Os, locale_tag: &str, viewport: Viewport<nsh_core::Points>) -> H
     app
 }
 
+#[allow(dead_code)]
 fn wait_for_any(app: &mut Headless, selectors: &[&str]) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
