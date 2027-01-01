@@ -24,3 +24,5 @@
 
 - **FUSE 锁序不可违背**：严格遵守 `dir_lookahead -> inodes -> cache` 以及异步句柄 `file.deferred_create -> file.pending_write`，严禁反向持锁或同线程重入 `RwLock::read()`，禁止在 `if let` / `while let` / `match` 条件表达式中直接持锁。
 - **内嵌运行时新鲜度**：构建带 `embedded-runtime` 的发布二进制或 Windows 安装包前，若 `crates/anymacfs-agent` 或 `ui/` 有更新，必须先重编 `x86_64-apple-darwin` target 的 `anymacfs-agent` 并重新执行 `./scripts/build-ui.sh --web-only` 刷新 `ui/dist-web`，切勿直接复用过期的 `.tmp/runtime-bundle*.amfs.zst`。
+- **跨 Crate 集成测试配置隔离**：Rust 库的 `#[cfg(test)]` 不会在外部集成测试（`tests/*.rs`）或下游 `ui/` crate 测试中被启用；凡涉及宿主机持久化配置（`config.json`、`ui-prefs.json`）的测试，必须在沙箱引擎选项（自定义 `run_dir`）、测试守卫（`ANYMACFS_UI_PREFS_PATH=none`）及 Python E2E/压测脚本（`ANYMACFS_CONFIG_PATH`）显式隔离路径，严禁读写开发机真实 `~/.config/anymacfs/`。
+- **`nsh-wpui` 与 `nsh` CLI 版本对齐**：`ui/` 通过相对路径依赖 `../../nsh-wpui`，当 `nsh-wpui` 升级 `nsh-core` 主次版本时，需同步对齐 `ui/Cargo.toml`、`scripts/release.sh` 中的 `NSH_WPUI_REV` 以及本机/构建机的 `nsh` CLI 版本（`nsh upgrade stable`），避免 WebUI WASM 打包报版本不匹配。
