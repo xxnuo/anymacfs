@@ -141,11 +141,11 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
             .unwrap_or_else(|| store.status.with(|s| s.idle_timeout_secs))
     });
     let has_native_only = computed(move || {
+        let vm_running = store.resources.with(|r| r.vm_running);
+        if vm_running {
+            return false;
+        }
         store.status.with(|s| {
-            let vm_running = s.resources.vm_running;
-            if vm_running {
-                return false;
-            }
             let mut mounted = s
                 .mounts
                 .iter()
@@ -157,11 +157,16 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
     });
     let vm_state = computed(move || {
         let lang = store.lang.get();
-        let vm_running = store.status.with(|s| s.resources.vm_running);
+        let vm_running = store.resources.with(|r| r.vm_running);
+        let mounted = store.mounted_count();
         if has_native_only.get() {
             lang.pick("未启动（开源 Rust 只读驱动）", "Not running (Rust RO Driver)")
-        } else if vm_running || store.mounted_count() > 0 {
-            lang.pick("运行中（有活动挂载）", "Running (active mounts)")
+        } else if vm_running || mounted > 0 {
+            if mounted > 0 {
+                lang.pick("运行中（有活动挂载）", "Running (active mounts)")
+            } else {
+                lang.pick("运行中（待机）", "Running (idle)")
+            }
         } else if store.status.with(|s| s.auto_slept) {
             lang.pick("已休眠 · 内存已释放", "Sleeping · RAM freed")
         } else {
@@ -235,9 +240,7 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                                 wp::badge(move || vm_state.get())
                                     .preserve_case(true)
                                     .variant(move || {
-                                        let vm_running = store
-                                            .status
-                                            .with(|s| s.resources.vm_running);
+                                        let vm_running = store.resources.with(|r| r.vm_running);
                                         if !has_native_only.get()
                                             && (vm_running || store.mounted_count() > 0)
                                         {
@@ -264,7 +267,7 @@ fn idle_memory_section(store: AppStore) -> AnyElement {
                         .secondary()
                         .small()
                         .disabled(move || {
-                            store.action_busy.get()
+                            store.has_any_busy_target()
                                 || store.has_transitional_activity()
                                 || store.mounted_count() == 0
                         })
@@ -520,7 +523,8 @@ fn web_auth_section(store: AppStore) -> AnyElement {
                                     ))
                                 })
                                 .value(move || Some(store.token_input.get()))
-                                .on_change(move |v: &SharedString| store.token_input.set(v.clone())),
+                                .on_change(move |v: &SharedString| store.token_input.set(v.clone()))
+                                .on_submit(move |_: &SharedString| store.submit_auth_token()),
                         ),
                     )
                     .child(

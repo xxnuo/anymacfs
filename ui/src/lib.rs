@@ -247,7 +247,7 @@ fn top_toolbar(store: AppStore) -> AnyElement {
                         wp::button(move || store.lang.get().pick("全部弹出", "Eject All"))
                             .danger()
                             .small()
-                            .disabled(move || store.action_busy.get())
+                            .disabled(move || store.has_any_busy_target())
                             .on_press(move || store.request_unmount_all())
                     },
                 ))
@@ -340,11 +340,16 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
                                     })
                                     .primary()
                                     .small()
-                                    .disabled(move || store.action_busy.get())
+                                    .disabled(move || {
+                                        ev_sig
+                                            .get()
+                                            .is_some_and(|ev| store.is_target_busy(&ev.device))
+                                    })
                                     .on_press(move || {
                                         if let Some(ev) = ev_sig.get_untracked() {
+                                            let ro = store.preferred_ro_for_hotplug(&ev.device);
                                             store.dismiss_hotplug(ev.seq);
-                                            store.mount_target(ev.device, false);
+                                            store.mount_target(ev.device, ro);
                                         }
                                     }),
                                 )
@@ -354,7 +359,11 @@ fn hotplug_banner(store: AppStore) -> AnyElement {
                                     })
                                     .secondary()
                                     .small()
-                                    .disabled(move || store.action_busy.get())
+                                    .disabled(move || {
+                                        ev_sig
+                                            .get()
+                                            .is_some_and(|ev| store.is_target_busy(&ev.device))
+                                    })
                                     .on_press(move || {
                                         if let Some(ev) = ev_sig.get_untracked() {
                                             store.dismiss_hotplug(ev.seq);
@@ -384,7 +393,7 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
         .w_full()
         .flex_col()
         .child(when(
-            move || store.auth_unauthorized.get(),
+            move || store.auth_unauthorized.get() && !(store.is_web() && store.show_settings.get()),
             move || {
                 view()
                     .w_full()
@@ -414,6 +423,9 @@ fn status_alerts_strip(store: AppStore) -> AnyElement {
                                                 .value(move || Some(store.token_input.get()))
                                                 .on_change(move |v: &SharedString| {
                                                     store.token_input.set(v.clone())
+                                                })
+                                                .on_submit(move |_: &SharedString| {
+                                                    store.submit_auth_token()
                                                 }),
                                         ),
                                     )
@@ -1033,6 +1045,7 @@ fn sidebar_mount_tree(
                                 let name_eject = name_eject.clone();
                                 move || {
                                     let mid_e = mid_eject.clone();
+                                    let mid_e_busy = mid_eject.clone();
                                     let name_e = name_eject.clone();
                                     let name_e_a11y = name_e.clone();
                                     wp::button(move || store.lang.get().pick("弹出", "Eject"))
@@ -1045,7 +1058,7 @@ fn sidebar_mount_tree(
                                                 format!("Safely eject {name_e_a11y}")
                                             }))
                                         })
-                                        .disabled(move || store.action_busy.get())
+                                        .disabled(move || store.is_target_busy(&mid_e_busy))
                                         .on_press(move || {
                                             store.request_unmount_disk(mid_e.clone(), name_e.clone())
                                         })
@@ -1061,6 +1074,7 @@ fn sidebar_mount_tree(
                                 let name_c = name_eject.clone();
                                 move || {
                                     let mid_c = mid_c.clone();
+                                    let mid_c_busy = mid_c.clone();
                                     let name_c = name_c.clone();
                                     let name_c_a11y = name_c.clone();
                                     wp::button(move || store.lang.get().pick("取消", "Cancel"))
@@ -1073,7 +1087,7 @@ fn sidebar_mount_tree(
                                                 format!("Cancel connection {name_c_a11y}")
                                             }))
                                         })
-                                        .disabled(move || store.action_busy.get())
+                                        .disabled(move || store.is_target_busy(&mid_c_busy))
                                         .on_press(move || {
                                             store.request_cancel_mount(mid_c.clone(), name_c.clone())
                                         })
@@ -1280,20 +1294,71 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    struct NativeBackendGuard;
+    static TEST_UI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local! {
+        static TEST_UI_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct NativeBackendGuard {
+        _lock: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    impl NativeBackendGuard {
+        fn acquire() -> Self {
+            let lock = if TEST_UI_LOCK_HELD.with(|c| c.get()) {
+                None
+            } else {
+                let g = TEST_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                TEST_UI_LOCK_HELD.with(|c| c.set(true));
+                Some(g)
+            };
+            Self { _lock: lock }
+        }
+    }
+
     impl Drop for NativeBackendGuard {
         fn drop(&mut self) {
             clear_native_backend();
+            wp::dismiss_all_toasts();
+            if self._lock.is_some() {
+                TEST_UI_LOCK_HELD.with(|c| c.set(false));
+            }
+        }
+    }
+
+    struct LockedHeadless {
+        app: Headless,
+        _guard: Option<NativeBackendGuard>,
+    }
+
+    impl std::ops::Deref for LockedHeadless {
+        type Target = Headless;
+        fn deref(&self) -> &Self::Target {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for LockedHeadless {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.app
         }
     }
 
     fn start_headless_with_locale<C: Component>(
         viewport: Viewport<nsh_core::Points>,
         locale_tag: &str,
-    ) -> Headless
+    ) -> LockedHeadless
     where
         C::Props: Default,
     {
+        let guard = if TEST_UI_LOCK_HELD.with(|c| c.get()) {
+            None
+        } else {
+            let g = NativeBackendGuard::acquire();
+            clear_native_backend();
+            wp::dismiss_all_toasts();
+            Some(g)
+        };
         let mut config = EngineConfig {
             viewport,
             clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
@@ -1305,19 +1370,25 @@ mod tests {
         config.environment.locale_settings.languages = nsh_core::platform::Languages::one(loc);
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
-        app
+        LockedHeadless { app, _guard: guard }
     }
 
-    fn start_headless<C: Component>(viewport: Viewport<nsh_core::Points>) -> Headless
+    fn start_headless<C: Component>(viewport: Viewport<nsh_core::Points>) -> LockedHeadless
     where
         C::Props: Default,
     {
         start_headless_with_locale::<C>(viewport, "zh-CN")
     }
 
-    fn start_app() -> Headless {
+    fn start_app() -> LockedHeadless {
+        let guard = NativeBackendGuard::acquire();
         clear_native_backend();
-        start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)))
+        wp::dismiss_all_toasts();
+        let inner = start_headless::<AnymacfsApp>(Viewport::new(px(1060.0), px(680.0)));
+        LockedHeadless {
+            app: inner.app,
+            _guard: Some(guard),
+        }
     }
 
     #[test]
@@ -1609,7 +1680,7 @@ mod tests {
     #[test]
     fn direct_native_backend_handles_sleep_without_fetch() {
         wp::dismiss_all_toasts();
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let called = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(MockBackend {
             called_sleep: Arc::clone(&called),
@@ -1771,7 +1842,7 @@ mod tests {
             .unwrap()
         };
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let status_body = Arc::new(std::sync::Mutex::new(make_status_json(0, 500)));
         register_native_backend(Arc::new(PollingMockBackend {
             status_body: Arc::clone(&status_body),
@@ -1842,7 +1913,7 @@ mod tests {
     #[test]
     fn sleep_busy_dialog_and_access_denied_banner_work() {
         wp::dismiss_all_toasts();
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let force_unmount = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(StatefulUiBackend {
             force_unmount_called: Arc::clone(&force_unmount),
@@ -2031,7 +2102,7 @@ mod tests {
             }
         }
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let mount_called = Arc::new(AtomicBool::new(false));
         register_native_backend(Arc::new(NoMountBackend {
             mount_called: Arc::clone(&mount_called),
@@ -2263,7 +2334,7 @@ mod tests {
             }
         }
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
         register_native_backend(Arc::new(ConflictMockBackend {
             mount_flags: Arc::clone(&flags),
@@ -2410,7 +2481,7 @@ mod tests {
             }
         }
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let unlock_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let unmount_called = Arc::new(AtomicBool::new(false));
         let phase = Arc::new(std::sync::Mutex::new("locked"));
@@ -2667,7 +2738,7 @@ mod tests {
         let topo_seq = Arc::new(AtomicU64::new(0));
         let phase_str = Arc::new(std::sync::Mutex::new("idle".to_owned()));
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(DiskPollMockBackend {
             status_hits: Arc::clone(&status_hits),
             disk_hits: Arc::clone(&disk_hits),
@@ -2761,7 +2832,7 @@ mod tests {
         assert_eq!(format_io_rate(294 * 1024 * 1024), "294 MiB/s");
         assert_eq!(format_io_rate(6_227_702_579), "5.8 GiB/s");
 
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         let vm_running = Arc::new(AtomicBool::new(true));
         struct ResourceMockBackend {
             vm_running: Arc<AtomicBool>,
@@ -2995,7 +3066,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(TrayEjectMock {
             unmount_calls: Arc::clone(&unmount_calls),
         }));
@@ -3095,7 +3166,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(MountJargonMock {
             mount_calls: Arc::clone(&mount_calls),
         }));
@@ -3105,7 +3176,7 @@ mod tests {
             init_system_theme();
             let store = AppStore::create();
             store.connected.set(true);
-            store.system_disks_unlocked.set(true);
+            store.set_system_disk_unlocked("/dev/nvme0n1".to_owned(), true);
             store.disks.set(types::DiskListResult {
                 disks: vec![HostDiskInfo {
                     path: "/dev/nvme0n1".to_owned(),
@@ -3181,7 +3252,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(EjectMock {
             phase: Arc::new(std::sync::Mutex::new("mounted")),
         }));
@@ -3253,7 +3324,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(TrayFeedbackMock));
 
         #[component]
@@ -3333,7 +3404,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(IdleMock {
             idle_calls: Arc::clone(&idle_calls),
         }));
@@ -3767,7 +3838,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(EngineMountMock {
             captured: Arc::clone(&captured),
         }));
@@ -3924,10 +3995,13 @@ mod tests {
         app.wait_for("text:安全弹出").unwrap();
         app.wait_for("text:驱动方式").unwrap();
 
-        // Volume detail exposes engine badge and APFS snapshots panel.
+        // Volume detail exposes engine badge and hides APFS snapshots panel under native Rust RO driver.
         app.press("text:TestPlain >> nth=0").unwrap();
-        app.wait_for("text:APFS 快照").unwrap();
         app.wait_for("text:开源 Rust 只读驱动 >> nth=0").unwrap();
+        assert!(
+            !app.screen().matches("text:APFS 快照").unwrap_or(false),
+            "APFS snapshots panel must be hidden under native Rust RO driver"
+        );
 
         // VM mount shows 原版 macOS 驱动 badge.
         app.press("text:VmDisk").unwrap();
@@ -4355,7 +4429,7 @@ mod tests {
                 })
             }
         }
-        let _guard = NativeBackendGuard;
+        let _guard = NativeBackendGuard::acquire();
         register_native_backend(Arc::new(AccessMock {
             mounts: Arc::clone(&captured_mounts),
             access: Arc::clone(&captured_access),

@@ -200,11 +200,12 @@ pub fn can_toggle_mounted_volume_ro(
     entry: &MountedDiskEntry,
     vol: &MountedVolumeStatus,
 ) -> bool {
-    !(entry.read_only
-        || is_native_engine(entry.engine.as_deref())
-        || entry.active_snapshot.is_some()
-        || vol.locked
-        || is_host_partition_format_forced_ro(&vol.fs_type))
+    vol.can_toggle_read_only
+        && !(entry.read_only
+            || is_native_engine(entry.engine.as_deref())
+            || entry.active_snapshot.is_some()
+            || vol.locked
+            || is_host_partition_format_forced_ro(&vol.fs_type))
 }
 
 pub fn volume_access_busy_key(mount_id: &str, vol: &MountedVolumeStatus) -> String {
@@ -246,11 +247,14 @@ pub struct AppStore {
     pub unlock_errors: Signal<HashMap<String, String>>,
     pub unlock_busy: Signal<HashSet<String>>,
     pub action_busy: Signal<bool>,
+    pub busy_targets: Signal<HashSet<String>>,
+    pub backend_mode: Signal<crate::backend::BackendMode>,
+    pub reconnecting_daemon: Signal<bool>,
     pub image_path_input: Signal<SharedString>,
     pub image_ro: Signal<bool>,
     pub images_expanded: Signal<bool>,
     pub system_disks_expanded: Signal<bool>,
-    pub system_disks_unlocked: Signal<bool>,
+    pub system_disks_unlocked: Signal<HashSet<String>>,
     pub refreshing: Signal<bool>,
     pub quitting: Signal<bool>,
     pub idle_timeout_override: Signal<Option<u64>>,
@@ -263,6 +267,9 @@ pub struct AppStore {
 impl AppStore {
     pub fn create() -> Self {
         let api = ApiClient::from_defaults();
+        let initial_backend_mode = crate::backend::native_backend()
+            .map(|b| b.backend_mode())
+            .unwrap_or(crate::backend::BackendMode::Http);
         Self {
             root_owner: Owner::current(),
             api,
@@ -301,11 +308,14 @@ impl AppStore {
             unlock_errors: signal(HashMap::new()),
             unlock_busy: signal(HashSet::new()),
             action_busy: signal(false),
+            busy_targets: signal(HashSet::new()),
+            backend_mode: signal(initial_backend_mode),
+            reconnecting_daemon: signal(false),
             image_path_input: signal(SharedString::default()),
             image_ro: signal(true),
             images_expanded: signal(false),
             system_disks_expanded: signal(false),
-            system_disks_unlocked: signal(false),
+            system_disks_unlocked: signal(HashSet::new()),
             refreshing: signal(false),
             quitting: signal(false),
             idle_timeout_override: signal(None),
@@ -369,6 +379,118 @@ impl AppStore {
         crate::backend::native_backend().is_some()
     }
 
+    pub fn is_target_busy(self, key: &str) -> bool {
+        if self.action_busy.get() {
+            return true;
+        }
+        let trimmed = key.trim();
+        !trimmed.is_empty() && self.busy_targets.with(|set| set.contains(trimmed))
+    }
+
+    pub fn has_any_busy_target(self) -> bool {
+        self.action_busy.get() || self.busy_targets.with(|set| !set.is_empty())
+    }
+
+    pub fn begin_target_busy(self, key: &str) -> Option<String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let owned = trimmed.to_owned();
+        self.busy_targets.update(|set| {
+            set.insert(owned.clone());
+        });
+        Some(owned)
+    }
+
+    pub fn end_target_busy(self, key: Option<String>) {
+        if let Some(k) = key {
+            self.busy_targets.update(|set| {
+                set.remove(&k);
+            });
+        }
+    }
+
+    pub fn is_system_disk_unlocked(self, path: &str) -> bool {
+        let trimmed = path.trim();
+        !trimmed.is_empty() && self.system_disks_unlocked.with(|set| set.contains(trimmed))
+    }
+
+    pub fn set_system_disk_unlocked(self, path: String, unlocked: bool) {
+        let trimmed = path.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.system_disks_unlocked.update(|set| {
+            if unlocked {
+                set.insert(trimmed);
+            } else {
+                set.remove(&trimmed);
+            }
+        });
+    }
+
+    pub fn preferred_ro_for_hotplug(self, device: &str) -> bool {
+        let hardware_ro = self.disks.with_untracked(|list| {
+            list.disks
+                .iter()
+                .find(|d| d.path.trim() == device.trim())
+                .is_some_and(|d| d.read_only || d.format_read_only)
+        });
+        self.is_ro_preferred(device, hardware_ro)
+    }
+
+    pub fn reconnect_daemon(self) {
+        if self.reconnecting_daemon.get_untracked() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(backend) = crate::backend::native_backend() else {
+                self.show_error(self.lang.get_untracked().pick(
+                    "当前未运行于桌面本地后端模式",
+                    "Not running in desktop native backend mode",
+                ));
+                return;
+            };
+            self.reconnecting_daemon.set(true);
+            let store = self;
+            store.spawn_root(async move {
+                let lang = store.lang.get_untracked();
+                let backend_bg = std::sync::Arc::clone(&backend);
+                let result =
+                    crate::backend::run_blocking(move || backend_bg.try_reconnect_daemon()).await;
+                store.backend_mode.set(backend.backend_mode());
+                match result {
+                    Ok(true) => {
+                        store.show_success(lang.pick(
+                            "已连接后台守护服务，正在刷新磁盘列表",
+                            "Connected to background service, refreshing drives",
+                        ));
+                        store.poll_once(true).await;
+                    }
+                    Ok(false) => {
+                        store.show_warning(lang.pick(
+                            "未检测到运行中的后台守护服务，请先启动服务后再试",
+                            "Background service not detected. Start the service and try again.",
+                        ));
+                    }
+                    Err(err) => {
+                        store.show_error(i18n::localize_backend_text(lang, &err));
+                    }
+                }
+                store.reconnecting_daemon.set(false);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.show_warning(self.lang.get_untracked().pick(
+                "仅桌面端支持热重连后台守护服务",
+                "Reconnecting to the background service is only available in the desktop app",
+            ));
+        }
+    }
+
     pub(crate) fn spawn_root(self, future: impl std::future::Future<Output = ()> + 'static) {
         self.root_owner.run(move || {
             let _ = spawn(future);
@@ -376,7 +498,7 @@ impl AppStore {
     }
 
     pub fn has_transitional_activity(self) -> bool {
-        if self.action_busy.get() {
+        if self.has_any_busy_target() {
             return true;
         }
         let s = self.status.get();
@@ -1033,7 +1155,17 @@ impl AppStore {
                 display_name,
             } => {
                 let store = self;
-                store.action_busy.set(true);
+                let target_key = if all {
+                    None
+                } else {
+                    mount_id
+                        .as_deref()
+                        .or(target.as_deref())
+                        .and_then(|k| store.begin_target_busy(k))
+                };
+                if target_key.is_none() {
+                    store.action_busy.set(true);
+                }
                 store.spawn_root(async move {
                     let req = UnmountRequest {
                         mount_id: mount_id.clone(),
@@ -1045,7 +1177,11 @@ impl AppStore {
                     store
                         .handle_unmount_result(req, display_name, mount_id, target, all, true)
                         .await;
-                    store.action_busy.set(false);
+                    if target_key.is_some() {
+                        store.end_target_busy(target_key);
+                    } else {
+                        store.action_busy.set(false);
+                    }
                 });
             }
             ConfirmAction::MountProtectedDisk {
@@ -1084,32 +1220,39 @@ impl AppStore {
         let val = value.into();
         let store = self;
         store.spawn_root(async move {
-            let _ = set_clipboard_text(val).await;
             let lang = store.lang.get_untracked();
-            store.show_success(i18n::copied_toast(lang, label));
+            match set_clipboard_text(val).await {
+                nsh_core::element::ClipboardWrite::Failed => {
+                    store.show_error(i18n::copy_failed_toast(lang, label));
+                }
+                nsh_core::element::ClipboardWrite::Written
+                | nsh_core::element::ClipboardWrite::Requested => {
+                    store.show_success(i18n::copied_toast(lang, label));
+                }
+            }
         });
     }
 
-fn normalize_local_open_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    fn normalize_local_open_path(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(format!("{trimmed}\\"));
+        }
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return Some(trimmed.to_owned());
+        }
+        std::path::Path::new(trimmed)
+            .is_absolute()
+            .then(|| trimmed.to_owned())
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some(format!("{trimmed}\\"));
-    }
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return Some(trimmed.to_owned());
-    }
-    std::path::Path::new(trimmed)
-        .is_absolute()
-        .then(|| trimmed.to_owned())
-}
 
     pub fn open_host_folder(
         self,
@@ -1124,14 +1267,20 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
                 .as_deref()
                 .and_then(Self::normalize_local_open_path);
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(backend) = crate::backend::native_backend()
-                && let Some(ref hp) = normalized_local
-                && let Ok(()) = backend.open_path(hp)
-            {
-                store.show_success(
-                    lang.pick("已在系统文件管理器中打开", "Opened in file manager"),
-                );
-                return;
+            if let Some(backend) = crate::backend::native_backend() {
+                if let Some(ref hp) = normalized_local {
+                    match backend.open_path(hp) {
+                        Ok(()) => {
+                            store.show_success(
+                                lang.pick("已在系统文件管理器中打开", "Opened in file manager"),
+                            );
+                        }
+                        Err(err) => {
+                            store.show_error(i18n::localize_backend_text(lang, &err));
+                        }
+                    }
+                    return;
+                }
             }
             match store
                 .api
@@ -1315,7 +1464,14 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
                 }
                 self.last_mount_phases.set(next_phases);
 
+                let prev_idle = self.status.with_untracked(|s| s.idle_timeout_secs);
                 let mut status_snap = snap;
+                if let Some(ov) = self.idle_timeout_override.get_untracked()
+                    && (status_snap.idle_timeout_secs == ov
+                        || status_snap.idle_timeout_secs != prev_idle)
+                {
+                    self.idle_timeout_override.set(None);
+                }
                 let resources = status_snap.resources;
                 status_snap.resources = ResourceUsageSnapshot::default();
                 if self.resources.get_untracked() != resources {
@@ -1383,7 +1539,7 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
             self.configured_ro_partitions_for_target(&trimmed)
         };
         let store = self;
-        store.action_busy.set(true);
+        let busy_key = store.begin_target_busy(&trimmed);
         store.spawn_root(async move {
             let lang = store.lang.get_untracked();
             let req = MountRequest {
@@ -1457,11 +1613,21 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
                     store.show_error(err.display_localized(lang));
                 }
             }
-            store.action_busy.set(false);
+            store.end_target_busy(busy_key);
         });
     }
 
     pub fn unlock_disk(self, mount_id: Option<String>, device: String, passphrase: String) {
+        self.unlock_disk_clearing(mount_id, device, passphrase, None);
+    }
+
+    pub fn unlock_disk_clearing(
+        self,
+        mount_id: Option<String>,
+        device: String,
+        passphrase: String,
+        clear_signal: Option<Signal<SharedString>>,
+    ) {
         let lang = self.lang.get_untracked();
         if passphrase.is_empty() {
             let key = mount_id.clone().unwrap_or_else(|| device.clone());
@@ -1493,6 +1659,9 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
             };
             match store.api.post_unlock(&req).await {
                 Ok(resp) if resp.unlocked => {
+                    if let Some(sig) = clear_signal {
+                        let _ = sig.try_set(SharedString::default());
+                    }
                     store.show_success(lang.pick(
                         "密码正确，正在打开硬盘...",
                         "Password accepted, opening drive...",
@@ -1586,7 +1755,10 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
 
     pub fn cancel_mount(self, mount_id: String, display_name: String) {
         let store = self;
-        store.action_busy.set(true);
+        let busy_key = store.begin_target_busy(&mount_id);
+        if busy_key.is_none() {
+            store.action_busy.set(true);
+        }
         store.spawn_root(async move {
             let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
             let req = UnmountRequest {
@@ -1599,13 +1771,20 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
             store
                 .handle_unmount_result(req, display_name, mid_opt, None, false, false)
                 .await;
-            store.action_busy.set(false);
+            if busy_key.is_some() {
+                store.end_target_busy(busy_key);
+            } else {
+                store.action_busy.set(false);
+            }
         });
     }
 
     pub fn unmount_disk(self, mount_id: String, display_name: String, force: bool) {
         let store = self;
-        store.action_busy.set(true);
+        let busy_key = store.begin_target_busy(&mount_id);
+        if busy_key.is_none() {
+            store.action_busy.set(true);
+        }
         store.spawn_root(async move {
             let mid_opt = (!mount_id.trim().is_empty()).then_some(mount_id);
             let req = UnmountRequest {
@@ -1618,7 +1797,11 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
             store
                 .handle_unmount_result(req, display_name, mid_opt, None, false, true)
                 .await;
-            store.action_busy.set(false);
+            if busy_key.is_some() {
+                store.end_target_busy(busy_key);
+            } else {
+                store.action_busy.set(false);
+            }
         });
     }
 
@@ -1659,7 +1842,18 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
             self.busy_modal.set(None);
         }
         let store = self;
-        store.action_busy.set(true);
+        let busy_key = if modal.all {
+            None
+        } else {
+            modal
+                .mount_id
+                .as_deref()
+                .or(modal.target.as_deref())
+                .and_then(|k| store.begin_target_busy(k))
+        };
+        if busy_key.is_none() {
+            store.action_busy.set(true);
+        }
         store.spawn_root(async move {
             let req = UnmountRequest {
                 mount_id: modal.mount_id.clone(),
@@ -1678,7 +1872,11 @@ fn normalize_local_open_path(raw: &str) -> Option<String> {
                     true,
                 )
                 .await;
-            store.action_busy.set(false);
+            if busy_key.is_some() {
+                store.end_target_busy(busy_key);
+            } else {
+                store.action_busy.set(false);
+            }
         });
     }
 
@@ -2032,9 +2230,17 @@ mod tests {
         let rw_vol = MountedVolumeStatus {
             vol_id: 1,
             fs_type: "apfs".into(),
+            can_toggle_read_only: true,
             ..Default::default()
         };
         assert!(can_toggle_mounted_volume_ro(&rw_entry, &rw_vol));
+        assert!(!can_toggle_mounted_volume_ro(
+            &rw_entry,
+            &MountedVolumeStatus {
+                can_toggle_read_only: false,
+                ..rw_vol.clone()
+            }
+        ));
         assert!(!can_toggle_mounted_volume_ro(
             &MountedDiskEntry {
                 read_only: true,
@@ -2243,6 +2449,39 @@ mod tests {
             let seq3 = store.next_poll_seq();
             assert!(store.should_apply_poll_result(seq3));
             assert_eq!(store.last_applied_poll_seq.get_untracked(), seq3);
+
+            // 7. Per-disk system protection unlock does not unlock other system disks.
+            assert!(!store.is_system_disk_unlocked("/dev/nvme0n1"));
+            assert!(!store.is_system_disk_unlocked("/dev/nvme1n1"));
+            store.set_system_disk_unlocked("/dev/nvme0n1".into(), true);
+            assert!(store.is_system_disk_unlocked("/dev/nvme0n1"));
+            assert!(!store.is_system_disk_unlocked("/dev/nvme1n1"));
+            store.set_system_disk_unlocked("/dev/nvme0n1".into(), false);
+            assert!(!store.is_system_disk_unlocked("/dev/nvme0n1"));
+
+            // 8. Per-target busy tracking only marks the active disk busy.
+            let k_a = store.begin_target_busy("/dev/sdb");
+            assert!(store.is_target_busy("/dev/sdb"));
+            assert!(!store.is_target_busy("/dev/sdc"));
+            assert!(store.has_any_busy_target());
+            store.end_target_busy(k_a);
+            assert!(!store.is_target_busy("/dev/sdb"));
+            assert!(!store.has_any_busy_target());
+
+            // 9. Hotplug preferred RO follows default mount mode and hardware RO.
+            store.set_default_mount_read_only(true);
+            assert!(store.preferred_ro_for_hotplug("/dev/sdz"));
+            store.set_default_mount_read_only(false);
+            assert!(!store.preferred_ro_for_hotplug("/dev/sdz"));
+            store.disks.set(DiskListResult {
+                disks: vec![HostDiskInfo {
+                    path: "/dev/sdz".into(),
+                    read_only: true,
+                    ..Default::default()
+                }],
+                guest_disks: None,
+            });
+            assert!(store.preferred_ro_for_hotplug("/dev/sdz"));
 
             view().child(text("state-tests-ok"))
         }

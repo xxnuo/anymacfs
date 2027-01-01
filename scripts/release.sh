@@ -22,7 +22,7 @@ SKIP_TESTS="${SKIP_TESTS:-0}"
 DOCKER_SAVE="${DOCKER_SAVE:-1}"
 WEBUI_SOURCE="${WEBUI_SOURCE:-prebuilt}"
 RUNTIME_BUNDLE="${ANYMACFS_RUNTIME_BUNDLE:-$TMP_DIR/runtime-bundle.amfs.zst}"
-NSH_WPUI_REV="${NSH_WPUI_REV:-16640646ed233123def877011d4de37fe3b2dcff}"
+NSH_WPUI_REV="${NSH_WPUI_REV:-aebf5a700be979824cdafd9acc08ff95bfdabfb1}"
 
 export TMPDIR="$TMP_DIR"
 WORK_DIR="$TMP_DIR/release"
@@ -165,7 +165,7 @@ build_desktop_in_docker() {
 
     cat > "$df" <<'EOF'
 FROM rust:bookworm AS builder
-ARG NSH_WPUI_REV=16640646ed233123def877011d4de37fe3b2dcff
+ARG NSH_WPUI_REV=aebf5a700be979824cdafd9acc08ff95bfdabfb1
 ARG CARGO_SPARSE_MIRROR=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

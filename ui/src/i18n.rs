@@ -109,7 +109,161 @@ pub fn localize_backend_text(lang: Lang, raw: &str) -> String {
         "当前卷已处于目标状态" => {
             return "Volume is already in the requested access mode".to_owned();
         }
+        "当前处于只读模式或该分区格式仅支持只读，固定为只读状态" => {
+            return "Read-Only mode is active or this volume format is read-only only".to_owned();
+        }
+        "当前控制器不支持动态切换分区读写状态" => {
+            return "Current controller does not support toggling volume access dynamically"
+                .to_owned();
+        }
+        "macOS Recovery 虚拟机未运行，无法查询快照" => {
+            return "macOS Recovery VM is not running; unable to list snapshots".to_owned();
+        }
+        "macOS Recovery 虚拟机未运行，无法创建快照" => {
+            return "macOS Recovery VM is not running; unable to create snapshot".to_owned();
+        }
+        "缺少参数 device" | "缺少参数 device，且当前未发现已挂载的 APFS 卷" => {
+            return "Missing device parameter and no mounted APFS volume was found".to_owned();
+        }
+        "挂载目录不存在或不可访问" => {
+            return "Mount directory does not exist or is inaccessible".to_owned();
+        }
+        "当前没有已挂载的硬盘" | "当前未挂载任何磁盘" => {
+            return "No drives are currently mounted".to_owned();
+        }
+        "缺少或无效的 WEB_TOKEN"
+        | "缺少或无效的 WEB_TOKEN 认证令牌（请使用 Authorization: Bearer <token> 或 ?token=<token>）" => {
+            return "Missing or invalid WEB_TOKEN authentication token".to_owned();
+        }
+        "未找到匹配的目标分区" => return "No matching target volume found".to_owned(),
+        "存在正在启动、解锁或弹出中的硬盘"
+        | "存在正在启动、解锁或弹出中的硬盘，请稍后再休眠" => {
+            return "A drive is currently starting, unlocking, or ejecting; please wait before sleeping"
+                .to_owned();
+        }
+        "正在切回实时只读 APFS 卷" => {
+            return "Switching back to live read-only APFS volume".to_owned();
+        }
+        "正在切回实时可读写 APFS 卷" => {
+            return "Switching back to live read-write APFS volume".to_owned();
+        }
+        "当前运行于无图形桌面或后台服务会话，无法打开系统文件管理器" => {
+            return "Cannot open file manager in a headless or background service session"
+                .to_owned();
+        }
+        "该硬盘或镜像已在挂载列表中" => {
+            return "This drive or disk image is already mounted".to_owned();
+        }
+        "请求参数 target 不能为空" => return "Target path cannot be empty".to_owned(),
+        "device 与 passphrase 均不能为空" => {
+            return "Device and password cannot be empty".to_owned();
+        }
+        "密码正确，正在打开硬盘..." => {
+            return "Password accepted, opening drive...".to_owned();
+        }
+        "密码错误，加密卷解锁失败" => {
+            return "Incorrect password; failed to unlock encrypted volume".to_owned();
+        }
+        "已跳过加密分区，正在打开未加密分区"
+        | "已跳过加密卷，正在仅挂载同盘未加密卷" => {
+            return "Skipped encrypted volume; opening unencrypted volumes".to_owned();
+        }
+        "当前无等待解锁的虚拟机会话" => {
+            return "No active VM session waiting for unlock".to_owned();
+        }
+        "无法跳过加密卷" => return "Unable to skip encrypted volume".to_owned(),
+        "不支持的镜像格式" => return "Unsupported disk image format".to_owned(),
+        "路径包含非法空字符" => return "Path contains invalid null character".to_owned(),
+        "不允许越界路径" | "目标路径超出挂载目录范围" => {
+            return "Path escapes the mount directory".to_owned();
+        }
+        "快照名称不能为空，且不能包含 '/' 或空字符"
+        | "快照名称不能包含 '/' 或空字符" => {
+            return "Snapshot name is invalid and cannot contain '/' or null characters".to_owned();
+        }
+        "安全弹出完成，可安全拔出硬盘" => {
+            return "Safely ejected. You may unplug the drive.".to_owned();
+        }
+        "有程序正在使用该硬盘中的文件，为防止数据损坏已暂停弹出。请先关闭相关程序后再重试。" => {
+            return "Applications are still using files on this drive. Close them and try again."
+                .to_owned();
+        }
+        "有程序正在使用已挂载硬盘中的文件，为防止数据损坏已暂停休眠。" => {
+            return "Applications are still using mounted drives; sleep paused to protect data."
+                .to_owned();
+        }
+        "正在连接硬盘，请稍候..." => return "Connecting drive, please wait...".to_owned(),
+        "正在唤醒并重新连接硬盘，请稍候..." => {
+            return "Waking and reconnecting drives, please wait...".to_owned();
+        }
+        "正在唤醒并重新连接硬盘，请勿重复请求" => {
+            return "Already waking and reconnecting drives".to_owned();
+        }
+        "正在取消挂载并释放设备..." => {
+            return "Cancelling connection and releasing device...".to_owned();
+        }
+        "正在将缓存数据安全刷入物理硬盘..." => {
+            return "Flushing cached writes safely to drive...".to_owned();
+        }
+        "正在检查磁盘锁与安全状态..." => {
+            return "Checking drive locks and safety state...".to_owned();
+        }
+        "当前无活动挂载，存储引擎已处于休眠状态" => {
+            return "No active mounts; storage engine is already sleeping".to_owned();
+        }
+        "当前会话不处于自动休眠状态" => {
+            return "Session is not currently sleeping".to_owned();
+        }
+        "当前无已挂载或历史目标磁盘，请先挂载磁盘" => {
+            return "No mounted or recent target drive available".to_owned();
+        }
+        "未找到上次挂载配置，无法执行热唤醒"
+        | "未找到有效的休眠磁盘配置，无法执行热唤醒" => {
+            return "No previous mount configuration found to wake".to_owned();
+        }
+        "未注入挂载控制器" => return "Mount controller is not initialized".to_owned(),
+        "未识别文件系统" => return "Unrecognized filesystem".to_owned(),
         _ => {}
+    }
+    if let Some(rest) = trimmed.strip_prefix("挂载目录不存在或不可访问: ") {
+        return format!("Mount directory does not exist or is inaccessible: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("不支持的镜像格式: ") {
+        return format!("Unsupported disk image format: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("未找到对应的已挂载硬盘会话: ") {
+        return format!("Mounted drive session not found: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("目标路径不存在: ") {
+        return format!("Target path does not exist: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("打开系统文件管理器失败: ") {
+        return format!("Failed to open file manager: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("安全卸载失败: ") {
+        return format!("Safe eject failed: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("休眠释放内存失败: ") {
+        return format!("Failed to sleep and free memory: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("无效的 JSON 请求体: ") {
+        return format!("Invalid JSON request body: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("正在以只读方式重新挂载 APFS 快照 '") {
+        let snap = rest.trim_end_matches('\'');
+        return format!("Remounting APFS snapshot '{snap}' read-only");
+    }
+    if let Some(rest) = trimmed.strip_prefix("检测到目标 ") {
+        if let Some(target) = rest.strip_suffix(" 的关联分区已在宿主机挂载，需您确认后才能安全卸载并继续挂载") {
+            return format!(
+                "Partitions of {target} are mounted by the host. Confirm to safely unmount them and continue."
+            );
+        }
+        if let Some(target) = rest.strip_suffix(" 的关联分区已在宿主机挂载，当前无法自动卸载") {
+            return format!(
+                "Partitions of {target} are mounted by the host and cannot be unmounted automatically."
+            );
+        }
     }
     if let Some(rest) = trimmed.strip_prefix("已将 ") {
         if let Some(name) = rest.strip_suffix(" 设为只读") {
@@ -211,6 +365,14 @@ pub fn copied_toast(lang: Lang, label: &str) -> String {
         format!("已复制{label}")
     } else {
         format!("Copied {label}")
+    }
+}
+
+pub fn copy_failed_toast(lang: Lang, label: &str) -> String {
+    if lang.is_zh() {
+        format!("复制{label}失败，无法访问系统剪贴板")
+    } else {
+        format!("Failed to copy {label}: clipboard unavailable")
     }
 }
 
@@ -502,6 +664,11 @@ mod tests {
                 copied_toast(Lang::En, "path"),
             ),
             (
+                "copy_failed_toast",
+                copy_failed_toast(Lang::Zh, "path"),
+                copy_failed_toast(Lang::En, "path"),
+            ),
+            (
                 "eject_done_toast",
                 eject_done_toast(Lang::Zh, "MacSSD"),
                 eject_done_toast(Lang::En, "MacSSD"),
@@ -715,6 +882,36 @@ mod tests {
             (
                 "当前卷已处于目标状态",
                 "Volume is already in the requested access mode",
+            ),
+            (
+                "当前处于只读模式或该分区格式仅支持只读，固定为只读状态",
+                "Read-Only mode is active or this volume format is read-only only",
+            ),
+            (
+                "macOS Recovery 虚拟机未运行，无法查询快照",
+                "macOS Recovery VM is not running; unable to list snapshots",
+            ),
+            (
+                "缺少参数 device",
+                "Missing device parameter and no mounted APFS volume was found",
+            ),
+            (
+                "挂载目录不存在或不可访问",
+                "Mount directory does not exist or is inaccessible",
+            ),
+            (
+                "挂载目录不存在或不可访问: /mnt/x",
+                "Mount directory does not exist or is inaccessible: /mnt/x",
+            ),
+            ("当前没有已挂载的硬盘", "No drives are currently mounted"),
+            (
+                "缺少或无效的 WEB_TOKEN",
+                "Missing or invalid WEB_TOKEN authentication token",
+            ),
+            ("未找到匹配的目标分区", "No matching target volume found"),
+            (
+                "存在正在启动、解锁或弹出中的硬盘",
+                "A drive is currently starting, unlocking, or ejecting; please wait before sleeping",
             ),
         ];
 

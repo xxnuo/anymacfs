@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymacfs_ui::backend::{
-    BackendReply, NativeBackend, clear_native_backend, register_native_backend,
+    BackendMode, BackendReply, NativeBackend, clear_native_backend, register_native_backend,
 };
 use anymacfs_ui::types::{
     ApfsSnapshotInfo, DiskListResult, HostDiskInfo, HostPartitionInfo, HotplugPromptEvent,
-    MountRequest, MountedDiskEntry, MountedVolumeStatus, SessionPhase, SetVolumeAccessRequest,
-    UnmountRequest, WebSessionSnapshot,
+    MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
+    SetVolumeAccessRequest, UnmountRequest, WebSessionSnapshot,
 };
 use anymacfs_ui::AnymacfsApp;
 use nsh_core::{Size as Viewport, platform::Os, prelude::*};
@@ -25,10 +25,25 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
 
-struct BackendGuard;
+static E2E_BACKEND_LOCK: Mutex<()> = Mutex::new(());
+
+struct BackendGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl BackendGuard {
+    fn acquire() -> Self {
+        let lock = E2E_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_native_backend();
+        nsh_wpui::dismiss_all_toasts();
+        Self { _lock: lock }
+    }
+}
+
 impl Drop for BackendGuard {
     fn drop(&mut self) {
         clear_native_backend();
+        nsh_wpui::dismiss_all_toasts();
     }
 }
 
@@ -88,6 +103,9 @@ struct MockServerState {
     next_unmount_busy: bool,
     retry_mount_succeeds: bool,
     hotplug_queue: VecDeque<HotplugPromptEvent>,
+    reconnect_succeeds: bool,
+    reconnect_calls: usize,
+    reconnected_to_daemon: bool,
 }
 
 struct StatefulFunctionalBackend {
@@ -327,6 +345,7 @@ impl NativeBackend for StatefulFunctionalBackend {
                     capacity_bytes: 64_000_000_000,
                     free_bytes: 32_000_000_000,
                     read_only,
+                    can_toggle_read_only: !read_only,
                     mount_subpath: format!("/mnt/{mount_id}/MacData"),
                     ..Default::default()
                 }],
@@ -475,11 +494,34 @@ impl NativeBackend for StatefulFunctionalBackend {
         self.state.lock().unwrap().opened_paths.push(path.to_owned());
         Ok(())
     }
+
+    fn backend_mode(&self) -> BackendMode {
+        if self.state.lock().unwrap().reconnected_to_daemon {
+            BackendMode::Daemon
+        } else {
+            BackendMode::InProcess
+        }
+    }
+
+    fn try_reconnect_daemon(&self) -> Result<bool, String> {
+        let mut st = self.state.lock().unwrap();
+        st.reconnect_calls += 1;
+        if st.reconnect_succeeds {
+            st.reconnected_to_daemon = true;
+            for d in &mut st.disks.disks {
+                d.access_denied = false;
+                d.has_apple_fs = true;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 #[test]
 fn e2e_encrypted_drive_wrong_password_then_unlock_success() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         unlock_password: "correct-mac-password".to_owned(),
         status: WebSessionSnapshot {
@@ -533,7 +575,7 @@ fn e2e_encrypted_drive_wrong_password_then_unlock_success() {
 
 #[test]
 fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Idle,
@@ -599,7 +641,7 @@ fn e2e_disk_image_mount_open_folder_and_safe_eject_lifecycle() {
 
 #[test]
 fn e2e_mount_mode_ro_rw_and_readonly_image_lock() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Idle,
@@ -692,7 +734,7 @@ fn e2e_mount_mode_ro_rw_and_readonly_image_lock() {
 
 #[test]
 fn e2e_apfs_snapshots_create_mount_and_return_to_live_volume() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         snapshots: vec![ApfsSnapshotInfo {
             name: "com.apple.os.update-001".to_owned(),
@@ -765,7 +807,7 @@ fn e2e_apfs_snapshots_create_mount_and_return_to_live_volume() {
 
 #[test]
 fn e2e_multidisk_switching_hotplug_banner_and_eject_all() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Mounted,
@@ -866,7 +908,7 @@ fn e2e_multidisk_switching_hotplug_banner_and_eject_all() {
 
 #[test]
 fn e2e_error_retry_and_busy_force_eject_escalation() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         retry_mount_succeeds: true,
         next_unmount_busy: true,
@@ -918,7 +960,7 @@ fn e2e_error_retry_and_busy_force_eject_escalation() {
 
 #[test]
 fn e2e_windows_os_english_locale_and_responsive_viewport_layout() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Mounted,
@@ -1001,7 +1043,7 @@ fn e2e_windows_os_english_locale_and_responsive_viewport_layout() {
 
 #[test]
 fn e2e_unmounted_multi_partition_ro_lock_and_rw_toggle_mount() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Idle,
@@ -1130,7 +1172,7 @@ fn e2e_unmounted_multi_partition_ro_lock_and_rw_toggle_mount() {
 
 #[test]
 fn e2e_mounted_multi_volume_access_toggle_rw_and_ro_lock() {
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
             phase: SessionPhase::Mounted,
@@ -1294,7 +1336,7 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
         }
     }
 
-    let _guard = BackendGuard;
+    let _guard = BackendGuard::acquire();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1381,4 +1423,251 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
 
     adapter.shutdown();
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_settings_vm_running_true_with_empty_mounts_displays_running() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            resources: ResourceUsageSnapshot {
+                vm_running: true,
+                cpu_pct_x10: 25,
+                memory_rss_bytes: 512 * 1024 * 1024,
+                memory_total_bytes: 8 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:设置与日志").unwrap();
+    app.press("text:设置与日志").unwrap();
+    app.wait_for("text:运行中（待机）").unwrap();
+}
+
+#[test]
+fn e2e_mounted_volume_can_toggle_read_only_false_locks_switch() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-lock".to_owned(),
+                display_name: "VmLockedDisk".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/lock".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: false,
+                engine: Some("vm".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-lock".to_owned()),
+                    name: "LockedApfs".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 100_000_000_000,
+                    free_bytes: 50_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("role:switch[LockedApfs 读写状态]").unwrap();
+    app.wait_for("text:固定只读").unwrap();
+    let _ = app.press("role:switch[LockedApfs 读写状态]");
+    app.settle();
+    assert!(
+        state.lock().unwrap().volume_access_requests.is_empty(),
+        "switch with can_toggle_read_only=false must not send access requests"
+    );
+}
+
+#[test]
+fn e2e_native_engine_hides_apfs_snapshots_panel() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-native".to_owned(),
+                display_name: "NativeApfsDisk".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/native".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-native".to_owned()),
+                    name: "NativeVol".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 100_000_000_000,
+                    free_bytes: 50_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:NativeVol").unwrap();
+    app.press("text:NativeVol >> nth=0").unwrap();
+    app.wait_for("text:文件系统").unwrap();
+    assert!(
+        !app.screen().matches("text:APFS 快照").unwrap_or(false),
+        "APFS Snapshots panel must be hidden under native Rust RO driver"
+    );
+}
+
+#[test]
+fn e2e_hotplug_mount_now_respects_default_readonly_policy() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            default_engine: Some("auto".to_owned()),
+            idle_timeout_secs: 300,
+            recent_hotplug_event: Some(HotplugPromptEvent {
+                seq: 10,
+                device: "/dev/sde".to_owned(),
+                model: "HotplugSSD".to_owned(),
+                size_bytes: 500_000_000_000,
+                has_apple_fs: true,
+                fs_summary: "APFS".to_owned(),
+                detected_at_ms: 1_700_000_000_000,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    app.wait_for("text:立即挂载").unwrap();
+    app.press("text:立即挂载").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().mount_requests.is_empty() && std::time::Instant::now() < deadline {
+        app.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = state.lock().unwrap();
+    assert_eq!(st.mount_requests.len(), 1);
+    assert_eq!(st.mount_requests[0].target, "/dev/sde");
+    assert_eq!(st.mount_requests[0].read_only, Some(true));
+    assert_eq!(st.mount_requests[0].engine.as_deref(), Some("auto"));
+}
+
+#[test]
+fn e2e_per_disk_system_unlock_and_daemon_hot_reconnect() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        reconnect_succeeds: true,
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            ..Default::default()
+        },
+        disks: DiskListResult {
+            disks: vec![
+                HostDiskInfo {
+                    path: "/dev/sdb".to_owned(),
+                    model: "NeedDaemonUSB".to_owned(),
+                    size_bytes: 512_000_000_000,
+                    usb_external: true,
+                    access_denied: true,
+                    ..Default::default()
+                },
+                HostDiskInfo {
+                    path: "/dev/nvme0n1".to_owned(),
+                    model: "SysDiskA".to_owned(),
+                    size_bytes: 1_000_000_000_000,
+                    is_system_disk: true,
+                    mounted_on_host: true,
+                    ..Default::default()
+                },
+                HostDiskInfo {
+                    path: "/dev/nvme1n1".to_owned(),
+                    model: "SysDiskB".to_owned(),
+                    size_bytes: 1_000_000_000_000,
+                    is_system_disk: true,
+                    mounted_on_host: true,
+                    ..Default::default()
+                },
+            ],
+            guest_disks: None,
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
+    // 1. Access-denied external disk shows Reconnect Service button -> clicking reconnects and clears banner.
+    app.wait_for("text:NeedDaemonUSB").unwrap();
+    app.wait_for("text:重连后台服务").unwrap();
+    app.press("text:重连后台服务").unwrap();
+    app.wait_for("text:已连接后台守护服务，正在刷新磁盘列表")
+        .unwrap();
+    app.wait_for_gone("text:重连后台服务", Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(state.lock().unwrap().reconnect_calls, 1);
+
+    // Dismiss floating toast before navigating system disks.
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone(
+        "text:已连接后台守护服务，正在刷新磁盘列表",
+        Duration::from_millis(500),
+    )
+    .unwrap();
+
+    // 2. Expand system disks -> unlock SysDiskA -> SysDiskB remains locked!
+    app.press("text:其他非 Mac 磁盘 (2)").unwrap();
+    app.wait_for("text:SysDiskA").unwrap();
+    app.press("text:SysDiskA").unwrap();
+    app.wait_for("text:解除保护锁").unwrap();
+    app.press("text:解除保护锁").unwrap();
+    app.wait_for("text:已解锁").unwrap();
+
+    app.press("text:SysDiskB").unwrap();
+    app.wait_for("text:已锁定").unwrap();
+    assert!(!app.screen().matches("text:已解锁").unwrap_or(false));
+}
+
+#[test]
+fn tray_popup_title_matcher_accepts_zh_and_en() {
+    assert!(anymacfs_ui::tray::is_tray_popup_title("AnyMacFS 快捷面板"));
+    assert!(anymacfs_ui::tray::is_tray_popup_title("AnyMacFS Quick Panel"));
+    assert!(!anymacfs_ui::tray::is_tray_popup_title("AnyMacFS"));
 }

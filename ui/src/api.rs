@@ -9,9 +9,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
-    LogsResponse, MountBusyResponse, MountRequest, MountResponse, MountSnapshotResponse,
+    LogsResponse, MountRequest, MountResponse, MountSnapshotResponse,
     SetVolumeAccessRequest, SetVolumeAccessResponse, UnlockRequest, UnlockResponse,
-    UnmountRequest, UnmountResponse, UsageGuideResponse, WebSessionSnapshot,
+    UnmountRequest, UnmountResponse, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -262,24 +262,6 @@ impl ApiClient {
         }
     }
 
-    pub fn download_url(&self, path: &str, inline: bool) -> String {
-        let mut url = format!(
-            "{}/api/v1/fs/download?path={}",
-            self.api_base.get_untracked().trim_end_matches('/'),
-            url_encode_component(path)
-        );
-        if inline {
-            url.push_str("&inline=true");
-        }
-        if let Some(tok) = self.token.get_untracked()
-            && !tok.is_empty()
-        {
-            url.push_str("&token=");
-            url.push_str(&url_encode_component(tok.as_ref()));
-        }
-        url
-    }
-
     fn apply_auth(&self, mut req: HttpRequest) -> HttpRequest {
         req = req.cache(HttpCache::NoStore);
         if let Some(tok) = self.token.get_untracked()
@@ -365,24 +347,6 @@ impl ApiClient {
             .await
     }
 
-    pub async fn put_json<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path_and_query: &str,
-        body: &B,
-    ) -> Result<T, ApiError> {
-        let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Parse(e.to_string()))?;
-        self.send_json_raw("PUT", path_and_query, Some("application/json"), bytes)
-            .await
-    }
-
-    pub async fn delete_json<T: DeserializeOwned>(
-        &self,
-        path_and_query: &str,
-    ) -> Result<T, ApiError> {
-        self.send_json_raw("DELETE", path_and_query, None, Vec::new())
-            .await
-    }
-
     pub async fn get_status(&self) -> Result<WebSessionSnapshot, ApiError> {
         self.get_json("/api/v1/status").await
     }
@@ -408,26 +372,6 @@ impl ApiClient {
 
     pub async fn post_unmount(&self, req: &UnmountRequest) -> Result<UnmountResponse, ApiError> {
         self.post_json("/api/v1/unmount", req).await
-    }
-
-    pub async fn get_mount_busy(
-        &self,
-        mount_id: Option<&str>,
-        target: Option<&str>,
-    ) -> Result<MountBusyResponse, ApiError> {
-        let mut params = Vec::new();
-        if let Some(id) = mount_id.filter(|s| !s.is_empty()) {
-            params.push(format!("mount_id={}", url_encode_component(id)));
-        }
-        if let Some(t) = target.filter(|s| !s.is_empty()) {
-            params.push(format!("target={}", url_encode_component(t)));
-        }
-        let path = if params.is_empty() {
-            "/api/v1/mount/busy".to_owned()
-        } else {
-            format!("/api/v1/mount/busy?{}", params.join("&"))
-        };
-        self.get_json(&path).await
     }
 
     pub async fn get_snapshots(
@@ -465,10 +409,6 @@ impl ApiClient {
         self.post_json("/api/v1/snapshots/mount", &body).await
     }
 
-    pub async fn get_idle_settings(&self) -> Result<IdleSettingsResponse, ApiError> {
-        self.get_json("/api/v1/settings/idle").await
-    }
-
     pub async fn post_idle_settings(
         &self,
         idle_timeout_secs: u64,
@@ -487,10 +427,6 @@ impl ApiClient {
     pub async fn sleep_now(&self) -> Result<GenericOkResponse, ApiError> {
         let body = serde_json::json!({});
         self.post_json("/api/v1/idle/sleep", &body).await
-    }
-
-    pub async fn get_usage(&self) -> Result<UsageGuideResponse, ApiError> {
-        self.get_json("/api/v1/usage").await
     }
 
     pub async fn get_logs(&self, tail: usize) -> Result<LogsResponse, ApiError> {

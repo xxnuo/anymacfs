@@ -49,6 +49,61 @@ fn volume_access_a11y_label(lang: i18n::Lang, name: &str) -> SharedString {
     })
 }
 
+fn mounted_volume_ro_lock_reason(
+    entry: &MountedDiskEntry,
+    vol: &MountedVolumeStatus,
+    lang: i18n::Lang,
+) -> Option<&'static str> {
+    if can_toggle_mounted_volume_ro(entry, vol) {
+        return None;
+    }
+    if is_native_engine(entry.engine.as_deref()) {
+        Some(lang.pick("Rust 驱动", "Rust RO"))
+    } else if entry.active_snapshot.is_some() {
+        Some(lang.pick("快照模式", "Snapshot"))
+    } else if vol.locked {
+        Some(lang.pick("已加密", "Locked"))
+    } else if is_host_partition_format_forced_ro(&vol.fs_type) {
+        Some(lang.pick("格式仅只读", "Format RO"))
+    } else if entry.read_only {
+        Some(lang.pick("整盘只读", "Disk RO"))
+    } else {
+        Some(lang.pick("固定只读", "Locked RO"))
+    }
+}
+
+fn host_partition_ro_lock_reason(
+    disk: Option<&HostDiskInfo>,
+    part: &HostPartitionInfo,
+    selected_ro: bool,
+    has_unsupported: bool,
+    lang: i18n::Lang,
+) -> Option<&'static str> {
+    if has_unsupported {
+        Some(lang.pick("暂不支持", "Unsupported"))
+    } else if is_host_partition_format_forced_ro(&part.fs_type) {
+        Some(lang.pick("格式仅只读", "Format RO"))
+    } else if disk.is_some_and(|x| x.read_only) {
+        Some(lang.pick("硬件只读", "HW RO"))
+    } else if disk.is_some_and(|x| x.format_read_only) {
+        Some(lang.pick("格式仅只读", "Format RO"))
+    } else if selected_ro {
+        Some(lang.pick("整盘只读", "Disk RO"))
+    } else {
+        None
+    }
+}
+
+fn snapshot_return_is_ro(store: AppStore, entry: &MountedDiskEntry) -> bool {
+    if is_native_engine(entry.engine.as_deref()) || is_readonly_image_extension(&entry.target) {
+        return true;
+    }
+    match store.sticky_ro_map.with(|m| m.get(&entry.target).copied()) {
+        Some(pref) => pref,
+        None => entry.read_only,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WorkspaceViewKey {
     Empty,
@@ -211,7 +266,7 @@ fn empty_state(store: AppStore) -> AnyElement {
                                             .pick("唤醒并恢复挂载", "Wake & Restore")
                                     })
                                         .secondary()
-                                        .disabled(move || store.action_busy.get())
+                                        .disabled(move || store.has_any_busy_target())
                                         .on_press(move || store.wake_from_sleep())
                                 },
                             )),
@@ -231,8 +286,7 @@ fn mount_detail(store: AppStore, mount_id: String) -> AnyElement {
     });
     let has_entry = computed(move || entry_memo.with(Option::is_some));
     let passphrase = signal(SharedString::default());
-    let mid_hero = mount_id.clone();
-    let mid_tabs = mount_id.clone();
+    let mid_hero = mount_id;
 
     view()
         .size_full()
@@ -240,7 +294,6 @@ fn mount_detail(store: AppStore, mount_id: String) -> AnyElement {
         .child(when(move || !has_entry.get(), move || empty_state(store)))
         .child(when(move || has_entry.get(), {
             let mid_hero = mid_hero.clone();
-            let mid_tabs = mid_tabs.clone();
             move || {
                 view()
                     .size_full()
@@ -257,12 +310,7 @@ fn mount_detail(store: AppStore, mount_id: String) -> AnyElement {
                             .min_h_0()
                             .w_full()
                             .flex_col()
-                            .child(mount_overview_tab(
-                                store,
-                                entry_memo,
-                                passphrase,
-                                mid_tabs.clone(),
-                            )),
+                            .child(mount_overview_tab(store, entry_memo)),
                     )
             }
         }))
@@ -355,10 +403,11 @@ fn mount_hero_header(
             return;
         };
         let dev = e.locked_devices.first().cloned().unwrap_or_default();
-        store.unlock_disk(
+        store.unlock_disk_clearing(
             Some(e.mount_id),
             dev,
             passphrase.get_untracked().to_string(),
+            Some(passphrase),
         );
     };
 
@@ -459,7 +508,7 @@ fn mount_hero_header(
                                     store.lang.get().pick("唤醒并恢复挂载", "Wake & Restore")
                                 })
                                     .primary()
-                                    .disabled(move || store.action_busy.get())
+                                    .disabled(move || store.has_any_busy_target())
                                     .on_press(move || store.wake_from_sleep())
                                     .into_element();
                             }
@@ -469,7 +518,13 @@ fn mount_hero_header(
                                 })
                                     .danger()
                                     .small()
-                                    .disabled(move || store.action_busy.get())
+                                    .disabled(move || {
+                                        entry_memo.with(|m| {
+                                            m.as_ref().is_some_and(|e| {
+                                                store.is_target_busy(&e.mount_id)
+                                            })
+                                        })
+                                    })
                                     .on_press(move || {
                                         if let Some(e) = entry_memo.get_untracked() {
                                             store.request_unmount_disk(e.mount_id, e.display_name);
@@ -481,7 +536,13 @@ fn mount_hero_header(
                                 })
                                     .secondary()
                                     .small()
-                                    .disabled(move || store.action_busy.get())
+                                    .disabled(move || {
+                                        entry_memo.with(|m| {
+                                            m.as_ref().is_some_and(|e| {
+                                                store.is_target_busy(&e.mount_id)
+                                            })
+                                        })
+                                    })
                                     .on_press(move || {
                                         if let Some(e) = entry_memo.get_untracked() {
                                             store.request_cancel_mount(e.mount_id, e.display_name);
@@ -497,7 +558,13 @@ fn mount_hero_header(
                                         })
                                             .primary()
                                             .small()
-                                            .disabled(move || store.action_busy.get())
+                                            .disabled(move || {
+                                                entry_memo.with(|m| {
+                                                    m.as_ref().is_some_and(|e| {
+                                                        store.is_target_busy(&e.target)
+                                                    })
+                                                })
+                                            })
                                             .on_press(move || {
                                                 if let Some(e) = entry_memo.get_untracked() {
                                                     let ro = store.is_ro_preferred(
@@ -583,7 +650,12 @@ fn mount_hero_header(
                                             .secondary()
                                             .small()
                                             .disabled(move || {
-                                                store.action_busy.get() || is_unlocking.get()
+                                                let busy = entry_memo.with(|m| {
+                                                    m.as_ref().is_some_and(|e| {
+                                                        store.is_target_busy(&e.mount_id)
+                                                    })
+                                                });
+                                                busy || is_unlocking.get()
                                             })
                                             .on_press(move || {
                                                 let mid = entry_memo
@@ -850,7 +922,7 @@ fn host_disk_hero_header(
                         })
                             .primary()
                             .small()
-                            .disabled(move || store.action_busy.get())
+                            .disabled(move || store.has_any_busy_target())
                             .on_press(move || store.wake_from_sleep())
                     },
                 ))
@@ -880,9 +952,16 @@ fn host_disk_hero_header(
                         .primary()
                         .small()
                         .disabled(move || {
-                            store.action_busy.get()
+                            let (target_busy, unlocked) = disk_memo.with(|d| match d.as_ref() {
+                                Some(x) => (
+                                    store.is_target_busy(&x.path),
+                                    store.is_system_disk_unlocked(&x.path),
+                                ),
+                                None => (false, false),
+                            });
+                            target_busy
                                 || has_unsupported_memo.get()
-                                || (is_protected_memo.get() && !store.system_disks_unlocked.get())
+                                || (is_protected_memo.get() && !unlocked)
                         })
                         .on_press(move || {
                             if let Some(d) = disk_memo.get_untracked() {
@@ -952,10 +1031,11 @@ fn mount_status_badge(
 fn mount_overview_tab(
     store: AppStore,
     entry_memo: Memo<Option<MountedDiskEntry>>,
-    _passphrase: Signal<SharedString>,
-    _mount_id: String,
 ) -> AnyElement {
     let phase_memo = computed(move || entry_memo.with(|m| m.as_ref().map(|e| e.phase)));
+    let show_open = computed(move || {
+        store.is_desktop_native() || store.status.with(|s| s.desktop_gui)
+    });
 
     scroll()
         .w_full()
@@ -1139,12 +1219,12 @@ fn mount_overview_tab(
                                             wp::alert_action().child(
                                                 wp::button(move || {
                                                     let lang = store.lang.get();
-                                                    let native = entry_memo.with(|m| {
+                                                    let return_ro = entry_memo.with(|m| {
                                                         m.as_ref().is_some_and(|e| {
-                                                            is_native_engine(e.engine.as_deref())
+                                                            snapshot_return_is_ro(store, e)
                                                         })
                                                     });
-                                                    if native {
+                                                    if return_ro {
                                                         lang.pick(
                                                             "切回实时只读卷",
                                                             "Return to live volume (RO)",
@@ -1158,24 +1238,32 @@ fn mount_overview_tab(
                                                 })
                                                     .small()
                                                     .primary()
-                                                    .disabled(move || store.action_busy.get())
+                                                    .disabled(move || {
+                                                        entry_memo.with(|m| {
+                                                            m.as_ref().is_some_and(|e| {
+                                                                store.is_target_busy(&e.mount_id)
+                                                            })
+                                                        })
+                                                    })
                                                     .on_press(move || {
-                                                        if store.action_busy.get_untracked() {
-                                                            return;
-                                                        }
-                                                        let (dev, native) = entry_memo
+                                                        let (mid, dev, return_ro) = entry_memo
                                                             .with_untracked(|m| match m.as_ref() {
                                                                 Some(e) => (
+                                                                    e.mount_id.clone(),
                                                                     e.volumes
                                                                         .first()
                                                                         .map(|v| v.dev.clone()),
-                                                                    is_native_engine(
-                                                                        e.engine.as_deref(),
-                                                                    ),
+                                                                    snapshot_return_is_ro(store, e),
                                                                 ),
-                                                                None => (None, false),
+                                                                None => (String::new(), None, false),
                                                             });
-                                                        store.action_busy.set(true);
+                                                        if store.is_target_busy(&mid) {
+                                                            return;
+                                                        }
+                                                        let busy_key = store.begin_target_busy(&mid);
+                                                        if busy_key.is_none() {
+                                                            store.action_busy.set(true);
+                                                        }
                                                         store.spawn_root(async move {
                                                             match store
                                                                 .api
@@ -1185,19 +1273,32 @@ fn mount_overview_tab(
                                                                 )
                                                                 .await
                                                             {
-                                                                Ok(_) => {
+                                                                Ok(resp) => {
                                                                     let lang =
                                                                         store.lang.get_untracked();
-                                                                    let msg = if native {
+                                                                    let msg = if !resp
+                                                                        .message
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                        && resp.message.trim()
+                                                                            != "switched"
+                                                                    {
+                                                                        i18n::localize_backend_text(
+                                                                            lang,
+                                                                            &resp.message,
+                                                                        )
+                                                                    } else if return_ro {
                                                                         lang.pick(
                                                                             "正在切回实时只读卷",
                                                                             "Switching back to live read-only volume",
                                                                         )
+                                                                        .to_owned()
                                                                     } else {
                                                                         lang.pick(
                                                                             "正在切回实时可读写卷",
                                                                             "Switching back to live volume",
                                                                         )
+                                                                        .to_owned()
                                                                     };
                                                                     store.show_success(msg);
                                                                     store.refresh_all();
@@ -1212,7 +1313,11 @@ fn mount_overview_tab(
                                                                     );
                                                                 }
                                                             }
-                                                            store.action_busy.set(false);
+                                                            if busy_key.is_some() {
+                                                                store.end_target_busy(busy_key);
+                                                            } else {
+                                                                store.action_busy.set(false);
+                                                            }
                                                         });
                                                     }),
                                             ),
@@ -1298,12 +1403,7 @@ fn mount_overview_tab(
                                                                 }),
                                                         )
                                                         .child(when(
-                                                            move || {
-                                                                store.is_desktop_native()
-                                                                    || store.status.with_untracked(
-                                                                        |s| s.desktop_gui,
-                                                                    )
-                                                            },
+                                                            move || show_open.get(),
                                                             move || {
                                                                 wp::button(move || {
                                                                     store.lang.get().pick(
@@ -1426,7 +1526,7 @@ fn disk_capacity_summary_card(
                         continue;
                     }
                     let used = v.capacity_bytes.saturating_sub(v.free_bytes);
-                    let used_frac = if v.capacity_bytes > 0 {
+                    let used_frac = if v.capacity_bytes > 0 && used > 0 {
                         (used as f32 / v.capacity_bytes as f32).clamp(0.02, 1.0)
                     } else {
                         0.0
@@ -1499,7 +1599,9 @@ fn compact_volume_list_card(
             .with(|m| m.as_ref().map(|e| e.volumes.clone()))
             .unwrap_or_default()
     });
-    let show_open = store.is_desktop_native() || store.status.with_untracked(|s| s.desktop_gui);
+    let show_open = computed(move || {
+        store.is_desktop_native() || store.status.with(|s| s.desktop_gui)
+    });
 
     wp::table()
         .accessibility_label(move || {
@@ -1548,7 +1650,7 @@ fn compact_volume_list_card(
                             .pr(px(tokens::SPACE_4)),
                     )
                     .child(when(
-                        move || show_open,
+                        move || show_open.get(),
                         move || {
                             wp::table_head()
                                 .title(move || {
@@ -1649,8 +1751,9 @@ fn compact_volume_list_card(
                     .child(
                         wp::table_cell().width(Some(132.0)).child(
                             view()
-                                .flex_row()
-                                .items_center()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(2.0))
                                 .w_full()
                                 .on_press(|| {})
                                 .child(volume_access_toggle(
@@ -1682,6 +1785,35 @@ fn compact_volume_list_card(
                                             }
                                         }
                                     },
+                                ))
+                                .child(when(
+                                    move || {
+                                        let (_, v) = row_sig.get();
+                                        let lang = store.lang.get();
+                                        entry_memo.with(|m| {
+                                            m.as_ref()
+                                                .and_then(|e| {
+                                                    mounted_volume_ro_lock_reason(e, &v, lang)
+                                                })
+                                                .is_some()
+                                        })
+                                    },
+                                    move || {
+                                        text(move || {
+                                            let (_, v) = row_sig.get();
+                                            let lang = store.lang.get();
+                                            entry_memo
+                                                .with(|m| {
+                                                    m.as_ref().and_then(|e| {
+                                                        mounted_volume_ro_lock_reason(e, &v, lang)
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(move || tokens::subtle())
+                                        .number_of_lines(1)
+                                    },
                                 )),
                         ),
                     )
@@ -1693,28 +1825,32 @@ fn compact_volume_list_card(
                             .text(move || Some(SharedString::from(cap_text.get()))),
                     )
                     .child(when(
-                        move || show_open,
+                        move || show_open.get(),
                         move || {
                             let v_o = v_open.clone();
                             wp::table_cell().width(Some(80.0)).child(
-                                wp::button(move || store.lang.get().pick("打开", "Open"))
-                                    .primary()
-                                    .small()
-                                    .on_press(move || {
-                                    if let Some(e) = entry_memo.get_untracked() {
-                                        let path =
-                                            resolve_volume_display_path(&v_o, &e.mount_point);
-                                        let mid_opt = (!e.mount_id.trim().is_empty())
-                                            .then_some(e.mount_id);
-                                        store.open_host_folder(
-                                            v_o.finder_path
-                                                .clone()
-                                                .filter(|s| !s.trim().is_empty()),
-                                            mid_opt,
-                                            Some(path),
-                                        );
-                                    }
-                                }),
+                                view().flex_row().items_center().on_press(|| {}).child(
+                                    wp::button(move || store.lang.get().pick("打开", "Open"))
+                                        .primary()
+                                        .small()
+                                        .on_press(move || {
+                                            if let Some(e) = entry_memo.get_untracked() {
+                                                let path = resolve_volume_display_path(
+                                                    &v_o,
+                                                    &e.mount_point,
+                                                );
+                                                let mid_opt = (!e.mount_id.trim().is_empty())
+                                                    .then_some(e.mount_id);
+                                                store.open_host_folder(
+                                                    v_o.finder_path
+                                                        .clone()
+                                                        .filter(|s| !s.trim().is_empty()),
+                                                    mid_opt,
+                                                    Some(path),
+                                                );
+                                            }
+                                        }),
+                                ),
                             )
                         },
                     ))
@@ -1729,7 +1865,7 @@ fn info_grid_cell(
 ) -> AnyElement {
     let label: Prop<SharedString> = label.into_reactive().into();
     view()
-        .w(relative(0.5))
+        .flex_1()
         .min_w(px(160.0))
         .flex_col()
         .gap(px(2.0))
@@ -1740,6 +1876,19 @@ fn info_grid_cell(
                 .font_family(tokens::font_mono())
                 .text_color(move || tokens::foreground())
                 .number_of_lines(1),
+        )
+        .into_element()
+}
+
+fn info_grid_row(left: AnyElement, right: Option<AnyElement>) -> AnyElement {
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(tokens::SPACE_3))
+        .child(left)
+        .child(
+            right.unwrap_or_else(|| view().flex_1().min_w(px(160.0)).into_element()),
         )
         .into_element()
 }
@@ -1755,53 +1904,56 @@ fn disk_info_grid_card(
         .child(
             view()
                 .w_full()
-                .flex_row()
-                .flex_wrap()
+                .flex_col()
                 .gap(px(tokens::SPACE_3))
-                .child(info_grid_cell(
-                    move || store.lang.get().pick("挂载位置", "Mount Point"),
-                    move || {
-                        entry_memo
-                            .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
-                            .unwrap_or_default()
-                    },
+                .child(info_grid_row(
+                    info_grid_cell(
+                        move || store.lang.get().pick("挂载位置", "Mount Point"),
+                        move || {
+                            entry_memo
+                                .with(|m| m.as_ref().map(|e| e.mount_point.clone()))
+                                .unwrap_or_default()
+                        },
+                    ),
+                    Some(info_grid_cell(
+                        move || store.lang.get().pick("设备路径", "Device"),
+                        move || {
+                            entry_memo
+                                .with(|m| m.as_ref().map(|e| e.target.clone()))
+                                .unwrap_or_default()
+                        },
+                    )),
                 ))
-                .child(info_grid_cell(
-                    move || store.lang.get().pick("设备路径", "Device"),
-                    move || {
-                        entry_memo
-                            .with(|m| m.as_ref().map(|e| e.target.clone()))
-                            .unwrap_or_default()
-                    },
-                ))
-                .child(info_grid_cell(
-                    move || store.lang.get().pick("分区数量", "Volumes"),
-                    move || {
-                        let lang = store.lang.get();
-                        entry_memo
-                            .with(|m| {
-                                m.as_ref()
-                                    .map(|e| i18n::partition_count_value(lang, e.volumes.len()))
-                            })
-                            .unwrap_or_default()
-                    },
-                ))
-                .child(info_grid_cell(
-                    move || store.lang.get().pick("读写权限", "Access"),
-                    move || {
-                        let lang = store.lang.get();
-                        entry_memo
-                            .with(|m| {
-                                m.as_ref().map(|e| {
-                                    if e.read_only {
-                                        lang.pick("只读", "Read-Only").to_owned()
-                                    } else {
-                                        lang.pick("可读写", "Read-Write").to_owned()
-                                    }
+                .child(info_grid_row(
+                    info_grid_cell(
+                        move || store.lang.get().pick("分区数量", "Volumes"),
+                        move || {
+                            let lang = store.lang.get();
+                            entry_memo
+                                .with(|m| {
+                                    m.as_ref()
+                                        .map(|e| i18n::partition_count_value(lang, e.volumes.len()))
                                 })
-                            })
-                            .unwrap_or_default()
-                    },
+                                .unwrap_or_default()
+                        },
+                    ),
+                    Some(info_grid_cell(
+                        move || store.lang.get().pick("读写权限", "Access"),
+                        move || {
+                            let lang = store.lang.get();
+                            entry_memo
+                                .with(|m| {
+                                    m.as_ref().map(|e| {
+                                        if e.read_only {
+                                            lang.pick("只读", "Read-Only").to_owned()
+                                        } else {
+                                            lang.pick("可读写", "Read-Write").to_owned()
+                                        }
+                                    })
+                                })
+                                .unwrap_or_default()
+                        },
+                    )),
                 ))
                 .child(when(
                     move || {
@@ -1813,19 +1965,22 @@ fn disk_info_grid_card(
                         })
                     },
                     move || {
-                        info_grid_cell(
-                            move || store.lang.get().pick("驱动方式", "Driver"),
-                            move || {
-                                let lang = store.lang.get();
-                                entry_memo
-                                    .with(|m| {
-                                        m.as_ref().and_then(|e| {
-                                            engine_badge_label(e.engine.as_deref(), lang)
+                        info_grid_row(
+                            info_grid_cell(
+                                move || store.lang.get().pick("驱动方式", "Driver"),
+                                move || {
+                                    let lang = store.lang.get();
+                                    entry_memo
+                                        .with(|m| {
+                                            m.as_ref().and_then(|e| {
+                                                engine_badge_label(e.engine.as_deref(), lang)
+                                            })
                                         })
-                                    })
-                                    .unwrap_or_default()
-                                    .to_owned()
-                            },
+                                        .unwrap_or_default()
+                                        .to_owned()
+                                },
+                            ),
+                            None,
                         )
                     },
                 )),
@@ -1876,8 +2031,9 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                     .unwrap_or_default();
                 resolve_volume_display_path(&vol, &mp)
             });
-            let show_open =
-                store.is_desktop_native() || store.status.with_untracked(|s| s.desktop_gui);
+            let show_open = computed(move || {
+                store.is_desktop_native() || store.status.with(|s| s.desktop_gui)
+            });
 
             view()
                 .size_full()
@@ -2014,43 +2170,82 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(tokens::SPACE_2))
-                                .child(volume_access_toggle(
-                                    store,
-                                    move || {
-                                        let v = vol_sig.get();
-                                        let name = if v.name.trim().is_empty() {
-                                            v.dev
-                                        } else {
-                                            v.name
-                                        };
-                                        volume_access_a11y_label(store.lang.get(), &name)
-                                    },
-                                    move || !is_ro_memo.get(),
-                                    move || {
-                                        let v = vol_sig.get();
-                                        entry_memo.with(|m| match m.as_ref() {
-                                            Some(e) => {
-                                                !can_toggle_mounted_volume_ro(e, &v)
-                                                    || store.is_volume_access_busy(&e.mount_id, &v)
-                                            }
-                                            None => true,
-                                        })
-                                    },
-                                    move |writable| {
-                                        if let Some(e) = entry_memo.get_untracked() {
-                                            let v = vol_sig.get_untracked();
-                                            if can_toggle_mounted_volume_ro(&e, &v) {
-                                                store.set_mounted_volume_read_only(
-                                                    e.mount_id,
-                                                    v,
-                                                    !writable,
-                                                );
-                                            }
-                                        }
-                                    },
-                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(tokens::SPACE_1))
+                                        .child(volume_access_toggle(
+                                            store,
+                                            move || {
+                                                let v = vol_sig.get();
+                                                let name = if v.name.trim().is_empty() {
+                                                    v.dev
+                                                } else {
+                                                    v.name
+                                                };
+                                                volume_access_a11y_label(store.lang.get(), &name)
+                                            },
+                                            move || !is_ro_memo.get(),
+                                            move || {
+                                                let v = vol_sig.get();
+                                                entry_memo.with(|m| match m.as_ref() {
+                                                    Some(e) => {
+                                                        !can_toggle_mounted_volume_ro(e, &v)
+                                                            || store.is_volume_access_busy(
+                                                                &e.mount_id,
+                                                                &v,
+                                                            )
+                                                    }
+                                                    None => true,
+                                                })
+                                            },
+                                            move |writable| {
+                                                if let Some(e) = entry_memo.get_untracked() {
+                                                    let v = vol_sig.get_untracked();
+                                                    if can_toggle_mounted_volume_ro(&e, &v) {
+                                                        store.set_mounted_volume_read_only(
+                                                            e.mount_id,
+                                                            v,
+                                                            !writable,
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                let v = vol_sig.get();
+                                                let lang = store.lang.get();
+                                                entry_memo.with(|m| {
+                                                    m.as_ref()
+                                                        .and_then(|e| {
+                                                            mounted_volume_ro_lock_reason(
+                                                                e, &v, lang,
+                                                            )
+                                                        })
+                                                        .is_some()
+                                                })
+                                            },
+                                            move || {
+                                                wp::caption(move || {
+                                                    let v = vol_sig.get();
+                                                    let lang = store.lang.get();
+                                                    entry_memo
+                                                        .with(|m| {
+                                                            m.as_ref().and_then(|e| {
+                                                                mounted_volume_ro_lock_reason(
+                                                                    e, &v, lang,
+                                                                )
+                                                            })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                            },
+                                        )),
+                                )
                                 .child(when(
-                                    move || show_open,
+                                    move || show_open.get(),
                                     move || {
                                         wp::button(move || {
                                             store.lang.get().pick("打开文件夹", "Open Folder")
@@ -2089,7 +2284,13 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                     })
                                         .danger()
                                         .small()
-                                        .disabled(move || store.action_busy.get())
+                                        .disabled(move || {
+                                            entry_memo.with(|m| {
+                                                m.as_ref().is_some_and(|e| {
+                                                    store.is_target_busy(&e.mount_id)
+                                                })
+                                            })
+                                        })
                                         .on_press(move || {
                                             if let Some(e) = entry_memo.get_untracked() {
                                                 store.request_unmount_disk(
@@ -2199,82 +2400,88 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                             .child(
                                                 view()
                                                     .w_full()
-                                                    .flex_row()
-                                                    .flex_wrap()
+                                                    .flex_col()
                                                     .gap(px(tokens::SPACE_3))
-                                                    .child(info_grid_cell(
-                                                        move || {
-                                                            store
-                                                                .lang
-                                                                .get()
-                                                                .pick("文件系统", "Filesystem")
-                                                        },
-                                                        move || {
-                                                            format_volume_fs_badge(
-                                                                &vol_sig.get().fs_type,
-                                                            )
-                                                        },
-                                                    ))
-                                                    .child(info_grid_cell(
-                                                        move || {
-                                                            store
-                                                                .lang
-                                                                .get()
-                                                                .pick("读写权限", "Access")
-                                                        },
-                                                        move || {
-                                                            let lang = store.lang.get();
-                                                            if is_ro_memo.get() {
-                                                                lang.pick("只读", "Read-Only")
-                                                                    .to_owned()
-                                                            } else {
-                                                                lang.pick("可读写", "Read-Write")
-                                                                    .to_owned()
-                                                            }
-                                                        },
-                                                    ))
-                                                    .child(info_grid_cell(
-                                                        move || {
-                                                            store
-                                                                .lang
-                                                                .get()
-                                                                .pick("加密保护", "Encryption")
-                                                        },
-                                                        move || {
-                                                            let lang = store.lang.get();
-                                                            if vol_sig.get().encrypted {
-                                                                lang.pick(
-                                                                    "已开启密码保护",
-                                                                    "Password Protected",
+                                                    .child(info_grid_row(
+                                                        info_grid_cell(
+                                                            move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("文件系统", "Filesystem")
+                                                            },
+                                                            move || {
+                                                                format_volume_fs_badge(
+                                                                    &vol_sig.get().fs_type,
                                                                 )
-                                                                .to_owned()
-                                                            } else {
-                                                                lang.pick("未加密", "Unencrypted")
-                                                                    .to_owned()
-                                                            }
-                                                        },
+                                                            },
+                                                        ),
+                                                        Some(info_grid_cell(
+                                                            move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("读写权限", "Access")
+                                                            },
+                                                            move || {
+                                                                let lang = store.lang.get();
+                                                                if is_ro_memo.get() {
+                                                                    lang.pick("只读", "Read-Only")
+                                                                        .to_owned()
+                                                                } else {
+                                                                    lang.pick("可读写", "Read-Write")
+                                                                        .to_owned()
+                                                                }
+                                                            },
+                                                        )),
                                                     ))
-                                                    .child(info_grid_cell(
-                                                        move || {
-                                                            store
-                                                                .lang
-                                                                .get()
-                                                                .pick("所在硬盘", "Drive")
-                                                        },
-                                                        move || {
-                                                            entry_memo
-                                                                .with(|m| {
-                                                                    m.as_ref().map(|e| {
-                                                                        e.display_name.clone()
+                                                    .child(info_grid_row(
+                                                        info_grid_cell(
+                                                            move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("加密保护", "Encryption")
+                                                            },
+                                                            move || {
+                                                                let lang = store.lang.get();
+                                                                if vol_sig.get().encrypted {
+                                                                    lang.pick(
+                                                                        "已开启密码保护",
+                                                                        "Password Protected",
+                                                                    )
+                                                                    .to_owned()
+                                                                } else {
+                                                                    lang.pick(
+                                                                        "未加密",
+                                                                        "Unencrypted",
+                                                                    )
+                                                                    .to_owned()
+                                                                }
+                                                            },
+                                                        ),
+                                                        Some(info_grid_cell(
+                                                            move || {
+                                                                store
+                                                                    .lang
+                                                                    .get()
+                                                                    .pick("所在硬盘", "Drive")
+                                                            },
+                                                            move || {
+                                                                entry_memo
+                                                                    .with(|m| {
+                                                                        m.as_ref().map(|e| {
+                                                                            e.display_name.clone()
+                                                                        })
                                                                     })
-                                                                })
-                                                                .unwrap_or_default()
-                                                        },
+                                                                    .unwrap_or_default()
+                                                            },
+                                                        )),
                                                     )),
                                             ),
                                     ),
                             )
-                            .child(apfs_snapshots_panel(store, vol_sig, is_ro_memo)),
+                            .child(apfs_snapshots_panel(store, entry_memo, vol_sig, is_ro_memo)),
                     ),
                 )
         }))
@@ -2283,12 +2490,17 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
 
 fn apfs_snapshots_panel(
     store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
     vol_sig: Memo<MountedVolumeStatus>,
     is_ro_memo: Memo<bool>,
 ) -> AnyElement {
     let has_snap_dev = computed(move || {
         let v = vol_sig.get();
-        v.fs_type.to_ascii_lowercase().contains("apfs") && !v.dev.trim().is_empty()
+        let is_native = entry_memo.with(|m| {
+            m.as_ref()
+                .is_some_and(|e| is_native_engine(e.engine.as_deref()))
+        });
+        !is_native && v.fs_type.to_ascii_lowercase().contains("apfs") && !v.dev.trim().is_empty()
     });
     let snaps_open = signal(false);
     let snaps = signal(Vec::<ApfsSnapshotInfo>::new());
@@ -2509,16 +2721,42 @@ fn apfs_snapshots_panel(
                                                                 .secondary()
                                                                 .small()
                                                                 .disabled(move || {
-                                                                    snaps_busy.get()
-                                                                        || store.action_busy.get()
+                                                                    let target_busy =
+                                                                        entry_memo.with(|m| {
+                                                                            m.as_ref().is_some_and(
+                                                                                |e| {
+                                                                                    store.is_target_busy(
+                                                                                        &e.mount_id,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        });
+                                                                    snaps_busy.get() || target_busy
                                                                 })
                                                                 .on_press(move || {
+                                                                    let mid = entry_memo
+                                                                        .with_untracked(|m| {
+                                                                            m.as_ref()
+                                                                                .map(|e| {
+                                                                                    e.mount_id
+                                                                                        .clone()
+                                                                                })
+                                                                                .unwrap_or_default()
+                                                                        });
                                                                     if snaps_busy.get_untracked()
-                                                                        || store
-                                                                            .action_busy
-                                                                            .get_untracked()
+                                                                        || store.is_target_busy(&mid)
                                                                     {
                                                                         return;
+                                                                    }
+                                                                    if let Some(e) =
+                                                                        entry_memo.get_untracked()
+                                                                        && e.active_snapshot
+                                                                            .is_none()
+                                                                    {
+                                                                        store.set_ro_preferred(
+                                                                            e.target,
+                                                                            e.read_only,
+                                                                        );
                                                                     }
                                                                     let dev = vol_sig
                                                                         .get_untracked()
@@ -2527,7 +2765,11 @@ fn apfs_snapshots_panel(
                                                                         .get_untracked()
                                                                         .name;
                                                                     snaps_busy.set(true);
-                                                                    store.action_busy.set(true);
+                                                                    let busy_key = store
+                                                                        .begin_target_busy(&mid);
+                                                                    if busy_key.is_none() {
+                                                                        store.action_busy.set(true);
+                                                                    }
                                                                     store.spawn_root(async move {
                                                                         match store
                                                                             .api
@@ -2554,9 +2796,15 @@ fn apfs_snapshots_panel(
                                                                                 );
                                                                             }
                                                                         }
-                                                                        store
-                                                                            .action_busy
-                                                                            .set(false);
+                                                                        if busy_key.is_some() {
+                                                                            store.end_target_busy(
+                                                                                busy_key,
+                                                                            );
+                                                                        } else {
+                                                                            store
+                                                                                .action_busy
+                                                                                .set(false);
+                                                                        }
                                                                         if snaps_busy
                                                                             .try_get()
                                                                             .is_some()
@@ -2715,13 +2963,31 @@ fn host_disk_overview_tab(
                                 format!("{base} {hint}")
                             }));
 
-                        let actions = wp::alert_action().child(
-                            wp::button(move || {
-                                store
-                                    .lang
-                                    .get()
-                                    .pick("复制服务启动命令", "Copy Service Command")
-                            })
+                        let actions = wp::alert_action()
+                            .child(when(
+                                move || store.is_direct_backend(),
+                                move || {
+                                    wp::button(move || {
+                                        let lang = store.lang.get();
+                                        if store.reconnecting_daemon.get() {
+                                            lang.pick("正在重连...", "Reconnecting...")
+                                        } else {
+                                            lang.pick("重连后台服务", "Reconnect Service")
+                                        }
+                                    })
+                                    .primary()
+                                    .small()
+                                    .disabled(move || store.reconnecting_daemon.get())
+                                    .on_press(move || store.reconnect_daemon())
+                                },
+                            ))
+                            .child(
+                                wp::button(move || {
+                                    store
+                                        .lang
+                                        .get()
+                                        .pick("复制服务启动命令", "Copy Service Command")
+                                })
                                 .secondary()
                                 .small()
                                 .on_press(move || {
@@ -2731,7 +2997,7 @@ fn host_disk_overview_tab(
                                         .pick("服务启动命令", "service command");
                                     store.copy_text(SERVICE_CMD, label)
                                 }),
-                        );
+                            );
 
                         alert.child(actions)
                     },
@@ -2827,11 +3093,20 @@ fn host_disk_overview_tab(
                             }))
                             .child(wp::alert_action().child(crate::views::compact_toggle(
                                 move || store.lang.get().pick("解除保护锁", "Unlock Protection"),
-                                move || store.system_disks_unlocked.get(),
+                                move || {
+                                    disk_memo.with(|d| {
+                                        d.as_ref()
+                                            .is_some_and(|x| store.is_system_disk_unlocked(&x.path))
+                                    })
+                                },
                                 false,
                                 move || store.lang.get().pick("已解锁", "Unlocked"),
                                 move || store.lang.get().pick("已锁定", "Locked"),
-                                move |v| store.system_disks_unlocked.set(v),
+                                move |v| {
+                                    if let Some(d) = disk_memo.get_untracked() {
+                                        store.set_system_disk_unlocked(d.path, v);
+                                    }
+                                },
                             )))
                     },
                 ))
@@ -2997,64 +3272,108 @@ fn host_disk_overview_tab(
                                                             )
                                                         },
                                                         move || {
-                                                            volume_access_toggle(
-                                                                store,
-                                                                move || {
-                                                                    let lang = store.lang.get();
-                                                                    let p = part_sig.get();
-                                                                    let name = if p.name.trim().is_empty() {
-                                                                        if lang.is_zh() {
-                                                                            format!("分区 {}", p.index)
+                                                            view()
+                                                                .flex_col()
+                                                                .items_start()
+                                                                .gap(px(2.0))
+                                                                .child(volume_access_toggle(
+                                                                    store,
+                                                                    move || {
+                                                                        let lang = store.lang.get();
+                                                                        let p = part_sig.get();
+                                                                        let name = if p.name.trim().is_empty() {
+                                                                            if lang.is_zh() {
+                                                                                format!("分区 {}", p.index)
+                                                                            } else {
+                                                                                format!("Partition {}", p.index)
+                                                                            }
                                                                         } else {
-                                                                            format!("Partition {}", p.index)
-                                                                        }
-                                                                    } else {
-                                                                        p.name
-                                                                    };
-                                                                    volume_access_a11y_label(lang, &name)
-                                                                },
-                                                                move || {
-                                                                    let p = part_sig.get();
-                                                                    disk_memo.with(|d| match d.as_ref() {
-                                                                        Some(disk) => {
-                                                                            !store.is_partition_ro_effective(
-                                                                                disk,
-                                                                                &p,
-                                                                            )
-                                                                        }
-                                                                        None => false,
-                                                                    })
-                                                                },
-                                                                move || {
-                                                                    let p = part_sig.get();
-                                                                    selected_ro_memo.get()
-                                                                        || has_unsupported_memo.get()
-                                                                        || is_host_partition_format_forced_ro(
-                                                                            &p.fs_type,
-                                                                        )
-                                                                        || disk_memo.with(|d| {
-                                                                            d.as_ref().is_some_and(
-                                                                                |x| {
-                                                                                    x.read_only
-                                                                                        || x.format_read_only
-                                                                                },
-                                                                            )
+                                                                            p.name
+                                                                        };
+                                                                        volume_access_a11y_label(lang, &name)
+                                                                    },
+                                                                    move || {
+                                                                        let p = part_sig.get();
+                                                                        disk_memo.with(|d| match d.as_ref() {
+                                                                            Some(disk) => {
+                                                                                !store.is_partition_ro_effective(
+                                                                                    disk,
+                                                                                    &p,
+                                                                                )
+                                                                            }
+                                                                            None => false,
                                                                         })
-                                                                },
-                                                                move |writable| {
-                                                                    if let Some(d) =
-                                                                        disk_memo.get_untracked()
-                                                                    {
-                                                                        let p = part_sig
-                                                                            .get_untracked();
-                                                                        store.set_partition_ro_pref(
-                                                                            d.path,
-                                                                            p.index,
-                                                                            !writable,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            )
+                                                                    },
+                                                                    move || {
+                                                                        let p = part_sig.get();
+                                                                        selected_ro_memo.get()
+                                                                            || has_unsupported_memo.get()
+                                                                            || is_host_partition_format_forced_ro(
+                                                                                &p.fs_type,
+                                                                            )
+                                                                            || disk_memo.with(|d| {
+                                                                                d.as_ref().is_some_and(
+                                                                                    |x| {
+                                                                                        x.read_only
+                                                                                            || x.format_read_only
+                                                                                    },
+                                                                                )
+                                                                            })
+                                                                    },
+                                                                    move |writable| {
+                                                                        if let Some(d) =
+                                                                            disk_memo.get_untracked()
+                                                                        {
+                                                                            let p = part_sig
+                                                                                .get_untracked();
+                                                                            store.set_partition_ro_pref(
+                                                                                d.path,
+                                                                                p.index,
+                                                                                !writable,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child(when(
+                                                                    move || {
+                                                                        let p = part_sig.get();
+                                                                        let lang = store.lang.get();
+                                                                        let sel_ro = selected_ro_memo.get();
+                                                                        let unsup = has_unsupported_memo.get();
+                                                                        disk_memo.with(|d| {
+                                                                            host_partition_ro_lock_reason(
+                                                                                d.as_ref(),
+                                                                                &p,
+                                                                                sel_ro,
+                                                                                unsup,
+                                                                                lang,
+                                                                            )
+                                                                            .is_some()
+                                                                        })
+                                                                    },
+                                                                    move || {
+                                                                        text(move || {
+                                                                            let p = part_sig.get();
+                                                                            let lang = store.lang.get();
+                                                                            let sel_ro = selected_ro_memo.get();
+                                                                            let unsup = has_unsupported_memo.get();
+                                                                            disk_memo
+                                                                                .with(|d| {
+                                                                                    host_partition_ro_lock_reason(
+                                                                                        d.as_ref(),
+                                                                                        &p,
+                                                                                        sel_ro,
+                                                                                        unsup,
+                                                                                        lang,
+                                                                                    )
+                                                                                })
+                                                                                .unwrap_or_default()
+                                                                        })
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(move || tokens::subtle())
+                                                                        .number_of_lines(1)
+                                                                    },
+                                                                ))
                                                         },
                                                     )),
                                             )
@@ -3197,8 +3516,8 @@ pub fn image_mount_modal(store: AppStore) -> AnyElement {
                             })
                                 .variant(ButtonVariant::Primary)
                                 .disabled(move || {
-                                    store.action_busy.get()
-                                        || store.image_path_input.with(|p| p.trim().is_empty())
+                                    let p = store.image_path_input.get();
+                                    p.trim().is_empty() || store.is_target_busy(p.as_ref())
                                 })
                                 .on_press(move || {
                                     let p = store.image_path_input.get_untracked().to_string();

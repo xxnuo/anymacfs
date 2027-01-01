@@ -3,6 +3,13 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendMode {
+    Daemon,
+    InProcess,
+    Http,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendReply {
     pub status: u16,
@@ -20,6 +27,14 @@ pub trait NativeBackend: Send + Sync + 'static {
 
     fn open_path(&self, _path: &str) -> Result<(), String> {
         Err("unsupported".into())
+    }
+
+    fn backend_mode(&self) -> BackendMode {
+        BackendMode::Http
+    }
+
+    fn try_reconnect_daemon(&self) -> Result<bool, String> {
+        Ok(false)
     }
 
     fn shutdown(&self) {}

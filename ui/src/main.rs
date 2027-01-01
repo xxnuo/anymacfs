@@ -127,7 +127,7 @@ mod native_glue {
     use std::sync::{Arc, RwLock};
 
     use anymacfs::{DaemonIpcClient, InProcessRequest, NativeEngineHandle};
-    use anymacfs_ui::backend::{BackendReply, NativeBackend};
+    use anymacfs_ui::backend::{BackendMode, BackendReply, NativeBackend};
 
     const DESKTOP_BOOL_FLAGS: &[&str] = &["--tray", "--minimized", "--no-spawn-backend"];
     const DESKTOP_VALUE_FLAGS: &[&str] = &["--api-url", "--token", "--exit-after-ms"];
@@ -193,106 +193,169 @@ mod native_glue {
         Some(out)
     }
 
-    pub struct InProcessBackend {
-        handle: RwLock<Option<NativeEngineHandle>>,
+    enum ActiveNativeBackend {
+        Daemon(Arc<DaemonIpcClient>),
+        InProcess(Option<NativeEngineHandle>),
     }
 
-    impl InProcessBackend {
-        pub fn new(handle: NativeEngineHandle) -> Self {
+    /// Native backend wrapper that starts in Daemon IPC mode when the privileged system daemon
+    /// is reachable, or falls back to an unprivileged in-process engine and supports live hot
+    /// reconnection to the daemon once started — without restarting the desktop app.
+    pub struct SwitchableNativeBackend {
+        active: RwLock<ActiveNativeBackend>,
+    }
+
+    impl SwitchableNativeBackend {
+        pub fn from_daemon(client: Arc<DaemonIpcClient>) -> Self {
             Self {
-                handle: RwLock::new(Some(handle)),
+                active: RwLock::new(ActiveNativeBackend::Daemon(client)),
+            }
+        }
+
+        pub fn from_in_process(handle: NativeEngineHandle) -> Self {
+            Self {
+                active: RwLock::new(ActiveNativeBackend::InProcess(Some(handle))),
+            }
+        }
+
+        pub fn connect_or_start() -> Result<Self, String> {
+            if let Some(client) = DaemonIpcClient::connect_default() {
+                return Ok(Self::from_daemon(Arc::new(client)));
+            }
+            let handle =
+                NativeEngineHandle::start().map_err(|e| format!("启动内置引擎失败: {e:#}"))?;
+            Ok(Self::from_in_process(handle))
+        }
+
+        fn swap_to_daemon(&self, client: DaemonIpcClient) -> Result<(), String> {
+            let new_client = Arc::new(client);
+            let old = {
+                let mut guard = self
+                    .active
+                    .write()
+                    .map_err(|_| "引擎状态锁异常".to_owned())?;
+                std::mem::replace(&mut *guard, ActiveNativeBackend::Daemon(new_client))
+            };
+            if let ActiveNativeBackend::InProcess(Some(handle)) = old {
+                handle.shutdown();
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        fn try_reconnect_endpoint(&self, endpoint: &str) -> Result<bool, String> {
+            match DaemonIpcClient::connect_endpoint(endpoint) {
+                Ok(client) => {
+                    self.swap_to_daemon(client)?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
             }
         }
     }
 
-    impl NativeBackend for InProcessBackend {
+    impl NativeBackend for SwitchableNativeBackend {
         fn request(
             &self,
             method: &str,
             path_and_query: &str,
             body: Vec<u8>,
         ) -> Result<BackendReply, String> {
-            let guard = self
-                .handle
-                .read()
-                .map_err(|_| "引擎状态锁异常".to_owned())?;
-            let Some(handle) = guard.as_ref() else {
-                return Err("引擎已关闭".to_owned());
+            let daemon_client = {
+                let guard = self
+                    .active
+                    .read()
+                    .map_err(|_| "引擎状态锁异常".to_owned())?;
+                match &*guard {
+                    ActiveNativeBackend::Daemon(client) => Some(Arc::clone(client)),
+                    ActiveNativeBackend::InProcess(Some(handle)) => {
+                        let reply = handle.call_in_process_sync(InProcessRequest {
+                            method: method.to_owned(),
+                            path_and_query: path_and_query.to_owned(),
+                            body,
+                        });
+                        return Ok(BackendReply {
+                            status: reply.status,
+                            content_type: reply.content_type,
+                            body: reply.body,
+                        });
+                    }
+                    ActiveNativeBackend::InProcess(None) => {
+                        return Err("引擎已关闭".to_owned());
+                    }
+                }
             };
-            let reply = handle.call_in_process_sync(InProcessRequest {
+
+            let client = daemon_client.expect("daemon branch");
+            match client.call_sync(InProcessRequest {
                 method: method.to_owned(),
                 path_and_query: path_and_query.to_owned(),
-                body,
-            });
-            Ok(BackendReply {
-                status: reply.status,
-                content_type: reply.content_type,
-                body: reply.body,
-            })
+                body: body.clone(),
+            }) {
+                Ok(reply) => Ok(BackendReply {
+                    status: reply.status,
+                    content_type: reply.content_type,
+                    body: reply.body,
+                }),
+                Err(first_err) => {
+                    if let Some(fresh) = DaemonIpcClient::connect_default() {
+                        let fresh_arc = Arc::new(fresh);
+                        if let Ok(mut guard) = self.active.write() {
+                            *guard = ActiveNativeBackend::Daemon(Arc::clone(&fresh_arc));
+                        }
+                        if let Ok(reply) = fresh_arc.call_sync(InProcessRequest {
+                            method: method.to_owned(),
+                            path_and_query: path_and_query.to_owned(),
+                            body,
+                        }) {
+                            return Ok(BackendReply {
+                                status: reply.status,
+                                content_type: reply.content_type,
+                                body: reply.body,
+                            });
+                        }
+                    }
+                    Err(first_err)
+                }
+            }
         }
 
         fn open_path(&self, path: &str) -> Result<(), String> {
             anymacfs::desktop::open_in_desktop_session(path)
+        }
+
+        fn backend_mode(&self) -> BackendMode {
+            match self.active.read().ok().as_deref() {
+                Some(ActiveNativeBackend::Daemon(_)) => BackendMode::Daemon,
+                _ => BackendMode::InProcess,
+            }
+        }
+
+        fn try_reconnect_daemon(&self) -> Result<bool, String> {
+            let Some(client) = DaemonIpcClient::connect_default() else {
+                return Ok(false);
+            };
+            self.swap_to_daemon(client)?;
+            Ok(true)
         }
 
         fn shutdown(&self) {
-            let handle = self.handle.write().ok().and_then(|mut slot| slot.take());
-            if let Some(h) = handle {
-                h.shutdown();
+            let in_proc = self.active.write().ok().and_then(|mut guard| match &mut *guard {
+                ActiveNativeBackend::InProcess(slot) => slot.take(),
+                // Closing or quitting the desktop UI intentionally leaves the background daemon running.
+                ActiveNativeBackend::Daemon(_) => None,
+            });
+            if let Some(handle) = in_proc {
+                handle.shutdown();
             }
         }
     }
 
-    /// Unprivileged local IPC client talking to the long-lived privileged AnyMacFS system daemon.
-    /// Closing or quitting the desktop UI intentionally leaves the background daemon running.
-    pub struct DaemonIpcBackend {
-        client: Arc<DaemonIpcClient>,
-    }
-
-    impl DaemonIpcBackend {
-        pub fn new(client: Arc<DaemonIpcClient>) -> Self {
-            Self { client }
-        }
-    }
-
-    impl NativeBackend for DaemonIpcBackend {
-        fn request(
-            &self,
-            method: &str,
-            path_and_query: &str,
-            body: Vec<u8>,
-        ) -> Result<BackendReply, String> {
-            let reply = self.client.call_sync(InProcessRequest {
-                method: method.to_owned(),
-                path_and_query: path_and_query.to_owned(),
-                body,
-            })?;
-            Ok(BackendReply {
-                status: reply.status,
-                content_type: reply.content_type,
-                body: reply.body,
-            })
-        }
-
-        fn open_path(&self, path: &str) -> Result<(), String> {
-            anymacfs::desktop::open_in_desktop_session(path)
-        }
-
-        fn shutdown(&self) {}
-    }
-
     /// Connects to the running privileged background daemon over local IPC if available;
-    /// otherwise falls back to an unprivileged in-process engine (portable/image-only mode).
+    /// otherwise falls back to an unprivileged in-process engine (portable/image-only mode)
+    /// that can hot-switch to the daemon later via `try_reconnect_daemon`.
     pub fn connect_or_start_native_backend() -> Result<(), String> {
-        if let Some(client) = DaemonIpcClient::connect_default() {
-            let backend = Arc::new(DaemonIpcBackend::new(Arc::new(client)));
-            anymacfs_ui::backend::register_native_backend(backend);
-            return Ok(());
-        }
-
-        let handle =
-            NativeEngineHandle::start().map_err(|e| format!("启动内置引擎失败: {e:#}"))?;
-        let backend = Arc::new(InProcessBackend::new(handle));
+        let backend = Arc::new(SwitchableNativeBackend::connect_or_start()?);
         let hook_backend = Arc::clone(&backend);
         anymacfs_ui::backend::register_native_backend(backend);
         anymacfs_ui::backend::set_quit_hook(move || {
@@ -416,7 +479,8 @@ mod native_glue {
 
             let client =
                 Arc::new(DaemonIpcClient::connect_endpoint(&sock_path).expect("connect daemon"));
-            let backend = DaemonIpcBackend::new(client);
+            let backend = SwitchableNativeBackend::from_daemon(client);
+            assert_eq!(backend.backend_mode(), BackendMode::Daemon);
 
             let health = backend
                 .request("GET", "/api/v1/health", Vec::new())
@@ -440,6 +504,48 @@ mod native_glue {
             // Shutting down and dropping the UI backend must NOT stop the background daemon.
             backend.shutdown();
             drop(backend);
+
+            // Also verify hot-switching from InProcess to Daemon shuts down the in-process engine
+            // and routes subsequent requests to the privileged daemon.
+            let inproc_sandbox = sandbox.join("inproc");
+            for sub in ["cache", "run", "mnt"] {
+                std::fs::create_dir_all(inproc_sandbox.join(sub)).unwrap();
+            }
+            let inproc_handle = NativeEngineHandle::start_with_options(NativeEngineOptions {
+                cache_dir: Some(inproc_sandbox.join("cache")),
+                run_dir: Some(inproc_sandbox.join("run")),
+                mount_point: Some(inproc_sandbox.join("mnt")),
+                assets_dir: None,
+                idle_timeout_secs: Some(60),
+            })
+            .expect("start in-process engine");
+            let switchable = SwitchableNativeBackend::from_in_process(inproc_handle);
+            assert_eq!(switchable.backend_mode(), BackendMode::InProcess);
+            let st_before = switchable
+                .request("GET", "/api/v1/status", Vec::new())
+                .expect("inproc status");
+            let sb_json: serde_json::Value = serde_json::from_slice(&st_before.body).unwrap();
+            assert_eq!(
+                sb_json.get("idle_timeout_secs").and_then(|v| v.as_u64()),
+                Some(60)
+            );
+
+            assert!(
+                switchable
+                    .try_reconnect_endpoint(&sock_path)
+                    .expect("hot switch to daemon")
+            );
+            assert_eq!(switchable.backend_mode(), BackendMode::Daemon);
+            let st_after = switchable
+                .request("GET", "/api/v1/status", Vec::new())
+                .expect("daemon status after switch");
+            let sa_json: serde_json::Value = serde_json::from_slice(&st_after.body).unwrap();
+            assert_eq!(
+                sa_json.get("idle_timeout_secs").and_then(|v| v.as_u64()),
+                Some(300)
+            );
+            switchable.shutdown();
+            drop(switchable);
 
             let client2 = DaemonIpcClient::connect_endpoint(&sock_path)
                 .expect("daemon remains alive after UI shutdown");
@@ -642,6 +748,7 @@ mod single_instance {
     pub enum ActivateProbe {
         Activated,
         Starting,
+        #[cfg_attr(not(test), allow(dead_code))]
         NotRunning,
     }
 
@@ -843,14 +950,15 @@ mod single_instance {
 
     fn present_existing_gtk_windows(show_tray: bool) {
         use gtk4::prelude::{Cast, GtkWindowExt, WidgetExt};
-        let target_title = if show_tray {
-            anymacfs_ui::tray::TRAY_POPUP_TITLE
-        } else {
-            "AnyMacFS"
-        };
         for widget in gtk4::Window::list_toplevels() {
             if let Ok(win) = widget.downcast::<gtk4::Window>()
-                && win.title().is_some_and(|t| t == target_title)
+                && win.title().as_deref().is_some_and(|t| {
+                    if show_tray {
+                        anymacfs_ui::tray::is_tray_popup_title(t)
+                    } else {
+                        t == "AnyMacFS"
+                    }
+                })
                 && win.is_visible()
             {
                 win.present();

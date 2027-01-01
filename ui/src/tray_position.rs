@@ -852,7 +852,12 @@ fn verify_and_reposition_once(weak_win: &gtk4::glib::WeakRef<gtk4::Window>) {
     let Some(win) = weak_win.upgrade() else {
         return;
     };
-    if !win.is_mapped() || win.title().as_deref() != Some(anymacfs_ui::tray::TRAY_POPUP_TITLE) {
+    if !win.is_mapped()
+        || !win
+            .title()
+            .as_deref()
+            .is_some_and(anymacfs_ui::tray::is_tray_popup_title)
+    {
         return;
     }
     let Some(surface) = win.surface() else {
@@ -875,7 +880,11 @@ fn verify_and_reposition_once(weak_win: &gtk4::glib::WeakRef<gtk4::Window>) {
 }
 
 fn position_if_tray_popup(win: &gtk4::Window, is_mapped: bool) {
-    if win.title().as_deref() != Some(anymacfs_ui::tray::TRAY_POPUP_TITLE) {
+    if !win
+        .title()
+        .as_deref()
+        .is_some_and(anymacfs_ui::tray::is_tray_popup_title)
+    {
         return;
     }
     if TRAY_CLICK_PENDING.load(Ordering::SeqCst) {
