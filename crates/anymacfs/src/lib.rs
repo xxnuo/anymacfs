@@ -89,8 +89,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    probe_kvm_rw, CacheAction, Cli, Command, DiskBus,
-    InternalZstdArgs, MountEngine, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, WebArgs,
+    probe_kvm_rw, CacheAction, Cli, Command, DiskBus, InternalZstdArgs, MountEngine, RuntimeConfig,
+    SecretString, StatusArgs, UnmountArgs, VolumeAccessArgs, WebArgs,
 };
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, mount_and_serve_ro, FuseMountConfig, FuseSessionHandle};
@@ -386,11 +386,8 @@ impl NativeEngineHandle {
                 }
             };
 
-            let is_raw_upload = uri.path() == "/api/v1/fs/upload";
             let mut builder = HttpRequest::builder().method(method.clone()).uri(uri);
-            if !is_raw_upload
-                && !req.body.is_empty()
-                && matches!(method, Method::POST | Method::PUT | Method::PATCH)
+            if !req.body.is_empty() && matches!(method, Method::POST | Method::PUT | Method::PATCH)
             {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
             }
@@ -683,16 +680,14 @@ impl IpcEngineClient {
     ///
     /// # Safety
     /// `fd` must be a valid, open, uniquely owned `AF_UNIX` `SOCK_STREAM` file descriptor.
-    pub unsafe fn from_raw_fd(fd: RawFd) -> Self {
+    pub unsafe fn from_raw_fd(fd: RawFd) -> std::io::Result<Self> {
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
         Self::from_stream(stream)
     }
 
-    pub fn from_stream(stream: UnixStream) -> Self {
+    pub fn from_stream(stream: UnixStream) -> std::io::Result<Self> {
         let _ = stream.set_nonblocking(false);
-        let mut reader = stream
-            .try_clone()
-            .expect("克隆 IPC 客户端读通道失败");
+        let mut reader = stream.try_clone()?;
         let pending: IpcPendingMap = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let pending_bg = Arc::clone(&pending);
         std::thread::Builder::new()
@@ -719,14 +714,13 @@ impl IpcEngineClient {
                         }
                     }
                 }
-            })
-            .expect("启动 IPC 客户端读取线程失败");
+            })?;
 
-        Self {
+        Ok(Self {
             writer: StdMutex::new(stream),
             next_id: AtomicU64::new(1),
             pending,
-        }
+        })
     }
 
     fn exchange(&self, cmd: IpcCommand) -> Result<IpcResponse> {
@@ -851,6 +845,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Some(Command::List(args)) => handle_list(&args),
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
+        Some(Command::VolumeAccess(args)) => handle_volume_access(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
         Some(Command::Daemon(_)) => unreachable!("daemon handled synchronously"),
@@ -1396,7 +1391,10 @@ impl LiveWebController {
 
         let mut cfg = self.base_cfg.clone();
         cfg.target = Some(target);
-        let peer_base = PEER_MOUNT_BASE.try_with(Clone::clone).ok().flatten();
+        let peer_base = params
+            .peer_mount_base
+            .take()
+            .or_else(|| PEER_MOUNT_BASE.try_with(Clone::clone).ok().flatten());
         if let Some(mp) = params.mount_point.take() {
             cfg.mount_point = mp;
         } else if let Some(ref base) = peer_base {
@@ -1404,6 +1402,12 @@ impl LiveWebController {
         }
         if let Some(ro) = params.read_only {
             cfg.read_only = ro;
+        }
+        if !params.read_only_partitions.is_empty() {
+            cfg.read_only_partitions = params.read_only_partitions.clone();
+        }
+        if !params.read_only_volumes.is_empty() {
+            cfg.read_only_volumes = params.read_only_volumes.clone();
         }
         if let Some(ip) = params.ignore_permissions {
             cfg.ignore_permissions = ip;
@@ -3134,9 +3138,9 @@ impl MountController for LiveWebController {
                 .as_ref()
                 .is_some_and(|mp| mp != &self.base_cfg.mount_point);
             let auto_unmount_host = params.auto_unmount_host_conflicts;
-            let read_only_partitions = params.read_only_partitions.clone();
-            let read_only_volumes = params.read_only_volumes.clone();
             let mount_cfg = self.build_mount_cfg(params)?;
+            let read_only_partitions = mount_cfg.read_only_partitions.clone();
+            let read_only_volumes = mount_cfg.read_only_volumes.clone();
             let target_str = mount_cfg
                 .target
                 .clone()
@@ -4488,14 +4492,15 @@ impl MountController for LiveWebController {
                         })
                         .cloned()
                         .collect();
-                    match mounted.len() {
-                        1 => mounted.into_iter().next().unwrap(),
-                        0 => {
+                    let mut it = mounted.into_iter();
+                    match (it.next(), it.next()) {
+                        (Some(only), None) => only,
+                        (None, _) => {
                             return Err(WebControllerError::NotFound(
                                 "当前没有已挂载的硬盘会话".to_string(),
                             ));
                         }
-                        _ => {
+                        (Some(_), Some(_)) => {
                             return Err(WebControllerError::BadRequest(
                                 "当前挂载了多块硬盘，请指定 mount_id 或 device".to_string(),
                             ));
@@ -4828,7 +4833,8 @@ async fn start_fuse_adapter(
     ctx: lifecycle::MountFuseContext,
 ) -> Result<FuseSessionAdapter, LifecycleError> {
     let fuse_cfg = FuseMountConfig::from_runtime_config(&ctx.cfg)
-        .with_fast_disk_bus(ctx.fast_disk_bus);
+        .with_fast_disk_bus(ctx.fast_disk_bus)
+        .with_initial_ro_vol_ids(ctx.initial_ro_vol_ids);
     let ctx_shutting_down = Arc::clone(&ctx.shutting_down);
     let handle = mount_and_serve(fuse_cfg, ctx.pool, &ctx.volumes)
         .await
@@ -5275,6 +5281,247 @@ async fn handle_unmount(cfg: &RuntimeConfig, args: &UnmountArgs) -> Result<()> {
     } else {
         bail!("{}", resp.message);
     }
+}
+
+fn request_volume_access_via_daemon_endpoint(
+    endpoint: &str,
+    params: &SetVolumeAccessParams,
+) -> Result<Option<SetVolumeAccessResult>> {
+    let Ok(client) = DaemonIpcClient::connect_endpoint(endpoint) else {
+        return Ok(None);
+    };
+    let body = serde_json::to_vec(params).context("序列化分区访问模式切换请求失败")?;
+    let reply = client
+        .call_sync(InProcessRequest {
+            method: "POST".to_string(),
+            path_and_query: "/api/v1/volumes/access".to_string(),
+            body,
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if reply.status != 200 {
+        bail!(
+            "{}",
+            extract_daemon_error_message(&reply.body, reply.status)
+        );
+    }
+    let res: SetVolumeAccessResult =
+        serde_json::from_slice(&reply.body).context("解析后台服务分区访问模式响应失败")?;
+    Ok(Some(res))
+}
+
+fn decode_chunked_http_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            bail!("无效的 chunked HTTP 响应（缺少块长度换行）");
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .context("无效的 chunked 长度行")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("无效的 chunked 块大小: {size_hex}"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            bail!("chunked HTTP 响应体不完整");
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_http_api_url(api_url: &str) -> Result<(String, String, String)> {
+    let trimmed = api_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("无效的 --api-url 地址");
+    }
+    if trimmed.starts_with("https://") {
+        bail!("--api-url 暂仅支持 http:// 地址，或省略 --api-url 通过本地守护服务 IPC 连接");
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .unwrap_or(trimmed);
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        bail!("无效的 --api-url 地址: {api_url}");
+    }
+    let connect_addr = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let req_path = format!("{base_path}/api/v1/volumes/access");
+    Ok((connect_addr, authority.to_string(), req_path))
+}
+
+async fn request_volume_access_via_http(
+    api_url: &str,
+    token: Option<&str>,
+    params: &SetVolumeAccessParams,
+) -> Result<SetVolumeAccessResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (connect_addr, host_header, req_path) = parse_http_api_url(api_url)?;
+    let payload = serde_json::to_vec(params).context("序列化分区访问模式切换请求失败")?;
+
+    let mut raw_req = format!(
+        "POST {req_path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        raw_req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    raw_req.push_str("\r\n");
+
+    let raw_resp = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = tokio::net::TcpStream::connect(&connect_addr)
+            .await
+            .with_context(|| format!("连接 HTTP API {connect_addr} 失败"))?;
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .context("发送 HTTP 请求头失败")?;
+        stream
+            .write_all(&payload)
+            .await
+            .context("发送 HTTP 请求体失败")?;
+        stream.flush().await.context("刷新 HTTP 请求失败")?;
+
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .context("读取 HTTP 响应失败")?;
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .context("请求 HTTP API 超时 (30s)")??;
+
+    let Some(header_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        bail!("HTTP API 返回了格式无效的响应");
+    };
+    let header_str = std::str::from_utf8(&raw_resp[..header_end])
+        .context("HTTP 响应头不是有效 UTF-8")?;
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("无法解析 HTTP 响应状态行: {status_line}"))?;
+    let is_chunked = lines.any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let raw_body = &raw_resp[header_end + 4..];
+    let body = if is_chunked {
+        decode_chunked_http_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    if status != 200 {
+        bail!("{}", extract_daemon_error_message(&body, status));
+    }
+    let res: SetVolumeAccessResult =
+        serde_json::from_slice(&body).context("解析分区访问模式切换响应失败")?;
+    Ok(res)
+}
+
+async fn handle_volume_access(cfg: &RuntimeConfig, args: &VolumeAccessArgs) -> Result<()> {
+    let params = SetVolumeAccessParams {
+        mount_id: args
+            .mount_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        vol_id: args.vol_id,
+        device: args
+            .volume
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        read_only: args.read_only,
+    };
+
+    let token = args
+        .token
+        .as_ref()
+        .map(|s| s.expose().to_string())
+        .or_else(|| cfg.web_token.as_ref().map(|s| s.expose().to_string()));
+
+    let res = if let Some(ref api_url) = args.api_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        request_volume_access_via_http(api_url, token.as_deref(), &params).await?
+    } else {
+        let ep = default_daemon_endpoint();
+        let params_bg = params.clone();
+        let ep_bg = ep.clone();
+        match tokio::task::spawn_blocking(move || {
+            request_volume_access_via_daemon_endpoint(&ep_bg, &params_bg)
+        })
+        .await
+        .context("请求后台守护服务切换分区访问模式任务异常")??
+        {
+            Some(r) => r,
+            None => {
+                if let Ok(env_url) = std::env::var("ANYMACFS_API_URL") {
+                    let trimmed = env_url.trim();
+                    if !trimmed.is_empty() {
+                        request_volume_access_via_http(trimmed, token.as_deref(), &params).await?
+                    } else {
+                        bail!(
+                            "无法连接到 AnyMacFS 后台守护服务（{ep}），请先启动守护服务或通过 --api-url 指定 Web API 地址"
+                        );
+                    }
+                } else {
+                    bail!(
+                        "无法连接到 AnyMacFS 后台守护服务（{ep}），请先启动守护服务或通过 --api-url 指定 Web API 地址"
+                    );
+                }
+            }
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+
+    let mode_zh = if res.read_only {
+        "只读 (RO)"
+    } else {
+        "读写 (RW)"
+    };
+    println!(
+        "分区访问模式已切换: [{}] {} ({}, vol_id={}) -> {}",
+        res.mount_id, res.name, res.device, res.vol_id, mode_zh
+    );
+    if !res.message.trim().is_empty() {
+        println!("  说明: {}", res.message);
+    }
+    Ok(())
 }
 
 async fn handle_status(cfg: &RuntimeConfig, args: &StatusArgs) -> Result<()> {
@@ -5808,7 +6055,7 @@ mod tests {
         let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
 
         let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-        let client = IpcEngineClient::from_stream(client_stream);
+        let client = IpcEngineClient::from_stream(client_stream).expect("create ipc client");
 
         let reply = client
             .call_sync(InProcessRequest {
@@ -6331,5 +6578,92 @@ mod tests {
         server.shutdown();
         let _ = fs::remove_dir_all(&sandbox);
         let _ = fs::remove_dir(".tmp");
+    }
+
+    #[test]
+    fn build_mount_cfg_consumes_peer_mount_base_and_ro_selectors() {
+        let cli = Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut base = RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        base.mount_point = PathBuf::from(".tmp/daemon-default-mnt");
+        let ctrl = LiveWebController::new(base, true);
+
+        let user_base = PathBuf::from(".tmp/user-peer-MacDrives");
+        let mut params = MountParams::default();
+        params.target = ".tmp/fake.img".into();
+        params.peer_mount_base = Some(user_base.clone());
+        params.read_only_partitions = vec![2, 4];
+        params.read_only_volumes = vec!["UUID-RO".into()];
+
+        // Even outside PEER_MOUNT_BASE task-local scope, build_mount_cfg must consume params.peer_mount_base.
+        let cfg = ctrl.build_mount_cfg(params).expect("build_mount_cfg");
+        assert_eq!(cfg.mount_point, user_base);
+        assert_eq!(cfg.read_only_partitions, vec![2, 4]);
+        assert_eq!(cfg.read_only_volumes, vec!["UUID-RO"]);
+    }
+
+    #[tokio::test]
+    async fn volume_access_http_client_parses_success_and_error_responses() {
+        use axum::routing::post;
+        use axum::Json;
+
+        let app = axum::Router::new().route(
+            "/api/v1/volumes/access",
+            post(|headers: axum::http::HeaderMap, Json(p): Json<SetVolumeAccessParams>| async move {
+                if headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    != Some("Bearer secret-tok")
+                {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "unauthorized",
+                            "message": "需要有效访问令牌"
+                        })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "mount_id": p.mount_id.unwrap_or_else(|| "m-1".into()),
+                        "vol_id": p.vol_id.unwrap_or(1),
+                        "device": p.device.unwrap_or_else(|| "disk3s1".into()),
+                        "name": "DataA",
+                        "read_only": p.read_only,
+                        "can_toggle_read_only": true,
+                        "message": "已切换"
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let params = SetVolumeAccessParams {
+            mount_id: Some("m-9".into()),
+            vol_id: None,
+            device: Some("UUID-A".into()),
+            read_only: true,
+        };
+        let err = request_volume_access_via_http(&base, None, &params)
+            .await
+            .expect_err("missing token should fail");
+        assert!(err.to_string().contains("需要有效访问令牌"));
+
+        let res = request_volume_access_via_http(&base, Some("secret-tok"), &params)
+            .await
+            .expect("authorized volume access");
+        assert!(res.ok);
+        assert_eq!(res.mount_id, "m-9");
+        assert_eq!(res.device, "UUID-A");
+        assert!(res.read_only);
+
+        server.abort();
     }
 }

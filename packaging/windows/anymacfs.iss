@@ -96,6 +96,7 @@ english.StatusStoppingRunning=Closing running {#MyAppName} processes...
 english.WinFspInstalledNote=WinFsp filesystem driver is installed and ready.
 english.WinFspInstallFailed=Automatic WinFsp driver installation exited with code %1.%nYou can retry later or install WinFsp from https://winfsp.dev/rel/ .
 english.WinFspMissingFallback=WinFsp filesystem driver was not detected and no bundled MSI was included.%nWould you like to install WinFsp now via winget?
+english.ServiceStartFailed=Failed to register or start the {#MyAppName} background service (exit code %1).%nCheck the installation log or start the "{#MyAppName}" service manually in Services (services.msc).
 english.UninstallPurgeData=Do you also want to remove cached macOS Recovery images, VM snapshots, and local settings under:%n%n%1%n%n(WinFsp driver will NOT be uninstalled so other apps keep working.)
 english.WhpxRebootNotice=Windows Hypervisor Platform (WHPX) was enabled and requires a system restart before hardware-accelerated read/write VMs can run.
 
@@ -112,6 +113,7 @@ chinesesimplified.StatusStoppingRunning=正在关闭运行中的 {#MyAppName} �
 chinesesimplified.WinFspInstalledNote=WinFsp 文件系统驱动已安装就绪。
 chinesesimplified.WinFspInstallFailed=WinFsp 文件系统驱动自动安装返回错误码 %1。%n您可以稍后重试，或前往 https://winfsp.dev/rel/ 手动安装。
 chinesesimplified.WinFspMissingFallback=未检测到 WinFsp 文件系统驱动且安装包未内嵌 MSI。%n是否立即通过 winget 安装 WinFsp？
+chinesesimplified.ServiceStartFailed=注册或启动 {#MyAppName} 后台服务失败（退出码 %1）。%n请查看安装日志，或在“服务”(services.msc) 中手动启动 {#MyAppName} 服务。
 chinesesimplified.UninstallPurgeData=是否一并删除本地缓存数据（macOS Recovery 镜像、VM 快照及配置文件）：%n%n%1%n%n（不会卸载 WinFsp 驱动，以免影响其他软件。）
 chinesesimplified.WhpxRebootNotice=已为您启用 Windows Hypervisor 平台 (WHPX)，重启计算机后即可使用硬件加速读写虚拟机。
 
@@ -354,46 +356,117 @@ begin
   Result := not IsWhpxLikelyEnabled();
 end;
 
+function QueryBackgroundServiceState(var OutputText: String; var ExitCode: Integer): Boolean;
+var
+  CmdExe, ScExe, OutFile, CmdParams: String;
+  RawAnsi: AnsiString;
+begin
+  Result := False;
+  OutputText := '';
+  ExitCode := -1;
+  CmdExe := ExpandConstant('{sys}\cmd.exe');
+  ScExe := ExpandConstant('{sys}\sc.exe');
+  OutFile := ExpandConstant('{tmp}\anymacfs-sc-query.txt');
+  DeleteFile(OutFile);
+  CmdParams := '/C ""' + ScExe + '" query ' + ServiceName + ' > "' + OutFile + '" 2>&1"';
+  if Exec(CmdExe, CmdParams, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  begin
+    Result := True;
+    if LoadStringFromFile(OutFile, RawAnsi) then
+      OutputText := String(RawAnsi);
+  end;
+  DeleteFile(OutFile);
+end;
+
+function IsServiceStateStoppedOrMissing(const QueryOut: String; ExitCode: Integer): Boolean;
+var
+  UpperOut: String;
+begin
+  if ExitCode = 1060 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  UpperOut := UpperCase(QueryOut);
+  Result := (Pos('STOPPED', UpperOut) > 0);
+end;
+
+function IsServiceStateRunning(const QueryOut: String; ExitCode: Integer): Boolean;
+var
+  UpperOut: String;
+begin
+  if ExitCode <> 0 then
+  begin
+    Result := False;
+    Exit;
+  end;
+  UpperOut := UpperCase(QueryOut);
+  Result := (Pos('RUNNING', UpperOut) > 0);
+end;
+
 procedure StopBackgroundService();
 var
-  ResultCode: Integer;
+  ScExe, QueryOut: String;
+  ResultCode, Attempt: Integer;
 begin
+  ScExe := ExpandConstant('{sys}\sc.exe');
+  if not QueryBackgroundServiceState(QueryOut, ResultCode) then
+  begin
+    Log('Unable to query background service ' + ServiceName + ' state.');
+    Exit;
+  end;
+
+  if IsServiceStateStoppedOrMissing(QueryOut, ResultCode) then
+  begin
+    Log('Background service ' + ServiceName + ' is already stopped or not installed (exit=' + IntToStr(ResultCode) + ').');
+    Exit;
+  end;
+
+  Log('Stopping background service ' + ServiceName + ' (waiting up to 30s for safe unmount/flush)...');
+  if Exec(ScExe, 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('sc.exe stop ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  else
+    Log('Failed to execute sc.exe stop for ' + ServiceName);
+
+  { Poll up to 30 seconds (60 x 500ms) so the daemon can cleanly flush and unmount drives }
+  for Attempt := 1 to 60 do
+  begin
+    if QueryBackgroundServiceState(QueryOut, ResultCode) then
+    begin
+      if IsServiceStateStoppedOrMissing(QueryOut, ResultCode) then
+      begin
+        Log('Background service ' + ServiceName + ' stopped cleanly after ' + IntToStr((Attempt - 1) * 500) + ' ms.');
+        Exit;
+      end;
+    end;
+    Sleep(500);
+  end;
+
+  Log('WARNING: Background service ' + ServiceName + ' did not stop within 30s; forcing termination via taskkill.');
   if Exec(
-    ExpandConstant('{sys}\sc.exe'),
-    'query ' + ServiceName,
+    ExpandConstant('{sys}\taskkill.exe'),
+    '/F /IM anymacfs-cli.exe /T',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ResultCode
-  ) and (ResultCode = 0) then
-  begin
-    Log('Stopping background service ' + ServiceName + '...');
-    if Exec(
-      ExpandConstant('{sys}\sc.exe'),
-      'stop ' + ServiceName,
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ResultCode
-    ) then
-    begin
-      Log('sc.exe stop ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
-      if (ResultCode = 0) or (ResultCode = 1061) then
-        Sleep(1200);
-    end;
-  end;
+  ) then
+    Log('Fallback taskkill /F /IM anymacfs-cli.exe exited with code ' + IntToStr(ResultCode));
 end;
 
 procedure InstallAndStartBackgroundService();
 var
-  ScExe, BinPath, BinPathArg, ActionCmd: String;
-  ResultCode: Integer;
+  ScExe, BinPath, BinPathArg, ActionCmd, QueryOut: String;
+  ResultCode, FailCode, Attempt: Integer;
+  ServiceFailed, ServiceRunning: Boolean;
 begin
   WizardForm.StatusLabel.Caption := CustomMessage('StatusInstallingService');
   ScExe := ExpandConstant('{sys}\sc.exe');
   BinPath := '"' + ExpandConstant('{app}\{#MyAppCliName}') + '" daemon --windows-service';
   { Escape inner quotes for sc.exe command-line parsing so SCM stores the quoted executable path }
   BinPathArg := '"\"' + ExpandConstant('{app}\{#MyAppCliName}') + '\" daemon --windows-service"';
+  ServiceFailed := False;
+  FailCode := 0;
 
   if Exec(ScExe, 'query ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
     ActionCmd := 'config'
@@ -409,34 +482,103 @@ begin
     ewWaitUntilTerminated,
     ResultCode
   ) then
-    Log('sc.exe ' + ActionCmd + ' ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  begin
+    Log('sc.exe ' + ActionCmd + ' ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+    if ResultCode <> 0 then
+    begin
+      ServiceFailed := True;
+      FailCode := ResultCode;
+    end;
+  end
   else
+  begin
     Log('Failed to execute sc.exe ' + ActionCmd + ' for ' + ServiceName);
+    ServiceFailed := True;
+    FailCode := -1;
+  end;
 
-  Exec(
+  if Exec(
     ScExe,
     'description ' + ServiceName + ' "Privileged APFS, HFS+, FileVault, and DMG disk mount service for AnyMacFS"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ResultCode
-  );
-  Log('sc.exe description ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+  ) then
+    Log('sc.exe description ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  else
+    Log('Failed to execute sc.exe description for ' + ServiceName);
 
-  Exec(
+  if Exec(
     ScExe,
     'failure ' + ServiceName + ' reset= 86400 actions= restart/3000/restart/3000/restart/3000',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ResultCode
-  );
-  Log('sc.exe failure ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
-
-  if Exec(ScExe, 'start ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log('sc.exe start ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
+  ) then
+    Log('sc.exe failure ' + ServiceName + ' exited with code ' + IntToStr(ResultCode))
   else
-    Log('Failed to execute sc.exe start for ' + ServiceName);
+    Log('Failed to execute sc.exe failure for ' + ServiceName);
+
+  if not ServiceFailed then
+  begin
+    if Exec(ScExe, 'start ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Log('sc.exe start ' + ServiceName + ' exited with code ' + IntToStr(ResultCode));
+      { 0 = started, 1056 = ERROR_SERVICE_ALREADY_RUNNING }
+      if (ResultCode <> 0) and (ResultCode <> 1056) then
+      begin
+        ServiceFailed := True;
+        FailCode := ResultCode;
+      end
+      else
+      begin
+        ServiceRunning := False;
+        for Attempt := 1 to 10 do
+        begin
+          if QueryBackgroundServiceState(QueryOut, ResultCode) then
+          begin
+            if IsServiceStateRunning(QueryOut, ResultCode) then
+            begin
+              ServiceRunning := True;
+              Break;
+            end;
+            if IsServiceStateStoppedOrMissing(QueryOut, ResultCode) then
+            begin
+              Log('WARNING: Background service ' + ServiceName + ' transitioned to STOPPED right after start.');
+              Break;
+            end;
+          end;
+          Sleep(500);
+        end;
+        if ServiceRunning then
+          Log('Background service ' + ServiceName + ' verified RUNNING.')
+        else
+        begin
+          Log('WARNING: Background service ' + ServiceName + ' is not in RUNNING state after start.');
+          ServiceFailed := True;
+          if FailCode = 0 then
+            FailCode := -2;
+        end;
+      end;
+    end
+    else
+    begin
+      Log('Failed to execute sc.exe start for ' + ServiceName);
+      ServiceFailed := True;
+      FailCode := -1;
+    end;
+  end;
+
+  if ServiceFailed and (not WizardSilent()) then
+  begin
+    MsgBox(
+      FmtMessage(CustomMessage('ServiceStartFailed'), [IntToStr(FailCode)]),
+      mbError,
+      MB_OK
+    );
+  end;
 end;
 
 procedure RemoveBackgroundService();

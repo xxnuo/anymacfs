@@ -183,27 +183,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /home/xxnuo/projects \
-    && git clone https://github.com/xxnuo/nsh-wpui.git /home/xxnuo/projects/nsh-wpui \
-    && git -C /home/xxnuo/projects/nsh-wpui checkout "${NSH_WPUI_REV}"
+RUN mkdir -p /workspace \
+    && git clone https://github.com/xxnuo/nsh-wpui.git /workspace/nsh-wpui \
+    && git -C /workspace/nsh-wpui checkout "${NSH_WPUI_REV}"
 
-WORKDIR /build
+WORKDIR /workspace/anymacfs
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
 COPY assets/ ./assets/
 COPY ui/ ./ui/
-COPY .tmp/runtime-bundle.amfs.zst /build/runtime-bundle.amfs.zst
+COPY .tmp/runtime-bundle.amfs.zst /workspace/anymacfs/runtime-bundle.amfs.zst
 
 RUN if [ -n "${CARGO_SPARSE_MIRROR}" ]; then \
         mkdir -p "${CARGO_HOME:-/usr/local/cargo}" \
         && printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_SPARSE_MIRROR}" > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
     fi \
-    && ANYMACFS_WEB_DIST=/build/ui/dist-web \
-    ANYMACFS_RUNTIME_BUNDLE=/build/runtime-bundle.amfs.zst \
-    cargo build --release --manifest-path /build/ui/Cargo.toml --bin anymacfs --features embedded-runtime \
+    && ANYMACFS_WEB_DIST=/workspace/anymacfs/ui/dist-web \
+    ANYMACFS_RUNTIME_BUNDLE=/workspace/anymacfs/runtime-bundle.amfs.zst \
+    cargo build --release --manifest-path /workspace/anymacfs/ui/Cargo.toml --bin anymacfs --features embedded-runtime \
     && rm -f "${CARGO_HOME:-/usr/local/cargo}/config.toml" \
     && mkdir -p /out \
-    && cp /build/ui/target/release/anymacfs /out/anymacfs \
+    && cp /workspace/anymacfs/ui/target/release/anymacfs /out/anymacfs \
     && strip /out/anymacfs \
     && chmod 0755 /out/anymacfs
 
@@ -314,7 +314,11 @@ EOF
 set -e
 if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+    if [ -z "$2" ]; then
+        systemctl enable --now anymacfs-daemon.service >/dev/null 2>&1 || true
+    else
+        systemctl try-restart anymacfs-daemon.service >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 

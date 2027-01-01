@@ -344,6 +344,7 @@ pub struct MountFuseContext {
     pub pool: Arc<AgentPool>,
     pub target_disk: DiskInfo,
     pub volumes: Vec<MountedVolume>,
+    pub initial_ro_vol_ids: std::collections::HashSet<u32>,
     pub shutting_down: Arc<AtomicBool>,
     pub fast_disk_bus: bool,
 }
@@ -4062,11 +4063,30 @@ where
     effective_fuse_cfg.read_only = effective_ro;
     coordinator.set_read_only(effective_ro);
 
+    let initial_ro_vol_ids: std::collections::HashSet<u32> = if !effective_ro {
+        mounted_volumes
+            .iter()
+            .filter(|v| {
+                let matched_part = crate::resolve_guest_volume_partition_index(
+                    &selection.disk.dev_id,
+                    &selection.containers,
+                    &v.dev_id,
+                )
+                .is_some_and(|idx| cfg.read_only_partitions.contains(&idx));
+                matched_part || crate::volume_matches_ro_selector(v, &cfg.read_only_volumes)
+            })
+            .map(|v| v.vol_id)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let fuse_ctx = MountFuseContext {
         cfg: effective_fuse_cfg,
         pool: Arc::clone(&pool),
         target_disk: selection.disk.clone(),
         volumes: mounted_volumes.clone(),
+        initial_ro_vol_ids: initial_ro_vol_ids.clone(),
         shutting_down: coordinator.shutting_down_flag(),
         fast_disk_bus,
     };
@@ -4109,13 +4129,14 @@ where
             let forced_ro = effective_ro
                 || v.read_only
                 || crate::is_read_only_volume_fs(&v.fs_type);
+            let vol_ro = forced_ro || initial_ro_vol_ids.contains(&v.vol_id);
             MountedVolumeStatus {
                 vol_id: v.vol_id,
                 mount_id: None,
                 target: cfg.target.clone(),
                 mount_point: Some(cfg.mount_point.clone()),
                 finder_path: Some(subpath.clone()),
-                read_only: forced_ro,
+                read_only: vol_ro,
                 can_toggle_read_only: !forced_ro,
                 name: v.name.clone(),
                 uuid: v.uuid.clone(),
@@ -4323,6 +4344,8 @@ mod tests {
             ignore_permissions: true,
             engine: MountEngine::Auto,
             read_only: false,
+            read_only_partitions: Vec::new(),
+            read_only_volumes: Vec::new(),
             passphrase: None,
             key_file: None,
             volume: None,

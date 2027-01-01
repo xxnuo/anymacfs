@@ -5,9 +5,15 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/anymacfs-server web --no-open --bind 127.0.0.1 --port 8080
+RuntimeDirectory=anymacfs
+RuntimeDirectoryMode=0755
+CacheDirectory=anymacfs
+CacheDirectoryMode=0755
 Restart=on-failure
 RestartSec=3
 LimitMEMLOCK=infinity
+KillMode=mixed
+TimeoutStopSec=50
 
 [Install]
 WantedBy=multi-user.target

@@ -4,6 +4,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/default/anymacfs
 ExecStart=/usr/bin/anymacfs daemon
 RuntimeDirectory=anymacfs
 RuntimeDirectoryMode=0755
@@ -13,7 +14,7 @@ Restart=on-failure
 RestartSec=2
 LimitMEMLOCK=infinity
 KillMode=mixed
-TimeoutStopSec=30
+TimeoutStopSec=50
 
 [Install]
 WantedBy=multi-user.target

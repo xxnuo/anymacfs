@@ -260,7 +260,7 @@ fn real_machine_ipc_vm_fuse_full_lifecycle() {
 
     let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
     let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream).expect("create ipc client"));
 
     let sb = E2eSandbox {
         root: sandbox_root.clone(),
@@ -675,7 +675,7 @@ fn real_machine_multi_container_gpt_plain_and_filevault_e2e() {
 
     let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
     let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream).expect("create ipc client"));
     let sb = E2eSandbox {
         root: sandbox_root,
         client: Some(client),
@@ -1464,7 +1464,7 @@ fn real_machine_mixed_apfs_and_exfat_e2e() {
 
     let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
     let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream).expect("create ipc client"));
     let sb = E2eSandbox {
         root: sandbox_root,
         client: Some(client),
@@ -1985,7 +1985,7 @@ fn real_machine_full_feature_matrix_e2e() {
 
     let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
     let server_thread = std::thread::spawn(move || serve_ipc_stream(handle, server_stream));
-    let client = Arc::new(IpcEngineClient::from_stream(client_stream));
+    let client = Arc::new(IpcEngineClient::from_stream(client_stream).expect("create ipc client"));
     let sb = E2eSandbox {
         root: sandbox_root,
         client: Some(client),

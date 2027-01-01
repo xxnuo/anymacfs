@@ -174,6 +174,13 @@ pub async fn post_mount(
     peer_ext: Option<axum::extract::Extension<crate::daemon::DaemonPeerContext>>,
     Json(mut params): Json<MountParams>,
 ) -> Response {
+    if params
+        .mount_point
+        .as_ref()
+        .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+    {
+        params.mount_point = None;
+    }
     let mut peer_mount_base: Option<PathBuf> = None;
     if let Some(axum::extract::Extension(peer)) = peer_ext {
         if params.puid.is_none() {
@@ -184,6 +191,7 @@ pub async fn post_mount(
         }
         if params.mount_point.is_none() {
             peer_mount_base = peer.default_mount_base;
+            params.peer_mount_base = peer_mount_base.clone();
         }
     }
     let target = params.target.trim().to_string();
@@ -1171,8 +1179,11 @@ pub struct MountSnapshotParams {
 
 pub async fn post_snapshots_mount(
     State(state): State<WebAppState>,
+    peer_ext: Option<axum::extract::Extension<crate::daemon::DaemonPeerContext>>,
     Json(params): Json<MountSnapshotParams>,
 ) -> Response {
+    let peer_default_mount_base =
+        peer_ext.and_then(|axum::extract::Extension(peer)| peer.default_mount_base);
     let snap_opt = params
         .snapshot_name
         .as_deref()
@@ -1323,6 +1334,16 @@ pub async fn post_snapshots_mount(
     if let Some(t) = target_override {
         remount_params.target = t;
     }
+    if remount_params
+        .mount_point
+        .as_ref()
+        .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+    {
+        remount_params.mount_point = None;
+    }
+    if remount_params.mount_point.is_none() && remount_params.peer_mount_base.is_none() {
+        remount_params.peer_mount_base = peer_default_mount_base;
+    }
     if remount_params.volume.is_none() {
         remount_params.volume = matched_vol_filter;
     }
@@ -1431,6 +1452,7 @@ pub async fn post_snapshots_mount(
         let entry_mp = remount_params
             .mount_point
             .clone()
+            .or_else(|| remount_params.peer_mount_base.clone())
             .unwrap_or_else(|| state.config.mount_point.clone());
         let entry_ro = snap_opt.is_some()
             || remount_force_ro
@@ -1488,7 +1510,8 @@ pub async fn post_snapshots_mount(
 
     let st = state.clone();
     let mount_id_bg = new_mount_id.clone();
-    tokio::spawn(async move {
+    let peer_mount_base_bg = remount_params.peer_mount_base.clone();
+    tokio::spawn(crate::PEER_MOUNT_BASE.scope(peer_mount_base_bg, async move {
         if let Err(err) = st
             .controller
             .mount_with_id(mount_id_bg.clone(), remount_params)
@@ -1509,7 +1532,7 @@ pub async fn post_snapshots_mount(
                 mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
             }
         }
-    });
+    }));
 
     (
         StatusCode::ACCEPTED,
@@ -1692,7 +1715,12 @@ impl Drop for WakeInProgressGuard {
     }
 }
 
-pub async fn post_wake(State(state): State<WebAppState>) -> Response {
+pub async fn post_wake(
+    State(state): State<WebAppState>,
+    peer_ext: Option<axum::extract::Extension<crate::daemon::DaemonPeerContext>>,
+) -> Response {
+    let peer_default_mount_base =
+        peer_ext.and_then(|axum::extract::Extension(peer)| peer.default_mount_base);
     let Some(_wake_guard) = WakeInProgressGuard::try_acquire(&state.wake_in_progress) else {
         return err_response(
             StatusCode::CONFLICT,
@@ -1750,6 +1778,16 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
             continue;
         }
         params.target = target.clone();
+        if params
+            .mount_point
+            .as_ref()
+            .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+        {
+            params.mount_point = None;
+        }
+        if params.mount_point.is_none() && params.peer_mount_base.is_none() {
+            params.peer_mount_base = peer_default_mount_base.clone();
+        }
         if has_complete_snapshot || params.fast_boot.is_none() {
             params.fast_boot = Some(has_complete_snapshot || state.config.fast_boot);
         }
@@ -1818,6 +1856,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
             let entry_mp = params
                 .mount_point
                 .clone()
+                .or_else(|| params.peer_mount_base.clone())
                 .unwrap_or_else(|| state.config.mount_point.clone());
             let entry_ro = params
                 .read_only
@@ -1873,7 +1912,8 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
 
         let st = state.clone();
         let mount_id_bg = mount_id.clone();
-        tokio::spawn(async move {
+        let peer_mount_base_bg = params.peer_mount_base.clone();
+        tokio::spawn(crate::PEER_MOUNT_BASE.scope(peer_mount_base_bg, async move {
             if let Err(err) = st.controller.mount_with_id(mount_id_bg.clone(), params).await {
                 error!(mount_id = %mount_id_bg, error = %err, "热唤醒挂载失败");
                 st.push_log(format!("热唤醒挂载失败 [{mount_id_bg}]: {err}"))
@@ -1881,7 +1921,7 @@ pub async fn post_wake(State(state): State<WebAppState>) -> Response {
                 let mut snap = st.snapshot.write().await;
                 mark_mount_error(&mut snap, &st.config, &mount_id_bg, err.to_string());
             }
-        });
+        }));
     }
 
     let first_mount_id = mount_ids.first().cloned().unwrap_or_default();
@@ -2399,6 +2439,7 @@ mod tests {
 
     struct AccessTestController {
         captured_mount: std::sync::Arc<tokio::sync::Mutex<Option<MountParams>>>,
+        captured_scoped_peer_base: std::sync::Arc<tokio::sync::Mutex<Option<Option<PathBuf>>>>,
         locked_ro: bool,
     }
 
@@ -2422,7 +2463,10 @@ mod tests {
             params: MountParams,
         ) -> crate::web::BoxFuture<'_, Result<(), WebControllerError>> {
             let captured = std::sync::Arc::clone(&self.captured_mount);
+            let captured_scope = std::sync::Arc::clone(&self.captured_scoped_peer_base);
+            let scoped = crate::PEER_MOUNT_BASE.try_with(Clone::clone).ok().flatten();
             Box::pin(async move {
+                *captured_scope.lock().await = Some(scoped);
                 *captured.lock().await = Some(params);
                 Ok(())
             })
@@ -2518,8 +2562,10 @@ mod tests {
         cfg.mount_point = PathBuf::from(".tmp/api-test-mnt");
         cfg.web_no_auth = true;
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let captured_scope = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let ctrl = std::sync::Arc::new(AccessTestController {
             captured_mount: std::sync::Arc::clone(&captured),
+            captured_scoped_peer_base: std::sync::Arc::clone(&captured_scope),
             locked_ro,
         });
         let state = WebAppState::new(cfg, SessionPhase::Idle, true, ctrl);
@@ -2860,5 +2906,315 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    async fn call_router_with_peer(
+        router: axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        peer: Option<crate::daemon::DaemonPeerContext>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req_builder = axum::http::Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req_builder = req_builder.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req_builder
+            .body(axum::body::Body::from(bytes))
+            .unwrap();
+        if let Some(p) = peer {
+            req.extensions_mut().insert(p);
+        }
+        let mut svc = router;
+        let _ = std::future::poll_fn(|cx| {
+            <axum::Router as tower_service::Service<axum::http::Request<axum::body::Body>>>::poll_ready(
+                &mut svc, cx,
+            )
+        })
+        .await;
+        let resp = <axum::Router as tower_service::Service<axum::http::Request<axum::body::Body>>>::call(
+            &mut svc, req,
+        )
+        .await
+        .unwrap();
+        let status = resp.status();
+        let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn post_mount_normalizes_empty_mount_point_and_inherits_peer_mount_base() {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = PathBuf::from(".tmp/api-peer-test-cache");
+        cfg.run_dir = PathBuf::from(".tmp/api-peer-test-run");
+        cfg.mount_point = PathBuf::from(".tmp/api-peer-default-mnt");
+        cfg.web_no_auth = true;
+
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let captured_scope = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let ctrl = std::sync::Arc::new(AccessTestController {
+            captured_mount: std::sync::Arc::clone(&captured),
+            captured_scoped_peer_base: std::sync::Arc::clone(&captured_scope),
+            locked_ro: false,
+        });
+        let state = WebAppState::new(cfg, SessionPhase::Idle, true, ctrl);
+        let router = crate::web::build_router(state.clone());
+
+        let user_base = PathBuf::from(".tmp/alice-MacDrives");
+        let peer = crate::daemon::DaemonPeerContext {
+            uid: Some(1000),
+            gid: Some(1000),
+            default_mount_base: Some(user_base.clone()),
+        };
+
+        // First disk with whitespace-only mount_point -> normalized to None and inherits peer base.
+        let (st1, body1) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/mount",
+            Some(serde_json::json!({
+                "target": ".tmp/nonexistent-peer-a.img",
+                "mount_point": "   ",
+                "engine": "vm",
+                "read_only": false
+            })),
+            Some(peer.clone()),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::ACCEPTED, "body1={body1}");
+        let mid1 = body1["mount_id"].as_str().unwrap().to_string();
+
+        let mut got1 = None;
+        for _ in 0..100 {
+            if let Some(p) = captured.lock().await.take() {
+                got1 = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let got1 = got1.expect("first mount_with_id called");
+        assert_eq!(got1.mount_point, None);
+        assert_eq!(got1.peer_mount_base, Some(user_base.clone()));
+        assert_eq!(got1.puid, Some(1000));
+        assert_eq!(got1.pgid, Some(1000));
+        assert_eq!(
+            captured_scope.lock().await.take().flatten(),
+            Some(user_base.clone())
+        );
+
+        {
+            let snap = state.snapshot.read().await;
+            let entry = snap.mounts.iter().find(|m| m.mount_id == mid1).unwrap();
+            assert_eq!(entry.mount_point, user_base);
+        }
+
+        // Second disk with empty mount_point "" must NOT falsely trigger mp_conflict.
+        let (st2, body2) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/mount",
+            Some(serde_json::json!({
+                "target": ".tmp/nonexistent-peer-b.img",
+                "mount_point": "",
+                "engine": "vm",
+                "read_only": false
+            })),
+            Some(peer),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::ACCEPTED, "body2={body2}");
+    }
+
+    #[tokio::test]
+    async fn peer_mount_base_and_ro_volumes_survive_volume_access_sleep_wake_and_snapshot_mount() {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = PathBuf::from(".tmp/api-peer-cycle-cache");
+        cfg.run_dir = PathBuf::from(".tmp/api-peer-cycle-run");
+        cfg.mount_point = PathBuf::from(".tmp/api-peer-cycle-daemon-mnt");
+        cfg.web_no_auth = true;
+
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let captured_scope = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let ctrl = std::sync::Arc::new(AccessTestController {
+            captured_mount: std::sync::Arc::clone(&captured),
+            captured_scoped_peer_base: std::sync::Arc::clone(&captured_scope),
+            locked_ro: false,
+        });
+        let state = WebAppState::new(cfg, SessionPhase::Idle, true, ctrl);
+        let router = crate::web::build_router(state.clone());
+
+        let user_base = PathBuf::from(".tmp/bob-MacDrives");
+        let peer = crate::daemon::DaemonPeerContext {
+            uid: Some(1001),
+            gid: Some(1001),
+            default_mount_base: Some(user_base.clone()),
+        };
+
+        // 1. Mount via daemon peer context with empty mount_point and initial read_only_partitions.
+        let (st, body) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/mount",
+            Some(serde_json::json!({
+                "target": ".tmp/nonexistent-cycle.img",
+                "mount_point": "",
+                "engine": "vm",
+                "read_only": false,
+                "read_only_partitions": [2]
+            })),
+            Some(peer),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "mount body={body}");
+        let mid1 = body["mount_id"].as_str().unwrap().to_string();
+
+        for _ in 0..100 {
+            if captured.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let first_params = captured.lock().await.take().expect("initial mount called");
+        assert_eq!(first_params.mount_point, None);
+        assert_eq!(first_params.peer_mount_base, Some(user_base.clone()));
+        assert_eq!(
+            captured_scope.lock().await.take().flatten(),
+            Some(user_base.clone())
+        );
+
+        // Simulate mounted state with two volumes.
+        let v1 = make_test_volume_status(&mid1, 1, "disk3s1", "DataA", "UUID-A", false, true);
+        let v2 = make_test_volume_status(&mid1, 2, "disk3s2", "DataB", "UUID-B", false, true);
+        {
+            let mut snap = state.snapshot.write().await;
+            let entry = snap.mounts.iter_mut().find(|m| m.mount_id == mid1).unwrap();
+            entry.phase = SessionPhase::Mounted;
+            entry.volumes = vec![v1.clone(), v2.clone()];
+            snap.recompute_aggregate_from_mounts(&state.config);
+        }
+
+        // 2. Toggle DataA read-only via POST /api/v1/volumes/access.
+        let (st_acc, body_acc) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/volumes/access",
+            Some(serde_json::json!({
+                "mount_id": mid1,
+                "vol_id": 1,
+                "device": "disk3s1",
+                "read_only": true
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_acc, StatusCode::OK, "access body={body_acc}");
+
+        // 3. Sleep via POST /api/v1/idle/sleep.
+        let (st_sleep, body_sleep) =
+            call_router_with_peer(router.clone(), "POST", "/api/v1/idle/sleep", None, None).await;
+        assert_eq!(st_sleep, StatusCode::OK, "sleep body={body_sleep}");
+        {
+            let saved_sleep = state.saved_sleep_mounts.read().await;
+            assert_eq!(saved_sleep.len(), 1);
+            assert_eq!(saved_sleep[0].peer_mount_base, Some(user_base.clone()));
+            assert_eq!(saved_sleep[0].read_only_volumes, vec!["UUID-A"]);
+        }
+
+        // 4. Wake WITHOUT DaemonPeerContext -> must preserve user_base & read_only_volumes.
+        let (st_wake, body_wake) =
+            call_router_with_peer(router.clone(), "POST", "/api/v1/wake", None, None).await;
+        assert_eq!(st_wake, StatusCode::ACCEPTED, "wake body={body_wake}");
+        let mid_wake = body_wake["mount_id"].as_str().unwrap().to_string();
+
+        for _ in 0..100 {
+            if captured.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let wake_params = captured.lock().await.take().expect("wake mount called");
+        let wake_scope = captured_scope.lock().await.take().flatten();
+        assert_eq!(wake_params.mount_point, None);
+        assert_eq!(wake_params.peer_mount_base, Some(user_base.clone()));
+        assert_eq!(wake_scope, Some(user_base.clone()));
+        assert_eq!(wake_params.read_only_volumes, vec!["UUID-A"]);
+        {
+            let snap = state.snapshot.read().await;
+            let entry = snap.mounts.iter().find(|m| m.mount_id == mid_wake).unwrap();
+            assert_eq!(
+                entry.mount_point, user_base,
+                "wake entry mount_point must not drift back to daemon default"
+            );
+        }
+
+        // Mark woken session mounted, then switch to snapshot WITHOUT DaemonPeerContext.
+        {
+            let mut snap = state.snapshot.write().await;
+            let entry = snap
+                .mounts
+                .iter_mut()
+                .find(|m| m.mount_id == mid_wake)
+                .unwrap();
+            entry.phase = SessionPhase::Mounted;
+            entry.volumes = vec![
+                make_test_volume_status(&mid_wake, 1, "disk3s1", "DataA", "UUID-A", true, true),
+                make_test_volume_status(&mid_wake, 2, "disk3s2", "DataB", "UUID-B", false, true),
+            ];
+            snap.recompute_aggregate_from_mounts(&state.config);
+        }
+
+        // 5. Switch to snapshot via POST /api/v1/snapshots/mount -> preserves user_base & RO volumes.
+        let (st_snap, body_snap) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/snapshots/mount",
+            Some(serde_json::json!({
+                "snapshot_name": "com.apple.TimeMachine.2026-01-01"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_snap, StatusCode::ACCEPTED, "snapshot mount body={body_snap}");
+        let mid_snap = body_snap["mount_id"].as_str().unwrap().to_string();
+
+        for _ in 0..100 {
+            if captured.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let snap_params = captured
+            .lock()
+            .await
+            .take()
+            .expect("snapshot remount called");
+        let snap_scope = captured_scope.lock().await.take().flatten();
+        assert_eq!(snap_params.mount_point, None);
+        assert_eq!(snap_params.peer_mount_base, Some(user_base.clone()));
+        assert_eq!(snap_scope, Some(user_base.clone()));
+        assert_eq!(snap_params.read_only_volumes, vec!["UUID-A"]);
+        assert_eq!(
+            snap_params.snapshot.as_deref(),
+            Some("com.apple.TimeMachine.2026-01-01")
+        );
+        {
+            let snap = state.snapshot.read().await;
+            let entry = snap.mounts.iter().find(|m| m.mount_id == mid_snap).unwrap();
+            assert_eq!(
+                entry.mount_point, user_base,
+                "snapshot mount entry mount_point must not drift back to daemon default"
+            );
+        }
     }
 }

@@ -187,6 +187,8 @@ pub struct MountParams {
     pub read_only_volumes: Vec<String>,
     #[serde(default)]
     pub auto_unmount_host_conflicts: bool,
+    #[serde(skip)]
+    pub peer_mount_base: Option<PathBuf>,
 }
 
 impl MountParams {
@@ -222,6 +224,7 @@ impl fmt::Debug for MountParams {
                 "auto_unmount_host_conflicts",
                 &self.auto_unmount_host_conflicts,
             )
+            .field("peer_mount_base", &self.peer_mount_base)
             .finish()
     }
 }
@@ -2179,6 +2182,8 @@ mod tests {
             ignore_permissions: true,
             engine: crate::config::MountEngine::Auto,
             read_only: false,
+            read_only_partitions: Vec::new(),
+            read_only_volumes: Vec::new(),
             passphrase: None,
             key_file: None,
             volume: None,

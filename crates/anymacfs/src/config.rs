@@ -242,6 +242,9 @@ pub enum Command {
     /// Cleanly unmount and eject a mounted APFS/HFS+ target
     Unmount(UnmountArgs),
 
+    /// Toggle read-only / read-write access mode for a mounted volume via daemon IPC or Web API
+    VolumeAccess(VolumeAccessArgs),
+
     /// Show status of a running anymacfs instance
     Status(StatusArgs),
 
@@ -297,6 +300,14 @@ pub struct MountArgs {
     #[arg(long)]
     pub read_only: bool,
 
+    /// Mark specific 1-based GPT partition index read-only while keeping other partitions writable (repeatable)
+    #[arg(long = "read-only-partition", value_name = "SPEC", value_delimiter = ',')]
+    pub read_only_partitions: Vec<u32>,
+
+    /// Mark specific volume (name, UUID, or device like disk3s2) read-only while keeping other volumes writable (repeatable)
+    #[arg(long = "read-only-volume", value_name = "SPEC")]
+    pub read_only_volumes: Vec<String>,
+
     /// Specific APFS/HFS+ volume name or UUID to expose at root
     #[arg(long)]
     pub volume: Option<String>,
@@ -326,6 +337,49 @@ pub struct MountArgs {
 pub struct UnmountArgs {
     /// Mount point or target device path to unmount
     pub target_or_mount: Option<String>,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct VolumeAccessArgs {
+    /// Target mount session ID (optional when only one disk is mounted or --volume uniquely matches)
+    #[arg(long = "mount-id", value_name = "ID")]
+    pub mount_id: Option<String>,
+
+    /// Target volume name, UUID, or guest device ID (e.g. "Data", UUID, or disk3s2)
+    #[arg(long = "volume", alias = "device", value_name = "NAME_OR_UUID_OR_DEV")]
+    pub volume: Option<String>,
+
+    /// Target numeric volume ID (vol_id shown in `anymacfs status`)
+    #[arg(long = "vol-id", value_name = "VOL_ID")]
+    pub vol_id: Option<u32>,
+
+    /// Switch the target volume to read-only (RO)
+    #[arg(
+        long = "read-only",
+        conflicts_with = "read_write",
+        required_unless_present = "read_write"
+    )]
+    pub read_only: bool,
+
+    /// Switch the target volume to read-write (RW)
+    #[arg(
+        long = "read-write",
+        conflicts_with = "read_only",
+        required_unless_present = "read_only"
+    )]
+    pub read_write: bool,
+
+    /// HTTP API base URL (e.g. http://127.0.0.1:8080); defaults to local daemon IPC
+    #[arg(long = "api-url", value_name = "URL")]
+    pub api_url: Option<String>,
+
+    /// Optional Bearer token when connecting via --api-url (fallback: WEB_TOKEN env var)
+    #[arg(long = "token", value_name = "TOKEN")]
+    pub token: Option<SecretString>,
+
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -400,6 +454,8 @@ pub struct RuntimeConfig {
     pub ignore_permissions: bool,
     pub engine: MountEngine,
     pub read_only: bool,
+    pub read_only_partitions: Vec<u32>,
+    pub read_only_volumes: Vec<String>,
     pub passphrase: Option<SecretString>,
     pub key_file: Option<PathBuf>,
     pub volume: Option<String>,
@@ -486,6 +542,59 @@ impl RuntimeConfig {
 
         let read_only =
             mount.read_only || parse_env_bool("READ_ONLY", false)? || engine == MountEngine::Native;
+
+        let read_only_partitions = if !mount.read_only_partitions.is_empty() {
+            let mut v = mount.read_only_partitions.clone();
+            if v.contains(&0) {
+                return Err(ConfigError::InvalidValue {
+                    key: "READ_ONLY_PARTITIONS",
+                    reason: "partition index must be >= 1 (1-based GPT partition index)".into(),
+                });
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else if let Some(raw) = env_nonempty("READ_ONLY_PARTITIONS") {
+            let mut v = Vec::new();
+            for part in raw.split(',') {
+                let s = part.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let idx = s.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+                    key: "READ_ONLY_PARTITIONS",
+                    reason: format!("invalid partition index '{s}' (expected positive integer)"),
+                })?;
+                if idx == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        key: "READ_ONLY_PARTITIONS",
+                        reason: "partition index must be >= 1 (1-based GPT partition index)".into(),
+                    });
+                }
+                v.push(idx);
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            Vec::new()
+        };
+
+        let read_only_volumes: Vec<String> = if !mount.read_only_volumes.is_empty() {
+            mount
+                .read_only_volumes
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if let Some(raw) = env_nonempty("READ_ONLY_VOLUMES") {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let key_file = mount
             .key_file
@@ -600,6 +709,8 @@ impl RuntimeConfig {
             ignore_permissions,
             engine,
             read_only,
+            read_only_partitions,
+            read_only_volumes,
             passphrase,
             key_file,
             volume,
@@ -1864,5 +1975,121 @@ mod tests {
             assert_ne!(ok, 0);
             assert_eq!(has_desktop_gui_session(), sid != 0);
         }
+    }
+
+    #[test]
+    fn mount_args_parses_repeatable_read_only_partitions_and_volumes() {
+        let cli = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--engine",
+            "vm",
+            "--read-only-partition",
+            "3",
+            "--read-only-partition",
+            "2,3",
+            "--read-only-volume",
+            "UUID-A",
+            "--read-only-volume",
+            "disk3s2",
+            "--read-only-volume",
+            "Macintosh HD",
+            ".tmp/test.img",
+            ".tmp/mnt",
+        ])
+        .unwrap();
+
+        let Some(Command::Mount(ref m)) = cli.command else {
+            panic!("expected mount subcommand");
+        };
+        assert_eq!(m.read_only_partitions, vec![3, 2, 3]);
+        assert_eq!(
+            m.read_only_volumes,
+            vec!["UUID-A", "disk3s2", "Macintosh HD"]
+        );
+
+        let cfg = RuntimeConfig::from_env_and_cli(&cli, Some(m)).unwrap();
+        assert_eq!(cfg.read_only_partitions, vec![2, 3]);
+        assert_eq!(
+            cfg.read_only_volumes,
+            vec!["UUID-A", "disk3s2", "Macintosh HD"]
+        );
+
+        // Zero partition index must be rejected (GPT partitions are 1-based).
+        let cli_zero = Cli::try_parse_from([
+            "anymacfs",
+            "mount",
+            "--read-only-partition",
+            "0",
+            ".tmp/test.img",
+        ])
+        .unwrap();
+        let Some(Command::Mount(ref m_zero)) = cli_zero.command else {
+            panic!("expected mount subcommand");
+        };
+        assert!(RuntimeConfig::from_env_and_cli(&cli_zero, Some(m_zero)).is_err());
+    }
+
+    #[test]
+    fn volume_access_subcommand_parses_and_enforces_mutually_exclusive_flags() {
+        let cli_ro = Cli::try_parse_from([
+            "anymacfs",
+            "volume-access",
+            "--mount-id",
+            "m-1",
+            "--volume",
+            "UUID-A",
+            "--read-only",
+        ])
+        .unwrap();
+        let Some(Command::VolumeAccess(ref args_ro)) = cli_ro.command else {
+            panic!("expected volume-access");
+        };
+        assert_eq!(args_ro.mount_id.as_deref(), Some("m-1"));
+        assert_eq!(args_ro.volume.as_deref(), Some("UUID-A"));
+        assert!(args_ro.read_only);
+        assert!(!args_ro.read_write);
+
+        // Optional --mount-id omitted, --device alias, --api-url, --read-write, --json
+        let cli_rw = Cli::try_parse_from([
+            "anymacfs",
+            "volume-access",
+            "--device",
+            "disk3s2",
+            "--read-write",
+            "--api-url",
+            "http://127.0.0.1:8080",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Command::VolumeAccess(ref args_rw)) = cli_rw.command else {
+            panic!("expected volume-access");
+        };
+        assert_eq!(args_rw.mount_id, None);
+        assert_eq!(args_rw.volume.as_deref(), Some("disk3s2"));
+        assert!(!args_rw.read_only);
+        assert!(args_rw.read_write);
+        assert_eq!(args_rw.api_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(args_rw.json);
+
+        // Both --read-only and --read-write must be rejected as mutually exclusive.
+        assert!(Cli::try_parse_from([
+            "anymacfs",
+            "volume-access",
+            "--volume",
+            "disk3s2",
+            "--read-only",
+            "--read-write",
+        ])
+        .is_err());
+
+        // Neither --read-only nor --read-write must be rejected.
+        assert!(Cli::try_parse_from([
+            "anymacfs",
+            "volume-access",
+            "--volume",
+            "disk3s2",
+        ])
+        .is_err());
     }
 }

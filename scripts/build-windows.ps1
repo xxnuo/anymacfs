@@ -87,6 +87,29 @@ function Format-ByteSize {
     return ('{0} B' -f $Bytes)
 }
 
+function Get-LatestWriteTimeUtc {
+    param([string[]]$Paths)
+    $latest = [DateTime]::MinValue
+    foreach ($p in $Paths) {
+        if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p)) {
+            continue
+        }
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $t = (Get-Item -LiteralPath $p).LastWriteTimeUtc
+            if ($t -gt $latest) { $latest = $t }
+        }
+        elseif (Test-Path -LiteralPath $p -PathType Container) {
+            $files = @(Get-ChildItem -LiteralPath $p -File -Recurse -ErrorAction SilentlyContinue)
+            foreach ($f in $files) {
+                if ($f.LastWriteTimeUtc -gt $latest) {
+                    $latest = $f.LastWriteTimeUtc
+                }
+            }
+        }
+    }
+    return $latest
+}
+
 function Invoke-PythonPacker {
     param(
         [string]$PackScript,
@@ -238,6 +261,17 @@ if ($EmbeddedRuntime.IsPresent) {
                    "Provide -AssetsDir or set ANYMACFS_RUNTIME_BUNDLE.")
         }
 
+        $agentSrcLatest = Get-LatestWriteTimeUtc @(
+            (Combine-Path @($RepoRoot, 'crates', 'anymacfs-agent', 'src')),
+            (Combine-Path @($RepoRoot, 'crates', 'anymacfs-agent', 'Cargo.toml'))
+        )
+        $agentBinTime = (Get-Item -LiteralPath $agentBin).LastWriteTimeUtc
+        if ($agentSrcLatest -gt $agentBinTime) {
+            Write-Warning ("STALE AGENT BINARY: '$agentBin' (UTC $($agentBinTime.ToString('u'))) is older than " +
+                           "crates\anymacfs-agent\src (UTC $($agentSrcLatest.ToString('u'))). " +
+                           "Rebuild anymacfs-agent for x86_64-apple-darwin before shipping a release build!")
+        }
+
         $launchSh = Find-FirstExistingFile @(
             (Combine-Path @($AssetsDirAbs, 'guest', 'launch.sh')),
             (Combine-Path @($RepoAssetsDefault, 'guest', 'launch.sh'))
@@ -267,6 +301,17 @@ if ($EmbeddedRuntime.IsPresent) {
     else {
         $env:ANYMACFS_RUNTIME_BUNDLE = [System.IO.Path]::GetFullPath($existingBundle)
         Write-Host "[build-windows] Reusing ANYMACFS_RUNTIME_BUNDLE=$($env:ANYMACFS_RUNTIME_BUNDLE)"
+        $bundleTime = (Get-Item -LiteralPath $env:ANYMACFS_RUNTIME_BUNDLE).LastWriteTimeUtc
+        $agentSrcLatest = Get-LatestWriteTimeUtc @(
+            (Combine-Path @($RepoRoot, 'crates', 'anymacfs-agent', 'src')),
+            (Combine-Path @($RepoRoot, 'crates', 'anymacfs-agent', 'Cargo.toml'))
+        )
+        if ($agentSrcLatest -gt $bundleTime) {
+            Write-Warning ("STALE RUNTIME BUNDLE: Reused bundle '$($env:ANYMACFS_RUNTIME_BUNDLE)' " +
+                           "(UTC $($bundleTime.ToString('u'))) is older than crates\anymacfs-agent\src " +
+                           "(UTC $($agentSrcLatest.ToString('u'))). Rebuild x86_64-apple-darwin anymacfs-agent " +
+                           "and remove the cached bundle to avoid shipping a stale guest agent!")
+        }
     }
 
     if (-not (Test-Path -LiteralPath $env:ANYMACFS_RUNTIME_BUNDLE -PathType Leaf)) {
@@ -287,8 +332,22 @@ if ([string]::IsNullOrWhiteSpace($env:ANYMACFS_WEB_DIST)) {
     $env:ANYMACFS_WEB_DIST = $webDistAbs
 }
 Write-Host "[build-windows] ANYMACFS_WEB_DIST=$($env:ANYMACFS_WEB_DIST)"
-if (-not (Test-Path -LiteralPath (Join-Path -Path $env:ANYMACFS_WEB_DIST -ChildPath 'index.html') -PathType Leaf)) {
-    Write-Warning "WebUI dist index.html not found at '$($env:ANYMACFS_WEB_DIST)'. Embedded WebUI will be empty."
+$webIndexPath = Join-Path -Path $env:ANYMACFS_WEB_DIST -ChildPath 'index.html'
+if (-not (Test-Path -LiteralPath $webIndexPath -PathType Leaf)) {
+    Write-Warning ("WebUI dist index.html not found at '$($env:ANYMACFS_WEB_DIST)'. " +
+                   "Embedded WebUI will be empty; run './scripts/build-ui.sh --web-only' to build ui/dist-web before packaging.")
+}
+else {
+    $webIndexTime = (Get-Item -LiteralPath $webIndexPath).LastWriteTimeUtc
+    $uiSrcLatest = Get-LatestWriteTimeUtc @(
+        (Combine-Path @($RepoRoot, 'ui', 'src')),
+        (Combine-Path @($RepoRoot, 'ui', 'Cargo.toml'))
+    )
+    if ($uiSrcLatest -gt $webIndexTime) {
+        Write-Warning ("STALE WEBUI DIST: '$webIndexPath' (UTC $($webIndexTime.ToString('u'))) is older than " +
+                       "ui\src (UTC $($uiSrcLatest.ToString('u'))). " +
+                       "Run './scripts/build-ui.sh --web-only' to refresh ui/dist-web before packaging!")
+    }
 }
 
 # Step 3: Build console CLI binary (anymacfs-cli.exe)

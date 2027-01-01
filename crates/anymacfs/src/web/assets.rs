@@ -25,14 +25,10 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <h1>anymacfs Web 管理后端</h1>
-  <p>未检测到已构建的 <code>ui/dist-web</code> 前端资源目录（可通过 <code>ANYMACFS_WEB_DIR</code> 指定或运行 <code>./scripts/build-ui.sh</code>）。API 与 LLM 文档端点已就绪：</p>
+  <p>未检测到已构建的 <code>ui/dist-web</code> 前端资源目录（可通过 <code>ANYMACFS_WEB_DIR</code> 指定或运行 <code>./scripts/build-ui.sh --web-only</code>）。API 端点已就绪：</p>
   <div class="card">
-    <h2>API 与文档入口</h2>
+    <h2>可用 API 入口</h2>
     <ul>
-      <li><a href="/llms.txt">/llms.txt</a> — LLM 规范操作指南（纯文本 Markdown）</li>
-      <li><a href="/openapi.json">/openapi.json</a> — OpenAPI 3.1.0 Schema</li>
-      <li><a href="/api/v1/docs">/api/v1/docs</a> — 结构化操作手册与 curl 模板</li>
-      <li><a href="/api/v1/llm-guide">/api/v1/llm-guide</a> — LLM Tool-Use / Function Calling JSON 定义</li>
       <li><a href="/api/v1/health">/api/v1/health</a> — 健康检查</li>
       <li><a href="/api/v1/status">/api/v1/status</a> — 运行状态（如启用 WEB_TOKEN 需携带 Bearer Token）</li>
     </ul>
@@ -612,10 +608,19 @@ mod tests {
         assert_eq!(local_idx.status(), StatusCode::OK);
         assert!(read_body_string(local_idx).await.contains("LOCAL_DIR"));
 
-        // 3. When none exist, FALLBACK_INDEX_HTML is served
+        // 3. When none exist, FALLBACK_INDEX_HTML is served without dead links
         let fallback_idx = serve_index_with(None, false, |_| None, None);
         assert_eq!(fallback_idx.status(), StatusCode::OK);
-        assert!(read_body_string(fallback_idx).await.contains("anymacfs Web 管理后端"));
+        let fallback_body = read_body_string(fallback_idx).await;
+        assert!(fallback_body.contains("anymacfs Web 管理后端"));
+        assert!(fallback_body.contains("/api/v1/health"));
+        assert!(fallback_body.contains("/api/v1/status"));
+        for dead in ["/llms.txt", "/openapi.json", "/api/v1/docs", "/api/v1/llm-guide"] {
+            assert!(
+                !fallback_body.contains(dead),
+                "fallback HTML should not contain dead route {dead}"
+            );
+        }
 
         // 4. Real ANYMACFS_WEB_DIR env resolution check (locked)
         {

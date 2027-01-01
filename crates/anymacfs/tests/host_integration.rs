@@ -210,7 +210,7 @@ fn unix_ipc_stream_concurrent_requests_and_clean_shutdown() {
 
     let (client_sock, server_sock) = UnixStream::pair().expect("socketpair");
     let server = std::thread::spawn(move || serve_ipc_stream(engine, server_sock));
-    let client = Arc::new(IpcEngineClient::from_stream(client_sock));
+    let client = Arc::new(IpcEngineClient::from_stream(client_sock).expect("create ipc client"));
 
     // Fire 16 concurrent IPC requests from 4 threads to verify req_id multiplexing.
     let mut handles = Vec::new();
