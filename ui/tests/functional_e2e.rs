@@ -1691,7 +1691,7 @@ fn e2e_mounted_volume_can_toggle_read_only_false_locks_switch() {
 }
 
 #[test]
-fn e2e_native_engine_hides_apfs_snapshots_panel() {
+fn e2e_native_engine_allows_ro_apfs_snapshot_browse_and_disables_create() {
     let _guard = BackendGuard::acquire();
     let initial = MockServerState {
         status: WebSessionSnapshot {
@@ -1722,18 +1722,42 @@ fn e2e_native_engine_hides_apfs_snapshots_panel() {
             }],
             ..Default::default()
         },
+        snapshots: vec![ApfsSnapshotInfo {
+            name: "manual-ro-snap-1".to_owned(),
+            uuid: "SNAP-RO-1".to_owned(),
+            xid: Some(77),
+            purgeable: Some(false),
+        }],
         ..Default::default()
     };
-    let (backend, _state) = StatefulFunctionalBackend::new(initial);
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
     register_native_backend(backend);
 
     let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(680.0)));
     app.wait_for("text:NativeVol").unwrap();
     app.press("text:NativeVol >> nth=0").unwrap();
     app.wait_for("text:文件系统").unwrap();
+    app.wait_for("text:APFS 快照").unwrap();
+    app.press("text:APFS 快照").unwrap();
+    app.wait_for("text:manual-ro-snap-1").unwrap();
+    // Creating a new snapshot must be disabled under native Rust RO mode.
     assert!(
-        !app.screen().matches("text:APFS 快照").unwrap_or(false),
-        "APFS Snapshots panel must be hidden under native Rust RO driver"
+        app.press("text:创建快照").is_err(),
+        "Create Snapshot button must be disabled under native Rust RO engine"
+    );
+    app.settle();
+    assert_eq!(
+        state.lock().unwrap().snapshots.len(),
+        1,
+        "Create Snapshot must not create any snapshot under native Rust RO engine"
+    );
+    // Mounting an existing snapshot read-only works seamlessly.
+    app.press("text:只读挂载").unwrap();
+    app.settle();
+    assert_eq!(
+        state.lock().unwrap().snapshot_mount_calls,
+        vec![(Some("disk4s1".to_owned()), Some("manual-ro-snap-1".to_owned()))],
+        "Native RO engine should be able to mount existing APFS snapshots read-only"
     );
 }
 

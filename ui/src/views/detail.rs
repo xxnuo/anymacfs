@@ -3636,13 +3636,15 @@ fn apfs_snapshots_panel(
     vol_sig: Memo<MountedVolumeStatus>,
     is_ro_memo: Memo<bool>,
 ) -> AnyElement {
-    let has_snap_dev = computed(move || {
-        let v = vol_sig.get();
-        let is_native = entry_memo.with(|m| {
+    let is_native_memo = computed(move || {
+        entry_memo.with(|m| {
             m.as_ref()
                 .is_some_and(|e| is_native_engine(e.engine.as_deref()))
-        });
-        !is_native && v.fs_type.to_ascii_lowercase().contains("apfs") && !v.dev.trim().is_empty()
+        })
+    });
+    let has_snap_dev = computed(move || {
+        let v = vol_sig.get();
+        v.fs_type.to_ascii_lowercase().contains("apfs") && !v.dev.trim().is_empty()
     });
     let snaps_open = signal(false);
     let snaps = signal(Vec::<ApfsSnapshotInfo>::new());
@@ -3765,12 +3767,24 @@ fn apfs_snapshots_panel(
                                                 view().flex_1().min_w(px(160.0)).child(
                                                     wp::input()
                                                         .small()
+                                                        .disabled(move || {
+                                                            snaps_busy.get()
+                                                                || is_ro_memo.get()
+                                                                || is_native_memo.get()
+                                                        })
                                                         .placeholder(move || {
                                                             Some(SharedString::from(
-                                                                store.lang.get().pick(
-                                                                    "新快照名称",
-                                                                    "New snapshot name",
-                                                                ),
+                                                                if is_native_memo.get() {
+                                                                    store.lang.get().pick(
+                                                                        "原生只读模式不支持创建快照",
+                                                                        "Native read-only mode cannot create snapshots",
+                                                                    )
+                                                                } else {
+                                                                    store.lang.get().pick(
+                                                                        "新快照名称",
+                                                                        "New snapshot name",
+                                                                    )
+                                                                },
                                                             ))
                                                         })
                                                         .value(move || Some(new_snap_name.get()))
@@ -3780,6 +3794,7 @@ fn apfs_snapshots_panel(
                                                         .on_submit(move |_: &SharedString| {
                                                             if !snaps_busy.get_untracked()
                                                                 && !is_ro_memo.get_untracked()
+                                                                && !is_native_memo.get_untracked()
                                                                 && !new_snap_name.with_untracked(
                                                                     |n| n.trim().is_empty(),
                                                                 )
@@ -3801,6 +3816,7 @@ fn apfs_snapshots_panel(
                                                     .disabled(move || {
                                                         snaps_busy.get()
                                                             || is_ro_memo.get()
+                                                            || is_native_memo.get()
                                                             || new_snap_name
                                                                 .with(|n| n.trim().is_empty())
                                                     })
@@ -5907,6 +5923,7 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                                     store.lang.get().pick("重试离线修复", "Retry Offline Repair")
                                 })
                                     .primary()
+                                    .disabled(move || store.action_busy.get())
                                     .on_press(move || store.retry_mount_busy())
                             },
                         ))

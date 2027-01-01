@@ -4545,19 +4545,16 @@ impl MountController for LiveWebController {
         snapshot_name: String,
     ) -> BoxFuture<'_, Result<CreateSnapshotResponse, WebControllerError>> {
         Box::pin(async move {
-            let pool = match self.current_pool() {
-                Some(p) => p,
-                None => {
-                    if self.find_native_ro_session_for_device(&dev_id).is_some() {
-                        return Err(WebControllerError::BadRequest(
-                            "当前挂载使用原生只读引擎，不支持创建快照；如需创建快照请切换至 macOS 虚拟机读写模式".to_string(),
-                        ));
-                    }
-                    return Err(WebControllerError::ServiceUnavailable(
-                        "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
-                    ));
-                }
-            };
+            if self.find_native_ro_session_for_device(&dev_id).is_some() {
+                return Err(WebControllerError::BadRequest(
+                    "当前挂载使用原生只读引擎，不支持创建快照；如需创建快照请切换至 macOS 虚拟机读写模式".to_string(),
+                ));
+            }
+            let pool = self.current_pool().ok_or_else(|| {
+                WebControllerError::ServiceUnavailable(
+                    "macOS Recovery 虚拟机未运行，无法创建 APFS 快照".to_string(),
+                )
+            })?;
 
             // Best-effort flush guest UBC before snapping.
             let _ = pool.sync_all().await;
@@ -5177,10 +5174,10 @@ impl MountController for LiveWebController {
             )
             .await;
             let mut guest_unmount_err: Option<String> = None;
-            if let Some(did) = disk_id {
+            if let Some(ref did) = disk_id {
                 let um_req = UnmountDiskRequest {
-                    disk_id: did,
-                    vol_ids,
+                    disk_id: did.clone(),
+                    vol_ids: vol_ids.clone(),
                     force: false,
                     eject: false,
                 };
@@ -5232,6 +5229,51 @@ impl MountController for LiveWebController {
                 };
 
             // 5.5 Clean up old session resources (keeping shared VM alive) and remount automatically.
+            // Safety guard: if guest unmount failed above, never hot-unplug a still-mounted macOS
+            // volume via `detach_and_clear_slot`. Retry forced guest unmount first; if it still
+            // fails, keep the slot attached and surface the error clearly instead of yanking disk.
+            if let Some(ref um_err) = guest_unmount_err {
+                let mut forced_ok = false;
+                if let Some(ref did) = disk_id {
+                    if !vol_ids.is_empty() {
+                        let _ = tokio::time::timeout(
+                            GUEST_SYNC_TIMEOUT,
+                            pool.sync_volumes(&vol_ids),
+                        )
+                        .await;
+                    }
+                    let force_req = UnmountDiskRequest {
+                        disk_id: did.clone(),
+                        vol_ids: vol_ids.clone(),
+                        force: true,
+                        eject: false,
+                    };
+                    if let Ok(Ok(resp)) =
+                        tokio::time::timeout(GUEST_UNMOUNT_TIMEOUT, pool.unmount_disk(&force_req))
+                            .await
+                    {
+                        warnings.extend(resp.warnings);
+                        forced_ok = true;
+                    }
+                }
+                if !forced_ok {
+                    let msg = format!(
+                        "{um_err}；强制卸载也未成功，为防止元数据损坏已保留虚拟磁盘连接，请手动安全弹出或重启服务后重试"
+                    );
+                    {
+                        let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                        e.phase = SessionPhase::Error;
+                        e.stage = None;
+                        e.stage_detail = None;
+                        e.stage_pct = None;
+                        e.error = Some(msg.clone());
+                    }
+                    self.sync_snapshot_from_sessions().await;
+                    drop(um_guard);
+                    return Err(WebControllerError::Conflict(msg));
+                }
+            }
+
             self.set_session_stage(
                 &session,
                 "fsck_remounting",

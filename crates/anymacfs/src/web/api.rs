@@ -1333,7 +1333,8 @@ async fn probe_single_volume_timemachine(
 
     let scan_root = vol_root.clone();
     let scan_res = tokio::task::spawn_blocking(move || {
-        let has_dir = scan_root.join("Backups.backupdb").is_dir();
+        let has_dir = std::fs::symlink_metadata(scan_root.join("Backups.backupdb"))
+            .is_ok_and(|m| m.is_dir());
         if !has_dir {
             return (false, Vec::new(), Vec::new());
         }
@@ -1487,7 +1488,8 @@ pub async fn get_timemachine_timeline(
     if volumes.is_empty() {
         let scan_root = entry_mp.clone();
         let scan_res = tokio::task::spawn_blocking(move || {
-            let has_dir = scan_root.join("Backups.backupdb").is_dir();
+            let has_dir = std::fs::symlink_metadata(scan_root.join("Backups.backupdb"))
+                .is_ok_and(|m| m.is_dir());
             if !has_dir {
                 return (false, Vec::new(), Vec::new());
             }
