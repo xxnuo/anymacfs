@@ -1,9 +1,63 @@
 use nsh_core::prelude::*;
-use nsh_wpui::{self as wp, BadgeVariant, tokens};
+use nsh_wpui::{self as wp, BadgeVariant, ButtonVariant, tokens};
 
-use crate::{i18n::Lang, state::AppStore};
+use crate::{backend::BackendMode, i18n::Lang, state::AppStore};
 
 pub const IDLE_PRESETS: [u64; 5] = [60, 300, 900, 1800, 0];
+
+#[cfg(target_os = "windows")]
+const SERVICE_START_CMD: &str = "sc start AnyMacFS";
+#[cfg(not(target_os = "windows"))]
+const SERVICE_START_CMD: &str = "sudo systemctl start anymacfs-daemon";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelFilter {
+    All,
+    WarnError,
+}
+
+pub fn is_warn_or_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let has_level_token = upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        matches!(tok, "WARN" | "WARNING" | "ERROR" | "ERR" | "FATAL" | "PANIC")
+    });
+    if has_level_token {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("error=")
+        || lower.contains("failed")
+        || trimmed.contains("警告")
+        || trimmed.contains("错误")
+        || trimmed.contains("失败")
+        || trimmed.contains("异常")
+        || trimmed.contains("拒绝")
+}
+
+pub fn filter_logs(lines: &[String], keyword: &str) -> Vec<String> {
+    filter_logs_with_level(lines, keyword, LogLevelFilter::All)
+}
+
+pub fn filter_logs_with_level(
+    lines: &[String],
+    keyword: &str,
+    level: LogLevelFilter,
+) -> Vec<String> {
+    let k = keyword.trim().to_lowercase();
+    lines
+        .iter()
+        .filter(|l| match level {
+            LogLevelFilter::All => true,
+            LogLevelFilter::WarnError => is_warn_or_error_line(l),
+        })
+        .filter(|l| k.is_empty() || l.to_lowercase().contains(&k))
+        .cloned()
+        .collect()
+}
 
 pub fn idle_preset_label(secs: u64, lang: Lang) -> &'static str {
     match (lang, secs) {
@@ -39,18 +93,6 @@ pub fn idle_label_lang(secs: u64, lang: Lang) -> String {
 
 pub fn idle_label(secs: u64) -> String {
     idle_label_lang(secs, Lang::Zh)
-}
-
-pub fn filter_logs(lines: &[String], keyword: &str) -> Vec<String> {
-    let k = keyword.trim().to_lowercase();
-    if k.is_empty() {
-        return lines.to_vec();
-    }
-    lines
-        .iter()
-        .filter(|l| l.to_lowercase().contains(&k))
-        .cloned()
-        .collect()
 }
 
 pub fn settings_view(store: AppStore) -> AnyElement {
@@ -104,6 +146,7 @@ pub fn settings_view(store: AppStore) -> AnyElement {
                         .flex_col()
                         .p(px(tokens::SPACE_6))
                         .gap(px(tokens::SPACE_4))
+                        .child(service_connection_section(store))
                         .child(idle_memory_section(store))
                         .child(engine_section(store))
                         .child(hotplug_section(store))
@@ -131,6 +174,230 @@ fn section_card(
         )
         .child(wp::card_content().child(content))
         .into_element()
+}
+
+fn service_connection_section(store: AppStore) -> AnyElement {
+    let has_access_denied = computed(move || {
+        store
+            .disks
+            .with(|d| d.disks.iter().any(|disk| disk.access_denied))
+    });
+    let is_limited = computed(move || {
+        let mode = store.backend_mode.get();
+        let uid = store.status.with(|s| s.effective_uid);
+        mode == BackendMode::InProcess && (uid != 0 || has_access_denied.get())
+    });
+
+    section_card(
+        move || {
+            store
+                .lang
+                .get()
+                .pick("后台服务与连接状态", "Background Service & Connection")
+        },
+        move || {
+            store.lang.get().pick(
+                "查看当前与特权后台守护服务或远程 API 的连接模式与权限状态。",
+                "Inspect the active connection mode and privilege level for the background service or remote API.",
+            )
+        },
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(tokens::SPACE_3))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::SPACE_3))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(tokens::SPACE_2))
+                            .child(wp::caption(move || {
+                                store.lang.get().pick("连接模式", "Connection Mode")
+                            }))
+                            .child(
+                                wp::badge(move || {
+                                    let lang = store.lang.get();
+                                    match store.backend_mode.get() {
+                                        BackendMode::Daemon => lang.pick(
+                                            "特权后台守护服务",
+                                            "Privileged Background Service",
+                                        ),
+                                        BackendMode::InProcess => {
+                                            lang.pick("本地兼容引擎", "Local Compatibility Engine")
+                                        }
+                                        BackendMode::Http => {
+                                            lang.pick("远程 Web API", "Remote Web API")
+                                        }
+                                    }
+                                })
+                                .preserve_case(true)
+                                .variant(move || match store.backend_mode.get() {
+                                    BackendMode::Daemon => BadgeVariant::Success,
+                                    BackendMode::InProcess => BadgeVariant::Warning,
+                                    BackendMode::Http => {
+                                        if store.connected.get() {
+                                            BadgeVariant::Info
+                                        } else {
+                                            BadgeVariant::Danger
+                                        }
+                                    }
+                                }),
+                            )
+                            .child(
+                                wp::badge(move || {
+                                    let lang = store.lang.get();
+                                    match store.backend_mode.get() {
+                                        BackendMode::Daemon => lang.pick("已连接 · 特权就绪", "Connected · Privileged"),
+                                        BackendMode::InProcess => {
+                                            if is_limited.get() {
+                                                lang.pick("权限受限", "Limited Privileges")
+                                            } else {
+                                                lang.pick("本地特权模式", "Local Privileged")
+                                            }
+                                        }
+                                        BackendMode::Http => {
+                                            if store.auth_unauthorized.get() {
+                                                lang.pick("待令牌认证", "Auth Required")
+                                            } else if store.connected.get() {
+                                                lang.pick("API 已连接", "API Connected")
+                                            } else {
+                                                lang.pick("API 离线", "API Offline")
+                                            }
+                                        }
+                                    }
+                                })
+                                .preserve_case(true)
+                                .variant(move || match store.backend_mode.get() {
+                                    BackendMode::Daemon => BadgeVariant::Success,
+                                    BackendMode::InProcess => {
+                                        if is_limited.get() {
+                                            BadgeVariant::Warning
+                                        } else {
+                                            BadgeVariant::Success
+                                        }
+                                    }
+                                    BackendMode::Http => {
+                                        if store.auth_unauthorized.get() {
+                                            BadgeVariant::Warning
+                                        } else if store.connected.get() {
+                                            BadgeVariant::Success
+                                        } else {
+                                            BadgeVariant::Danger
+                                        }
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(tokens::SPACE_2))
+                            .child(when(
+                                move || {
+                                    store.backend_mode.get() != BackendMode::Http
+                                        && store.is_direct_backend()
+                                },
+                                move || {
+                                    wp::button(move || {
+                                        let lang = store.lang.get();
+                                        if store.reconnecting_daemon.get() {
+                                            lang.pick("正在重连...", "Reconnecting...")
+                                        } else {
+                                            lang.pick("重连后台服务", "Reconnect Service")
+                                        }
+                                    })
+                                    .variant(move || {
+                                        if store.backend_mode.get() == BackendMode::InProcess
+                                            || has_access_denied.get()
+                                        {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        }
+                                    })
+                                    .small()
+                                    .disabled(move || store.reconnecting_daemon.get())
+                                    .on_press(move || store.reconnect_daemon())
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    store.backend_mode.get() == BackendMode::InProcess
+                                        && store.is_direct_backend()
+                                },
+                                move || {
+                                    wp::button(move || {
+                                        store
+                                            .lang
+                                            .get()
+                                            .pick("复制服务启动命令", "Copy Service Command")
+                                    })
+                                    .secondary()
+                                    .small()
+                                    .on_press(move || {
+                                        let label = store
+                                            .lang
+                                            .get_untracked()
+                                            .pick("服务启动命令", "service command");
+                                        store.copy_text(SERVICE_START_CMD, label)
+                                    })
+                                },
+                            ))
+                            .child(
+                                wp::button(move || {
+                                    store.lang.get().pick("刷新状态", "Refresh Status")
+                                })
+                                .secondary()
+                                .small()
+                                .disabled(move || store.refreshing.get())
+                                .on_press(move || store.refresh_all()),
+                            ),
+                    ),
+            )
+            .child(wp::caption(move || {
+                let lang = store.lang.get();
+                match store.backend_mode.get() {
+                    BackendMode::Daemon => lang
+                        .pick(
+                            "已连接系统特权后台守护服务，支持物理外置磁盘与镜像文件全功能挂载。",
+                            "Connected to the privileged background service with full physical drive and disk image support.",
+                        )
+                        .to_owned(),
+                    BackendMode::InProcess => {
+                        if is_limited.get() {
+                            lang.pick(
+                                "当前以本地兼容引擎运行，无特权访问物理块设备；启动后台守护服务后点击“重连后台服务”即可无重启切换。",
+                                "Running in local compatibility mode without raw block-device privileges. Start the background service and click Reconnect Service to switch without restarting.",
+                            )
+                            .to_owned()
+                        } else {
+                            lang.pick(
+                                "当前以本地内嵌引擎运行，可随时重连后台守护服务。",
+                                "Running with the embedded local engine. You can reconnect to the background service anytime.",
+                            )
+                            .to_owned()
+                        }
+                    }
+                    BackendMode::Http => {
+                        let base = store.api.api_base.get();
+                        if lang.is_zh() {
+                            format!("远程 API 地址: {base}")
+                        } else {
+                            format!("Remote API endpoint: {base}")
+                        }
+                    }
+                }
+            })),
+    )
 }
 
 fn idle_memory_section(store: AppStore) -> AnyElement {
@@ -347,16 +614,21 @@ fn hotplug_section(store: AppStore) -> AnyElement {
             false,
             move || store.lang.get().pick("已开启", "On"),
             move || store.lang.get().pick("已关闭", "Off"),
-            move |v| store.hotplug_prompt_enabled.set(v),
+            move |v| store.set_hotplug_prompt_enabled(v),
         ),
     )
 }
 
 fn logs_section(store: AppStore) -> AnyElement {
-    let lines = signal(Vec::<String>::new());
+    let lines = signal(store.cached_logs.get_untracked());
     let filter = signal(SharedString::default());
+    let level_filter = signal(LogLevelFilter::All);
     let loading = signal(false);
-    let filtered = computed(move || lines.with(|l| filter_logs(l, &filter.get())));
+    let filtered = computed(move || {
+        let lvl = level_filter.get();
+        let kw = filter.get();
+        lines.with(|l| filter_logs_with_level(l, &kw, lvl))
+    });
 
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive_cleanup = std::sync::Arc::clone(&alive);
@@ -369,6 +641,7 @@ fn logs_section(store: AppStore) -> AnyElement {
             spawn(async move {
                 match store.api.get_logs(300).await {
                     Ok(resp) => {
+                        let _ = store.cached_logs.try_set(resp.lines.clone());
                         let _ = lines.try_set(resp.lines);
                     }
                     Err(err) => {
@@ -392,6 +665,7 @@ fn logs_section(store: AppStore) -> AnyElement {
                 if !alive.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
+                let _ = store.cached_logs.try_set(resp.lines.clone());
                 let _ = lines.try_set(resp.lines);
             }
         }
@@ -401,8 +675,8 @@ fn logs_section(store: AppStore) -> AnyElement {
         move || store.lang.get().pick("运行日志", "Runtime Logs"),
         move || {
             store.lang.get().pick(
-                "最近 300 行后端运行日志（已脱敏）。",
-                "Last 300 sanitized backend log lines.",
+                "最近 300 行后端运行日志（已脱敏），支持按级别/关键字筛选与一键复制诊断报告。",
+                "Last 300 sanitized backend log lines with level/keyword filters and one-click diagnostics copy.",
             )
         },
         view()
@@ -416,7 +690,36 @@ fn logs_section(store: AppStore) -> AnyElement {
                     .items_center()
                     .gap(px(tokens::SPACE_2))
                     .child(
-                        view().flex_1().min_w(px(200.0)).child(
+                        wp::button(move || store.lang.get().pick("全部", "All"))
+                            .small()
+                            .variant(move || {
+                                if level_filter.get() == LogLevelFilter::All {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                }
+                            })
+                            .on_press(move || level_filter.set(LogLevelFilter::All)),
+                    )
+                    .child(
+                        wp::button(move || {
+                            store
+                                .lang
+                                .get()
+                                .pick("仅警告与错误", "Warn & Error")
+                        })
+                        .small()
+                        .variant(move || {
+                            if level_filter.get() == LogLevelFilter::WarnError {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            }
+                        })
+                        .on_press(move || level_filter.set(LogLevelFilter::WarnError)),
+                    )
+                    .child(
+                        view().flex_1().min_w(px(180.0)).child(
                             wp::input()
                                 .small()
                                 .placeholder(move || {
@@ -428,6 +731,15 @@ fn logs_section(store: AppStore) -> AnyElement {
                                 .on_change(move |v: &SharedString| filter.set(v.clone())),
                         ),
                     )
+                    .child(when(
+                        move || !filter.get().trim().is_empty(),
+                        move || {
+                            wp::button(move || store.lang.get().pick("清空", "Clear"))
+                                .ghost()
+                                .small()
+                                .on_press(move || filter.set(SharedString::default()))
+                        },
+                    ))
                     .child(
                         wp::button(move || store.lang.get().pick("刷新日志", "Refresh Logs"))
                             .secondary()
@@ -443,6 +755,24 @@ fn logs_section(store: AppStore) -> AnyElement {
                                 let label = store.lang.get_untracked().pick("日志", "logs");
                                 store.copy_text(filtered.get_untracked().join("\n"), label)
                             }),
+                    )
+                    .child(
+                        wp::button(move || {
+                            store
+                                .lang
+                                .get()
+                                .pick("复制诊断报告", "Copy Diagnostics")
+                        })
+                        .secondary()
+                        .small()
+                        .on_press(move || {
+                            let label = store
+                                .lang
+                                .get_untracked()
+                                .pick("诊断报告", "diagnostics report");
+                            let report = store.build_diagnostics_report();
+                            store.copy_text(report, label)
+                        }),
                     ),
             )
             .child(
@@ -539,4 +869,31 @@ fn web_auth_section(store: AppStore) -> AnyElement {
         },
     )
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_level_and_keyword_filtering_rules() {
+        let lines = vec![
+            "INFO AnyMacFS engine ready".to_owned(),
+            "WARN Slow disk response on /dev/sdb".to_owned(),
+            "ERROR Mount failed: permission denied".to_owned(),
+            "挂载失败 [m-1]: 权限不足".to_owned(),
+            "DEBUG heartbeat ok".to_owned(),
+        ];
+
+        assert_eq!(
+            filter_logs_with_level(&lines, "", LogLevelFilter::All).len(),
+            5
+        );
+        let warn_err = filter_logs_with_level(&lines, "", LogLevelFilter::WarnError);
+        assert_eq!(warn_err.len(), 3);
+        assert!(warn_err.iter().all(|l| !l.starts_with("INFO") && !l.starts_with("DEBUG")));
+
+        let combined = filter_logs_with_level(&lines, "permission", LogLevelFilter::WarnError);
+        assert_eq!(combined, vec!["ERROR Mount failed: permission denied"]);
+    }
 }

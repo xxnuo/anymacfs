@@ -600,6 +600,27 @@ pub struct IdleSettingsResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PreferencesResponse {
+    pub ok: bool,
+    pub idle_timeout_secs: Option<u64>,
+    pub default_read_only: Option<bool>,
+    #[serde(default)]
+    pub read_only_volumes_by_target: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatePreferencesRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_read_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_volumes_by_target: Option<std::collections::BTreeMap<String, Vec<String>>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UsageCommandItem {
     pub label_zh: String,
     pub label_en: String,

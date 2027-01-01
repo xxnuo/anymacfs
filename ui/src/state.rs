@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -9,11 +9,12 @@ use nsh_wpui::{self as wp, ThemeMode};
 use crate::{
     api::{ApiClient, ApiError},
     i18n::{self, Lang},
+    prefs::UiPreferences,
     types::{
         BusyProcessInfo, DiskListResult, EngineMode, HostDiskInfo, HostMountConflictItem,
         HostPartitionInfo, HotplugPromptEvent, MountRequest, MountedDiskEntry,
         MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase, SetVolumeAccessRequest,
-        UnmountRequest, WebSessionSnapshot, is_native_engine,
+        UnmountRequest, UpdatePreferencesRequest, WebSessionSnapshot, is_native_engine,
     },
 };
 
@@ -45,6 +46,14 @@ impl ThemePreference {
             Self::System => Self::Light,
             Self::Light => Self::Dark,
             Self::Dark => Self::System,
+        }
+    }
+
+    pub const fn as_pref_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
         }
     }
 }
@@ -260,6 +269,10 @@ pub struct AppStore {
     pub idle_timeout_override: Signal<Option<u64>>,
     pub engine_mode_override: Signal<Option<EngineMode>>,
     pub default_mount_ro_override: Signal<Option<bool>>,
+    pub local_default_ro_explicit: Signal<bool>,
+    pub persisted_ro_volumes_by_target: Signal<BTreeMap<String, Vec<String>>>,
+    pub cached_logs: Signal<Vec<String>>,
+    pub prefs_synced: Signal<bool>,
     pub poll_seq: Signal<u64>,
     pub last_applied_poll_seq: Signal<u64>,
 }
@@ -270,6 +283,18 @@ impl AppStore {
         let initial_backend_mode = crate::backend::native_backend()
             .map(|b| b.backend_mode())
             .unwrap_or(crate::backend::BackendMode::Http);
+        let prefs = crate::prefs::load_prefs();
+        let initial_lang = prefs.parse_lang().unwrap_or_else(Lang::detect_initial);
+        let initial_theme = prefs.parse_theme().unwrap_or(ThemePreference::System);
+        let initial_hotplug = prefs.hotplug_alerts_enabled.unwrap_or(true);
+        let initial_default_ro = prefs.default_mount_read_only;
+        let initial_engine_override = initial_default_ro.map(|ro| {
+            if ro {
+                EngineMode::Auto
+            } else {
+                EngineMode::Vm
+            }
+        });
         Self {
             root_owner: Owner::current(),
             api,
@@ -285,16 +310,16 @@ impl AppStore {
             selected_item: signal(None),
             main_window_open: signal(!crate::backend::startup_minimized()),
             tray_popup_open: signal(false),
-            hotplug_prompt_enabled: signal(true),
+            hotplug_prompt_enabled: signal(initial_hotplug),
             dismissed_hotplug_seq: signal(0),
             last_notified_hotplug_seq: signal(0),
-            theme_pref: signal(ThemePreference::System),
+            theme_pref: signal(initial_theme),
             theme_mode: signal(if untracked(dark) {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
             }),
-            lang: signal(Lang::detect_initial()),
+            lang: signal(initial_lang),
             confirm_modal: signal(None),
             busy_modal: signal(None),
             host_conflict_modal: signal(None),
@@ -312,18 +337,37 @@ impl AppStore {
             backend_mode: signal(initial_backend_mode),
             reconnecting_daemon: signal(false),
             image_path_input: signal(SharedString::default()),
-            image_ro: signal(true),
+            image_ro: signal(initial_default_ro.unwrap_or(true)),
             images_expanded: signal(false),
             system_disks_expanded: signal(false),
             system_disks_unlocked: signal(HashSet::new()),
             refreshing: signal(false),
             quitting: signal(false),
             idle_timeout_override: signal(None),
-            engine_mode_override: signal(None),
-            default_mount_ro_override: signal(None),
+            engine_mode_override: signal(initial_engine_override),
+            default_mount_ro_override: signal(initial_default_ro),
+            local_default_ro_explicit: signal(initial_default_ro.is_some()),
+            persisted_ro_volumes_by_target: signal(BTreeMap::new()),
+            cached_logs: signal(Vec::new()),
+            prefs_synced: signal(false),
             poll_seq: signal(0),
             last_applied_poll_seq: signal(0),
         }
+    }
+
+    pub fn persist_ui_prefs(self) {
+        let prefs = UiPreferences {
+            lang: Some(self.lang.get_untracked().as_pref_str().to_owned()),
+            theme: Some(self.theme_pref.get_untracked().as_pref_str().to_owned()),
+            default_mount_read_only: self.default_mount_ro_override.get_untracked(),
+            hotplug_alerts_enabled: Some(self.hotplug_prompt_enabled.get_untracked()),
+        };
+        crate::prefs::save_prefs(&prefs);
+    }
+
+    pub fn set_hotplug_prompt_enabled(self, enabled: bool) {
+        self.hotplug_prompt_enabled.set(enabled);
+        self.persist_ui_prefs();
     }
 
     pub fn default_mount_read_only(self) -> bool {
@@ -346,10 +390,22 @@ impl AppStore {
 
     pub fn set_default_mount_read_only(self, ro: bool) {
         self.default_mount_ro_override.set(Some(ro));
+        self.local_default_ro_explicit.set(true);
         self.engine_mode_override
             .set(Some(if ro { EngineMode::Auto } else { EngineMode::Vm }));
         if !is_readonly_image_extension(self.image_path_input.get_untracked().as_ref()) {
             self.image_ro.set(ro);
+        }
+        self.persist_ui_prefs();
+        if self.is_direct_backend() || self.connected.get_untracked() {
+            let store = self;
+            store.spawn_root(async move {
+                let req = UpdatePreferencesRequest {
+                    default_read_only: Some(ro),
+                    ..Default::default()
+                };
+                let _ = store.api.post_preferences(&req).await;
+            });
         }
     }
 
@@ -362,9 +418,11 @@ impl AppStore {
     }
 
     pub fn set_engine_mode(self, mode: EngineMode) {
+        let ro = mode != EngineMode::Vm;
         self.engine_mode_override.set(Some(mode));
-        self.default_mount_ro_override
-            .set(Some(mode != EngineMode::Vm));
+        self.default_mount_ro_override.set(Some(ro));
+        self.local_default_ro_explicit.set(true);
+        self.persist_ui_prefs();
     }
 
     pub fn is_web(self) -> bool {
@@ -550,6 +608,7 @@ impl AppStore {
     pub fn toggle_lang(self) {
         let next = self.lang.get_untracked().toggle();
         self.lang.set(next);
+        self.persist_ui_prefs();
     }
 
     fn push_notice(
@@ -642,6 +701,139 @@ impl AppStore {
     pub fn toggle_theme(self) {
         let next = self.theme_pref.get_untracked().next();
         self.theme_pref.set(next);
+        self.persist_ui_prefs();
+    }
+
+    pub fn build_diagnostics_report(&self) -> String {
+        let logs = self.cached_logs.get_untracked();
+        self.build_diagnostics_report_with_logs(&logs)
+    }
+
+    pub fn build_diagnostics_report_with_logs(&self, recent_logs: &[String]) -> String {
+        let status = self.status.get_untracked();
+        let res = self.resources.get_untracked();
+        let disks = self.disks.get_untracked();
+        let mode = self.backend_mode.get_untracked();
+        let connected = self.connected.get_untracked();
+        let auth_unauth = self.auth_unauthorized.get_untracked();
+        let conn_err = self.conn_error.get_untracked();
+        let idle_timeout = self
+            .idle_timeout_override
+            .get_untracked()
+            .unwrap_or(status.idle_timeout_secs);
+        let default_ro = self
+            .default_mount_ro_override
+            .get_untracked()
+            .unwrap_or_else(|| {
+                !matches!(
+                    status
+                        .default_engine
+                        .as_deref()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("vm")
+                )
+            });
+
+        let mode_str = match mode {
+            crate::backend::BackendMode::Daemon => "Daemon (Privileged Background Service)",
+            crate::backend::BackendMode::InProcess => "InProcess (Local Compatibility Engine)",
+            crate::backend::BackendMode::Http => "Http (Remote Web API)",
+        };
+        let conn_str = if auth_unauth {
+            "Unauthorized (WEB_TOKEN required)"
+        } else if connected {
+            "Connected"
+        } else {
+            "Offline"
+        };
+        let runtime_mode = if status.runtime_mode.trim().is_empty() {
+            "unknown"
+        } else {
+            status.runtime_mode.as_str()
+        };
+        let access_denied_count = disks.disks.iter().filter(|d| d.access_denied).count();
+
+        let mut out = String::new();
+        out.push_str("=== AnyMacFS Diagnostics Report ===\n");
+        out.push_str(&format!("App Version: {}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("Connection Mode: {mode_str}\n"));
+        out.push_str(&format!("Connection Status: {conn_str}\n"));
+        if let Some(err) = conn_err {
+            out.push_str(&format!("Last Connection Error: {err}\n"));
+        }
+        out.push_str(&format!("Runtime Mode: {runtime_mode}\n"));
+        out.push_str(&format!(
+            "Privileged Backend: {}\n",
+            mode == crate::backend::BackendMode::Daemon || status.effective_uid == 0
+        ));
+        out.push_str(&format!("Hardware Acceleration (KVM/WHPX): {}\n", status.kvm_available));
+        out.push_str(&format!("Idle Timeout (secs): {idle_timeout}\n"));
+        out.push_str(&format!(
+            "Default Mount Mode: {}\n",
+            if default_ro { "Read-Only" } else { "Read-Write" }
+        ));
+        out.push_str(&format!(
+            "Resources: vm_running={}, cpu={:.1}%, rss={} / {}\n",
+            res.vm_running,
+            res.cpu_pct_x10 as f32 / 10.0,
+            crate::types::format_bytes(res.memory_rss_bytes),
+            crate::types::format_bytes(res.memory_total_bytes),
+        ));
+        out.push_str(&format!(
+            "Host Disks Detected: {} (access_denied={})\n",
+            disks.disks.len(),
+            access_denied_count
+        ));
+
+        let mounts = &status.mounts;
+        out.push_str(&format!("\n--- Mounted Drives ({}) ---\n", mounts.len()));
+        if mounts.is_empty() {
+            out.push_str("(none)\n");
+        } else {
+            for m in mounts {
+                let eng = m.engine.as_deref().unwrap_or("unknown");
+                let access = if m.read_only { "RO" } else { "RW" };
+                out.push_str(&format!(
+                    "- [{}] {} | target={} | mount_point={} | phase={:?} | engine={} | mode={}\n",
+                    m.mount_id, m.display_name, m.target, m.mount_point, m.phase, eng, access
+                ));
+                if let Some(ref snap) = m.active_snapshot {
+                    out.push_str(&format!("    active_snapshot={snap}\n"));
+                }
+                if let Some(ref err) = m.error {
+                    out.push_str(&format!("    error={err}\n"));
+                }
+                for v in &m.volumes {
+                    let v_mode = if v.read_only { "RO" } else { "RW" };
+                    out.push_str(&format!(
+                        "    * vol#{} {} ({}) fs={} mode={} locked={} path={}\n",
+                        v.vol_id,
+                        v.name,
+                        v.dev,
+                        v.fs_type,
+                        v_mode,
+                        v.locked,
+                        v.mount_point
+                            .as_deref()
+                            .unwrap_or(v.mount_subpath.as_str()),
+                    ));
+                }
+            }
+        }
+
+        let tail_start = recent_logs.len().saturating_sub(80);
+        let tail = &recent_logs[tail_start..];
+        out.push_str(&format!("\n--- Recent Logs (last {}) ---\n", tail.len()));
+        if tail.is_empty() {
+            out.push_str("(none)\n");
+        } else {
+            for line in tail {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     pub fn open_settings(self) {
@@ -1371,6 +1563,28 @@ impl AppStore {
         }
     }
 
+    async fn fetch_preferences_only(self) {
+        if let Ok(prefs) = self.api.get_preferences().await {
+            self.persisted_ro_volumes_by_target
+                .set(prefs.read_only_volumes_by_target);
+            if !self.local_default_ro_explicit.get_untracked()
+                && self.default_mount_ro_override.get_untracked().is_none()
+                && let Some(ro) = prefs.default_read_only
+            {
+                self.default_mount_ro_override.set(Some(ro));
+                self.engine_mode_override.set(Some(if ro {
+                    EngineMode::Auto
+                } else {
+                    EngineMode::Vm
+                }));
+                if !is_readonly_image_extension(self.image_path_input.get_untracked().as_ref()) {
+                    self.image_ro.set(ro);
+                }
+            }
+            self.prefs_synced.set(true);
+        }
+    }
+
     fn next_poll_seq(self) -> u64 {
         let next = self.poll_seq.get_untracked().wrapping_add(1);
         self.poll_seq.set(next);
@@ -1505,6 +1719,9 @@ impl AppStore {
         }
         if fetch_disks {
             self.fetch_disks_only().await;
+            self.fetch_preferences_only().await;
+        } else if !self.prefs_synced.get_untracked() {
+            self.fetch_preferences_only().await;
         }
     }
 
@@ -2482,6 +2699,48 @@ mod tests {
                 guest_disks: None,
             });
             assert!(store.preferred_ro_for_hotplug("/dev/sdz"));
+
+            // 10. Diagnostics report includes version, connection mode, idle timeout, mounts, and last <= 80 logs.
+            store.backend_mode.set(crate::backend::BackendMode::Daemon);
+            store.connected.set(true);
+            store.status.update(|s| {
+                s.runtime_mode = "native".into();
+                s.idle_timeout_secs = 900;
+                s.mounts = vec![MountedDiskEntry {
+                    mount_id: "m-diag".into(),
+                    display_name: "DiagDisk".into(),
+                    target: "/dev/sdb".into(),
+                    mount_point: "/mnt/diag".into(),
+                    phase: SessionPhase::Mounted,
+                    engine: Some("vm".into()),
+                    read_only: false,
+                    volumes: vec![MountedVolumeStatus {
+                        vol_id: 1,
+                        name: "DiagVol".into(),
+                        dev: "disk4s1".into(),
+                        fs_type: "apfs".into(),
+                        read_only: false,
+                        mount_subpath: "/mnt/diag/DiagVol".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }];
+            });
+            let many_logs: Vec<String> = (1..=95)
+                .map(|i| format!("INFO log-line-{i}"))
+                .collect();
+            store.cached_logs.set(many_logs);
+            let report = store.build_diagnostics_report();
+            assert!(report.contains("AnyMacFS Diagnostics Report"));
+            assert!(report.contains("Daemon (Privileged Background Service)"));
+            assert!(report.contains("Runtime Mode: native"));
+            assert!(report.contains("Idle Timeout (secs): 900"));
+            assert!(report.contains("DiagDisk"));
+            assert!(report.contains("DiagVol"));
+            assert!(report.contains("Recent Logs (last 80)"));
+            assert!(!report.contains("log-line-15\n"));
+            assert!(report.contains("log-line-16"));
+            assert!(report.contains("log-line-95"));
 
             view().child(text("state-tests-ok"))
         }

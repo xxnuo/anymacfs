@@ -106,6 +106,9 @@ struct MockServerState {
     reconnect_succeeds: bool,
     reconnect_calls: usize,
     reconnected_to_daemon: bool,
+    logs: Vec<String>,
+    pref_default_read_only: Option<bool>,
+    pref_ro_volumes_by_target: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 struct StatefulFunctionalBackend {
@@ -156,9 +159,42 @@ impl NativeBackend for StatefulFunctionalBackend {
         }
 
         if method == "GET" && path_and_query.starts_with("/api/v1/logs") {
+            let lines = if st.logs.is_empty() {
+                vec!["INFO functional ui test ready".to_owned()]
+            } else {
+                st.logs.clone()
+            };
+            return Ok(json_reply(200, json!({ "lines": lines })));
+        }
+
+        if method == "GET" && path_and_query == "/api/v1/settings/preferences" {
             return Ok(json_reply(
                 200,
-                json!({ "lines": ["INFO functional ui test ready"] }),
+                json!({
+                    "ok": true,
+                    "idle_timeout_secs": st.status.idle_timeout_secs,
+                    "default_read_only": st.pref_default_read_only,
+                    "read_only_volumes_by_target": st.pref_ro_volumes_by_target,
+                }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/settings/preferences" {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(secs) = req["idle_timeout_secs"].as_u64() {
+                st.status.idle_timeout_secs = secs;
+            }
+            if let Some(ro) = req["default_read_only"].as_bool() {
+                st.pref_default_read_only = Some(ro);
+            }
+            return Ok(json_reply(
+                200,
+                json!({
+                    "ok": true,
+                    "idle_timeout_secs": st.status.idle_timeout_secs,
+                    "default_read_only": st.pref_default_read_only,
+                    "read_only_volumes_by_target": st.pref_ro_volumes_by_target,
+                }),
             ));
         }
 
@@ -1670,4 +1706,77 @@ fn tray_popup_title_matcher_accepts_zh_and_en() {
     assert!(anymacfs_ui::tray::is_tray_popup_title("AnyMacFS 快捷面板"));
     assert!(anymacfs_ui::tray::is_tray_popup_title("AnyMacFS Quick Panel"));
     assert!(!anymacfs_ui::tray::is_tray_popup_title("AnyMacFS"));
+}
+
+#[test]
+fn e2e_settings_service_status_card_log_filters_and_diagnostics_copy() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        reconnect_succeeds: true,
+        logs: vec![
+            "INFO engine booted cleanly".to_owned(),
+            "WARN high latency on /dev/sdb".to_owned(),
+            "ERROR failed to open raw device".to_owned(),
+        ],
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Idle,
+            state: SessionPhase::Idle,
+            idle_timeout_secs: 300,
+            effective_uid: 1000,
+            runtime_mode: "native".to_owned(),
+            ..Default::default()
+        },
+        disks: DiskListResult {
+            disks: vec![HostDiskInfo {
+                path: "/dev/sdb".to_owned(),
+                model: "TestMacDrive".to_owned(),
+                size_bytes: 256_000_000_000,
+                usb_external: true,
+                access_denied: true,
+                ..Default::default()
+            }],
+            guest_disks: None,
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1060.0), px(760.0)));
+    app.wait_for("text:设置与日志").unwrap();
+    app.press("text:设置与日志").unwrap();
+
+    // 1. Background service status card renders InProcess + Limited Privileges + Reconnect Service button.
+    app.wait_for("text:后台服务与连接状态").unwrap();
+    app.wait_for("text:本地兼容引擎").unwrap();
+    app.wait_for("text:权限受限").unwrap();
+    app.wait_for("text:重连后台服务").unwrap();
+
+    // Clicking Reconnect Service switches badge to Privileged Background Service.
+    app.press("text:重连后台服务").unwrap();
+    app.wait_for("text:特权后台守护服务").unwrap();
+    assert_eq!(state.lock().unwrap().reconnect_calls, 1);
+
+    // 2. Logs section shows all 3 lines initially, filters down to Warn & Error on toggle.
+    app.wait_for("text:INFO engine booted cleanly").unwrap();
+    app.wait_for("text:WARN high latency on /dev/sdb").unwrap();
+    app.wait_for("text:ERROR failed to open raw device").unwrap();
+
+    app.press("text:仅警告与错误").unwrap();
+    app.wait_for_gone("text:INFO engine booted cleanly", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("text:WARN high latency on /dev/sdb").unwrap();
+    app.wait_for("text:ERROR failed to open raw device").unwrap();
+
+    // 3. Keyword filter + Clear button restores warn/error list.
+    app.type_text("text:关键字过滤", "latency").unwrap();
+    app.wait_for_gone("text:ERROR failed to open raw device", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("text:WARN high latency on /dev/sdb").unwrap();
+    app.wait_for("text:清空").unwrap();
+    app.press("text:清空").unwrap();
+    app.wait_for("text:ERROR failed to open raw device").unwrap();
+
+    // 4. Copy Diagnostics button exists in settings logs bar.
+    app.wait_for("text:复制诊断报告").unwrap();
 }

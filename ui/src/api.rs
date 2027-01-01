@@ -9,9 +9,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskListResult,
     GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
-    LogsResponse, MountRequest, MountResponse, MountSnapshotResponse,
+    LogsResponse, MountRequest, MountResponse, MountSnapshotResponse, PreferencesResponse,
     SetVolumeAccessRequest, SetVolumeAccessResponse, UnlockRequest, UnlockResponse,
-    UnmountRequest, UnmountResponse, WebSessionSnapshot,
+    UnmountRequest, UnmountResponse, UpdatePreferencesRequest, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -417,6 +417,17 @@ impl ApiClient {
             "idle_timeout_secs": idle_timeout_secs,
         });
         self.post_json("/api/v1/settings/idle", &body).await
+    }
+
+    pub async fn get_preferences(&self) -> Result<PreferencesResponse, ApiError> {
+        self.get_json("/api/v1/settings/preferences").await
+    }
+
+    pub async fn post_preferences(
+        &self,
+        req: &UpdatePreferencesRequest,
+    ) -> Result<PreferencesResponse, ApiError> {
+        self.post_json("/api/v1/settings/preferences", req).await
     }
 
     pub async fn post_wake(&self) -> Result<MountResponse, ApiError> {

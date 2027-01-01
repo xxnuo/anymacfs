@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use axum::body::Bytes;
@@ -6,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::lifecycle::{IoStatsSnapshot, MountedDiskEntry, SessionPhase};
 use crate::web::{
@@ -295,6 +296,17 @@ pub async fn post_mount(
     }
 
     let canon_target = canonical_target_key(&target).await;
+    if !effective_ro
+        && params.read_only_partitions.is_empty()
+        && params.read_only_volumes.is_empty()
+    {
+        let persisted = state.get_persisted_config().await;
+        if let Some(saved_ro_vols) =
+            persisted.read_only_volumes_for_target(&target, Some(&canon_target))
+        {
+            params.read_only_volumes = saved_ro_vols.to_vec();
+        }
+    }
     let display_name = derive_display_name(&target);
     let mount_id = state.next_mount_id();
 
@@ -770,14 +782,16 @@ pub async fn post_volume_access(
 ) -> Response {
     match state.controller.set_volume_access(params).await {
         Ok(res) => {
-            let (updated_ro_selectors, entry_target, single_mount) = {
+            let (updated_ro_selectors, entry_target, entry_canon_target, single_mount) = {
                 let mut snap = state.snapshot.write().await;
                 let mut entry_target = None;
+                let mut entry_canon_target = None;
                 let mut ro_selectors = None;
                 let single_mount = snap.mounts.len() <= 1;
 
                 if let Some(entry) = snap.mounts.iter_mut().find(|m| m.mount_id == res.mount_id) {
                     entry_target = Some(entry.target.clone());
+                    entry_canon_target = Some(entry.canon_target.clone());
                     if let Some(vol) = entry.volumes.iter_mut().find(|v| v.vol_id == res.vol_id) {
                         vol.read_only = res.read_only;
                         vol.can_toggle_read_only = res.can_toggle_read_only;
@@ -794,7 +808,7 @@ pub async fn post_volume_access(
                     }
                 }
 
-                (ro_selectors, entry_target, single_mount)
+                (ro_selectors, entry_target, entry_canon_target, single_mount)
             };
 
             if let Some(ro_selectors) = updated_ro_selectors {
@@ -813,9 +827,25 @@ pub async fn post_volume_access(
                                 .as_deref()
                                 .is_some_and(|t| last.target.trim() == t.trim());
                         if same_target {
-                            last.read_only_volumes = ro_selectors;
+                            last.read_only_volumes = ro_selectors.clone();
                             last.read_only_partitions.clear();
                         }
+                    }
+                }
+                if let Some(target_key) = entry_target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let target_owned = target_key.to_string();
+                    let canon_owned = entry_canon_target.clone();
+                    if let Err(e) = state
+                        .update_persisted_config(move |cfg| {
+                            cfg.set_read_only_volumes_for_target(
+                                &target_owned,
+                                canon_owned.as_deref(),
+                                ro_selectors,
+                            );
+                        })
+                        .await
+                    {
+                        warn!(error = %e, "持久化只读卷偏好失败");
                     }
                 }
             }
@@ -1568,6 +1598,14 @@ pub async fn post_idle_settings(
     Json(params): Json<IdleSettingsParams>,
 ) -> impl IntoResponse {
     state.set_idle_timeout_secs(params.idle_timeout_secs).await;
+    if let Err(e) = state
+        .update_persisted_config(|cfg| {
+            cfg.idle_timeout_secs = Some(params.idle_timeout_secs);
+        })
+        .await
+    {
+        warn!(error = %e, "持久化空闲自动休眠超时失败");
+    }
     info!(
         idle_timeout_secs = params.idle_timeout_secs,
         "已更新空闲自动休眠超时设置"
@@ -1583,6 +1621,73 @@ pub async fn post_idle_settings(
         "ok": true,
         "idle_timeout_secs": params.idle_timeout_secs,
     }))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdatePreferencesParams {
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub default_read_only: Option<bool>,
+    #[serde(default)]
+    pub read_only_volumes_by_target: Option<BTreeMap<String, Vec<String>>>,
+}
+
+pub async fn get_preferences(State(state): State<WebAppState>) -> impl IntoResponse {
+    let cfg = state.get_persisted_config().await;
+    let effective_idle = cfg
+        .idle_timeout_secs
+        .unwrap_or_else(|| state.get_idle_timeout_secs());
+    Json(serde_json::json!({
+        "ok": true,
+        "idle_timeout_secs": effective_idle,
+        "default_read_only": cfg.default_read_only,
+        "read_only_volumes_by_target": cfg.read_only_volumes_by_target,
+    }))
+}
+
+pub async fn post_preferences(
+    State(state): State<WebAppState>,
+    Json(params): Json<UpdatePreferencesParams>,
+) -> Response {
+    if let Some(secs) = params.idle_timeout_secs {
+        state.set_idle_timeout_secs(secs).await;
+    }
+    match state
+        .update_persisted_config(|cfg| {
+            if let Some(secs) = params.idle_timeout_secs {
+                cfg.idle_timeout_secs = Some(secs);
+            }
+            if let Some(ro) = params.default_read_only {
+                cfg.default_read_only = Some(ro);
+            }
+            if let Some(map) = params.read_only_volumes_by_target {
+                cfg.read_only_volumes_by_target = map;
+            }
+        })
+        .await
+    {
+        Ok(saved) => {
+            let effective_idle = saved
+                .idle_timeout_secs
+                .unwrap_or_else(|| state.get_idle_timeout_secs());
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "idle_timeout_secs": effective_idle,
+                    "default_read_only": saved.default_read_only,
+                    "read_only_volumes_by_target": saved.read_only_volumes_by_target,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            format!("保存持久化配置失败: {e}"),
+        ),
+    }
 }
 
 pub async fn post_idle_sleep(State(state): State<WebAppState>) -> Response {
@@ -3216,5 +3321,202 @@ mod tests {
                 "snapshot mount entry mount_point must not drift back to daemon default"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn preferences_api_and_idle_volume_access_persistence_closed_loop() {
+        use clap::Parser as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let test_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch")
+            .join(format!("api-prefs-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let cfg_path = test_dir.join("config.json");
+
+        let make_state = |path: PathBuf| {
+            let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+            let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+            cfg.cache_dir = test_dir.join("cache");
+            cfg.run_dir = test_dir.join("run");
+            cfg.mount_point = test_dir.join("mnt");
+            cfg.web_no_auth = true;
+            cfg.idle_timeout_secs = 300;
+            let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+            let captured_scope = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+            let ctrl = std::sync::Arc::new(AccessTestController {
+                captured_mount: std::sync::Arc::clone(&captured),
+                captured_scoped_peer_base: std::sync::Arc::clone(&captured_scope),
+                locked_ro: false,
+            });
+            let auth = crate::web::WebAuthPolicy {
+                auth_required: false,
+                expected_token: None,
+                auto_generated: false,
+            };
+            let state = WebAppState::with_auth_policy_and_config_path(
+                cfg,
+                SessionPhase::Idle,
+                true,
+                ctrl,
+                auth,
+                Some(path),
+            );
+            (state, captured)
+        };
+
+        let (state1, _captured1) = make_state(cfg_path.clone());
+        let router1 = crate::web::build_router(state1.clone());
+
+        // 1. Initial GET preferences returns defaults.
+        let (st, body) = call_router_with_peer(
+            router1.clone(),
+            "GET",
+            "/api/v1/settings/preferences",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["idle_timeout_secs"], 300);
+        assert!(body["default_read_only"].is_null());
+        assert_eq!(body["read_only_volumes_by_target"], serde_json::json!({}));
+
+        // 2. POST /api/v1/settings/preferences updates default_read_only & idle_timeout_secs atomically.
+        let (st, body) = call_router_with_peer(
+            router1.clone(),
+            "POST",
+            "/api/v1/settings/preferences",
+            Some(serde_json::json!({
+                "idle_timeout_secs": 900,
+                "default_read_only": false
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["idle_timeout_secs"], 900);
+        assert_eq!(body["default_read_only"], false);
+        assert_eq!(state1.get_idle_timeout_secs(), 900);
+
+        // 3. POST /api/v1/settings/idle also persists idle_timeout_secs to disk.
+        let (st, _) = call_router_with_peer(
+            router1.clone(),
+            "POST",
+            "/api/v1/settings/idle",
+            Some(serde_json::json!({ "idle_timeout_secs": 1800 })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let on_disk = crate::config_store::load_config(&cfg_path);
+        assert_eq!(on_disk.idle_timeout_secs, Some(1800));
+        assert_eq!(on_disk.default_read_only, Some(false));
+
+        // 4. POST /api/v1/volumes/access persists read_only_volumes_by_target for that target.
+        let target_path = ".tmp/nonexistent-persist-vol.img";
+        {
+            let mut snap = state1.snapshot.write().await;
+            snap.mounts.push(MountedDiskEntry {
+                mount_id: "m-p1".into(),
+                canon_target: target_path.into(),
+                slot_serial: None,
+                engine: Some("vm".into()),
+                disk_bus: Some("virtio-blk".into()),
+                phase: SessionPhase::Mounted,
+                target: target_path.into(),
+                display_name: "PersistDisk".into(),
+                mount_point: test_dir.join("mnt"),
+                finder_root: "/PersistDisk".into(),
+                host_usage_hint: None,
+                read_only: false,
+                ignore_permissions: true,
+                active_snapshot: None,
+                locked_devices: Vec::new(),
+                stage: None,
+                stage_detail: None,
+                stage_pct: None,
+                volumes: vec![
+                    make_test_volume_status("m-p1", 1, "disk3s1", "DataA", "UUID-A", false, true),
+                    make_test_volume_status("m-p1", 2, "disk3s2", "DataB", "UUID-B", false, true),
+                ],
+                stats: IoStatsSnapshot::default(),
+                error: None,
+            });
+            snap.recompute_aggregate_from_mounts(&state1.config);
+        }
+        let (st, _) = call_router_with_peer(
+            router1.clone(),
+            "POST",
+            "/api/v1/volumes/access",
+            Some(serde_json::json!({
+                "mount_id": "m-p1",
+                "vol_id": 1,
+                "device": "disk3s1",
+                "read_only": true
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let on_disk2 = crate::config_store::load_config(&cfg_path);
+        assert_eq!(
+            on_disk2.read_only_volumes_for_target(target_path, None),
+            Some(&["UUID-A".to_string()][..])
+        );
+
+        // 5. Simulate restart: new WebAppState loads persisted idle_timeout_secs (1800)
+        //    and post_mount automatically inherits persisted read_only_volumes for target_path.
+        let (state2, captured2) = make_state(cfg_path.clone());
+        assert_eq!(state2.get_idle_timeout_secs(), 1800);
+        let router2 = crate::web::build_router(state2.clone());
+        let (st_mnt, body_mnt) = call_router_with_peer(
+            router2.clone(),
+            "POST",
+            "/api/v1/mount",
+            Some(serde_json::json!({
+                "target": target_path,
+                "engine": "vm",
+                "read_only": false
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_mnt, StatusCode::ACCEPTED, "body={body_mnt}");
+        let mut got_mount = None;
+        for _ in 0..100 {
+            if let Some(p) = captured2.lock().await.take() {
+                got_mount = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let got_mount = got_mount.expect("mount_with_id called after restart");
+        assert_eq!(got_mount.read_only_volumes, vec!["UUID-A"]);
+
+        // 6. Toggling back to RW removes the target key from persisted read_only_volumes_by_target.
+        let (st_rw, _) = call_router_with_peer(
+            router1.clone(),
+            "POST",
+            "/api/v1/volumes/access",
+            Some(serde_json::json!({
+                "mount_id": "m-p1",
+                "vol_id": 1,
+                "device": "disk3s1",
+                "read_only": false
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st_rw, StatusCode::OK);
+        let on_disk3 = crate::config_store::load_config(&cfg_path);
+        assert!(on_disk3.read_only_volumes_by_target.is_empty());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

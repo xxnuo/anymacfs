@@ -31,6 +31,13 @@ impl Lang {
         }
     }
 
+    pub const fn as_pref_str(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+
     pub const fn toggle(self) -> Self {
         match self {
             Self::Zh => Self::En,

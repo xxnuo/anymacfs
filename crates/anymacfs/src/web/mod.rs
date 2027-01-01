@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::RuntimeConfig;
+use crate::config_store::PersistedConfig;
 use crate::lifecycle::{
     CtrlStatusResponse, IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
 };
@@ -956,6 +957,8 @@ pub struct WebAppState {
     pub next_mount_seq: Arc<AtomicU64>,
     pub wake_in_progress: Arc<AtomicBool>,
     pub resource_sampler: Arc<std::sync::Mutex<ResourceSampler>>,
+    pub persisted_config: Arc<tokio::sync::Mutex<PersistedConfig>>,
+    pub config_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for WebAppState {
@@ -1070,6 +1073,37 @@ impl WebAppState {
         controller: Arc<dyn MountController>,
         auth: WebAuthPolicy,
     ) -> Self {
+        let config_path = crate::config_store::resolve_active_config_path();
+        Self::with_auth_policy_and_config_path(
+            config,
+            initial_phase,
+            web_mode,
+            controller,
+            auth,
+            config_path,
+        )
+    }
+
+    pub fn with_auth_policy_and_config_path(
+        mut config: RuntimeConfig,
+        initial_phase: SessionPhase,
+        web_mode: bool,
+        controller: Arc<dyn MountController>,
+        auth: WebAuthPolicy,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let persisted = config_path
+            .as_deref()
+            .map(crate::config_store::load_config)
+            .unwrap_or_default();
+        let has_explicit_idle_env = std::env::var("IDLE_UNMOUNT_SECS")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        if let Some(saved_idle) = persisted.idle_timeout_secs {
+            if !has_explicit_idle_env && config.idle_timeout_secs == 300 {
+                config.idle_timeout_secs = saved_idle;
+            }
+        }
         let idle_secs = config.idle_timeout_secs;
         let snap = WebSessionSnapshot::from_runtime_config(
             &config,
@@ -1098,7 +1132,46 @@ impl WebAppState {
             next_mount_seq: Arc::new(AtomicU64::new(1)),
             wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
+            persisted_config: Arc::new(tokio::sync::Mutex::new(persisted)),
+            config_path,
         }
+    }
+
+    pub async fn get_persisted_config(&self) -> PersistedConfig {
+        self.persisted_config.lock().await.clone()
+    }
+
+    pub async fn update_persisted_config<F>(&self, update: F) -> std::io::Result<PersistedConfig>
+    where
+        F: FnOnce(&mut PersistedConfig),
+    {
+        let snapshot = {
+            let mut guard = self.persisted_config.lock().await;
+            update(&mut guard);
+            guard.normalize();
+            guard.clone()
+        };
+        if let Some(ref path) = self.config_path {
+            let path_bg = path.clone();
+            let snap_bg = snapshot.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                crate::config_store::save_config(&path_bg, &snap_bg)
+            })
+            .await;
+            match save_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(path = %path.display(), error = %e, "持久化配置落盘失败");
+                    return Err(e);
+                }
+                Err(e) => {
+                    let io_err = std::io::Error::other(format!("save_config task failed: {e}"));
+                    warn!(path = %path.display(), error = %io_err, "持久化配置落盘任务异常");
+                    return Err(io_err);
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn next_mount_id(&self) -> String {
@@ -1515,6 +1588,10 @@ pub fn build_router(state: WebAppState) -> Router {
         .route(
             "/api/v1/settings/idle",
             get(api::get_idle_settings).post(api::post_idle_settings),
+        )
+        .route(
+            "/api/v1/settings/preferences",
+            get(api::get_preferences).post(api::post_preferences),
         )
         .route("/api/v1/idle/sleep", post(api::post_idle_sleep))
         .route("/api/v1/wake", post(api::post_wake))
@@ -2452,6 +2529,8 @@ mod tests {
             next_mount_seq: Arc::new(AtomicU64::new(1)),
             wake_in_progress: Arc::new(AtomicBool::new(false)),
             resource_sampler: Arc::new(std::sync::Mutex::new(ResourceSampler::new())),
+            persisted_config: Arc::new(tokio::sync::Mutex::new(PersistedConfig::default())),
+            config_path: None,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backend;
 pub mod i18n;
+pub mod prefs;
 pub mod state;
 pub mod tray;
 pub mod types;

@@ -1,4 +1,5 @@
 mod config;
+pub mod config_store;
 pub mod daemon;
 pub mod desktop;
 #[cfg(target_os = "windows")]
