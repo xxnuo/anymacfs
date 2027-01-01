@@ -125,3 +125,38 @@
   - **4 盘混挂**（多卷 APFS RW + FileVault 异步解锁 RW + `0444` HFS+ RO + HFS+ RW）：单 QEMU `RssAnon 1167.7 MiB`，热重启 `2.1 s`，RO 原盘 SHA-256 零变化，2 MiB 跨盘复制 `4 ms`，单盘安全弹出 `736 ms`。
   - **17 盘溢出压测**（12x `virtio-blk` + 5x `usb-storage` 同驻单 QEMU）：`RssAnon 1309.7 MiB`，第 17 盘读写与 SHA-256 一致，全量安全弹出 `14.4 s` 零残留 QEMU/FUSE。
   - **Docker 多盘烟雾测试**：双盘同时挂载、跨盘 256 KiB 复制 SHA-256 一致与独立弹出均通过（容器端口映射需显式传入 `-e WEB_BIND=0.0.0.0`）。
+
+---
+
+## 6. 跨平台演进、守护服务架构与读写访问控制收口
+
+### 6.1 双引擎挂载模式收敛与 Windows 传输/文件系统流水线优化
+
+- **双引擎产品收敛**：桌面端与 CLI 挂载模式收敛为清晰的双路线——**只读模式（纯 Rust 只读驱动 `anymacfs-ro`）**实现零虚拟机、毫秒级挂载 APFS / FileVault / HFS+ / DMG；**读写模式（macOS Recovery 驱动）**通过无头 macOS Recovery + 原版 `apfs.kext` 提供完整读写、本地快照与克隆支持。
+- **Windows `UserNetBridge` 与 WinFsp 流水线优化**：
+  - 优化 `smoltcp` 用户态网络桥接事件循环与 MTU 9000 数据通道，消除冗余轮询与缓冲拷贝；
+  - 改进 WinFsp 读写缓存、目录分页与 WHPX IOThread 协同，屏蔽 QEMU 控制台弹窗，并对实验性 WHPX 快照路径加门控开关。
+
+### 6.2 跨平台特权后台守护服务 + 非特权桌面 UI 架构
+
+- **权限分离与零 TCP 本地 IPC**：桌面端（`anymacfs`）始终以普通登录用户身份运行，通过平台原生本地 IPC 连接后台特权守护服务（`anymacfs-cli daemon`）：
+  - **Linux**：Unix Domain Socket（`/run/anymacfs/daemon.sock`），基于内核 `SO_PEERCRED` 校验本地调用方 UID/GID（支持 `root`、同 UID、systemd-logind 活跃用户及非 systemd 桌面用户，拒绝 `nobody` 与无关系统账号），并按调用方用户目录自动推导默认 `MacDrives` 挂载根目录。
+  - **Windows**：命名管道（`\\.\pipe\io.anymacfs.daemon`）+ Windows SCM 服务（`--windows-service`），采用受保护 DACL + Medium Integrity Label + `PIPE_REJECT_REMOTE_CLIENTS`；延迟至首帧读取后执行 `ImpersonateNamedPipeClient`，消除读取前模拟态竞态。
+- **Session 0 / Session 1 隔离与 `MacDrives` 属主校准**：
+  - 服务端通过 `ProcessIdToSessionId` 识别 `Session 0`，在“打开文件夹”接口完成挂载点匹配、路径逃逸及目标存在性校验后再拒绝 `Session 0` 桌面弹窗，桌面端直接在用户交互会话本地唤起文件管理器；
+  - 禁止在只读探针（`health` / `status` / `list`）阶段提前创建 `<USERPROFILE>\MacDrives`，仅在默认目录挂载时于客户端模拟态按需建目录，并将 UAC Split-Token 下默认的 `BUILTIN\Administrators` 属主校准为客户端个人 `TokenUser` SID；
+  - WinFsp RO/RW 挂载动态调用 `FspFileSystemSetMountPointEx` 注入自相对 `Everyone` 安全描述符，确保普通用户桌面进程可顺畅读写由 `LocalSystem` 服务创建的挂载点。
+- **运行期热重连**：桌面端引入守护服务连接池与运行期热重连机制，后台服务重启后 UI 可无感恢复通信与状态同步，同时保持 CLI 前台独立挂载与 `RUN_DIR` 隔离语义不被后台服务串扰。
+
+### 6.3 读写模式下的分区级独立只读/读写开关与跨平台压测
+
+- **全链路 `VolumeAccessTable` 管控**：在读写模式（`read_only=false`）下支持为单个 GPT 分区或 APFS/HFS+ 卷独立设置只读保护，涵盖挂载前预设（CLI `--read-only-partition` / `--read-only-volume` 与 UI 挂载前勾选）与运行期免重启热切换（`POST /api/v1/volumes/access`）。
+- **多层强制写保护**：宿主机 FUSE3 / WinFsp 与客体 `anymacfs-agent` 同步生效，在热切换为只读前先刷盘落盘，随后拒绝一切写入、重命名、属性修改与删除（返回 `EROFS` / `STATUS_MEDIA_WRITE_PROTECTED`），切换回读写即刻恢复；只读镜像、快照及全盘只读挂载保持不可变锁定。
+- **跨平台 6 阶段真实数据集压测套件与内核修复**：构建覆盖多卷混合读写、并发创建/重命名/大文件校验、运行期动态 RO/RW 热切换与恢复一致性的 6 阶段真实数据集验证套件，在 Linux 与 Windows 双平台排查并闭环了 FUSE/WinFsp 缓存失效、热切换写屏障与目录句柄状态同步等底层缺陷。
+
+### 6.4 全链路健壮性与体验收口
+
+- **休眠唤醒与快照切换 `PEER_MOUNT_BASE` 保留**：在 `MountParams` 与 `PEER_MOUNT_BASE` 任务局部变量中持久化客户端默认挂载根目录，并在 `POST /api/v1/idle/sleep` -> `POST /api/v1/wake` 及 `POST /api/v1/snapshots/mount`（保持共享 VM 温启动 `stop_vm=false`）全链路完整透传，避免唤醒或切快照后挂载路径漂移回守护服务默认目录或丢失分区只读配置。
+- **CLI `volume-access` 对齐与打包/停服加固**：新增 `anymacfs-cli volume-access` 子命令（支持 `--mount-id` / `--volume` / `--vol-id` / `--read-only` / `--read-write` / `--json`），默认走守护服务本地 IPC 并支持 `--api-url` HTTP 回退；完善 systemd / Windows 服务安全停服与卸载超时保护。
+- **原子持久化配置与设置页诊断能力**：新增 `config_store` 原子写盘（同目录临时文件 + `sync_all` + POSIX `rename` / Windows `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`）及 `GET/POST /api/v1/settings/preferences`，统一持久化空闲休眠时长、默认只读偏好与按目标盘记忆的分区只读列表；设置页补充守护服务运行状态卡片与诊断信息脱敏导出。
+- **Windows 宿主机卷热变更感知**：补齐 Windows 侧后台拓扑监控，通过 Win32 `GetLogicalDrives()` 盘符位掩码替代无效的 `/proc/self/mountinfo` 读取，使 Windows 宿主机盘符/卷增删能够实时递增 `disk_topology_seq` 并触发界面刷新。

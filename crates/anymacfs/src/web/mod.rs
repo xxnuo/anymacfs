@@ -1896,6 +1896,7 @@ fn should_retry_hotplug_disk_scan(
 
 /// Parses a `/proc/self/mountinfo`-like file into a set of `(mount_source, mount_point)` pairs
 /// for `/dev/*` sources. Pure procfs/RAM read (zero block-device I/O).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn read_dev_mountinfo_signature(mountinfo_path: &Path) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
     let Ok(text) = std::fs::read_to_string(mountinfo_path) else {
@@ -1916,6 +1917,62 @@ pub(crate) fn read_dev_mountinfo_signature(mountinfo_path: &Path) -> BTreeSet<(S
         }
     }
     out
+}
+
+/// Converts a Win32 `GetLogicalDrives()` 26-bit drive bitmask into sorted drive root entries
+/// (e.g. `0b101` -> `{"A:\\", "C:\\"}`). Pure helper available on all targets for unit testing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn logical_drive_mask_to_entries(mask: u32) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for idx in 0..26u32 {
+        if (mask & (1u32 << idx)) != 0 {
+            let letter = (b'A' + idx as u8) as char;
+            out.insert(format!("{letter}:\\"));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn scan_windows_logical_drive_entries() -> BTreeSet<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns a bitmask of currently available
+    // logical drives (bits 0..=25 correspond to A:\..=Z:\).
+    let mask = unsafe { GetLogicalDrives() };
+    logical_drive_mask_to_entries(mask)
+}
+
+/// Reads the host volume/mount topology signature without issuing block-device I/O.
+/// - Linux: parses `/proc/self/mountinfo` for `/dev/*` mount pairs.
+/// - Windows: queries `GetLogicalDrives()` bitmask so drive-letter attach/detach updates topology.
+pub(crate) fn scan_host_mount_signature(mountinfo_path: &Path) -> BTreeSet<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        read_dev_mountinfo_signature(mountinfo_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = mountinfo_path;
+        scan_windows_logical_drive_entries()
+            .into_iter()
+            .map(|drive| (drive.clone(), drive))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = mountinfo_path;
+        BTreeSet::new()
+    }
+}
+
+/// Pure helper determining whether host block device set or volume/mount signature changed.
+pub(crate) fn host_topology_changed<T: Eq>(
+    prev_devices: &BTreeSet<String>,
+    cur_devices: &BTreeSet<String>,
+    prev_mounts: &BTreeSet<T>,
+    cur_mounts: &BTreeSet<T>,
+) -> bool {
+    prev_devices != cur_devices || prev_mounts != cur_mounts
 }
 
 pub(crate) fn spawn_web_background_monitors(
@@ -2094,7 +2151,7 @@ pub(crate) fn spawn_web_background_monitors(
         .unwrap_or_default();
         let mut known_mount_sig = tokio::task::spawn_blocking({
             let m = mountinfo.clone();
-            move || read_dev_mountinfo_signature(&m)
+            move || scan_host_mount_signature(&m)
         })
         .await
         .unwrap_or_default();
@@ -2110,7 +2167,7 @@ pub(crate) fn spawn_web_background_monitors(
             let (current, mount_sig) = tokio::task::spawn_blocking(move || {
                 (
                     scan_host_hotplug_devices(&p),
-                    read_dev_mountinfo_signature(&m),
+                    scan_host_mount_signature(&m),
                 )
             })
             .await
@@ -2118,11 +2175,11 @@ pub(crate) fn spawn_web_background_monitors(
 
             let added: Vec<String> = current.difference(&known).cloned().collect();
             let removed: Vec<String> = known.difference(&current).cloned().collect();
+            let topo_changed = host_topology_changed(&known, &current, &known_mount_sig, &mount_sig);
             // Always update known set on both additions and removals so replugging the same device
             // (e.g. /dev/sdb) emits a fresh monotonically increasing hotplug_seq.
             known = current;
-            let mount_changed = mount_sig != known_mount_sig;
-            if !added.is_empty() || !removed.is_empty() || mount_changed {
+            if topo_changed {
                 known_mount_sig = mount_sig;
                 let topo_seq = hotplug_state
                     .disk_topology_seq
@@ -3629,6 +3686,44 @@ mod tests {
         snap.mounts.clear();
         snap.recompute_aggregate_from_mounts(&cfg);
         assert_eq!(snap.disk_topology_seq, 7);
+    }
+
+    #[test]
+    fn windows_logical_drive_mask_parsing_and_topology_change_detection() {
+        // Empty mask -> empty set.
+        assert!(logical_drive_mask_to_entries(0).is_empty());
+
+        // Single and multiple bits, including boundary letters A (bit 0) and Z (bit 25).
+        let base_mask = (1u32 << 0) | (1u32 << 2) | (1u32 << 25); // A:\, C:\, Z:\
+        let entries = logical_drive_mask_to_entries(base_mask);
+        let expected: BTreeSet<String> = ["A:\\", "C:\\", "Z:\\"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(entries, expected);
+
+        // Bits above 25 (26..=31) must be ignored cleanly.
+        let high_bits_mask = base_mask | 0xFC00_0000;
+        assert_eq!(logical_drive_mask_to_entries(high_bits_mask), expected);
+
+        // Topology change detection: physical drive set unchanged, drive letter added/removed.
+        let devs: BTreeSet<String> = [r"\\.\PhysicalDrive0".to_string()].into_iter().collect();
+        let mounts_c = logical_drive_mask_to_entries(1u32 << 2); // C:\
+        let mounts_cd = logical_drive_mask_to_entries((1u32 << 2) | (1u32 << 3)); // C:\, D:\
+
+        assert!(!host_topology_changed(&devs, &devs, &mounts_c, &mounts_c));
+        assert!(host_topology_changed(&devs, &devs, &mounts_c, &mounts_cd));
+        assert!(host_topology_changed(&devs, &devs, &mounts_cd, &mounts_c));
+
+        // Topology change detection: device added/removed while mounts stay identical.
+        let devs2: BTreeSet<String> = [
+            r"\\.\PhysicalDrive0".to_string(),
+            r"\\.\PhysicalDrive1".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(host_topology_changed(&devs, &devs2, &mounts_c, &mounts_c));
+        assert!(host_topology_changed(&devs2, &devs, &mounts_c, &mounts_c));
     }
 
     #[tokio::test]

@@ -23,7 +23,12 @@ pub use disk::{
     check_host_mount_conflicts, inspect_host_mount_conflicts, resolve_host_mount_conflicts,
     AutoUnmountedHostMount, DiskSafetyError, HostMountConflictItem, HostMountConflictReport,
 };
-pub use web::HotplugPromptEvent;
+pub use lifecycle::{IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase};
+pub use web::{
+    BoxFuture, DiskListResult, HotplugPromptEvent, MountController, MountParams,
+    SetVolumeAccessParams, SetVolumeAccessResult, UnlockParams, UnmountParams, UnmountResult,
+    WebAppState, WebControllerError,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -37,6 +42,11 @@ use std::os::unix::net::UnixStream;
 
 tokio::task_local! {
     pub(crate) static PEER_MOUNT_BASE: Option<PathBuf>;
+}
+
+/// Returns the task-local `PEER_MOUNT_BASE` active inside an async mount/wake/snapshot task, if any.
+pub fn current_peer_mount_base() -> Option<PathBuf> {
+    PEER_MOUNT_BASE.try_with(Clone::clone).ok().flatten()
 }
 
 const WIRE_ENOENT: i32 = 2;
@@ -102,18 +112,15 @@ use lifecycle::{
     resolve_existing_ctrl_sock, ro_vfs_options_from_cfg, ro_volume_matches_filter,
     ro_volume_to_mounted_volume, run_mount_flow_with_options, run_native_ro_mount_flow,
     trigger_unmount_via_sock, unmount_fuse_mountpoint, CtrlSockServer, CtrlStatusResponse,
-    CtrlUnmountResponse, EffectiveEngineChoice, FuseHandleLike, IoStatsSnapshot, LifecycleError,
-    LifecycleObserver, MountFlowOptions, MountedDiskEntry, MountedVolumeStatus, SessionPhase,
-    ShutdownCoordinator, TargetDiskSelection, AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT,
-    GUEST_SYNC_TIMEOUT, GUEST_UNMOUNT_TIMEOUT,
+    CtrlUnmountResponse, EffectiveEngineChoice, FuseHandleLike, LifecycleError,
+    LifecycleObserver, MountFlowOptions, ShutdownCoordinator, TargetDiskSelection,
+    AGENT_READY_TIMEOUT, COLD_BOOT_RETRY_TIMEOUT, GUEST_SYNC_TIMEOUT, GUEST_UNMOUNT_TIMEOUT,
 };
 use net::{AgentPool, RpcError};
 use qemu::{AttachedDiskSlot, QemuVm};
 use web::{
     collect_ro_volume_selectors, format_host_usage_hint_for_mode, serve_web_with_listener,
-    BoxFuture, DiskListResult, HostDiskInfo, HostPartitionInfo, MountController, MountParams,
-    SetVolumeAccessParams, SetVolumeAccessResult, UnlockParams, UnmountParams, UnmountResult,
-    WebAppState, WebControllerError,
+    HostDiskInfo, HostPartitionInfo,
 };
 
 pub fn run_cli_from_env() -> Result<()> {
@@ -216,7 +223,7 @@ pub struct NativeEngineHandle {
     lifecycle: StdMutex<NativeEngineLifecycle>,
     #[allow(dead_code)]
     state: WebAppState,
-    controller: Arc<LiveWebController>,
+    controller: Option<Arc<LiveWebController>>,
     router: axum::Router,
 }
 
@@ -271,6 +278,69 @@ impl NativeEngineHandle {
     /// Starts the privileged background daemon engine using system-wide cache/run directories.
     pub fn start_daemon_with_options(opts: NativeEngineOptions) -> Result<Self> {
         Self::start_inner(opts, true)
+    }
+
+    /// Starts an isolated `NativeEngineHandle` backed by a caller-supplied `MountController` and
+    /// explicit `config_path`, without spawning background hotplug/idle monitors.
+    pub fn start_with_controller(
+        opts: NativeEngineOptions,
+        config_path: Option<PathBuf>,
+        controller: Arc<dyn MountController>,
+    ) -> Result<Self> {
+        let cli = Cli::try_parse_from(["anymacfs"]).context("解析默认配置参数失败")?;
+        let mut cfg = RuntimeConfig::from_env_and_cli(&cli, None).context("加载默认配置失败")?;
+        if let Some(cache_dir) = opts.cache_dir {
+            cfg.cache_dir = cache_dir;
+        }
+        if let Some(run_dir) = opts.run_dir {
+            cfg.run_dir = run_dir;
+        }
+        if let Some(mount_point) = opts.mount_point {
+            cfg.mount_point = mount_point;
+        }
+        if let Some(assets_dir) = opts.assets_dir {
+            cfg.assets_dir = assets_dir;
+        }
+        if let Some(idle_timeout_secs) = opts.idle_timeout_secs {
+            cfg.idle_timeout_secs = idle_timeout_secs;
+        }
+        cfg.web_token = None;
+        cfg.web_no_auth = true;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("创建嵌入式引擎 Tokio 运行时失败")?;
+
+        let auth = web::WebAuthPolicy {
+            auth_required: false,
+            expected_token: None,
+            auto_generated: false,
+        };
+        let state = WebAppState::with_auth_policy_and_config_path(
+            cfg,
+            SessionPhase::Idle,
+            true,
+            controller,
+            auth,
+            config_path,
+        );
+        let router = web::build_web_router(state.clone());
+
+        Ok(Self {
+            lifecycle: StdMutex::new(NativeEngineLifecycle {
+                runtime: Some(runtime),
+                bg_tasks: Vec::new(),
+            }),
+            state,
+            controller: None,
+            router,
+        })
+    }
+
+    /// Returns a reference to the underlying `WebAppState` (useful for tests and inspection).
+    pub fn web_state(&self) -> &WebAppState {
+        &self.state
     }
 
     fn start_inner(opts: NativeEngineOptions, daemon_mode: bool) -> Result<Self> {
@@ -335,7 +405,7 @@ impl NativeEngineHandle {
                 bg_tasks,
             }),
             state,
-            controller,
+            controller: Some(controller),
             router,
         })
     }
@@ -495,10 +565,12 @@ impl NativeEngineHandle {
             task.abort();
         }
         if let Some(rt) = rt_opt {
-            let controller = Arc::clone(&self.controller);
-            rt.block_on(async move {
-                controller.shutdown_active_on_exit().await;
-            });
+            if let Some(ref controller) = self.controller {
+                let controller = Arc::clone(controller);
+                rt.block_on(async move {
+                    controller.shutdown_active_on_exit().await;
+                });
+            }
             rt.shutdown_timeout(Duration::from_secs(5));
         }
     }
