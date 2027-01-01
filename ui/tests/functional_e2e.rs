@@ -28,14 +28,23 @@ static E2E_BACKEND_LOCK: Mutex<()> = Mutex::new(());
 
 struct BackendGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
+    prev_ui_prefs_path: Option<std::ffi::OsString>,
 }
 
 impl BackendGuard {
     fn acquire() -> Self {
         let lock = E2E_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ui_prefs_path = std::env::var_os("ANYMACFS_UI_PREFS_PATH");
+        // Safety: serialized by E2E_BACKEND_LOCK across all tests in this binary.
+        unsafe {
+            std::env::set_var("ANYMACFS_UI_PREFS_PATH", "none");
+        }
         clear_native_backend();
         nsh_wpui::dismiss_all_toasts();
-        Self { _lock: lock }
+        Self {
+            _lock: lock,
+            prev_ui_prefs_path,
+        }
     }
 }
 
@@ -43,6 +52,12 @@ impl Drop for BackendGuard {
     fn drop(&mut self) {
         clear_native_backend();
         nsh_wpui::dismiss_all_toasts();
+        unsafe {
+            match self.prev_ui_prefs_path.take() {
+                Some(v) => std::env::set_var("ANYMACFS_UI_PREFS_PATH", v),
+                None => std::env::remove_var("ANYMACFS_UI_PREFS_PATH"),
+            }
+        }
     }
 }
 
@@ -1377,7 +1392,7 @@ fn e2e_real_native_engine_closed_loop_settings_and_mount_validation() {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join(".tmp")

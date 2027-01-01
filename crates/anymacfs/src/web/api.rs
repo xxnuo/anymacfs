@@ -1780,6 +1780,7 @@ pub async fn post_idle_sleep(State(state): State<WebAppState>) -> Response {
                     snap.idle_timeout_secs = idle_timeout_secs;
                 }
             }
+            state.mount_params_by_id.write().await.clear();
             state.push_log(message.clone()).await;
             (
                 StatusCode::OK,
@@ -1974,7 +1975,7 @@ pub async fn post_wake(
             let hint = format_host_usage_hint_for_mode(
                 &snap.runtime_mode,
                 &entry_mp,
-                params.read_only.unwrap_or(state.config.read_only),
+                entry_ro,
             );
             snap.mounts.push(MountedDiskEntry {
                 mount_id: mount_id.clone(),

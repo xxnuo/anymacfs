@@ -220,32 +220,28 @@ mod native {
 pub use native::{active_prefs_path, default_prefs_path, load_prefs, load_prefs_from, save_prefs, save_prefs_to};
 
 #[cfg(target_arch = "wasm32")]
-mod wasm_fallback {
+mod wasm_storage {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use nsh_core::storage::Storage;
 
-    static MEM_PREFS: OnceLock<Mutex<UiPreferences>> = OnceLock::new();
+    const STORAGE_KEY: &str = "anymacfs.ui.prefs";
 
     pub fn load_prefs() -> UiPreferences {
-        MEM_PREFS
-            .get_or_init(|| Mutex::new(UiPreferences::default()))
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        let Some(raw) = Storage::get_item(STORAGE_KEY) else {
+            return UiPreferences::default();
+        };
+        serde_json::from_str::<UiPreferences>(&raw).unwrap_or_default()
     }
 
     pub fn save_prefs(prefs: &UiPreferences) {
-        if let Ok(mut g) = MEM_PREFS
-            .get_or_init(|| Mutex::new(UiPreferences::default()))
-            .lock()
-        {
-            *g = prefs.clone();
+        if let Ok(json) = serde_json::to_string(prefs) {
+            let _ = Storage::set_item(STORAGE_KEY, json);
         }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm_fallback::{load_prefs, save_prefs};
+pub use wasm_storage::{load_prefs, save_prefs};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

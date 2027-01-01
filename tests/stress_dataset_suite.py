@@ -553,6 +553,7 @@ class WebServerHandle:
         env = os.environ.copy()
         env["MOUNT_POINT"] = str(self.mount_base)
         env["RUN_DIR"] = str(self.run_dir)
+        env["ANYMACFS_CONFIG_PATH"] = str(self.run_dir / "config.json")
         env["WEB_NO_OPEN"] = "true"
         env["WEB_NO_AUTH"] = "true"
 

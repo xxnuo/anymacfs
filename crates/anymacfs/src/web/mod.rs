@@ -2099,6 +2099,7 @@ pub(crate) fn spawn_web_background_monitors(
                                     snap.idle_timeout_secs = idle_timeout_secs;
                                 }
                                 drop(snap);
+                                idle_state.mount_params_by_id.write().await.clear();
                                 idle_state
                                     .push_log(format!(
                                         "自动休眠完成（已释放 QEMU 内存，休眠 {effective_slept} 块硬盘）"
