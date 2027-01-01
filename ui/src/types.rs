@@ -625,6 +625,37 @@ pub struct MountSnapshotResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsckVolumeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub repair: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FsckVolumeResult {
+    pub ok: bool,
+    pub mount_id: String,
+    pub device: String,
+    pub volume_name: Option<String>,
+    pub fs_type: String,
+    pub mode: String,
+    pub clean: bool,
+    pub repaired: bool,
+    pub remounted: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub summary: String,
+    pub output: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TimeMachineBackupEntry {
     pub id: String,

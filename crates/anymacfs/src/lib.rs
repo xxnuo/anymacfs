@@ -28,9 +28,9 @@ pub use disk::{
 };
 pub use lifecycle::{IoStatsSnapshot, MountedDiskEntry, MountedVolumeStatus, SessionPhase};
 pub use web::{
-    BoxFuture, DiskListResult, HotplugPromptEvent, MountController, MountParams,
-    SetVolumeAccessParams, SetVolumeAccessResult, UnlockParams, UnmountParams, UnmountResult,
-    WebAppState, WebControllerError,
+    BoxFuture, DiskListResult, FsckVolumeParams, FsckVolumeResult, HotplugPromptEvent,
+    MountController, MountParams, SetVolumeAccessParams, SetVolumeAccessResult, UnlockParams,
+    UnmountParams, UnmountResult, WebAppState, WebControllerError,
 };
 
 use std::collections::{BTreeMap, HashSet};
@@ -54,10 +54,12 @@ pub fn current_peer_mount_base() -> Option<PathBuf> {
 
 const WIRE_ENOENT: i32 = 2;
 const WIRE_EACCES: i32 = 13;
+const WIRE_EBUSY: i32 = 16;
 const WIRE_EEXIST: i32 = 17;
 const WIRE_EINVAL: i32 = 22;
 const WIRE_EROFS: i32 = 30;
 const WIRE_ENOTSUP: i32 = 95;
+const WIRE_ETIMEDOUT: i32 = 110;
 
 fn is_rofs_io_error(e: &std::io::Error) -> bool {
     #[cfg(unix)]
@@ -86,7 +88,7 @@ use std::time::Duration;
 use anymacfs_dmg::bootimg::{ensure_boot_img, BootImgOptions};
 use anymacfs_dmg::{ensure_recovery_dmg, MacOsVersion};
 use anymacfs_proto::control::{
-    CreateSnapshotRequest, CreateSnapshotResponse, ListSnapshotsRequest,
+    CreateSnapshotRequest, CreateSnapshotResponse, FsckCheckRequest, ListSnapshotsRequest,
     ListSnapshotsResponse, ProbeDiskSlotRequest, UnlockVolumeRequest, UnlockVolumeResponse,
     UnmountDiskRequest,
 };
@@ -103,8 +105,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 use config::{
-    probe_kvm_rw, CacheAction, Cli, Command, DiskBus, HealthArgs, InternalZstdArgs, MountEngine,
-    RuntimeConfig, SecretString, StatusArgs, UnmountArgs, VolumeAccessArgs, WebArgs,
+    probe_kvm_rw, CacheAction, Cli, Command, DiskBus, FsckArgs, HealthArgs, InternalZstdArgs,
+    MountEngine, RuntimeConfig, SecretString, StatusArgs, UnmountArgs, VolumeAccessArgs, WebArgs,
 };
 use disk::{format_disk_table, list_disks, DiscoveredDisk};
 use fuse::{mount_and_serve, mount_and_serve_ro, FuseMountConfig, FuseSessionHandle};
@@ -932,6 +934,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(Command::Health(args)) => handle_health(&args).await,
         Some(Command::Unmount(args)) => handle_unmount(&cfg, &args).await,
         Some(Command::VolumeAccess(args)) => handle_volume_access(&cfg, &args).await,
+        Some(Command::Fsck(args)) => handle_fsck(&cfg, &args).await,
         Some(Command::Status(args)) => handle_status(&cfg, &args).await,
         Some(Command::Web(args)) => handle_web(&mut cfg, &args).await,
         Some(Command::Daemon(_)) => unreachable!("daemon handled synchronously"),
@@ -4862,6 +4865,615 @@ impl MountController for LiveWebController {
             })
         })
     }
+
+    fn fsck_volume(
+        &self,
+        params: FsckVolumeParams,
+    ) -> BoxFuture<'_, Result<FsckVolumeResult, WebControllerError>> {
+        Box::pin(async move {
+            let req_mount_id = params
+                .mount_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let req_dev = params
+                .device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // 1. Locate mounted target session without holding sessions lock across `.await`.
+            let session = {
+                let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mid) = req_mount_id {
+                    map.get(mid).cloned().ok_or_else(|| {
+                        WebControllerError::NotFound(format!("未找到对应的挂载会话: {mid}"))
+                    })?
+                } else if let Some(ref dev) = req_dev {
+                    map.values()
+                        .find(|s| {
+                            let e = s.entry.read().unwrap_or_else(|e| e.into_inner());
+                            e.phase == SessionPhase::Mounted
+                                && e.volumes
+                                    .iter()
+                                    .any(|v| volume_status_matches_selector(v, dev))
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            WebControllerError::NotFound(format!(
+                                "未找到包含分区 {dev} 的已挂载会话"
+                            ))
+                        })?
+                } else {
+                    let mounted: Vec<Arc<ManagedDiskSession>> = map
+                        .values()
+                        .filter(|s| {
+                            s.entry.read().unwrap_or_else(|e| e.into_inner()).phase
+                                == SessionPhase::Mounted
+                        })
+                        .cloned()
+                        .collect();
+                    let mut it = mounted.into_iter();
+                    match (it.next(), it.next()) {
+                        (Some(only), None) => only,
+                        (None, _) => {
+                            return Err(WebControllerError::NotFound(
+                                "当前没有已挂载的硬盘会话".to_string(),
+                            ));
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(WebControllerError::BadRequest(
+                                "当前挂载了多块硬盘，请指定 mount_id 或 device".to_string(),
+                            ));
+                        }
+                    }
+                }
+            };
+
+            let is_native_ro = session
+                .ro_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+
+            // 2. Snapshot entry metadata & locate target APFS/HFS+ volume (no lock held across await).
+            let (entry_snap, target_vol) = {
+                let e = session.entry.read().unwrap_or_else(|e| e.into_inner());
+                if e.phase != SessionPhase::Mounted {
+                    return Err(WebControllerError::Conflict(format!(
+                        "当前硬盘处于 {:?} 状态，仅已挂载状态支持文件系统体检或修复",
+                        e.phase
+                    )));
+                }
+                let vol = if let Some(ref dev) = req_dev {
+                    e.volumes
+                        .iter()
+                        .find(|v| volume_status_matches_selector(v, dev))
+                        .cloned()
+                } else {
+                    e.volumes
+                        .iter()
+                        .find(|v| is_fsck_supported_fs_type(&v.fs_type))
+                        .or_else(|| e.volumes.first())
+                        .cloned()
+                };
+                let Some(vol) = vol else {
+                    return Err(WebControllerError::NotFound(
+                        "未找到匹配的目标分区".to_string(),
+                    ));
+                };
+                (e.clone(), vol)
+            };
+
+            let fs_type_wire = normalize_fsck_fs_type(&target_vol.fs_type).ok_or_else(|| {
+                WebControllerError::BadRequest(format!(
+                    "当前卷格式 ({}) 不支持 fsck_apfs / fsck_hfs，仅支持 APFS 与 HFS+ 卷",
+                    target_vol.fs_type
+                ))
+            })?;
+
+            let mount_id = entry_snap.mount_id.clone();
+            let target_dev = target_vol.dev.trim().to_string();
+            let volume_name = (!target_vol.name.trim().is_empty()).then(|| target_vol.name.clone());
+
+            // 3. Check engine & obtain AgentPool.
+            let is_native_engine = is_native_ro
+                || entry_snap
+                    .engine
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("native"));
+            if is_native_engine {
+                return Err(WebControllerError::BadRequest(
+                    "原生只读引擎不支持 fsck_apfs/fsck_hfs，请以 macOS 虚拟机模式挂载后再执行体检或修复"
+                        .to_string(),
+                ));
+            }
+            let pool = self.current_pool().ok_or_else(|| {
+                WebControllerError::ServiceUnavailable(
+                    "macOS Recovery 虚拟机未运行，无法执行文件系统体检或修复".to_string(),
+                )
+            })?;
+
+            // 4. Online verify path (`!params.repair`).
+            if !params.repair {
+                let req = FsckCheckRequest {
+                    target_dev: target_dev.clone(),
+                    fs_type: fs_type_wire.clone(),
+                    live: true,
+                    repair: false,
+                };
+                let started = std::time::Instant::now();
+                let resp = tokio::time::timeout(Duration::from_secs(210), pool.fsck_check(&req))
+                    .await
+                    .map_err(|_| {
+                        WebControllerError::Internal("在线文件系统体检超时 (210s)".to_string())
+                    })?
+                    .map_err(map_fsck_rpc_error)?;
+                let duration_ms = if resp.duration_ms > 0 {
+                    resp.duration_ms
+                } else {
+                    started.elapsed().as_millis() as u64
+                };
+                let (mode, clean, repaired, summary) =
+                    normalize_fsck_response_fields(&resp, false);
+
+                if let Some(state) = self.web_state.get() {
+                    state
+                        .push_log(format!(
+                            "在线文件系统体检完成 [{} / {} ({})]: exit={} clean={} ({}ms) - {}",
+                            mount_id,
+                            volume_name.as_deref().unwrap_or(&target_dev),
+                            target_dev,
+                            resp.exit_code,
+                            clean,
+                            duration_ms,
+                            summary
+                        ))
+                        .await;
+                }
+
+                return Ok(FsckVolumeResult {
+                    ok: true,
+                    mount_id,
+                    device: target_dev,
+                    volume_name,
+                    fs_type: fs_type_wire,
+                    mode,
+                    clean,
+                    repaired,
+                    remounted: false,
+                    exit_code: resp.exit_code,
+                    duration_ms,
+                    summary,
+                    output: resp.output,
+                    warning: None,
+                });
+            }
+
+            // 5. Offline repair safety preconditions.
+            if !params.confirm {
+                return Err(WebControllerError::BadRequest(
+                    "离线修复需先卸载卷并写入磁盘，请显式确认 confirm=true".to_string(),
+                ));
+            }
+            if entry_snap.read_only || entry_snap.active_snapshot.is_some() || target_vol.read_only {
+                return Err(WebControllerError::Conflict(
+                    "只读挂载或快照会话不支持离线修复，请先以读写模式挂载实时卷".to_string(),
+                ));
+            }
+
+            // Acquire per-session unmount lock to serialize offline repair with unmount/sleep.
+            let um_guard = session.unmount_lock.lock().await;
+            {
+                let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+                let Some(live_sess) = map.get(&mount_id) else {
+                    return Err(WebControllerError::NotFound(format!(
+                        "挂载会话 {mount_id} 已结束"
+                    )));
+                };
+                let phase = live_sess.entry.read().unwrap_or_else(|e| e.into_inner()).phase;
+                if phase != SessionPhase::Mounted {
+                    return Err(WebControllerError::Conflict(format!(
+                        "当前硬盘处于 {phase:?} 状态，无法执行离线修复"
+                    )));
+                }
+            }
+
+            // 5.1 Check host busy processes before unmounting.
+            let busy_procs =
+                web::detect_busy_processes_for_mountpoints(vec![entry_snap.mount_point.clone()])
+                    .await;
+            if !busy_procs.is_empty() {
+                return Err(WebControllerError::MountBusy {
+                    message:
+                        "有程序正在使用已挂载硬盘中的文件，为防止数据损坏已阻止离线修复，请先关闭相关程序后再试。"
+                            .to_string(),
+                    busy_processes: busy_procs,
+                });
+            }
+
+            // 5.2 Snapshot MountParams for automatic remount after repair.
+            let mut remount_params = if let Some(state) = self.web_state.get() {
+                let saved_opt = state
+                    .mount_params_by_id
+                    .read()
+                    .await
+                    .get(&mount_id)
+                    .cloned();
+                if let Some(mut saved) = saved_opt {
+                    saved.read_only_volumes = collect_ro_volume_selectors(&entry_snap.volumes);
+                    saved
+                } else {
+                    let snap = state.snapshot.read().await.clone();
+                    build_fallback_remount_params(&self.base_cfg, &entry_snap, Some(&snap))
+                }
+            } else {
+                build_fallback_remount_params(&self.base_cfg, &entry_snap, None)
+            };
+            if remount_params.peer_mount_base.is_none() {
+                remount_params.peer_mount_base = current_peer_mount_base();
+            }
+
+            // 5.3 Safely flush & unmount host FUSE and guest disk WITHOUT ejecting the QEMU slot.
+            let mut warnings = Vec::new();
+            {
+                let mut e = session.entry.write().unwrap_or_else(|e| e.into_inner());
+                e.phase = SessionPhase::Unmounting;
+                e.stage = Some("fsck_repairing".to_string());
+                e.stage_detail = Some("正在刷盘并卸载卷以准备离线修复...".to_string());
+                e.stage_pct = Some(25);
+            }
+            self.sync_snapshot_from_sessions().await;
+
+            let vol_ids = session
+                .vol_ids
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let disk_id = session
+                .disk_id
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let vm_arc = {
+                let guard = self.shared_vm.lock().await;
+                guard.as_ref().map(|rt| Arc::clone(&rt.vm))
+            };
+
+            if let Some(ref fh) = *session.fuse_handle.lock().await {
+                fh.set_shutting_down(true);
+            }
+            if !vol_ids.is_empty() {
+                match tokio::time::timeout(GUEST_SYNC_TIMEOUT, pool.sync_volumes(&vol_ids)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warnings.push(format!("刷新卷缓存警告: {e}")),
+                    Err(_) => warnings.push("刷新卷缓存超时 (10s)".to_string()),
+                }
+            }
+
+            self.set_session_stage(
+                &session,
+                "fsck_repairing",
+                "正在卸载本地挂载目录...",
+                40,
+            )
+            .await;
+            if let Some(mut fh) = session.fuse_handle.lock().await.take() {
+                if let Err(e) = fh.unmount().await {
+                    warnings.push(format!("FUSE 卸载警告: {e}"));
+                    let _ = unmount_fuse_mountpoint(&entry_snap.mount_point).await;
+                }
+            } else {
+                let _ = unmount_fuse_mountpoint(&entry_snap.mount_point).await;
+            }
+
+            self.set_session_stage(
+                &session,
+                "fsck_repairing",
+                "正在卸载 macOS 卷以执行离线修复（保持磁盘连接）...",
+                55,
+            )
+            .await;
+            let mut guest_unmount_err: Option<String> = None;
+            if let Some(did) = disk_id {
+                let um_req = UnmountDiskRequest {
+                    disk_id: did,
+                    vol_ids,
+                    force: false,
+                    eject: false,
+                };
+                match tokio::time::timeout(GUEST_UNMOUNT_TIMEOUT, pool.unmount_disk(&um_req)).await
+                {
+                    Ok(Ok(resp)) => {
+                        warnings.extend(resp.warnings);
+                    }
+                    Ok(Err(e)) => {
+                        guest_unmount_err = Some(format!("macOS 卸载卷失败，已中止离线修复: {e}"));
+                    }
+                    Err(_) => {
+                        guest_unmount_err =
+                            Some("macOS 卸载卷超时，已中止离线修复".to_string());
+                    }
+                }
+            } else {
+                guest_unmount_err = Some("缺少虚拟机磁盘标识 disk_id，无法安全卸载卷".to_string());
+            }
+
+            // 5.4 Run offline fsck repair while QEMU slot stays attached & guest volumes are unmounted.
+            let started = std::time::Instant::now();
+            let fsck_outcome: Result<anymacfs_proto::control::FsckCheckResponse, WebControllerError> =
+                if let Some(ref um_err) = guest_unmount_err {
+                    Err(WebControllerError::Conflict(um_err.clone()))
+                } else {
+                    self.set_session_stage(
+                        &session,
+                        "fsck_repairing",
+                        "正在执行离线文件系统修复 (fsck)...",
+                        70,
+                    )
+                    .await;
+                    let req = FsckCheckRequest {
+                        target_dev: target_dev.clone(),
+                        fs_type: fs_type_wire.clone(),
+                        live: false,
+                        repair: true,
+                    };
+                    match tokio::time::timeout(Duration::from_secs(330), pool.fsck_check(&req))
+                        .await
+                    {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(map_fsck_rpc_error(e)),
+                        Err(_) => Err(WebControllerError::Internal(
+                            "离线文件系统修复超时 (330s)".to_string(),
+                        )),
+                    }
+                };
+
+            // 5.5 Clean up old session resources (keeping shared VM alive) and remount automatically.
+            self.set_session_stage(
+                &session,
+                "fsck_remounting",
+                "修复阶段完成，正在自动重新挂载硬盘...",
+                88,
+            )
+            .await;
+            if let Some(slot) = session.slot.lock().await.take() {
+                if let Some(w) = self
+                    .detach_and_clear_slot(slot, vm_arc.as_ref(), Some(&pool))
+                    .await
+                {
+                    warnings.push(w);
+                }
+            }
+            *session.ro_session.write().unwrap_or_else(|e| e.into_inner()) = None;
+            drop(session.target_lock.lock().await.take());
+            if let Some(subdir) = session.auto_created_subdir.lock().await.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_dir(&subdir);
+                })
+                .await;
+            }
+            if let Some(task) = session.stats_task.lock().await.take() {
+                task.abort();
+            }
+            session.cleaned_up.store(true, Ordering::SeqCst);
+            session.cleanup_done.notify_waiters();
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&mount_id);
+            self.sync_snapshot_from_sessions().await;
+            drop(um_guard);
+
+            let remount_res = self
+                .mount_with_id(mount_id.clone(), remount_params.clone())
+                .await;
+            let remounted = match remount_res {
+                Ok(()) => {
+                    if let Some(state) = self.web_state.get() {
+                        state
+                            .mount_params_by_id
+                            .write()
+                            .await
+                            .insert(mount_id.clone(), remount_params);
+                    }
+                    true
+                }
+                Err(ref err) => {
+                    warnings.push(format!(
+                        "离线修复流程已完成，但自动重新挂载失败: {err}；请手动重新挂载硬盘"
+                    ));
+                    false
+                }
+            };
+
+            match fsck_outcome {
+                Ok(resp) => {
+                    let duration_ms = if resp.duration_ms > 0 {
+                        resp.duration_ms
+                    } else {
+                        started.elapsed().as_millis() as u64
+                    };
+                    let (mode, clean, repaired, summary) = if resp.mode != "repair" {
+                        warnings.push(
+                            "当前虚拟机内的 anymacfs-agent 版本过旧，不支持离线修复模式（仅执行了只读检测），未对磁盘执行修复写入，请重建最新 anymacfs-agent"
+                                .to_string(),
+                        );
+                        (
+                            if resp.mode.is_empty() {
+                                "verify".to_string()
+                            } else {
+                                resp.mode.clone()
+                            },
+                            false,
+                            false,
+                            "Guest Agent 未执行离线修复模式，请升级 anymacfs-agent 后重试"
+                                .to_string(),
+                        )
+                    } else {
+                        normalize_fsck_response_fields(&resp, true)
+                    };
+                    let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+
+                    if let Some(state) = self.web_state.get() {
+                        state
+                            .push_log(format!(
+                                "离线文件系统修复完成 [{} / {} ({})]: mode={} exit={} clean={} repaired={} remounted={} ({}ms) - {}",
+                                mount_id,
+                                volume_name.as_deref().unwrap_or(&target_dev),
+                                target_dev,
+                                mode,
+                                resp.exit_code,
+                                clean,
+                                repaired,
+                                remounted,
+                                duration_ms,
+                                summary
+                            ))
+                            .await;
+                    }
+
+                    Ok(FsckVolumeResult {
+                        ok: true,
+                        mount_id,
+                        device: target_dev,
+                        volume_name,
+                        fs_type: fs_type_wire,
+                        mode,
+                        clean,
+                        repaired,
+                        remounted,
+                        exit_code: resp.exit_code,
+                        duration_ms,
+                        summary,
+                        output: resp.output,
+                        warning,
+                    })
+                }
+                Err(err) => {
+                    if let Some(state) = self.web_state.get() {
+                        state
+                            .push_log(format!(
+                                "离线文件系统修复失败 [{} / {} ({})]: {} (自动重挂={})",
+                                mount_id,
+                                volume_name.as_deref().unwrap_or(&target_dev),
+                                target_dev,
+                                err,
+                                remounted
+                            ))
+                            .await;
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+}
+
+fn is_fsck_supported_fs_type(fs_type: &str) -> bool {
+    normalize_fsck_fs_type(fs_type).is_some()
+}
+
+fn normalize_fsck_fs_type(fs_type: &str) -> Option<String> {
+    match fs_type.trim().to_ascii_lowercase().as_str() {
+        "apfs" => Some("apfs".to_string()),
+        "hfs" | "hfs+" | "hfsplus" | "hfsx" => Some("hfs+".to_string()),
+        _ => None,
+    }
+}
+
+fn map_fsck_rpc_error(err: RpcError) -> WebControllerError {
+    match err {
+        RpcError::RemoteErrno { errno, message, .. } if errno == WIRE_EBUSY => {
+            WebControllerError::Conflict(
+                message.unwrap_or_else(|| "目标卷当前仍处于已挂载状态，拒绝执行离线修复".to_string()),
+            )
+        }
+        RpcError::RemoteErrno { errno, message, .. }
+            if matches!(errno, WIRE_EINVAL | WIRE_ENOENT | WIRE_ENOTSUP) =>
+        {
+            WebControllerError::BadRequest(
+                message.unwrap_or_else(|| format!("文件系统检查参数错误 (errno={errno})")),
+            )
+        }
+        RpcError::RemoteErrno { errno, message, .. } if errno == WIRE_ETIMEDOUT => {
+            WebControllerError::Internal(
+                message.unwrap_or_else(|| "文件系统检查在虚拟机中执行超时".to_string()),
+            )
+        }
+        other => WebControllerError::Internal(format!("执行 fsck 失败: {other}")),
+    }
+}
+
+fn normalize_fsck_response_fields(
+    resp: &anymacfs_proto::control::FsckCheckResponse,
+    repair: bool,
+) -> (String, bool, bool, String) {
+    let mode = if !resp.mode.trim().is_empty() {
+        resp.mode.clone()
+    } else if repair {
+        "repair".to_string()
+    } else {
+        "verify".to_string()
+    };
+    if !resp.summary.trim().is_empty() {
+        return (mode, resp.clean, resp.repaired, resp.summary.clone());
+    }
+    let lower = resp.output.to_ascii_lowercase();
+    let has_incomplete = lower.contains("could not be verified completely")
+        || lower.contains("could not be repaired");
+    let repaired = repair
+        && resp.exit_code == 0
+        && (lower.contains("was repaired successfully") || lower.contains("repaired successfully"));
+    let clean = resp.exit_code == 0 && !has_incomplete;
+    let summary = if repaired {
+        "文件系统已成功修复，卷状态恢复正常".to_string()
+    } else if clean {
+        if repair {
+            "文件系统状态正常，无需修复".to_string()
+        } else {
+            "文件系统体检通过，卷状态正常".to_string()
+        }
+    } else if repair {
+        format!("文件系统修复未完成（退出码 {}），请查看详细日志", resp.exit_code)
+    } else {
+        format!("文件系统体检发现异常（退出码 {}），建议执行离线修复", resp.exit_code)
+    };
+    (mode, clean, repaired, summary)
+}
+
+fn build_fallback_remount_params(
+    base_cfg: &RuntimeConfig,
+    entry: &MountedDiskEntry,
+    snap: Option<&web::WebSessionSnapshot>,
+) -> MountParams {
+    let mut p = MountParams::default();
+    p.target = entry.target.clone();
+    p.mount_point = Some(entry.mount_point.clone());
+    p.read_only = Some(entry.read_only);
+    p.ignore_permissions = Some(entry.ignore_permissions);
+    p.puid = Some(snap.map_or(base_cfg.puid, |s| s.puid));
+    p.pgid = Some(snap.map_or(base_cfg.pgid, |s| s.pgid));
+    p.volume = base_cfg.volume.clone();
+    p.snapshot = entry.active_snapshot.clone();
+    p.key_file = base_cfg.key_file.clone();
+    p.fast_boot = Some(snap.map_or(base_cfg.fast_boot, |s| s.fast_boot));
+    p.macos_version = Some(snap.map_or_else(
+        || base_cfg.macos_version.to_string(),
+        |s| s.macos_version.clone(),
+    ));
+    p.engine = entry
+        .engine
+        .clone()
+        .or_else(|| snap.and_then(|s| s.default_engine.clone()));
+    p.disk_bus = entry
+        .disk_bus
+        .clone()
+        .or_else(|| snap.map(|s| s.disk_bus.clone()));
+    p.read_only_volumes = collect_ro_volume_selectors(&entry.volumes);
+    p
 }
 
 async fn handle_web(cfg: &mut RuntimeConfig, args: &WebArgs) -> Result<()> {
@@ -5583,7 +6195,7 @@ fn decode_chunked_http_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn parse_http_api_url(api_url: &str) -> Result<(String, String, String)> {
+fn parse_http_api_url_with_path(api_url: &str, endpoint_path: &str) -> Result<(String, String, String)> {
     let trimmed = api_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("无效的 --api-url 地址");
@@ -5612,8 +6224,12 @@ fn parse_http_api_url(api_url: &str) -> Result<(String, String, String)> {
     } else {
         format!("{authority}:80")
     };
-    let req_path = format!("{base_path}/api/v1/volumes/access");
+    let req_path = format!("{base_path}{endpoint_path}");
     Ok((connect_addr, authority.to_string(), req_path))
+}
+
+fn parse_http_api_url(api_url: &str) -> Result<(String, String, String)> {
+    parse_http_api_url_with_path(api_url, "/api/v1/volumes/access")
 }
 
 async fn request_volume_access_via_http(
@@ -5766,6 +6382,218 @@ async fn handle_volume_access(cfg: &RuntimeConfig, args: &VolumeAccessArgs) -> R
     );
     if !res.message.trim().is_empty() {
         println!("  说明: {}", res.message);
+    }
+    Ok(())
+}
+
+fn request_fsck_via_daemon_endpoint(
+    endpoint: &str,
+    params: &FsckVolumeParams,
+) -> Result<Option<FsckVolumeResult>> {
+    let Ok(client) = DaemonIpcClient::connect_endpoint(endpoint) else {
+        return Ok(None);
+    };
+    let body = serde_json::to_vec(params).context("序列化文件系统体检/修复请求失败")?;
+    let reply = client
+        .call_sync(InProcessRequest {
+            method: "POST".to_string(),
+            path_and_query: "/api/v1/fsck".to_string(),
+            body,
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if reply.status != 200 {
+        bail!(
+            "{}",
+            extract_daemon_error_message(&reply.body, reply.status)
+        );
+    }
+    let res: FsckVolumeResult =
+        serde_json::from_slice(&reply.body).context("解析后台服务文件系统体检/修复响应失败")?;
+    Ok(Some(res))
+}
+
+async fn request_fsck_via_http(
+    api_url: &str,
+    token: Option<&str>,
+    params: &FsckVolumeParams,
+) -> Result<FsckVolumeResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (connect_addr, host_header, req_path) =
+        parse_http_api_url_with_path(api_url, "/api/v1/fsck")?;
+    let payload = serde_json::to_vec(params).context("序列化文件系统体检/修复请求失败")?;
+
+    let mut raw_req = format!(
+        "POST {req_path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        raw_req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    raw_req.push_str("\r\n");
+
+    let raw_resp = tokio::time::timeout(Duration::from_secs(360), async {
+        let mut stream = tokio::net::TcpStream::connect(&connect_addr)
+            .await
+            .with_context(|| format!("连接 HTTP API {connect_addr} 失败"))?;
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .context("发送 HTTP 请求头失败")?;
+        stream
+            .write_all(&payload)
+            .await
+            .context("发送 HTTP 请求体失败")?;
+        stream.flush().await.context("刷新 HTTP 请求失败")?;
+
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .context("读取 HTTP 响应失败")?;
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .context("请求 HTTP API 超时 (360s)")??;
+
+    let Some(header_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        bail!("HTTP API 返回了格式无效的响应");
+    };
+    let header_str = std::str::from_utf8(&raw_resp[..header_end])
+        .context("HTTP 响应头不是有效 UTF-8")?;
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("无法解析 HTTP 响应状态行: {status_line}"))?;
+    let is_chunked = lines.any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let raw_body = &raw_resp[header_end + 4..];
+    let body = if is_chunked {
+        decode_chunked_http_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    if status != 200 {
+        bail!("{}", extract_daemon_error_message(&body, status));
+    }
+    let res: FsckVolumeResult =
+        serde_json::from_slice(&body).context("解析文件系统体检/修复响应失败")?;
+    Ok(res)
+}
+
+async fn handle_fsck(cfg: &RuntimeConfig, args: &FsckArgs) -> Result<()> {
+    if let Err(msg) = args.validate() {
+        bail!("{msg}");
+    }
+
+    let params = FsckVolumeParams {
+        mount_id: args
+            .mount_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        device: args
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        repair: args.repair,
+        confirm: args.repair && args.yes,
+    };
+
+    let token = args
+        .token
+        .as_ref()
+        .map(|s| s.expose().to_string())
+        .or_else(|| cfg.web_token.as_ref().map(|s| s.expose().to_string()));
+
+    let res = if let Some(ref api_url) =
+        args.api_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        request_fsck_via_http(api_url, token.as_deref(), &params).await?
+    } else {
+        let ep = default_daemon_endpoint();
+        let params_bg = params.clone();
+        let ep_bg = ep.clone();
+        match tokio::task::spawn_blocking(move || {
+            request_fsck_via_daemon_endpoint(&ep_bg, &params_bg)
+        })
+        .await
+        .context("请求后台守护服务执行文件系统体检/修复任务异常")??
+        {
+            Some(r) => r,
+            None => {
+                if let Ok(env_url) = std::env::var("ANYMACFS_API_URL") {
+                    let trimmed = env_url.trim();
+                    if !trimmed.is_empty() {
+                        request_fsck_via_http(trimmed, token.as_deref(), &params).await?
+                    } else {
+                        bail!(
+                            "无法连接到 AnyMacFS 后台守护服务（{ep}），请先启动守护服务或通过 --api-url 指定 Web API 地址"
+                        );
+                    }
+                } else {
+                    bail!(
+                        "无法连接到 AnyMacFS 后台守护服务（{ep}），请先启动守护服务或通过 --api-url 指定 Web API 地址"
+                    );
+                }
+            }
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+
+    let mode_zh = if res.mode == "repair" {
+        "离线修复 (repair)"
+    } else {
+        "在线体检 (verify)"
+    };
+    let status_zh = if res.repaired {
+        "已修复"
+    } else if res.clean {
+        "健康正常"
+    } else {
+        "发现异常"
+    };
+    let vol_display = res
+        .volume_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("{n} (/dev/{})", res.device))
+        .unwrap_or_else(|| format!("/dev/{}", res.device));
+
+    println!("文件系统检查报告 [{}]: {}", res.mount_id, vol_display);
+    println!("  文件系统: {}", res.fs_type.to_uppercase());
+    println!("  执行模式: {mode_zh}");
+    println!("  检查结论: {status_zh} (exit_code={})", res.exit_code);
+    println!("  执行耗时: {:.2}s ({} ms)", res.duration_ms as f64 / 1000.0, res.duration_ms);
+    if res.mode == "repair" {
+        println!(
+            "  自动重挂: {}",
+            if res.remounted { "已重新挂载" } else { "未重新挂载" }
+        );
+    }
+    println!("  摘要说明: {}", res.summary);
+    if let Some(ref w) = res.warning {
+        println!("  注意事项: {w}");
+    }
+    if !res.output.trim().is_empty() {
+        println!("  详细输出:\n{}", res.output);
     }
     Ok(())
 }

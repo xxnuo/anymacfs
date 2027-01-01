@@ -338,6 +338,38 @@ pub struct SetVolumeAccessResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FsckVolumeParams {
+    #[serde(default)]
+    pub mount_id: Option<String>,
+    #[serde(default, alias = "dev_id")]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub repair: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FsckVolumeResult {
+    pub ok: bool,
+    pub mount_id: String,
+    pub device: String,
+    #[serde(default)]
+    pub volume_name: Option<String>,
+    pub fs_type: String,
+    pub mode: String,
+    pub clean: bool,
+    pub repaired: bool,
+    pub remounted: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub summary: String,
+    pub output: String,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
 pub(crate) fn collect_ro_volume_selectors(volumes: &[MountedVolumeStatus]) -> Vec<String> {
     volumes
         .iter()
@@ -404,6 +436,17 @@ pub trait MountController: Send + Sync {
         Box::pin(async {
             Err(WebControllerError::ServiceUnavailable(
                 "当前控制器不支持动态切换分区读写状态".to_string(),
+            ))
+        })
+    }
+
+    fn fsck_volume(
+        &self,
+        _params: FsckVolumeParams,
+    ) -> BoxFuture<'_, Result<FsckVolumeResult, WebControllerError>> {
+        Box::pin(async {
+            Err(WebControllerError::ServiceUnavailable(
+                "当前控制器不支持文件系统体检与修复".to_string(),
             ))
         })
     }
@@ -1584,6 +1627,7 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/api/v1/unmount", post(api::post_unmount))
         .route("/api/v1/eject", post(api::post_unmount))
         .route("/api/v1/volumes/access", post(api::post_volume_access))
+        .route("/api/v1/fsck", post(api::post_fsck))
         .route("/api/v1/mount/busy", get(api::get_mount_busy))
         .route("/api/v1/snapshots", get(api::get_snapshots))
         .route("/api/v1/snapshots/create", post(api::post_snapshots_create))

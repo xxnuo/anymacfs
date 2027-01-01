@@ -248,6 +248,9 @@ pub enum Command {
     /// Toggle read-only / read-write access mode for a mounted volume via daemon IPC or Web API
     VolumeAccess(VolumeAccessArgs),
 
+    /// Verify (online) or safely repair (offline unmount + fsck + remount) a mounted APFS/HFS+ volume
+    Fsck(FsckArgs),
+
     /// Show status of a running anymacfs instance
     Status(StatusArgs),
 
@@ -397,6 +400,49 @@ pub struct VolumeAccessArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct FsckArgs {
+    /// Target mount session ID (optional when only one disk is mounted or --device uniquely matches)
+    #[arg(long = "mount-id", value_name = "ID")]
+    pub mount_id: Option<String>,
+
+    /// Target volume name, UUID, or guest device ID (e.g. "Data", UUID, or disk3s1)
+    #[arg(long = "device", alias = "volume", value_name = "DEV")]
+    pub device: Option<String>,
+
+    /// Perform offline write repair (unmounts volume, runs fsck_apfs -y / fsck_hfs -fy, and remounts)
+    #[arg(long)]
+    pub repair: bool,
+
+    /// Explicitly confirm offline repair (--repair)
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
+
+    /// HTTP API base URL (e.g. http://127.0.0.1:8080); defaults to local daemon IPC
+    #[arg(long = "api-url", value_name = "URL")]
+    pub api_url: Option<String>,
+
+    /// Optional Bearer token when connecting via --api-url (fallback: WEB_TOKEN env var)
+    #[arg(long = "token", value_name = "TOKEN")]
+    pub token: Option<SecretString>,
+
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl FsckArgs {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.repair && !self.yes {
+            return Err(
+                "离线修复 (--repair) 会短暂卸载卷并写入磁盘，请同时传入 --yes 显式确认"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Args, Default, Clone)]
@@ -2137,5 +2183,71 @@ mod tests {
 
         // Missing required positional device must fail.
         assert!(Cli::try_parse_from(["anymacfs", "health"]).is_err());
+    }
+
+    #[test]
+    fn fsck_subcommand_parses_and_requires_yes_for_repair() {
+        // Default verify mode
+        let cli_verify = Cli::try_parse_from([
+            "anymacfs",
+            "fsck",
+            "--mount-id",
+            "m-1",
+            "--device",
+            "disk3s1",
+        ])
+        .unwrap();
+        let Some(Command::Fsck(ref args_verify)) = cli_verify.command else {
+            panic!("expected fsck subcommand");
+        };
+        assert_eq!(args_verify.mount_id.as_deref(), Some("m-1"));
+        assert_eq!(args_verify.device.as_deref(), Some("disk3s1"));
+        assert!(!args_verify.repair);
+        assert!(!args_verify.yes);
+        assert!(args_verify.validate().is_ok());
+
+        // Repair without --yes must fail validation
+        let cli_repair_no_yes = Cli::try_parse_from([
+            "anymacfs",
+            "fsck",
+            "--device",
+            "disk3s1",
+            "--repair",
+        ])
+        .unwrap();
+        let Some(Command::Fsck(ref args_no_yes)) = cli_repair_no_yes.command else {
+            panic!("expected fsck subcommand");
+        };
+        assert!(args_no_yes.repair);
+        assert!(!args_no_yes.yes);
+        assert!(args_no_yes.validate().is_err());
+
+        // Repair with --yes, --api-url, --token, --json passes validation
+        let cli_repair_ok = Cli::try_parse_from([
+            "anymacfs",
+            "fsck",
+            "--device",
+            "disk3s1",
+            "--repair",
+            "--yes",
+            "--api-url",
+            "http://127.0.0.1:8080",
+            "--token",
+            "secret-tok",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Command::Fsck(ref args_ok)) = cli_repair_ok.command else {
+            panic!("expected fsck subcommand");
+        };
+        assert!(args_ok.repair);
+        assert!(args_ok.yes);
+        assert_eq!(args_ok.api_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            args_ok.token.as_ref().map(|t| t.expose()),
+            Some("secret-tok")
+        );
+        assert!(args_ok.json);
+        assert!(args_ok.validate().is_ok());
     }
 }

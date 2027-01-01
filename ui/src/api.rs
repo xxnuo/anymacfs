@@ -8,10 +8,11 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{
     ApiErrorBody, BusyProcessInfo, CreateSnapshotResponse, DiskHealthResponse, DiskListResult,
-    GenericOkResponse, HostMountConflictItem, IdleSettingsResponse, ListSnapshotsResponse,
-    LogsResponse, MountRequest, MountResponse, MountSnapshotResponse, PreferencesResponse,
-    SetVolumeAccessRequest, SetVolumeAccessResponse, TimeMachineTimelineResponse, UnlockRequest,
-    UnlockResponse, UnmountRequest, UnmountResponse, UpdatePreferencesRequest, WebSessionSnapshot,
+    FsckVolumeRequest, FsckVolumeResult, GenericOkResponse, HostMountConflictItem,
+    IdleSettingsResponse, ListSnapshotsResponse, LogsResponse, MountRequest, MountResponse,
+    MountSnapshotResponse, PreferencesResponse, SetVolumeAccessRequest, SetVolumeAccessResponse,
+    TimeMachineTimelineResponse, UnlockRequest, UnlockResponse, UnmountRequest, UnmountResponse,
+    UpdatePreferencesRequest, WebSessionSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -377,6 +378,10 @@ impl ApiClient {
         req: &SetVolumeAccessRequest,
     ) -> Result<SetVolumeAccessResponse, ApiError> {
         self.post_json("/api/v1/volumes/access", req).await
+    }
+
+    pub async fn post_fsck(&self, req: &FsckVolumeRequest) -> Result<FsckVolumeResult, ApiError> {
+        self.post_json("/api/v1/fsck", req).await
     }
 
     pub async fn post_unlock(&self, req: &UnlockRequest) -> Result<UnlockResponse, ApiError> {

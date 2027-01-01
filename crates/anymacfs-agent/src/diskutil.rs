@@ -36,6 +36,8 @@ const NTFS_UNSUPPORTED_MSG: &str =
 const UMOUNT_BIN: &str = "/sbin/umount";
 const FSCK_APFS_BIN: &str = "/sbin/fsck_apfs";
 const FSCK_HFS_BIN: &str = "/sbin/fsck_hfs";
+const FSCK_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
+const FSCK_REPAIR_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(target_os = "macos")]
 const PURGE_BIN: &str = "/usr/sbin/purge";
 const MOUNT_BASE_DIR: &str = "/Volumes/anymacfs_mnt";
@@ -54,6 +56,7 @@ pub mod darwin_errno {
     pub const EINVAL: i32 = 22;
     pub const EROFS: i32 = 30;
     pub const ENOTSUP: i32 = 45;
+    pub const ETIMEDOUT: i32 = 60;
     pub const ENOSYS: i32 = 78;
 }
 
@@ -230,6 +233,32 @@ async fn run_cmd(program: &str, args: &[&str]) -> Result<std::process::Output, D
         .output()
         .await
         .map_err(|e| DiskError::new(darwin_errno::EIO, format!("failed to spawn {program}: {e}")))
+}
+
+async fn run_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, DiskError> {
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| DiskError::new(darwin_errno::EIO, format!("failed to spawn {program}: {e}")))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(DiskError::new(
+            darwin_errno::EIO,
+            format!("failed waiting for {program}: {e}"),
+        )),
+        Err(_) => Err(DiskError::new(
+            darwin_errno::ETIMEDOUT,
+            format!("{program} timed out after {}s", timeout.as_secs()),
+        )),
+    }
 }
 
 async fn run_diskutil_plist(args: &[&str]) -> Result<plist::Dictionary, DiskError> {
@@ -5021,20 +5050,150 @@ pub async fn unmount_disk(
     })
 }
 
-/// Runs `/sbin/fsck_apfs -n [-l]` or `/sbin/fsck_hfs -n [-l]` and returns exit code + output.
-pub async fn fsck_check(req: &FsckCheckRequest) -> Result<FsckCheckResponse, DiskError> {
-    let dev = normalize_dev_id(&req.target_dev);
-    if dev.is_empty() {
+/// Strictly validates and normalizes a `target_dev` for `fsck_apfs` / `fsck_hfs`.
+///
+/// Only accepts `disk[0-9]+(s[0-9]+)*` (optionally prefixed with `/dev/` or `rdisk`),
+/// rejecting path traversal, flags, shell metacharacters, or empty inputs.
+pub fn validate_fsck_dev_id(raw: &str) -> Result<String, DiskError> {
+    let dev = normalize_dev_id(raw);
+    if !is_valid_bsd_disk_ident(&dev) {
         return Err(DiskError::new(
             darwin_errno::EINVAL,
-            "target_dev must not be empty",
+            format!("invalid target_dev for fsck: {raw}"),
         ));
     }
+    Ok(dev)
+}
+
+fn is_valid_bsd_disk_ident(dev: &str) -> bool {
+    let Some(rest) = dev.strip_prefix("disk") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut parts = rest.split('s');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the conflicting mounted device identifier if `target_dev` (or any child volume
+/// hosted on it) is currently mounted in `registry_mounts` or `live_mounts`.
+pub fn find_mounted_conflict(
+    target_dev: &str,
+    registry_mounts: &[ActiveMount],
+    live_mounts: &HashMap<String, LiveMountInfo>,
+) -> Option<String> {
+    let target = normalize_dev_id(target_dev);
+    if target.is_empty() {
+        return None;
+    }
+    for m in registry_mounts {
+        let m_dev = normalize_dev_id(&m.dev_id);
+        let m_disk = normalize_dev_id(&m.disk_id);
+        let m_cont = m.container_dev.as_deref().map(normalize_dev_id);
+        if m_dev == target
+            || dev_belongs_to_disk(&m_dev, &target)
+            || (!m_disk.is_empty() && (m_disk == target || dev_belongs_to_disk(&m_disk, &target)))
+            || m_cont
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && (c == target || dev_belongs_to_disk(c, &target)))
+        {
+            return Some(if !m_dev.is_empty() { m_dev } else { target });
+        }
+    }
+    for mounted_dev in live_mounts.keys() {
+        let m_dev = normalize_dev_id(mounted_dev);
+        if m_dev == target || dev_belongs_to_disk(&m_dev, &target) {
+            return Some(m_dev);
+        }
+    }
+    None
+}
+
+/// Parses `fsck_apfs` / `fsck_hfs` exit status and output into `(clean, repaired, summary)`.
+pub fn analyze_fsck_output(
+    fs_type: &str,
+    repair: bool,
+    exit_code: i32,
+    output: &str,
+) -> (bool, bool, String) {
+    let _fs_label = match fs_type.trim().to_ascii_lowercase().as_str() {
+        "hfs" | "hfs+" | "hfsx" => "HFS+",
+        _ => "APFS",
+    };
+    let lower = output.to_ascii_lowercase();
+
+    let has_repaired = lower.contains("was repaired successfully")
+        || lower.contains("repaired successfully")
+        || lower.contains("has been repaired")
+        || lower.contains("volume was modified");
+    let has_ok = lower.contains("appears to be ok");
+    let has_incomplete_or_failed = lower.contains("could not be verified completely")
+        || lower.contains("could not be repaired")
+        || lower.contains("verification failed")
+        || lower.contains("check failed");
+    let has_error = lower.contains("error:")
+        || lower.contains("corrupt")
+        || lower.contains("invalid node")
+        || lower.contains("invalid b-tree")
+        || lower.contains("warning: overallocation")
+        || lower.contains("cross-linked")
+        || lower.contains("orphan");
+
+    let repaired = repair && exit_code == 0 && has_repaired;
+    let clean = exit_code == 0 && !has_incomplete_or_failed && (repaired || !has_error);
+
+    let summary = if repaired {
+        "文件系统已成功修复，卷状态恢复正常".to_string()
+    } else if clean {
+        if repair {
+            "文件系统状态正常，无需修复".to_string()
+        } else if has_ok || output.trim().is_empty() {
+            "文件系统体检通过，卷状态正常".to_string()
+        } else {
+            "文件系统体检通过，未发现异常".to_string()
+        }
+    } else if repair {
+        if lower.contains("could not be repaired") {
+            "文件系统修复失败，卷仍存在损坏".to_string()
+        } else if exit_code != 0 {
+            format!("文件系统修复未完成（退出码 {exit_code}），请查看详细日志")
+        } else {
+            "文件系统修复未能完全验证，请查看详细日志".to_string()
+        }
+    } else if lower.contains("could not be verified completely") {
+        "文件系统未能完成完整校验，建议以离线模式修复".to_string()
+    } else if exit_code != 0 {
+        format!("文件系统体检发现异常（退出码 {exit_code}），建议执行离线修复")
+    } else {
+        "文件系统体检发现潜在问题，建议执行离线修复".to_string()
+    };
+
+    (clean, repaired, summary)
+}
+
+/// Runs `/sbin/fsck_apfs` or `/sbin/fsck_hfs` in verify (`-n [-l]`) or offline repair (`-y` / `-fy`) mode.
+pub async fn fsck_check(
+    registry: &MountRegistry,
+    req: &FsckCheckRequest,
+) -> Result<FsckCheckResponse, DiskError> {
+    let dev = validate_fsck_dev_id(&req.target_dev)?;
     let dev_path = format!("/dev/{dev}");
     let fs_lower = req.fs_type.trim().to_ascii_lowercase();
-    let bin = match fs_lower.as_str() {
-        "apfs" | "" => FSCK_APFS_BIN,
-        "hfs" | "hfs+" | "hfsx" => FSCK_HFS_BIN,
+    let (bin, is_hfs) = match fs_lower.as_str() {
+        "apfs" | "" => (FSCK_APFS_BIN, false),
+        "hfs" | "hfs+" | "hfsx" => (FSCK_HFS_BIN, true),
         other => {
             return Err(DiskError::new(
                 darwin_errno::EINVAL,
@@ -5043,13 +5202,34 @@ pub async fn fsck_check(req: &FsckCheckRequest) -> Result<FsckCheckResponse, Dis
         }
     };
 
-    let mut args = vec!["-n"];
-    if req.live {
-        args.push("-l");
+    if req.repair {
+        let reg_mounts = registry.snapshot();
+        let live_mounts = query_live_mounts();
+        if let Some(conflict) = find_mounted_conflict(&dev, &reg_mounts, &live_mounts) {
+            return Err(DiskError::new(
+                darwin_errno::EBUSY,
+                format!(
+                    "refusing repair fsck on mounted device /dev/{dev}: /dev/{conflict} is still mounted"
+                ),
+            ));
+        }
     }
-    args.push(&dev_path);
 
-    let out = run_cmd(bin, &args).await?;
+    let (mode, timeout, args): (&str, Duration, Vec<&str>) = if req.repair {
+        let flag = if is_hfs { "-fy" } else { "-y" };
+        ("repair", FSCK_REPAIR_TIMEOUT, vec![flag, &dev_path])
+    } else {
+        let mut a = vec!["-n"];
+        if req.live {
+            a.push("-l");
+        }
+        a.push(&dev_path);
+        ("verify", FSCK_VERIFY_TIMEOUT, a)
+    };
+
+    let started = Instant::now();
+    let out = run_cmd_with_timeout(bin, &args, timeout).await?;
+    let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -5060,9 +5240,17 @@ pub async fn fsck_check(req: &FsckCheckRequest) -> Result<FsckCheckResponse, Dis
         (true, true) => String::new(),
     };
 
+    let (clean, repaired, summary) =
+        analyze_fsck_output(&fs_lower, req.repair, exit_code, &combined);
+
     Ok(FsckCheckResponse {
         exit_code,
         output: combined,
+        mode: mode.to_string(),
+        clean,
+        repaired,
+        summary,
+        duration_ms,
     })
 }
 
@@ -7664,5 +7852,165 @@ mod tests {
         assert_eq!(disks[1].partitions.len(), 1);
         assert_eq!(disks[1].partitions[0].fs_type, "cd9660");
         assert_eq!(disks[1].partitions[0].name, "BAREISO");
+    }
+
+    #[test]
+    fn validate_fsck_dev_id_accepts_valid_and_rejects_injection() {
+        assert_eq!(validate_fsck_dev_id("disk3s1").unwrap(), "disk3s1");
+        assert_eq!(validate_fsck_dev_id("/dev/disk3s1").unwrap(), "disk3s1");
+        assert_eq!(validate_fsck_dev_id("/dev/rdisk12s2s1").unwrap(), "disk12s2s1");
+        assert_eq!(validate_fsck_dev_id("  disk0  ").unwrap(), "disk0");
+
+        for bad in [
+            "",
+            "   ",
+            "disk",
+            "disk1s",
+            "disk1s2s",
+            "../disk1",
+            "/dev/../disk1",
+            "-y",
+            "disk1;rm -rf /",
+            "disk1s1 /etc/passwd",
+            "sda1",
+            "disk1a",
+            "disk1s2/extra",
+        ] {
+            let err = validate_fsck_dev_id(bad).unwrap_err();
+            assert_eq!(
+                err.darwin_errno,
+                darwin_errno::EINVAL,
+                "expected EINVAL for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_fsck_output_covers_apfs_and_hfs_cases() {
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "apfs",
+            false,
+            0,
+            "** Checking the container superblock.\n** The volume /dev/rdisk3s1 appears to be OK.\n",
+        );
+        assert!(clean);
+        assert!(!repaired);
+        assert!(summary.contains("正常"));
+
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "apfs",
+            true,
+            0,
+            "** Checking the APFS volume superblock.\n** The volume /dev/rdisk3s1 was repaired successfully.\n",
+        );
+        assert!(clean);
+        assert!(repaired);
+        assert!(summary.contains("修复"));
+
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "apfs",
+            true,
+            0,
+            "** The volume /dev/rdisk3s1 appears to be OK.\n",
+        );
+        assert!(clean);
+        assert!(!repaired);
+        assert!(summary.contains("无需修复"));
+
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "apfs",
+            false,
+            8,
+            "error: object (oid 0x42): o_cksum mismatch\n** The volume /dev/rdisk3s1 could not be verified completely.\n",
+        );
+        assert!(!clean);
+        assert!(!repaired);
+        assert!(summary.contains("未能完成完整校验"));
+
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "hfs+",
+            true,
+            0,
+            "** /dev/rdisk4s2\n** Repairing volume.\n** The volume Archive was repaired successfully.\n",
+        );
+        assert!(clean);
+        assert!(repaired);
+        assert!(summary.contains("修复"));
+
+        let (clean, repaired, summary) = analyze_fsck_output(
+            "hfs+",
+            true,
+            8,
+            "** The volume Archive could not be repaired.\n",
+        );
+        assert!(!clean);
+        assert!(!repaired);
+        assert!(summary.contains("修复失败"));
+    }
+
+    #[tokio::test]
+    async fn fsck_check_rejects_invalid_dev_and_mounted_repair_ebusy() {
+        let registry = MountRegistry::new();
+        registry.register(ActiveMount {
+            vol_id: 1,
+            disk_id: "disk2".into(),
+            container_dev: Some("disk3".into()),
+            dev_id: "disk3s1".into(),
+            name: "Data".into(),
+            uuid: "UUID-1".into(),
+            fs_type: "apfs".into(),
+            role: "Data".into(),
+            mount_path: PathBuf::from("/Volumes/anymacfs_mnt/Data"),
+            read_only: false,
+            disk_ejectable: false,
+        });
+
+        // 1. Invalid device name -> EINVAL
+        let bad_req = FsckCheckRequest {
+            target_dev: "../etc/passwd".into(),
+            fs_type: "apfs".into(),
+            live: false,
+            repair: false,
+        };
+        let err = fsck_check(&registry, &bad_req).await.unwrap_err();
+        assert_eq!(err.darwin_errno, darwin_errno::EINVAL);
+
+        // 2. Repair on mounted volume -> EBUSY
+        for target in ["disk3s1", "/dev/disk3s1", "disk3", "disk2"] {
+            let busy_req = FsckCheckRequest {
+                target_dev: target.into(),
+                fs_type: "apfs".into(),
+                live: false,
+                repair: true,
+            };
+            let err = fsck_check(&registry, &busy_req).await.unwrap_err();
+            assert_eq!(
+                err.darwin_errno,
+                darwin_errno::EBUSY,
+                "expected EBUSY for mounted target {target}"
+            );
+        }
+
+        // 3. find_mounted_conflict also detects live_mounts conflicts
+        let mut live = HashMap::new();
+        live.insert(
+            "disk9s1".to_string(),
+            LiveMountInfo {
+                mount_point: "/Volumes/Test".into(),
+                capacity_bytes: 100,
+                free_bytes: 50,
+                block_size: 4096,
+                read_only: false,
+            },
+        );
+        assert_eq!(
+            find_mounted_conflict("disk9s1", &[], &live).as_deref(),
+            Some("disk9s1")
+        );
+        assert_eq!(
+            find_mounted_conflict("disk9", &[], &live).as_deref(),
+            Some("disk9s1")
+        );
+        assert_eq!(find_mounted_conflict("disk10s1", &[], &live), None);
     }
 }

@@ -1339,6 +1339,16 @@ fn mount_overview_tab(
                                             })
                                         })
                                     });
+                                    let fsck_candidate_vol = computed(move || {
+                                        entry_memo.with(|m| {
+                                            m.as_ref().and_then(|e| {
+                                                e.volumes
+                                                    .iter()
+                                                    .find(|v| is_fsck_supported_volume(v))
+                                                    .cloned()
+                                            })
+                                        })
+                                    });
                                     view()
                                         .w_full()
                                         .flex_col()
@@ -1349,6 +1359,11 @@ fn mount_overview_tab(
                                             store,
                                             entry_memo,
                                             tm_candidate_vol,
+                                        ))
+                                        .child(fsck_first_aid_card(
+                                            store,
+                                            entry_memo,
+                                            fsck_candidate_vol,
                                         ))
                                         .child(disk_info_grid_card(store, entry_memo))
                                         .child(when(
@@ -2520,6 +2535,11 @@ fn volume_detail(store: AppStore, mount_id: String, vol_key_arg: String) -> AnyE
                                     ),
                             )
                             .child(time_machine_timeline_panel(
+                                store,
+                                entry_memo,
+                                computed(move || Some(vol_sig.get())),
+                            ))
+                            .child(fsck_first_aid_card(
                                 store,
                                 entry_memo,
                                 computed(move || Some(vol_sig.get())),
@@ -4531,6 +4551,421 @@ fn is_physical_host_disk(disk: &HostDiskInfo) -> bool {
     !disk.path.trim().is_empty() && !is_image_target(&disk.path)
 }
 
+fn is_fsck_supported_volume(vol: &MountedVolumeStatus) -> bool {
+    matches!(
+        vol.fs_type.trim().to_ascii_lowercase().as_str(),
+        "apfs" | "hfs" | "hfs+" | "hfsplus" | "hfsx"
+    )
+}
+
+fn fsck_first_aid_card(
+    store: AppStore,
+    entry_memo: Memo<Option<MountedDiskEntry>>,
+    vol_memo: Memo<Option<MountedVolumeStatus>>,
+) -> AnyElement {
+    let show_card = computed(move || {
+        vol_memo.with(|opt| opt.as_ref().is_some_and(is_fsck_supported_volume))
+    });
+
+    when(show_card, move || {
+        let log_expanded = signal(false);
+
+        let key_memo = computed(move || {
+            let mid = entry_memo
+                .with(|e| e.as_ref().map(|x| x.mount_id.clone()))
+                .unwrap_or_default();
+            let dev = vol_memo
+                .with(|v| v.as_ref().map(|x| x.dev.clone()))
+                .unwrap_or_default();
+            crate::state::fsck_volume_key(&mid, &dev)
+        });
+
+        let busy_memo = computed(move || {
+            let k = key_memo.get();
+            store.fsck_busy.with(|s| s.contains(&k))
+        });
+
+        let result_memo = computed(move || {
+            let k = key_memo.get();
+            store.fsck_results.with(|m| m.get(&k).cloned())
+        });
+
+        let is_native_memo = computed(move || {
+            entry_memo.with(|e| {
+                e.as_ref()
+                    .is_some_and(|x| is_native_engine(x.engine.as_deref()))
+            })
+        });
+
+        let has_snapshot_memo = computed(move || {
+            entry_memo.with(|e| e.as_ref().is_some_and(|x| x.active_snapshot.is_some()))
+        });
+
+        let is_ro_memo = computed(move || {
+            let entry_ro = entry_memo.with(|e| e.as_ref().is_some_and(|x| x.read_only));
+            let vol_ro = vol_memo.with(|v| v.as_ref().is_some_and(|x| x.read_only));
+            entry_ro || vol_ro
+        });
+
+        let can_verify_memo = computed(move || !is_native_memo.get() && !busy_memo.get());
+        let can_repair_memo = computed(move || {
+            !is_native_memo.get()
+                && !has_snapshot_memo.get()
+                && !is_ro_memo.get()
+                && !busy_memo.get()
+        });
+
+        let hint_memo = computed(move || {
+            let lang = store.lang.get();
+            if is_native_memo.get() {
+                Some(
+                    lang.pick(
+                        "当前为原生只读模式：体检与修复需 macOS 虚拟机模式（原版 macOS 驱动）。",
+                        "Native read-only driver active: First Aid requires macOS VM mode.",
+                    )
+                    .to_owned(),
+                )
+            } else if has_snapshot_memo.get() {
+                Some(
+                    lang.pick(
+                        "快照只读模式下仅支持在线体检，不支持离线修复。",
+                        "Snapshot read-only mode supports online verify only; offline repair is disabled.",
+                    )
+                    .to_owned(),
+                )
+            } else if is_ro_memo.get() {
+                Some(
+                    lang.pick(
+                        "当前卷为只读状态：可执行在线体检，离线修复需以读写模式挂载。",
+                        "Volume is read-only: online verify is available; offline repair requires read-write mount.",
+                    )
+                    .to_owned(),
+                )
+            } else {
+                None
+            }
+        });
+
+        wp::surface()
+            .level(wp::SurfaceLevel::Surface)
+            .bordered(true)
+            .w_full()
+            .child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(tokens::SPACE_3))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(tokens::SPACE_2))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(tokens::SPACE_2))
+                                    .child(
+                                        text(move || {
+                                            store
+                                                .lang
+                                                .get()
+                                                .pick("文件系统体检与修复", "Filesystem First Aid")
+                                        })
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(when(
+                                        move || {
+                                            vol_memo.with(|v| {
+                                                v.as_ref().is_some_and(|x| !x.name.trim().is_empty())
+                                            })
+                                        },
+                                        move || {
+                                            wp::badge(move || {
+                                                vol_memo
+                                                    .with(|v| {
+                                                        v.as_ref().map(|x| {
+                                                            format!(
+                                                                "{} · {}",
+                                                                x.name,
+                                                                format_volume_fs_badge(&x.fs_type)
+                                                            )
+                                                        })
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                            .preserve_case(true)
+                                            .variant(BadgeVariant::Default)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || busy_memo.get(),
+                                        move || {
+                                            wp::badge(move || {
+                                                store.lang.get().pick("执行中...", "Running...")
+                                            })
+                                            .preserve_case(true)
+                                            .variant(BadgeVariant::Info)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || !busy_memo.get() && result_memo.with(Option::is_some),
+                                        move || {
+                                            wp::badge(move || {
+                                                let lang = store.lang.get();
+                                                result_memo
+                                                    .with(|opt| {
+                                                        opt.as_ref().map(|r| {
+                                                            i18n::fsck_status_label(
+                                                                lang, r.clean, r.repaired,
+                                                            )
+                                                        })
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                            .preserve_case(true)
+                                            .variant(move || {
+                                                result_memo
+                                                    .with(|opt| {
+                                                        opt.as_ref().map(|r| {
+                                                            if r.repaired || r.clean {
+                                                                BadgeVariant::Success
+                                                            } else {
+                                                                BadgeVariant::Danger
+                                                            }
+                                                        })
+                                                    })
+                                                    .unwrap_or(BadgeVariant::Default)
+                                            })
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(tokens::SPACE_2))
+                                    .child(
+                                        wp::button(move || {
+                                            let lang = store.lang.get();
+                                            if busy_memo.get() {
+                                                lang.pick("正在体检...", "Verifying...")
+                                            } else {
+                                                lang.pick("在线体检（只读）", "Verify Online (RO)")
+                                            }
+                                        })
+                                        .secondary()
+                                        .small()
+                                        .disabled(move || !can_verify_memo.get())
+                                        .on_press(move || {
+                                            let Some(entry) = entry_memo.get_untracked() else {
+                                                return;
+                                            };
+                                            let Some(vol) = vol_memo.get_untracked() else {
+                                                return;
+                                            };
+                                            store.run_volume_fsck(
+                                                entry.mount_id,
+                                                vol.dev,
+                                                false,
+                                                false,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        wp::button(move || {
+                                            let lang = store.lang.get();
+                                            if busy_memo.get() {
+                                                lang.pick("正在修复...", "Repairing...")
+                                            } else {
+                                                lang.pick("离线修复", "Offline Repair")
+                                            }
+                                        })
+                                        .danger()
+                                        .small()
+                                        .disabled(move || !can_repair_memo.get())
+                                        .on_press(move || {
+                                            let Some(entry) = entry_memo.get_untracked() else {
+                                                return;
+                                            };
+                                            let Some(vol) = vol_memo.get_untracked() else {
+                                                return;
+                                            };
+                                            let vname = if vol.name.trim().is_empty() {
+                                                vol.dev.clone()
+                                            } else {
+                                                vol.name.clone()
+                                            };
+                                            store.request_fsck_repair(
+                                                entry.mount_id,
+                                                vol.dev,
+                                                vname,
+                                                entry.display_name,
+                                            );
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(when(
+                        move || hint_memo.with(Option::is_some),
+                        move || {
+                            wp::caption(move || hint_memo.get().unwrap_or_default())
+                        },
+                    ))
+                    .child(when(
+                        move || result_memo.with(Option::is_some),
+                        move || {
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(tokens::SPACE_2))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(tokens::SPACE_2))
+                                        .child(
+                                            view()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    text(move || {
+                                                        let lang = store.lang.get();
+                                                        result_memo
+                                                            .with(|opt| {
+                                                                opt.as_ref().map(|r| {
+                                                                    i18n::localize_backend_text(
+                                                                        lang, &r.summary,
+                                                                    )
+                                                                })
+                                                            })
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM),
+                                                )
+                                                .child(wp::caption(move || {
+                                                    let lang = store.lang.get();
+                                                    result_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref().map(|r| {
+                                                                i18n::fsck_meta_summary(
+                                                                    lang,
+                                                                    &r.mode,
+                                                                    r.duration_ms,
+                                                                    r.remounted,
+                                                                )
+                                                            })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(tokens::SPACE_2))
+                                                .child(
+                                                    wp::button(move || {
+                                                        let lang = store.lang.get();
+                                                        if log_expanded.get() {
+                                                            lang.pick("收起日志", "Hide Log")
+                                                        } else {
+                                                            lang.pick("展开日志", "Show Log")
+                                                        }
+                                                    })
+                                                    .secondary()
+                                                    .small()
+                                                    .on_press(move || {
+                                                        log_expanded.update(|v| *v = !*v);
+                                                    }),
+                                                )
+                                                .child(
+                                                    wp::button(move || {
+                                                        store.lang.get().pick("复制日志", "Copy Log")
+                                                    })
+                                                    .secondary()
+                                                    .small()
+                                                    .on_press(move || {
+                                                        if let Some(res) = result_memo.get_untracked() {
+                                                            store.copy_text(res.output, " fsck 日志");
+                                                        }
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(when(
+                                    move || {
+                                        result_memo.with(|opt| {
+                                            opt.as_ref().is_some_and(|r| {
+                                                r.warning
+                                                    .as_deref()
+                                                    .is_some_and(|w| !w.trim().is_empty())
+                                            })
+                                        })
+                                    },
+                                    move || {
+                                        wp::caption(move || {
+                                            let lang = store.lang.get();
+                                            result_memo
+                                                .with(|opt| {
+                                                    opt.as_ref()
+                                                        .and_then(|r| r.warning.as_deref())
+                                                        .map(|w| i18n::localize_backend_text(lang, w))
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    },
+                                ))
+                                .child(when(
+                                    move || log_expanded.get(),
+                                    move || {
+                                        wp::surface()
+                                            .level(wp::SurfaceLevel::Inset)
+                                            .bordered(true)
+                                            .w_full()
+                                            .child(
+                                                text(move || {
+                                                    result_memo
+                                                        .with(|opt| {
+                                                            opt.as_ref().map(|r| {
+                                                                if r.output.trim().is_empty() {
+                                                                    store
+                                                                        .lang
+                                                                        .get()
+                                                                        .pick(
+                                                                            "(无详细输出)",
+                                                                            "(no output)",
+                                                                        )
+                                                                        .to_owned()
+                                                                } else {
+                                                                    r.output.clone()
+                                                                }
+                                                            })
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .font_family(tokens::font_mono())
+                                                .text_size(px(12.0)),
+                                            )
+                                    },
+                                ))
+                        },
+                    )),
+            )
+    })
+    .into_element()
+}
+
 fn disk_health_badge_variant(status: &str) -> BadgeVariant {
     match status.trim().to_ascii_lowercase().as_str() {
         "healthy" => BadgeVariant::Success,
@@ -5335,6 +5770,14 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
             )
         })
     });
+    let is_fsck_busy = computed(move || {
+        store.busy_modal.with(|m| {
+            matches!(
+                m.as_ref().map(|x| &x.action),
+                Some(crate::state::BusyAction::FsckRepair { .. })
+            )
+        })
+    });
 
     wp::dialog()
         .open(move || Some(store.busy_modal.with(Option::is_some)))
@@ -5458,7 +5901,17 @@ pub fn busy_process_dialog(store: AppStore) -> AnyElement {
                             },
                         ))
                         .child(when(
-                            move || !is_mount_conflict_busy.get(),
+                            move || is_fsck_busy.get(),
+                            move || {
+                                wp::button(move || {
+                                    store.lang.get().pick("重试离线修复", "Retry Offline Repair")
+                                })
+                                    .primary()
+                                    .on_press(move || store.retry_mount_busy())
+                            },
+                        ))
+                        .child(when(
+                            move || !is_mount_conflict_busy.get() && !is_fsck_busy.get(),
                             move || {
                                 view()
                                     .flex_row()

@@ -12,8 +12,8 @@ use tracing::{error, info, warn};
 use crate::lifecycle::{IoStatsSnapshot, MountedDiskEntry, SessionPhase};
 use crate::web::{
     collect_ro_volume_selectors, detect_busy_processes_for_mountpoints,
-    format_host_usage_hint_for_mode, MountParams, SetVolumeAccessParams, UnlockParams,
-    UnmountParams, WebAppState, WebControllerError,
+    format_host_usage_hint_for_mode, FsckVolumeParams, MountParams, SetVolumeAccessParams,
+    UnlockParams, UnmountParams, WebAppState, WebControllerError,
 };
 
 async fn canonical_target_key(raw: &str) -> String {
@@ -953,6 +953,16 @@ pub async fn post_volume_access(
         Err(WebControllerError::Conflict(msg)) => {
             err_response(StatusCode::CONFLICT, "read_only_locked", msg)
         }
+        Err(err) => controller_err_response(err),
+    }
+}
+
+pub async fn post_fsck(
+    State(state): State<WebAppState>,
+    Json(params): Json<FsckVolumeParams>,
+) -> Response {
+    match state.controller.fsck_volume(params).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => controller_err_response(err),
     }
 }
@@ -4443,5 +4453,254 @@ mod tests {
         assert_eq!(body4["format"], "none");
         assert_eq!(body4["total_count"], 0);
         assert_eq!(body4["entries"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn post_fsck_handles_verify_confirm_ro_busy_and_repair_success() {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        use crate::web::{FsckVolumeParams, FsckVolumeResult};
+
+        enum FsckMockOutcome {
+            Ok(FsckVolumeResult),
+            Err(WebControllerError),
+        }
+
+        struct FsckTestController {
+            captured: Arc<Mutex<Vec<FsckVolumeParams>>>,
+            outcome: Arc<Mutex<Option<FsckMockOutcome>>>,
+        }
+
+        impl crate::web::MountController for FsckTestController {
+            fn list_disks(
+                &self,
+            ) -> crate::web::BoxFuture<'_, Result<crate::web::DiskListResult, WebControllerError>>
+            {
+                Box::pin(async { Ok(crate::web::DiskListResult::default()) })
+            }
+
+            fn mount(
+                &self,
+                _params: MountParams,
+            ) -> crate::web::BoxFuture<'_, Result<(), WebControllerError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn unlock(
+                &self,
+                _params: UnlockParams,
+            ) -> crate::web::BoxFuture<
+                '_,
+                Result<anymacfs_proto::control::UnlockVolumeResponse, WebControllerError>,
+            > {
+                Box::pin(async { Err(WebControllerError::BadRequest("unused".into())) })
+            }
+
+            fn unmount(
+                &self,
+                _params: UnmountParams,
+            ) -> crate::web::BoxFuture<'_, Result<crate::web::UnmountResult, WebControllerError>>
+            {
+                Box::pin(async { Ok(crate::web::UnmountResult::default()) })
+            }
+
+            fn list_snapshots(
+                &self,
+                _dev_id: String,
+            ) -> crate::web::BoxFuture<
+                '_,
+                Result<anymacfs_proto::control::ListSnapshotsResponse, WebControllerError>,
+            > {
+                Box::pin(async { Err(WebControllerError::BadRequest("unused".into())) })
+            }
+
+            fn create_snapshot(
+                &self,
+                _dev_id: String,
+                _snapshot_name: String,
+            ) -> crate::web::BoxFuture<
+                '_,
+                Result<anymacfs_proto::control::CreateSnapshotResponse, WebControllerError>,
+            > {
+                Box::pin(async { Err(WebControllerError::BadRequest("unused".into())) })
+            }
+
+            fn fsck_volume(
+                &self,
+                params: FsckVolumeParams,
+            ) -> crate::web::BoxFuture<'_, Result<FsckVolumeResult, WebControllerError>> {
+                let captured = Arc::clone(&self.captured);
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    captured.lock().await.push(params);
+                    match outcome.lock().await.take() {
+                        Some(FsckMockOutcome::Ok(res)) => Ok(res),
+                        Some(FsckMockOutcome::Err(e)) => Err(e),
+                        None => Err(WebControllerError::Internal("no mock outcome".into())),
+                    }
+                })
+            }
+        }
+
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(["anymacfs"]).unwrap();
+        let mut cfg = crate::config::RuntimeConfig::from_env_and_cli(&cli, None).unwrap();
+        cfg.cache_dir = PathBuf::from(".tmp/api-fsck-test-cache");
+        cfg.run_dir = PathBuf::from(".tmp/api-fsck-test-run");
+        cfg.mount_point = PathBuf::from(".tmp/api-fsck-test-mnt");
+        cfg.web_no_auth = true;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let outcome = Arc::new(Mutex::new(None));
+        let ctrl = Arc::new(FsckTestController {
+            captured: Arc::clone(&captured),
+            outcome: Arc::clone(&outcome),
+        });
+        let state = WebAppState::new(cfg, SessionPhase::Idle, true, ctrl);
+        let router = crate::web::build_router(state);
+
+        // 1. Online verify succeeds (200 OK)
+        *outcome.lock().await = Some(FsckMockOutcome::Ok(FsckVolumeResult {
+            ok: true,
+            mount_id: "m-1".into(),
+            device: "disk3s1".into(),
+            volume_name: Some("Data".into()),
+            fs_type: "apfs".into(),
+            mode: "verify".into(),
+            clean: true,
+            repaired: false,
+            remounted: false,
+            exit_code: 0,
+            duration_ms: 420,
+            summary: "文件系统体检通过，卷状态正常".into(),
+            output: "** The volume /dev/rdisk3s1 appears to be OK.".into(),
+            warning: None,
+        }));
+        let (st, body) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/fsck",
+            Some(serde_json::json!({
+                "mount_id": "m-1",
+                "device": "disk3s1",
+                "repair": false,
+                "confirm": false,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "verify");
+        assert_eq!(body["clean"], true);
+        assert_eq!(body["repaired"], false);
+        assert_eq!(body["remounted"], false);
+
+        // 2. Repair without confirm -> 400 BadRequest
+        *outcome.lock().await = Some(FsckMockOutcome::Err(WebControllerError::BadRequest(
+            "离线修复需先卸载卷并写入磁盘，请显式确认 confirm=true".into(),
+        )));
+        let (st, body) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/fsck",
+            Some(serde_json::json!({
+                "mount_id": "m-1",
+                "device": "disk3s1",
+                "repair": true,
+                "confirm": false,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert_eq!(body["error"], "bad_request");
+
+        // 3. Read-only / snapshot conflict -> 409 Conflict
+        *outcome.lock().await = Some(FsckMockOutcome::Err(WebControllerError::Conflict(
+            "只读挂载或快照会话不支持离线修复，请先以读写模式挂载实时卷".into(),
+        )));
+        let (st, body) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/fsck",
+            Some(serde_json::json!({
+                "mount_id": "m-ro",
+                "device": "disk3s1",
+                "repair": true,
+                "confirm": true,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["error"], "conflict");
+
+        // 4. Busy mountpoint -> 409 mount_busy with busy_processes
+        *outcome.lock().await = Some(FsckMockOutcome::Err(WebControllerError::MountBusy {
+            message: "有程序正在使用已挂载硬盘中的文件，无法执行离线修复".into(),
+            busy_processes: vec![crate::disk::BusyProcessInfo {
+                pid: 4321,
+                comm: "bash".into(),
+                kind: "cwd".into(),
+            }],
+        }));
+        let (st, body) = call_router_with_peer(
+            router.clone(),
+            "POST",
+            "/api/v1/fsck",
+            Some(serde_json::json!({
+                "mount_id": "m-1",
+                "device": "disk3s1",
+                "repair": true,
+                "confirm": true,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["error"], "mount_busy");
+        assert_eq!(body["busy_processes"][0]["pid"], 4321);
+
+        // 5. Offline repair succeeds with remounted=true
+        *outcome.lock().await = Some(FsckMockOutcome::Ok(FsckVolumeResult {
+            ok: true,
+            mount_id: "m-1".into(),
+            device: "disk3s1".into(),
+            volume_name: Some("Data".into()),
+            fs_type: "apfs".into(),
+            mode: "repair".into(),
+            clean: true,
+            repaired: true,
+            remounted: true,
+            exit_code: 0,
+            duration_ms: 2150,
+            summary: "文件系统已成功修复，卷状态恢复正常".into(),
+            output: "** The volume /dev/rdisk3s1 was repaired successfully.".into(),
+            warning: None,
+        }));
+        let (st, body) = call_router_with_peer(
+            router,
+            "POST",
+            "/api/v1/fsck",
+            Some(serde_json::json!({
+                "mount_id": "m-1",
+                "device": "disk3s1",
+                "repair": true,
+                "confirm": true,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "repair");
+        assert_eq!(body["repaired"], true);
+        assert_eq!(body["remounted"], true);
+
+        let seen = captured.lock().await;
+        assert_eq!(seen.len(), 5);
+        assert!(seen[4].repair);
+        assert!(seen[4].confirm);
     }
 }

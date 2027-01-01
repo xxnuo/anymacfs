@@ -14,10 +14,10 @@ use anymacfs_ui::backend::{
     BackendMode, BackendReply, NativeBackend, clear_native_backend, register_native_backend,
 };
 use anymacfs_ui::types::{
-    ApfsSnapshotInfo, DiskHealthInfo, DiskListResult, HostDiskInfo, HostPartitionInfo,
-    HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot,
-    SessionPhase, SetVolumeAccessRequest, TimeMachineBackupEntry, TimeMachineTimelineResponse,
-    UnmountRequest, WebSessionSnapshot,
+    ApfsSnapshotInfo, DiskHealthInfo, DiskListResult, FsckVolumeRequest, HostDiskInfo,
+    HostPartitionInfo, HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus,
+    ResourceUsageSnapshot, SessionPhase, SetVolumeAccessRequest, TimeMachineBackupEntry,
+    TimeMachineTimelineResponse, UnmountRequest, WebSessionSnapshot,
 };
 use anymacfs_ui::AnymacfsApp;
 use nsh_core::{Size as Viewport, platform::Os, prelude::*};
@@ -114,6 +114,7 @@ struct MockServerState {
     mount_requests: Vec<MountRequest>,
     unmount_requests: Vec<UnmountRequest>,
     volume_access_requests: Vec<SetVolumeAccessRequest>,
+    fsck_requests: Vec<FsckVolumeRequest>,
     snapshot_mount_calls: Vec<(Option<String>, Option<String>)>,
     opened_paths: Vec<String>,
     next_unmount_busy: bool,
@@ -527,6 +528,63 @@ impl NativeBackend for StatefulFunctionalBackend {
             return Ok(json_reply(
                 200,
                 json!({ "ok": true, "message": "安全弹出完成" }),
+            ));
+        }
+
+        if method == "POST" && path_and_query == "/api/v1/fsck" {
+            let req: FsckVolumeRequest = serde_json::from_slice(&body).unwrap_or_default();
+            st.fsck_requests.push(req.clone());
+            let mount_id = req.mount_id.clone().unwrap_or_else(|| "m-1".to_owned());
+            let device = req.device.clone().unwrap_or_else(|| "disk3s1".to_owned());
+            if req.repair {
+                if !req.confirm {
+                    return Ok(json_reply(
+                        400,
+                        json!({
+                            "ok": false,
+                            "error": "bad_request",
+                            "message": "离线修复需先卸载卷并写入磁盘，请显式确认 confirm=true",
+                        }),
+                    ));
+                }
+                return Ok(json_reply(
+                    200,
+                    json!({
+                        "ok": true,
+                        "mount_id": mount_id,
+                        "device": device,
+                        "volume_name": "Data",
+                        "fs_type": "apfs",
+                        "mode": "repair",
+                        "clean": true,
+                        "repaired": true,
+                        "remounted": true,
+                        "exit_code": 0,
+                        "duration_ms": 1850,
+                        "summary": "文件系统已成功修复，卷状态恢复正常",
+                        "output": "** Checking the APFS volume superblock.\n** The volume /dev/rdisk3s1 was repaired successfully.",
+                        "warning": null,
+                    }),
+                ));
+            }
+            return Ok(json_reply(
+                200,
+                json!({
+                    "ok": true,
+                    "mount_id": mount_id,
+                    "device": device,
+                    "volume_name": "Data",
+                    "fs_type": "apfs",
+                    "mode": "verify",
+                    "clean": true,
+                    "repaired": false,
+                    "remounted": false,
+                    "exit_code": 0,
+                    "duration_ms": 420,
+                    "summary": "文件系统体检通过，卷状态正常",
+                    "output": "** Checking the container superblock.\n** The volume /dev/rdisk3s1 appears to be OK.",
+                    "warning": null,
+                }),
             ));
         }
 
@@ -2288,4 +2346,229 @@ fn e2e_timemachine_hfs_backupdb_machines_and_open_backup() {
         st.opened_paths,
         vec!["/mnt/hfs-tm/Backups.backupdb/MacBook-Pro/2026-12-28-143015".to_owned()]
     );
+}
+
+#[test]
+fn e2e_fsck_verify_and_confirmed_offline_repair_on_vm_rw_volume() {
+    let _guard = BackendGuard::acquire();
+    let initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-fsck-rw".to_owned(),
+                display_name: "MacWorkSSD".to_owned(),
+                target: "/dev/sdb".to_owned(),
+                mount_point: "/mnt/macwork".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: false,
+                engine: Some("vm".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-fsck-rw".to_owned()),
+                    name: "Data".to_owned(),
+                    dev: "disk3s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    role: "Data".to_owned(),
+                    read_only: false,
+                    can_toggle_read_only: true,
+                    capacity_bytes: 500_000_000_000,
+                    free_bytes: 250_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend, state) = StatefulFunctionalBackend::new(initial);
+    register_native_backend(backend);
+
+    let mut app = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(900.0)));
+    app.wait_for("text:文件系统体检与修复").unwrap();
+
+    // 1. Online verify
+    app.press("role:button[在线体检（只读）]").unwrap();
+    app.wait_for("text:健康正常").unwrap();
+    app.wait_for("text:文件系统体检通过，卷状态正常").unwrap();
+
+    // Expand fsck raw output log
+    app.press("role:button[展开日志]").unwrap();
+    app.wait_for("role:button[收起日志]").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("appears to be OK")),
+        "expected expanded fsck log to contain 'appears to be OK', got {:?}",
+        app.screen().texts()
+    );
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.fsck_requests.len(), 1);
+        assert_eq!(st.fsck_requests[0].mount_id.as_deref(), Some("m-fsck-rw"));
+        assert_eq!(st.fsck_requests[0].device.as_deref(), Some("disk3s1"));
+        assert!(!st.fsck_requests[0].repair);
+        assert!(!st.fsck_requests[0].confirm);
+    }
+
+    // 2. Offline repair opens second confirmation modal before posting
+    app.press("role:button[离线修复]").unwrap();
+    app.wait_for("text:确认执行离线文件系统修复？").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("将短暂卸载此硬盘")),
+        "expected confirm modal description to warn about temporary unmount"
+    );
+    assert_eq!(
+        state.lock().unwrap().fsck_requests.len(),
+        1,
+        "must not post repair before user confirms dialog"
+    );
+
+    app.press("role:button[确认离线修复]").unwrap();
+    app.wait_for("text:已修复").unwrap();
+    app.wait_for("text:文件系统已成功修复，卷状态恢复正常").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("was repaired successfully")),
+        "expected repair output log to contain 'was repaired successfully'"
+    );
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.fsck_requests.len(), 2);
+    assert_eq!(st.fsck_requests[1].mount_id.as_deref(), Some("m-fsck-rw"));
+    assert_eq!(st.fsck_requests[1].device.as_deref(), Some("disk3s1"));
+    assert!(st.fsck_requests[1].repair);
+    assert!(st.fsck_requests[1].confirm);
+}
+
+#[test]
+fn e2e_fsck_disabled_states_under_native_ro_and_snapshot_modes() {
+    let _guard = BackendGuard::acquire();
+
+    // Case 1: Native RO driver -> both Verify and Repair disabled, clear reason shown
+    let native_initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-native-ro".to_owned(),
+                display_name: "NativeRoSSD".to_owned(),
+                target: "/dev/sdc".to_owned(),
+                mount_point: "/mnt/native-ro".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("native".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-native-ro".to_owned()),
+                    name: "Archive".to_owned(),
+                    dev: "disk4s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 120_000_000_000,
+                    free_bytes: 60_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend1, state1) = StatefulFunctionalBackend::new(native_initial);
+    register_native_backend(backend1);
+
+    let mut app1 = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(900.0)));
+    app1.wait_for("text:文件系统体检与修复").unwrap();
+    assert!(
+        app1.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("需 macOS 虚拟机模式")),
+        "expected native RO hint mentioning macOS VM mode, got {:?}",
+        app1.screen().texts()
+    );
+    let _ = app1.press("role:button[在线体检（只读）]");
+    let _ = app1.press("role:button[离线修复]");
+    app1.settle();
+    assert!(
+        state1.lock().unwrap().fsck_requests.is_empty(),
+        "native RO engine must disable both verify and repair"
+    );
+
+    // Case 2: VM snapshot mode -> online verify allowed, offline repair disabled
+    let snap_initial = MockServerState {
+        status: WebSessionSnapshot {
+            phase: SessionPhase::Mounted,
+            state: SessionPhase::Mounted,
+            desktop_gui: true,
+            idle_timeout_secs: 300,
+            mounts: vec![MountedDiskEntry {
+                mount_id: "m-snap-ro".to_owned(),
+                display_name: "SnapshotSSD".to_owned(),
+                target: "/dev/sdd".to_owned(),
+                mount_point: "/mnt/snap-ro".to_owned(),
+                phase: SessionPhase::Mounted,
+                read_only: true,
+                engine: Some("vm".to_owned()),
+                active_snapshot: Some("com.apple.TimeMachine.2026-12-28".to_owned()),
+                volumes: vec![MountedVolumeStatus {
+                    vol_id: 1,
+                    mount_id: Some("m-snap-ro".to_owned()),
+                    name: "Data".to_owned(),
+                    dev: "disk5s1".to_owned(),
+                    fs_type: "apfs".to_owned(),
+                    read_only: true,
+                    can_toggle_read_only: false,
+                    capacity_bytes: 120_000_000_000,
+                    free_bytes: 60_000_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (backend2, state2) = StatefulFunctionalBackend::new(snap_initial);
+    register_native_backend(backend2);
+
+    let mut app2 = start_ui(Os::Linux, "zh-CN", Viewport::new(px(1100.0), px(900.0)));
+    app2.wait_for("text:文件系统体检与修复").unwrap();
+    assert!(
+        app2.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("快照只读模式下仅支持在线体检，不支持离线修复")),
+        "expected snapshot mode hint disabling offline repair, got {:?}",
+        app2.screen().texts()
+    );
+
+    // Offline repair button must be disabled (no confirm modal opens, no request sent)
+    let _ = app2.press("role:button[离线修复]");
+    app2.settle();
+    assert!(!app2
+        .screen()
+        .matches("text:确认执行离线文件系统修复？")
+        .unwrap_or(false));
+
+    // Online verify must still work in VM snapshot mode
+    app2.press("role:button[在线体检（只读）]").unwrap();
+    app2.wait_for("text:健康正常").unwrap();
+    let st2 = state2.lock().unwrap();
+    assert_eq!(st2.fsck_requests.len(), 1);
+    assert!(!st2.fsck_requests[0].repair);
 }

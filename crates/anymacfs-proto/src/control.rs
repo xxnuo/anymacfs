@@ -325,12 +325,24 @@ pub struct FsckCheckRequest {
     pub fs_type: String,
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    pub repair: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FsckCheckResponse {
     pub exit_code: i32,
     pub output: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub clean: bool,
+    #[serde(default)]
+    pub repaired: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -840,5 +852,65 @@ mod tests {
         }
         let ok = ShellResize::decode(&[80, 0, 24, 0]).unwrap();
         assert_eq!(ok, ShellResize { cols: 80, rows: 24 });
+    }
+
+    #[test]
+    fn fsck_check_json_backward_compat_and_full_roundtrip() {
+        // Legacy request JSON without `live` / `repair`
+        let legacy_req: FsckCheckRequest =
+            decode_json(br#"{"target_dev":"disk3s1","fs_type":"apfs"}"#).unwrap();
+        assert_eq!(
+            legacy_req,
+            FsckCheckRequest {
+                target_dev: "disk3s1".into(),
+                fs_type: "apfs".into(),
+                live: false,
+                repair: false,
+            }
+        );
+
+        // Full request JSON with `repair: true`
+        let full_req = FsckCheckRequest {
+            target_dev: "disk4s2".into(),
+            fs_type: "hfs+".into(),
+            live: false,
+            repair: true,
+        };
+        assert_eq!(
+            decode_json::<FsckCheckRequest>(&encode_json(&full_req).unwrap()).unwrap(),
+            full_req
+        );
+
+        // Legacy response JSON with only `exit_code` and `output`
+        let legacy_resp: FsckCheckResponse =
+            decode_json(br#"{"exit_code":0,"output":"The volume /dev/rdisk3s1 appears to be OK."}"#)
+                .unwrap();
+        assert_eq!(
+            legacy_resp,
+            FsckCheckResponse {
+                exit_code: 0,
+                output: "The volume /dev/rdisk3s1 appears to be OK.".into(),
+                mode: String::new(),
+                clean: false,
+                repaired: false,
+                summary: String::new(),
+                duration_ms: 0,
+            }
+        );
+
+        // Full response JSON with all extended fields
+        let full_resp = FsckCheckResponse {
+            exit_code: 0,
+            output: "The volume /dev/rdisk4s2 was repaired successfully.".into(),
+            mode: "repair".into(),
+            clean: true,
+            repaired: true,
+            summary: "文件系统已成功修复，卷状态恢复正常".into(),
+            duration_ms: 1420,
+        };
+        assert_eq!(
+            decode_json::<FsckCheckResponse>(&encode_json(&full_resp).unwrap()).unwrap(),
+            full_resp
+        );
     }
 }

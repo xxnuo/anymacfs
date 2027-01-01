@@ -123,6 +123,55 @@ pub fn localize_backend_text(lang: Lang, raw: &str) -> String {
             return "Current controller does not support toggling volume access dynamically"
                 .to_owned();
         }
+        "当前控制器不支持文件系统体检与修复" => {
+            return "Current controller does not support filesystem verification and repair"
+                .to_owned();
+        }
+        "原生只读引擎不支持 fsck_apfs/fsck_hfs，请以 macOS 虚拟机模式挂载后再执行体检或修复" => {
+            return "Native read-only engine does not support fsck_apfs/fsck_hfs; mount with the macOS VM driver first"
+                .to_owned();
+        }
+        "macOS Recovery 虚拟机未运行，无法执行文件系统体检或修复" => {
+            return "macOS Recovery VM is not running; unable to run filesystem check or repair"
+                .to_owned();
+        }
+        "离线修复需先卸载卷并写入磁盘，请显式确认 confirm=true" => {
+            return "Offline repair unmounts the volume and writes to disk; explicit confirmation is required"
+                .to_owned();
+        }
+        "只读挂载或快照会话不支持离线修复，请先以读写模式挂载实时卷" => {
+            return "Read-only or snapshot sessions do not support offline repair; mount the live volume read-write first"
+                .to_owned();
+        }
+        "文件系统体检通过，卷状态正常" => {
+            return "Filesystem check passed; volume appears OK".to_owned();
+        }
+        "文件系统体检通过，未发现异常" => {
+            return "Filesystem check passed; no issues found".to_owned();
+        }
+        "文件系统已成功修复，卷状态恢复正常" => {
+            return "Filesystem repaired successfully; volume is healthy".to_owned();
+        }
+        "文件系统状态正常，无需修复" => {
+            return "Filesystem is healthy; no repair needed".to_owned();
+        }
+        "文件系统修复失败，卷仍存在损坏" => {
+            return "Filesystem repair failed; volume still has errors".to_owned();
+        }
+        "文件系统未能完成完整校验，建议以离线模式修复" => {
+            return "Volume could not be verified completely; offline repair is recommended"
+                .to_owned();
+        }
+        "文件系统体检发现潜在问题，建议执行离线修复" => {
+            return "Potential filesystem issues found; offline repair is recommended".to_owned();
+        }
+        "文件系统修复未能完全验证，请查看详细日志" => {
+            return "Filesystem repair could not be fully verified; inspect the log".to_owned();
+        }
+        "Guest Agent 未执行离线修复模式，请升级 anymacfs-agent 后重试" => {
+            return "Guest Agent did not run offline repair mode; update anymacfs-agent and retry"
+                .to_owned();
+        }
         "macOS Recovery 虚拟机未运行，无法查询快照" => {
             return "macOS Recovery VM is not running; unable to list snapshots".to_owned();
         }
@@ -348,6 +397,14 @@ pub fn localize_backend_text(lang: Lang, raw: &str) -> String {
     }
     if let Some(rest) = trimmed.strip_prefix("响应解析失败: ") {
         return format!("Response parse error: {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("文件系统体检发现异常（退出码 ") {
+        let code = rest.split('）').next().unwrap_or(rest);
+        return format!("Filesystem check found issues (exit code {code}); offline repair is recommended");
+    }
+    if let Some(rest) = trimmed.strip_prefix("文件系统修复未完成（退出码 ") {
+        let code = rest.split('）').next().unwrap_or(rest);
+        return format!("Filesystem repair did not complete (exit code {code}); inspect the log");
     }
     if let Some(rest) = trimmed.strip_prefix("请求失败 (HTTP ") {
         return format!("Request failed (HTTP {rest}");
@@ -749,6 +806,57 @@ pub fn tm_time_span_summary(lang: Lang, earliest_iso: Option<&str>, latest_iso: 
     }
 }
 
+pub fn fsck_repair_confirm_message(lang: Lang, display_name: &str, volume_name: &str) -> String {
+    if lang.is_zh() {
+        format!(
+            "将短暂卸载此硬盘（{display_name} / {volume_name}）执行 fsck 修复并自动重新挂载，请先关闭占用文件。"
+        )
+    } else {
+        format!(
+            "This will briefly unmount this drive ({display_name} / {volume_name}) to run fsck repair and automatically remount it. Please close any open files first."
+        )
+    }
+}
+
+pub fn fsck_status_label(lang: Lang, clean: bool, repaired: bool) -> &'static str {
+    if repaired {
+        lang.pick("已修复", "Repaired")
+    } else if clean {
+        lang.pick("健康正常", "Healthy")
+    } else {
+        lang.pick("发现异常", "Issues Found")
+    }
+}
+
+pub fn fsck_meta_summary(
+    lang: Lang,
+    mode: &str,
+    duration_ms: u64,
+    remounted: bool,
+) -> String {
+    let secs = duration_ms as f64 / 1000.0;
+    let dur = if duration_ms < 1000 {
+        format!("{duration_ms} ms")
+    } else {
+        format!("{secs:.2}s")
+    };
+    let mode_label = if mode == "repair" {
+        lang.pick("离线修复", "Offline Repair")
+    } else {
+        lang.pick("在线体检", "Online Verify")
+    };
+    if mode == "repair" {
+        let remount_label = if remounted {
+            lang.pick("已自动重挂", "Remounted")
+        } else {
+            lang.pick("未自动重挂", "Not Remounted")
+        };
+        format!("{mode_label} · {dur} · {remount_label}")
+    } else {
+        format!("{mode_label} · {dur}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1200,26 @@ mod tests {
                 "磁盘当前处于休眠/待机状态，已跳过唤醒以保护磁盘",
                 "Drive is in standby/sleep mode; wake skipped to protect the drive",
             ),
+            (
+                "文件系统体检通过，卷状态正常",
+                "Filesystem check passed; volume appears OK",
+            ),
+            (
+                "文件系统已成功修复，卷状态恢复正常",
+                "Filesystem repaired successfully; volume is healthy",
+            ),
+            (
+                "原生只读引擎不支持 fsck_apfs/fsck_hfs，请以 macOS 虚拟机模式挂载后再执行体检或修复",
+                "Native read-only engine does not support fsck_apfs/fsck_hfs; mount with the macOS VM driver first",
+            ),
+            (
+                "离线修复需先卸载卷并写入磁盘，请显式确认 confirm=true",
+                "Offline repair unmounts the volume and writes to disk; explicit confirmation is required",
+            ),
+            (
+                "只读挂载或快照会话不支持离线修复，请先以读写模式挂载实时卷",
+                "Read-only or snapshot sessions do not support offline repair; mount the live volume read-write first",
+            ),
         ];
 
         for (raw, expected_en) in cases {
@@ -1141,5 +1269,16 @@ mod tests {
             Some("2026-12-20T09:00:00"),
             Some("2026-12-28T14:30:15"),
         )));
+
+        assert!(has_cjk(&fsck_repair_confirm_message(Lang::Zh, "MacSSD", "Data")));
+        assert!(!has_cjk(&fsck_repair_confirm_message(Lang::En, "MacSSD", "Data")));
+        assert!(has_cjk(fsck_status_label(Lang::Zh, true, false)));
+        assert!(!has_cjk(fsck_status_label(Lang::En, true, false)));
+        assert!(has_cjk(fsck_status_label(Lang::Zh, true, true)));
+        assert!(!has_cjk(fsck_status_label(Lang::En, true, true)));
+        assert!(has_cjk(fsck_status_label(Lang::Zh, false, false)));
+        assert!(!has_cjk(fsck_status_label(Lang::En, false, false)));
+        assert!(has_cjk(&fsck_meta_summary(Lang::Zh, "repair", 1500, true)));
+        assert!(!has_cjk(&fsck_meta_summary(Lang::En, "repair", 1500, true)));
     }
 }

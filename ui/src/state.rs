@@ -11,11 +11,11 @@ use crate::{
     i18n::{self, Lang},
     prefs::UiPreferences,
     types::{
-        BusyProcessInfo, DiskHealthInfo, DiskListResult, EngineMode, HostDiskInfo,
-        HostMountConflictItem, HostPartitionInfo, HotplugPromptEvent, MountRequest,
-        MountedDiskEntry, MountedVolumeStatus, ResourceUsageSnapshot, SessionPhase,
-        SetVolumeAccessRequest, TimeMachineTimelineResponse, UnmountRequest,
-        UpdatePreferencesRequest, WebSessionSnapshot, is_native_engine,
+        BusyProcessInfo, DiskHealthInfo, DiskListResult, EngineMode, FsckVolumeRequest,
+        FsckVolumeResult, HostDiskInfo, HostMountConflictItem, HostPartitionInfo,
+        HotplugPromptEvent, MountRequest, MountedDiskEntry, MountedVolumeStatus,
+        ResourceUsageSnapshot, SessionPhase, SetVolumeAccessRequest, TimeMachineTimelineResponse,
+        UnmountRequest, UpdatePreferencesRequest, WebSessionSnapshot, is_native_engine,
     },
 };
 
@@ -101,6 +101,11 @@ pub enum ConfirmAction {
         read_only: bool,
         is_system_disk: bool,
     },
+    FsckRepair {
+        mount_id: String,
+        device: String,
+        volume_name: String,
+    },
     SleepNow,
 }
 
@@ -118,6 +123,7 @@ pub enum BusyAction {
     Unmount,
     Sleep,
     MountAutoUnmount { target: String, read_only: bool },
+    FsckRepair { mount_id: String, device: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +232,10 @@ pub fn tm_timeline_key(mount_id: &str, dev: &str) -> String {
     format!("{}:{}", mount_id.trim(), dev.trim())
 }
 
+pub fn fsck_volume_key(mount_id: &str, dev: &str) -> String {
+    format!("{}:{}", mount_id.trim(), dev.trim())
+}
+
 #[derive(Clone, Copy)]
 pub struct AppStore {
     pub root_owner: Owner,
@@ -239,6 +249,8 @@ pub struct AppStore {
     pub tm_timelines: Signal<HashMap<String, TimeMachineTimelineResponse>>,
     pub tm_loading: Signal<HashSet<String>>,
     pub tm_attempted: Signal<HashSet<String>>,
+    pub fsck_busy: Signal<HashSet<String>>,
+    pub fsck_results: Signal<HashMap<String, FsckVolumeResult>>,
     pub connected: Signal<bool>,
     pub conn_error: Signal<Option<SharedString>>,
     pub auth_unauthorized: Signal<bool>,
@@ -318,6 +330,8 @@ impl AppStore {
             tm_timelines: signal(HashMap::new()),
             tm_loading: signal(HashSet::new()),
             tm_attempted: signal(HashSet::new()),
+            fsck_busy: signal(HashSet::new()),
+            fsck_results: signal(HashMap::new()),
             connected: signal(false),
             conn_error: signal(None),
             auth_unauthorized: signal(false),
@@ -1320,6 +1334,29 @@ impl AppStore {
         }));
     }
 
+    pub fn request_fsck_repair(
+        self,
+        mount_id: String,
+        device: String,
+        volume_name: String,
+        display_name: String,
+    ) {
+        let lang = self.lang.get_untracked();
+        self.confirm_modal.set(Some(ConfirmModalState {
+            title: lang
+                .pick("确认执行离线文件系统修复？", "Run offline filesystem repair?")
+                .to_owned(),
+            message: i18n::fsck_repair_confirm_message(lang, &display_name, &volume_name),
+            confirm_label: lang.pick("确认离线修复", "Run Offline Repair").to_owned(),
+            danger: true,
+            action: ConfirmAction::FsckRepair {
+                mount_id,
+                device,
+                volume_name,
+            },
+        }));
+    }
+
     pub fn request_sleep_now(self) {
         if self.mounted_count() == 0 {
             self.sleep_now();
@@ -1396,6 +1433,9 @@ impl AppStore {
             ConfirmAction::MountProtectedDisk {
                 target, read_only, ..
             } => self.mount_target(target, read_only),
+            ConfirmAction::FsckRepair {
+                mount_id, device, ..
+            } => self.run_volume_fsck(mount_id, device, true, true),
             ConfirmAction::SleepNow => self.sleep_now(),
         }
     }
@@ -1419,10 +1459,87 @@ impl AppStore {
         let Some(modal) = self.busy_modal.get_untracked() else {
             return;
         };
-        if let BusyAction::MountAutoUnmount { target, read_only } = modal.action {
-            self.busy_modal.set(None);
-            self.mount_target_inner(target, read_only, true);
+        match modal.action {
+            BusyAction::MountAutoUnmount { target, read_only } => {
+                self.busy_modal.set(None);
+                self.mount_target_inner(target, read_only, true);
+            }
+            BusyAction::FsckRepair { mount_id, device } => {
+                self.busy_modal.set(None);
+                self.run_volume_fsck(mount_id, device, true, true);
+            }
+            _ => {}
         }
+    }
+
+    pub fn run_volume_fsck(self, mount_id: String, device: String, repair: bool, confirm: bool) {
+        let mid = mount_id.trim().to_owned();
+        let dev = device.trim().to_owned();
+        if mid.is_empty() || dev.is_empty() {
+            return;
+        }
+        let key = fsck_volume_key(&mid, &dev);
+        if self.fsck_busy.with_untracked(|s| s.contains(&key)) {
+            return;
+        }
+        let store = self;
+        store.spawn_root(async move {
+            if store.fsck_busy.with_untracked(|s| s.contains(&key)) {
+                return;
+            }
+            store.fsck_busy.update(|s| {
+                s.insert(key.clone());
+            });
+            let req = FsckVolumeRequest {
+                mount_id: Some(mid.clone()),
+                device: Some(dev.clone()),
+                repair,
+                confirm,
+            };
+            let lang = store.lang.get_untracked();
+            match store.api.post_fsck(&req).await {
+                Ok(res) => {
+                    let summary_loc = i18n::localize_backend_text(lang, &res.summary);
+                    let is_ok = res.clean || res.repaired;
+                    let has_warning = res.warning.as_deref().is_some_and(|w| !w.trim().is_empty());
+                    store.fsck_results.update(|m| {
+                        m.insert(key.clone(), res);
+                    });
+                    if is_ok && !has_warning {
+                        store.show_success(summary_loc);
+                    } else {
+                        store.show_warning(summary_loc);
+                    }
+                    if repair {
+                        store.poll_once(true).await;
+                    }
+                }
+                Err(ApiError::Busy {
+                    message,
+                    busy_processes,
+                    ..
+                }) => {
+                    store.busy_modal.set(Some(BusyModalState {
+                        action: BusyAction::FsckRepair {
+                            mount_id: mid.clone(),
+                            device: dev.clone(),
+                        },
+                        mount_id: Some(mid),
+                        target: None,
+                        all: false,
+                        display_name: dev,
+                        message: i18n::localize_backend_text(lang, &message),
+                        busy_processes,
+                    }));
+                }
+                Err(err) => {
+                    store.show_error(err.display_localized(lang));
+                }
+            }
+            store.fsck_busy.update(|s| {
+                s.remove(&key);
+            });
+        });
     }
 
     pub fn copy_text(self, value: impl Into<String>, label: &'static str) {

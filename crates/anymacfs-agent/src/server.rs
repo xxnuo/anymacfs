@@ -1030,7 +1030,7 @@ async fn handle_control_frame(
                     return Ok(false);
                 }
             };
-            match diskutil::fsck_check(&req).await {
+            match diskutil::fsck_check(&state.mounts, &req).await {
                 Ok(resp) => send_json_ok(stream, Opcode::FsckCheck, hdr.request_id, &resp).await?,
                 Err(e) => send_error_disk(stream, hdr, e).await?,
             }
